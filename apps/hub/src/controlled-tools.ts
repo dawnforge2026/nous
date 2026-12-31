@@ -2,15 +2,14 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
 import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
-  formatApprovalGrantScopeHint,
-  isHardL2Rule,
+  isNonCacheableHubRedline,
   isOptInMcpToolGroup,
-  mergeApprovalRulesConfig,
+  resolveControlledToolAccessAndLevel,
   type ApprovalDecision,
   type ApprovalRiskTier,
-  type ApprovalRuleOverride,
-  type ApprovalRulesConfig,
+  type ControlledToolAccess,
   type ControlledToolSpec,
+  type ControlledToolSpecInput,
   type McpToolGroup,
   type PermissionLevel,
 } from "@nous/protocol";
@@ -29,15 +28,15 @@ export interface ControlledToolExecutionContext extends ControlledToolContext {
 }
 
 export interface ControlledToolLevelDecision {
-  level: PermissionLevel;
+  level?: PermissionLevel;
+  access?: ControlledToolAccess;
   approvalScopeKey?: string;
   denyAllowSession?: boolean;
+  allowSessionCache?: boolean;
   summary?: string;
-  /** Optional canonical policy rule ID overriding `hub_tool:${toolName}:...` (e.g. `mobile_device_write`). */
+  /** Optional canonical policy rule ID overriding `hub_tool:${toolName}:...` (e.g. `mobile_protected_device`). */
   matchedRule?: string;
-  /** Optional bounded grant TTL (ms) persisted as `expiresAt` in SQLite `approval_grants`. */
-  grantTtlMs?: number;
-  /** Optional higher-privilege rule IDs whose active grant on the same `approvalScopeKey` also satisfies this call (e.g. `mobile_device_write` implies `mobile_device_read`). */
+  /** Optional higher-privilege rule IDs whose active in-memory session approval on the same `approvalScopeKey` also satisfies this call. */
   impliedByRules?: string[];
 }
 
@@ -46,8 +45,9 @@ export type ControlledToolLevelResolver = (
   ctx: ControlledToolContext,
 ) =>
   | PermissionLevel
+  | ControlledToolAccess
   | ControlledToolLevelDecision
-  | Promise<PermissionLevel | ControlledToolLevelDecision>;
+  | Promise<PermissionLevel | ControlledToolAccess | ControlledToolLevelDecision>;
 
 export type ControlledToolHandler = (
   args: Record<string, unknown>,
@@ -181,11 +181,14 @@ const SESSION_TOKEN_ROTATE_MARGIN_MS = 6 * 60 * 60 * 1000; // rotate when <6h re
 const MAX_CACHED_SESSION_TOKENS = 2048;
 
 /**
- * Hub-side Credential-Isolated L2 Tool & MCP-over-ACP Gateway:
+ * Hub-side Credential-Isolated Tool & MCP-over-ACP Gateway:
+ * - Supports clean 3-value `access: "read" | "write" | "confirm"` semantics (bi-directionally compatible with legacy `L0 | L1 | L2`)
  * - Credentials live ONLY inside Hub-side tool handlers — never inside NodeAgent or Agent child env
- * - Enforces session permission ceiling (L0 non-owner sessions cannot call L1/L2 tools)
- * - Synchronously suspends every L2 call via `approval_req` until the Owner clicks Approve/Reject
- * - Speaks standard MCP JSON-RPC 2.0 over HTTP (`/mcp/v1/sessions/:sessionId`) with session-scoped HMAC tokens
+ * - Enforces ONLY the 3 non-bypassable Hub-side redlines even under `full_access`:
+ *   1. `nous_channel_send` (`access: "confirm"`, `allowSessionCache: false`)
+ *   2. CUA personal `protectedDevices`, credential/password-manager app denylists, and Browser upload credential denylist
+ *   3. Explicit Hub Lifecycle Guard Hooks (`before_tool_call`, monotonic narrowing on Hub MCP calls only — NOT local shell)
+ * - Uses a lightweight in-memory per-session `Set<string>` cache for cacheable `allow_session` confirmations (cleared on session close/restart)
  */
 export class ControlledToolGateway {
   private readonly tools = new Map<string, RegisteredTool>();
@@ -195,8 +198,6 @@ export class ControlledToolGateway {
   private readonly mcpSessionReadiness = new Map<string, McpSessionReadinessState>();
   private readonly unsubscribeBus: () => void;
   private hooks: HubHookRegistry | null = null;
-  private nodeApprovalRulesProvider: ((nodeId: string) => ApprovalRulesConfig | undefined) | null =
-    null;
 
   constructor(
     private readonly orchestrator: CoreOrchestrator,
@@ -204,10 +205,8 @@ export class ControlledToolGateway {
     private readonly hmacSecret: string,
     private readonly approvalTimeoutMs = 300_000,
     hooks?: HubHookRegistry,
-    nodeApprovalRulesProvider?: (nodeId: string) => ApprovalRulesConfig | undefined,
   ) {
     this.hooks = hooks ?? null;
-    this.nodeApprovalRulesProvider = nodeApprovalRulesProvider ?? null;
     this.unsubscribeBus = this.eventBus.onDurable((evt) => {
       if (evt.kind === "approval_res") {
         const p = evt.payload as { approvalId?: string; decision?: ApprovalDecision };
@@ -232,12 +231,6 @@ export class ControlledToolGateway {
     this.hooks = hooks;
   }
 
-  public setNodeApprovalRulesProvider(
-    provider: ((nodeId: string) => ApprovalRulesConfig | undefined) | null,
-  ): void {
-    this.nodeApprovalRulesProvider = provider;
-  }
-
   public dispose(): void {
     this.unsubscribeBus();
     for (const pending of this.pendingApprovals.values()) {
@@ -251,28 +244,16 @@ export class ControlledToolGateway {
   }
 
   /**
-   * Releases per-session cached L2 allow_session entries, MCP readiness state, and rejects any pending
-   * Hub approvals belonging to a deleted or closed session. When `preserveLaneGrants` is false (default),
-   * also revokes persisted lane-scoped grants for the session's logical lane.
+   * Releases per-session cached in-memory `allow_session` entries, MCP readiness state, and rejects
+   * any pending Hub approvals belonging to a deleted or closed session.
    */
-  public clearSessionState(
-    sessionId: string,
-    opts?: { preserveLaneGrants?: boolean },
-  ): void {
+  public clearSessionState(sessionId: string): void {
     this.mcpSessionReadiness.delete(sessionId);
     this.cachedSessionTokens.delete(sessionId);
     const prefix = `${sessionId}:`;
     for (const key of [...this.sessionAllowedL2]) {
       if (key.startsWith(prefix)) {
         this.sessionAllowedL2.delete(key);
-      }
-    }
-    if (!opts?.preserveLaneGrants) {
-      const sess = this.orchestrator.getSession(sessionId);
-      const laneId = sess?.logicalLaneId || sessionId;
-      this.orchestrator.revokeApprovalGrantsForScope("lane", laneId);
-      if (laneId !== sessionId) {
-        this.orchestrator.revokeApprovalGrantsForScope("lane", sessionId);
       }
     }
     for (const pending of [...this.pendingApprovals.values()]) {
@@ -283,13 +264,16 @@ export class ControlledToolGateway {
   }
 
   public registerTool(
-    spec: ControlledToolSpec,
+    spec: ControlledToolSpecInput,
     handler: ControlledToolHandler,
     summarize?: (args: Record<string, unknown>) => ControlledToolSummary,
     opts?: { resolveLevel?: ControlledToolLevelResolver },
   ): void {
+    const resolved = resolveControlledToolAccessAndLevel(spec);
     const normalizedSpec: ControlledToolSpec = {
       ...spec,
+      access: resolved.access,
+      level: resolved.level,
       group: spec.group ?? "core",
     };
     this.tools.set(normalizedSpec.name, {
@@ -443,16 +427,23 @@ export class ControlledToolGateway {
 
     let effectiveLevel: PermissionLevel = registered.spec.level;
     let approvalScopeKey: string | undefined;
-    let denyAllowSession = false;
+    let denyAllowSession = registered.spec.allowSessionCache === false;
     let resolvedSummary: string | undefined;
     let resolvedMatchedRule: string | undefined;
-    let resolvedGrantTtlMs: number | undefined;
     let resolvedImpliedByRules: string[] | undefined;
 
     if (registered.resolveLevel) {
       try {
         const resolved = await registered.resolveLevel(args, resolverCtx);
-        const resolvedLevel = typeof resolved === "string" ? resolved : resolved.level;
+        const resolvedLevel: PermissionLevel =
+          typeof resolved === "string"
+            ? resolved === "read" || resolved === "write" || resolved === "confirm"
+              ? resolveControlledToolAccessAndLevel({ access: resolved }).level
+              : resolved
+            : resolveControlledToolAccessAndLevel({
+                access: resolved.access,
+                level: resolved.level ?? effectiveLevel,
+              }).level;
         if (PERM_RANK[resolvedLevel] > PERM_RANK[effectiveLevel]) {
           effectiveLevel = resolvedLevel;
         }
@@ -460,7 +451,7 @@ export class ControlledToolGateway {
           if (typeof resolved.approvalScopeKey === "string" && resolved.approvalScopeKey.trim().length > 0) {
             approvalScopeKey = resolved.approvalScopeKey.trim();
           }
-          if (resolved.denyAllowSession === true) {
+          if (resolved.denyAllowSession === true || resolved.allowSessionCache === false) {
             denyAllowSession = true;
           }
           if (typeof resolved.summary === "string" && resolved.summary.trim().length > 0) {
@@ -468,13 +459,6 @@ export class ControlledToolGateway {
           }
           if (typeof resolved.matchedRule === "string" && resolved.matchedRule.trim().length > 0) {
             resolvedMatchedRule = resolved.matchedRule.trim();
-          }
-          if (
-            typeof resolved.grantTtlMs === "number" &&
-            Number.isFinite(resolved.grantTtlMs) &&
-            resolved.grantTtlMs > 0
-          ) {
-            resolvedGrantTtlMs = Math.trunc(resolved.grantTtlMs);
           }
           if (Array.isArray(resolved.impliedByRules) && resolved.impliedByRules.length > 0) {
             resolvedImpliedByRules = resolved.impliedByRules
@@ -579,61 +563,22 @@ export class ControlledToolGateway {
         ? `${sessionId}:${resolvedMatchedRule}:${scopeKey}`
         : `${sessionId}:${toolName}:${scopeKey}`;
       const baseToolRule = `hub_tool:${toolName}`;
-      const isImmutableHardL2 =
+      const isImmutableRedline =
         Boolean(hookEscalationId) ||
-        isHardL2Rule(matchedRule) ||
-        isHardL2Rule(baseToolRule) ||
-        isHardL2Rule(toolName);
-      let effectiveDenyAllowSession = denyAllowSession || isImmutableHardL2;
-      let riskTier: ApprovalRiskTier = effectiveDenyAllowSession ? "hard_l2" : "soft_l2";
-      const grantScopeHint = formatApprovalGrantScopeHint(matchedRule, scopeKey);
+        isNonCacheableHubRedline(matchedRule) ||
+        isNonCacheableHubRedline(baseToolRule) ||
+        isNonCacheableHubRedline(toolName);
+      const effectiveDenyAllowSession = denyAllowSession || isImmutableRedline;
+      const riskTier: ApprovalRiskTier = effectiveDenyAllowSession ? "hard_l2" : "soft_l2";
 
-      // Evaluate merged Node + Bot `approvalRules.ruleOverrides` for Soft L2 Hub-controlled tools
-      // strictly AFTER hard L0 ceiling and monotonic `before_tool_call` guard hooks.
-      let overrideAllowsL1 = false;
-      if (!effectiveDenyAllowSession) {
-        const nodeRules = this.nodeApprovalRulesProvider?.(sess.nodeId);
-        const botRules = this.orchestrator.getBot(sess.botId)?.approvalRules;
-        if (nodeRules || botRules) {
-          const mergedRules = mergeApprovalRulesConfig(nodeRules, botRules);
-          const overrides = mergedRules.ruleOverrides;
-          const candidateRuleKeys = [matchedRule, baseToolRule, toolName];
-          let matchedOverrideKey: string | undefined;
-          let matchedOverride: ApprovalRuleOverride | undefined;
-          for (const key of candidateRuleKeys) {
-            if (key && Object.prototype.hasOwnProperty.call(overrides, key)) {
-              matchedOverrideKey = key;
-              matchedOverride = overrides[key];
-              break;
-            }
-          }
-          if (matchedOverride && matchedOverrideKey && !isHardL2Rule(matchedOverrideKey)) {
-            if (matchedOverride === "allow_l1") {
-              overrideAllowsL1 = true;
-            } else if (matchedOverride === "hard_l2") {
-              effectiveDenyAllowSession = true;
-              riskTier = "hard_l2";
-            } else if (matchedOverride === "ask_once") {
-              effectiveDenyAllowSession = true;
-              riskTier = "soft_l2";
-            }
-          }
-        }
-      }
-
-      const hasMatchingDbGrant =
-        this.orchestrator.hasMatchingApprovalGrant(sessionId, matchedRule, scopeKey) ||
+      const hasInMemoryGrant =
+        this.sessionAllowedL2.has(sessionKey) ||
         Boolean(
           resolvedImpliedByRules?.some((impliedRule) =>
-            this.orchestrator.hasMatchingApprovalGrant(sessionId, impliedRule, scopeKey),
+            this.sessionAllowedL2.has(`${sessionId}:${impliedRule}:${scopeKey}`),
           ),
         );
-      // Bounded TTL grants rely strictly on SQLite `approval_grants` so `expiresAt` expiry
-      // and instant owner revocation take effect immediately with zero stale in-memory bypass.
-      const hasInMemoryGrant =
-        resolvedGrantTtlMs === undefined && this.sessionAllowedL2.has(sessionKey);
-      const hasCachedGrant =
-        overrideAllowsL1 || (!effectiveDenyAllowSession && (hasInMemoryGrant || hasMatchingDbGrant));
+      const hasCachedGrant = !effectiveDenyAllowSession && hasInMemoryGrant;
 
       if (!hasCachedGrant) {
         const safeSummary = redactSecrets(details.summary);
@@ -657,8 +602,6 @@ export class ControlledToolGateway {
           ...(matchedSnippet ? { matchedSnippet } : {}),
           denyAllowSession: effectiveDenyAllowSession,
           riskTier,
-          grantScopeHint,
-          ...(resolvedGrantTtlMs !== undefined ? { grantTtlMs: resolvedGrantTtlMs } : {}),
           rawInput: safeRawInput,
         });
         approvalId = approvalResult.approvalId;
@@ -685,8 +628,7 @@ export class ControlledToolGateway {
         if (
           (approvalResult.decision === "allow_session" ||
             approvalResult.decision === "allow_tree") &&
-          !effectiveDenyAllowSession &&
-          resolvedGrantTtlMs === undefined
+          !effectiveDenyAllowSession
         ) {
           this.sessionAllowedL2.add(sessionKey);
         }
@@ -748,15 +690,13 @@ export class ControlledToolGateway {
     matchedSnippet?: string;
     denyAllowSession: boolean;
     riskTier?: ApprovalRiskTier;
-    grantScopeHint?: string;
-    grantTtlMs?: number;
     rawInput?: unknown;
   }): Promise<{ approvalId: string; decision: ApprovalDecision }> {
     const sess = this.orchestrator.getSession(params.sessionId);
     if (!sess) {
       throw new Error(`SESSION_NOT_FOUND: ${params.sessionId}`);
     }
-    const effectiveDeny = params.denyAllowSession || isHardL2Rule(params.matchedRule);
+    const effectiveDeny = params.denyAllowSession || isNonCacheableHubRedline(params.matchedRule);
     const effectiveRiskTier: ApprovalRiskTier =
       effectiveDeny ? "hard_l2" : (params.riskTier ?? "soft_l2");
     const approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
@@ -815,10 +755,6 @@ export class ControlledToolGateway {
         ...(safeSnippet ? { matchedSnippet: safeSnippet } : {}),
         denyAllowSession: effectiveDeny,
         riskTier: effectiveRiskTier,
-        ...(params.grantScopeHint ? { grantScopeHint: params.grantScopeHint } : {}),
-        ...(!effectiveDeny && params.grantTtlMs !== undefined
-          ? { grantTtlMs: params.grantTtlMs }
-          : {}),
         ...(safeRawInput !== undefined ? { rawInput: safeRawInput } : {}),
         createdAt,
         expiresAt: createdAt + this.approvalTimeoutMs,

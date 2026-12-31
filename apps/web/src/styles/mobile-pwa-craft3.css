@@ -423,7 +423,6 @@ body,
   .nous-triage-card .ui-btn,
   [data-testid="approval-allow-once-btn"],
   [data-testid="approval-allow-session-btn"],
-  [data-testid="approval-allow-tree-btn"],
   [data-testid="approval-deny-btn"] {
     min-height: 44px;
     min-width: 44px;

@@ -77,8 +77,8 @@ describe("Wave A1 Web UI: 4-Tier StructuredApprovalCard & Timeline Metadata", ()
     });
   });
 
-  it("renders Soft L2 approval card with all 4 decision buttons and Hard L2 card without session/tree buttons", () => {
-    const softHtml = renderToStaticMarkup(
+  it("renders cacheable confirmation card without Hard/Soft L2 tags or allow_tree, and non-cacheable redline card with Confirm Once / Reject only", () => {
+    const cacheableHtml = renderToStaticMarkup(
       createElement(StructuredApprovalCard, {
         approval: {
           approvalId: "appr_soft",
@@ -97,26 +97,27 @@ describe("Wave A1 Web UI: 4-Tier StructuredApprovalCard & Timeline Metadata", ()
         onResolve: () => undefined,
       }),
     );
-    expect(softHtml).toContain("常规审批");
-    expect(softHtml).toContain("git_push_feature");
-    expect(softHtml).toContain("rule:git_push_feature:fix/a1");
-    expect(softHtml).toContain("仅本次允许");
-    expect(softHtml).toContain("本会话允许同类（git_push_feature）");
-    expect(softHtml).toContain("本任务树允许");
-    expect(softHtml).toContain("拒绝");
+    expect(cacheableHtml).toContain('data-non-cacheable="false"');
+    expect(cacheableHtml).toContain("git_push_feature");
+    expect(cacheableHtml).toContain("仅本次允许");
+    expect(cacheableHtml).toContain("本会话允许同类（git_push_feature）");
+    expect(cacheableHtml).toContain("拒绝");
+    expect(cacheableHtml).not.toContain("常规审批");
+    expect(cacheableHtml).not.toContain("高危必审");
+    expect(cacheableHtml).not.toContain("本任务树允许");
 
-    const hardHtml = renderToStaticMarkup(
+    const redlineHtml = renderToStaticMarkup(
       createElement(StructuredApprovalCard, {
         approval: {
           approvalId: "appr_hard",
-          toolName: "execute",
-          summary: "Force push main",
-          commandPreview: "git push --force origin main",
-          matchedRule: "git_push_dangerous",
-          matchedSnippet: "git push --force origin main",
+          toolName: "nous_channel_send",
+          summary: "Send outbound IM notification",
+          commandPreview: "nous_channel_send --target chat_1",
+          matchedRule: "hub_tool:nous_channel_send",
+          matchedSnippet: "nous_channel_send --target chat_1",
           denyAllowSession: true,
           riskTier: "hard_l2",
-          grantScopeHint: "rule:git_push_dangerous",
+          grantScopeHint: "rule:hub_tool:nous_channel_send",
           level: "L2",
           createdAt: 1000,
         },
@@ -124,11 +125,13 @@ describe("Wave A1 Web UI: 4-Tier StructuredApprovalCard & Timeline Metadata", ()
         onResolve: () => undefined,
       }),
     );
-    expect(hardHtml).toContain("高危必审");
-    expect(hardHtml).toContain("git_push_dangerous");
-    expect(hardHtml).toContain("仅本次允许");
-    expect(hardHtml).toContain("拒绝");
-    expect(hardHtml).not.toContain("本会话允许同类");
-    expect(hardHtml).not.toContain("本任务树允许");
+    expect(redlineHtml).toContain('data-non-cacheable="true"');
+    expect(redlineHtml).toContain("hub_tool:nous_channel_send");
+    expect(redlineHtml).toContain("仅本次允许");
+    expect(redlineHtml).toContain("拒绝");
+    expect(redlineHtml).toContain("仅支持单次确认，不可跨次缓存");
+    expect(redlineHtml).not.toContain("高危必审");
+    expect(redlineHtml).not.toContain("本会话允许同类");
+    expect(redlineHtml).not.toContain("本任务树允许");
   });
 });

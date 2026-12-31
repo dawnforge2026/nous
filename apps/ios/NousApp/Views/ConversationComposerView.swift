@@ -99,6 +99,7 @@ struct ConversationComposerView: View {
     @State private var pendingSlashSheetAction: ConversationSlashSheetRequest? = nil
     @State private var blockedSlashAlertMessage: String? = nil
     @State private var isSwitchingMode = false
+    @State private var isUpdatingPermissionMode = false
 
     // Voice hold-to-speak state (150ms hold gate + error toast + lifecycle cleanup)
     @State private var voiceDispatcher = VoiceDispatcher()
@@ -122,6 +123,14 @@ struct ConversationComposerView: View {
 
     private var isPlanMode: Bool {
         nativeCapabilities?.isPlanMode ?? false
+    }
+
+    private var isNonOwnerLockedReadOnly: Bool {
+        session?.ownerLockedReadonly == true
+    }
+
+    private var effectivePermissionMode: SessionPermissionMode {
+        session?.effectivePermissionMode(bot: bot) ?? bot?.effectivePermissionMode ?? .fullAccess
     }
 
     private var isCompacting: Bool {
@@ -730,6 +739,9 @@ struct ConversationComposerView: View {
                     .accessibilityLabel(L10n.t("Composer actions", "输入框更多操作"))
                     .accessibilityIdentifier("conversation-attach-button")
 
+                    // Canonical 4-mode SessionPermissionMode Picker (Cleanly Orthogonal to /plan)
+                    permissionModeControl
+
                     Spacer(minLength: 8)
 
                     if isRunning {
@@ -909,6 +921,126 @@ struct ConversationComposerView: View {
                 endPoint: .bottom
             )
         )
+    }
+
+    @ViewBuilder
+    private var permissionModeControl: some View {
+        let mode = effectivePermissionMode
+        if isNonOwnerLockedReadOnly {
+            HStack(spacing: 4) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(L10n.permissionMode(.readOnly))
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(NousTheme.inkSecondary)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(NousTheme.surfaceSubtle.opacity(0.95), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(NousTheme.hairline.opacity(0.75), lineWidth: 0.5)
+            )
+            .accessibilityLabel(L10n.t(
+                "Read Only (Locked by non-owner policy)",
+                "只读模式（非所有者会话锁定）"
+            ))
+            .accessibilityIdentifier("composer-permission-mode-locked")
+        } else {
+            Menu {
+                ForEach(SessionPermissionMode.allCases, id: \.self) { candidate in
+                    Button {
+                        selectPermissionMode(candidate)
+                    } label: {
+                        if candidate == mode {
+                            Label(L10n.permissionMode(candidate), systemImage: "checkmark")
+                        } else {
+                            Label(L10n.permissionMode(candidate), systemImage: permissionModeIcon(candidate))
+                        }
+                    }
+                    .accessibilityIdentifier("composer-permission-mode-option-\(candidate.rawValue)")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if isUpdatingPermissionMode {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: permissionModeIcon(mode))
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    Text(L10n.permissionMode(mode))
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(permissionModeTint(mode))
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(permissionModeFill(mode), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(permissionModeBorder(mode), lineWidth: 0.5)
+                )
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .padding(.vertical, -7)
+            .disabled(isUpdatingPermissionMode || session == nil)
+            .accessibilityLabel(L10n.t(
+                "Permission mode: \(L10n.permissionMode(mode))",
+                "权限模式：\(L10n.permissionMode(mode))"
+            ))
+            .accessibilityIdentifier("composer-permission-mode-picker")
+        }
+    }
+
+    private func permissionModeIcon(_ mode: SessionPermissionMode) -> String {
+        switch mode {
+        case .fullAccess: return "bolt.shield"
+        case .autoEdit: return "pencil.and.outline"
+        case .ask: return "hand.raised"
+        case .readOnly: return "eye"
+        }
+    }
+
+    private func permissionModeTint(_ mode: SessionPermissionMode) -> Color {
+        switch mode {
+        case .fullAccess: return NousTheme.inkSecondary
+        case .autoEdit: return NousTheme.accent
+        case .ask: return NousTheme.warn
+        case .readOnly: return NousTheme.inkSecondary
+        }
+    }
+
+    private func permissionModeFill(_ mode: SessionPermissionMode) -> Color {
+        switch mode {
+        case .fullAccess: return NousTheme.surfaceSubtle.opacity(0.9)
+        case .autoEdit: return NousTheme.accentSoft
+        case .ask: return NousTheme.warn.opacity(0.14)
+        case .readOnly: return NousTheme.surfaceSubtle.opacity(0.9)
+        }
+    }
+
+    private func permissionModeBorder(_ mode: SessionPermissionMode) -> Color {
+        switch mode {
+        case .fullAccess: return NousTheme.hairline.opacity(0.6)
+        case .autoEdit: return NousTheme.accent.opacity(0.35)
+        case .ask: return NousTheme.warn.opacity(0.35)
+        case .readOnly: return NousTheme.hairline.opacity(0.7)
+        }
+    }
+
+    private func selectPermissionMode(_ mode: SessionPermissionMode) {
+        guard !isNonOwnerLockedReadOnly, !isUpdatingPermissionMode else { return }
+        guard mode != effectivePermissionMode else { return }
+        Haptics.selection()
+        isUpdatingPermissionMode = true
+        Task {
+            await store.updateSession(sessionId: sessionId, permissionMode: mode.rawValue)
+            isUpdatingPermissionMode = false
+        }
     }
 
     @ViewBuilder

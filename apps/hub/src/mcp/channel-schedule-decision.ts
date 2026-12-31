@@ -104,13 +104,14 @@ export function lintDecisionCardQuality(rawArgs: Record<string, unknown>): Decis
  * - `nous_ask_decision`
  */
 export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
-  // L2: Credential-isolated IM outbound send (credentials never enter Agent child process!)
+  // Confirm-only redline: Credential-isolated IM outbound send (credentials never enter Agent child process!)
   ctx.tools.registerTool(
     {
       name: "nous_channel_send",
       description:
-        "Send an outbound message to a registered IM channel using Hub-isolated credentials. Always requires Owner L2 approval.",
-      level: "L2",
+        "Send an outbound message to a registered IM channel using Hub-isolated credentials. Always requires single-use Owner confirmation.",
+      access: "confirm",
+      allowSessionCache: false,
       group: "channel",
       inputSchema: {
         type: "object",
@@ -147,7 +148,8 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
     }),
     {
       resolveLevel: () => ({
-        level: "L2",
+        access: "confirm",
+        allowSessionCache: false,
         denyAllowSession: true,
       }),
     },

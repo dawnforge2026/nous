@@ -1249,7 +1249,6 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
               const lastTh = ths[ths.length - 1] as HTMLElement;
               const approvalCard = turn0.querySelector('[data-testid="approval-card"]') as HTMLElement;
               const ruleBadge = turn0.querySelector('[data-testid="approval-matched-rule"]') as HTMLElement;
-              const scopeBadge = turn0.querySelector('[data-testid="approval-scope-hint"]') as HTMLElement;
               const composerInner = document.querySelector(".nous-composer-inner") as HTMLElement;
               const thumbCard = document.querySelector('[data-testid="composer-image-thumb"]') as HTMLElement;
               const sidebarTopbar = document.querySelector('[data-testid="sidebar-topbar"]') as HTMLElement;
@@ -1263,7 +1262,6 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
               const lastThRect = lastTh.getBoundingClientRect();
               const cardRect = approvalCard.getBoundingClientRect();
               const ruleRect = ruleBadge.getBoundingClientRect();
-              const scopeRect = scopeBadge.getBoundingClientRect();
               const composerRect = composerInner.getBoundingClientRect();
               const thumbRect = thumbCard.getBoundingClientRect();
 
@@ -1290,7 +1288,6 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
                 codeWidth: codeRect.width,
                 cardScrollOverflow: approvalCard.scrollWidth - approvalCard.clientWidth,
                 ruleRightDelta: ruleRect.right - cardRect.right,
-                scopeRightDelta: scopeRect.right - cardRect.right,
                 thumbWidth: thumbRect.width,
                 thumbHeight: thumbRect.height,
                 sidebarPadNormal,
@@ -1331,7 +1328,6 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
             // 0px horizontal overflow on long StructuredApprovalCard rule badges
             expect(convMetrics.cardScrollOverflow).toBeLessThanOrEqual(1);
             expect(convMetrics.ruleRightDelta).toBeLessThanOrEqual(1);
-            expect(convMetrics.scopeRightDelta).toBeLessThanOrEqual(1);
 
             // 68x68 refined optimistic thumbnail card dimensions
             expect(Math.round(convMetrics.thumbWidth)).toBe(68);

@@ -613,4 +613,140 @@ final class ArenaAndGovernanceTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
     }
+
+    // MARK: - 6. Canonical 4-Mode SessionPermissionMode & ApprovalDecision Coercion
+
+    func testCanonicalSessionPermissionModeAndLegacyBackCompatDecoding() throws {
+        XCTAssertEqual(SessionPermissionMode.defaultOwnerMode, .fullAccess)
+        XCTAssertEqual(
+            SessionPermissionMode.allCases,
+            [.fullAccess, .autoEdit, .ask, .readOnly]
+        )
+
+        // Legacy Bot JSON without explicit permissionMode
+        let botL0Json = """
+        {"id":"b_l0","name":"GuestBot","slug":"guest","permissionPolicy":"L0"}
+        """
+        let botL0 = try JSONDecoder().decode(BotSummary.self, from: Data(botL0Json.utf8))
+        XCTAssertEqual(botL0.permissionMode, "read_only")
+        XCTAssertEqual(botL0.effectivePermissionMode, .readOnly)
+
+        let botStrictJson = """
+        {"id":"b_ask","name":"AskBot","slug":"ask","permissionPolicy":"L1","acpPermissionPolicy":"strict_ask"}
+        """
+        let botStrict = try JSONDecoder().decode(BotSummary.self, from: Data(botStrictJson.utf8))
+        XCTAssertEqual(botStrict.permissionMode, "ask")
+        XCTAssertEqual(botStrict.effectivePermissionMode, .ask)
+
+        let botDefaultJson = """
+        {"id":"b_def","name":"OwnerBot","slug":"owner","permissionPolicy":"L1"}
+        """
+        let botDefault = try JSONDecoder().decode(BotSummary.self, from: Data(botDefaultJson.utf8))
+        XCTAssertEqual(botDefault.permissionMode, "full_access")
+        XCTAssertEqual(botDefault.effectivePermissionMode, .fullAccess)
+
+        let botExplicitJson = """
+        {"id":"b_ae","name":"EditBot","slug":"edit","permissionMode":"auto_edit","permissionPolicy":"L1"}
+        """
+        let botExplicit = try JSONDecoder().decode(BotSummary.self, from: Data(botExplicitJson.utf8))
+        XCTAssertEqual(botExplicit.permissionMode, "auto_edit")
+        XCTAssertEqual(botExplicit.effectivePermissionMode, .autoEdit)
+
+        // SessionSummary decoding: explicit mode, legacy fallback, bot inheritance, and ownerLockedReadonly clamp
+        let sessInheritJson = """
+        {"id":"s1","botId":"b_ae","nodeId":"n1","provider":"codex-acp","model":"gpt-5.4"}
+        """
+        let sessInherit = try JSONDecoder().decode(SessionSummary.self, from: Data(sessInheritJson.utf8))
+        XCTAssertNil(sessInherit.permissionMode)
+        XCTAssertEqual(sessInherit.effectivePermissionMode(bot: botExplicit), .autoEdit)
+        XCTAssertEqual(sessInherit.effectivePermissionMode(bot: nil), .fullAccess)
+
+        let sessLegacyAskJson = """
+        {"id":"s2","botId":"b_def","nodeId":"n1","provider":"codex-acp","model":"gpt-5.4","acpPermissionPolicy":"strict_ask"}
+        """
+        let sessLegacyAsk = try JSONDecoder().decode(SessionSummary.self, from: Data(sessLegacyAskJson.utf8))
+        XCTAssertEqual(sessLegacyAsk.permissionMode, "ask")
+        XCTAssertEqual(sessLegacyAsk.effectivePermissionMode(bot: botDefault), .ask)
+
+        let sessLockedJson = """
+        {"id":"s3","botId":"b_def","nodeId":"n1","provider":"codex-acp","model":"gpt-5.4","permissionMode":"full_access","ownerLockedReadonly":true}
+        """
+        let sessLocked = try JSONDecoder().decode(SessionSummary.self, from: Data(sessLockedJson.utf8))
+        XCTAssertEqual(sessLocked.permissionMode, "read_only")
+        XCTAssertEqual(sessLocked.effectivePermissionMode(bot: botDefault), .readOnly)
+
+        // ApprovalDecision: canonical 3 cases + backward-compatible decoding of legacy "allow_tree" -> .allowSession
+        XCTAssertEqual(ApprovalDecision.allCases, [.allowOnce, .allowSession, .reject])
+        let decodedTree = try JSONDecoder().decode(ApprovalDecision.self, from: Data(#""allow_tree""#.utf8))
+        XCTAssertEqual(decodedTree, .allowSession)
+        let decodedOnce = try JSONDecoder().decode(ApprovalDecision.self, from: Data(#""allow_once""#.utf8))
+        XCTAssertEqual(decodedOnce, .allowOnce)
+        let decodedReject = try JSONDecoder().decode(ApprovalDecision.self, from: Data(#""reject""#.utf8))
+        XCTAssertEqual(decodedReject, .reject)
+    }
+
+    func testSyncEngineUpdateSessionPermissionModeSendsCanonicalPatch() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nous-perm-sync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+        let cache = EncryptedCacheStore(baseDirectory: tmpDir, keychain: keychain)
+        let hub = HubProfile(
+            id: "hub_perm_patch",
+            name: "Perm Hub",
+            profileName: "oss",
+            networkBoundary: .lan,
+            directUrls: ["http://127.0.0.1:8788"],
+            relay: nil,
+            deviceId: "dev_perm",
+            deviceFingerprint: String(repeating: "e", count: 64),
+            hubFingerprint: nil,
+            storagePolicy: .memoryOnly
+        )
+        try keychain.saveDeviceToken("tok_perm", hubId: hub.id)
+
+        let mockTransport = MockArenaTransport { method, path, _ in
+            if path.hasPrefix("/api/v1/bootstrap") {
+                return HubHttpResponse(
+                    status: 200,
+                    headers: [:],
+                    body: Data(#"{"authenticated":true,"latestSyncSeq":1,"networkBoundary":"lan","nodes":[],"bots":[],"sessions":[{"id":"s1","botId":"b1","nodeId":"n1","provider":"codex-acp","model":"gpt-5.4","permissionMode":"full_access","archived":false,"pinned":false,"createdAt":1,"updatedAt":1}],"projects":[],"workstreams":[],"inbox":{"generatedAt":1,"pendingApprovals":[],"pendingDecisions":[],"pendingDrafts":[],"pendingTakeovers":[],"pendingTerminalAttention":[],"offlineNodes":[],"failedJobs":[],"actionableCount":0,"totalCount":0}}"#.utf8)
+                )
+            }
+            if method == "PATCH" && path == "/api/v1/sessions/s1" {
+                return HubHttpResponse(
+                    status: 200,
+                    headers: [:],
+                    body: Data(#"{"session":{"id":"s1","botId":"b1","nodeId":"n1","provider":"codex-acp","model":"gpt-5.4","permissionMode":"auto_edit","archived":false,"pinned":false,"createdAt":1,"updatedAt":2}}"#.utf8)
+                )
+            }
+            return HubHttpResponse(status: 200, headers: [:], body: Data(#"{"ok":true}"#.utf8))
+        }
+
+        let router = SmartRouter(
+            hub: hub,
+            deviceToken: "tok_perm",
+            identity: nil,
+            enablePathMonitor: false,
+            directFactory: { _, _, _ in mockTransport }
+        )
+        let engine = SyncEngine(hub: hub, router: router, cacheStore: cache)
+        try await engine.start()
+
+        let updated = try await engine.updateSession(sessionId: "s1", permissionMode: SessionPermissionMode.autoEdit.rawValue)
+        XCTAssertEqual(updated.permissionMode, "auto_edit")
+        XCTAssertEqual(updated.effectivePermissionMode(), SessionPermissionMode.autoEdit)
+        let patchReq = mockTransport.recordedRequests.first(where: { $0.method == "PATCH" && $0.path == "/api/v1/sessions/s1" })
+        XCTAssertNotNil(patchReq)
+        if let bodyData = patchReq?.bodyText.data(using: .utf8),
+           let jsonObj = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+            XCTAssertEqual(jsonObj["permissionMode"] as? String, "auto_edit")
+        } else {
+            XCTFail("Expected JSON body containing permissionMode")
+        }
+
+        await engine.stop()
+    }
 }

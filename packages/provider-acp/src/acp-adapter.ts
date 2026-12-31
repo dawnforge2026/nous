@@ -78,7 +78,9 @@ import { sanitizeAgentEnv } from "./env-sanitizer.js";
 import {
   AcpTurnError,
   classifyProviderError,
+  isAgyVerificationRequiredSentinel,
   sanitizeErrorPartialText,
+  type ClassifiedProviderError,
 } from "./error-classifier.js";
 import {
   deriveAgySessionTasksDir,
@@ -5739,6 +5741,35 @@ export class AcpProviderAdapter {
         }
 
         const finalText = turnCtx.textChunks.join("");
+        if (
+          promptRes.stopReason !== "cancelled" &&
+          !opts.signal?.aborted &&
+          isAgyAcpConfig(this.config) &&
+          isAgyVerificationRequiredSentinel(finalText)
+        ) {
+          const mutatingCalls = turnCtx.mutatingToolCallIds.size;
+          const sentinelErr = Object.assign(
+            new Error(
+              "AGY_VERIFICATION_REQUIRED: Upstream AGY provider returned a swallowed HTTP 403 Verification Required banner instead of completing the turn.",
+            ),
+            {
+              code: "AGY_VERIFICATION_REQUIRED",
+              httpStatus: 403,
+            },
+          );
+          const baseClassified = classifyProviderError(sentinelErr, {
+            stderr: activeEntry.stderrBuf,
+            provider: this.config.id,
+            httpStatus: 403,
+          });
+          const classified: ClassifiedProviderError = {
+            ...baseClassified,
+            errorClass: "auth_expired",
+            retryableForFailover: mutatingCalls === 0,
+            httpStatus: 403,
+          };
+          throw new AcpTurnError(sentinelErr, classified, mutatingCalls);
+        }
         closeDanglingToolCalls(
           turnCtx,
           promptRes.stopReason === "cancelled" || Boolean(opts.signal?.aborted),

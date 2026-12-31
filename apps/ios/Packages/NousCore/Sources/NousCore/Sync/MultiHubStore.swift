@@ -1813,6 +1813,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         title: String? = nil,
         pinned: Bool? = nil,
         archived: Bool? = nil,
+        permissionMode: String? = nil,
         includeSubtree: Bool? = nil,
         cancelPendingWakeups: Bool? = nil
     ) async {
@@ -1821,6 +1822,9 @@ public final class MultiHubStore: SyncEngineDelegate {
                 if let title { snapshot.sessions[idx].title = title }
                 if let pinned { snapshot.sessions[idx].pinned = pinned }
                 if let archived { snapshot.sessions[idx].archived = archived }
+                if let permissionMode, snapshot.sessions[idx].ownerLockedReadonly != true {
+                    snapshot.sessions[idx].permissionMode = permissionMode
+                }
             }
             return
         }
@@ -1831,6 +1835,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 title: title,
                 pinned: pinned,
                 archived: archived,
+                permissionMode: permissionMode,
                 includeSubtree: includeSubtree,
                 cancelPendingWakeups: cancelPendingWakeups
             )

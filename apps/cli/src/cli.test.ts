@@ -657,13 +657,13 @@ describe("@nous/cli", () => {
     expect(CLI_SKILLS_MANUAL).toContain("nous workstreams archive-preview");
     expect(CLI_SKILLS_MANUAL).toContain("nous drafts approve <draftId> [--scope bot|global]");
     expect(CLI_SKILLS_MANUAL).toContain("--default-project");
-    expect(CLI_SKILLS_MANUAL).toContain("Plan B Permissions");
+    expect(CLI_SKILLS_MANUAL).toContain("SessionPermissionMode");
 
     const opsRef = readBundledSkill("nous/ops");
     expect(opsRef?.markdown).toContain("nous workstreams create");
     expect(opsRef?.markdown).toContain("nous workstreams archive-preview");
     expect(opsRef?.markdown).toContain("nous drafts approve <draftId> [--scope bot|global]");
-    expect(opsRef?.markdown).toContain("Plan B Permissions");
+    expect(opsRef?.markdown).toContain("SessionPermissionMode");
   });
 
   it("Phase 3.1: executes workstreams lifecycle, bots/session/search enhancements, and drafts approve --scope against an in-process HubServer", async () => {
@@ -2288,7 +2288,7 @@ describe("@nous/cli", () => {
     expect(tmRef?.markdown).toContain("refs/agentos/checkpoints/");
     expect(tmRef?.markdown).not.toContain("refs/nous/");
 
-    // 4. `skills/nous/references/browser.md` parity (5 MCP tools, L1/L2/L0 rules, 23 actions, profiles/tabs, --ephemeral, ArtifactRef, Windows bootstrap)
+    // 4. `skills/nous/references/browser.md` parity (MCP tools, SessionPermissionMode rules, 25 actions, profiles/tabs, --ephemeral, ArtifactRef, Windows bootstrap)
     const browserRef = readBundledSkill("nous/browser");
     for (const expected of [
       "nous_browser_open",
@@ -2296,9 +2296,8 @@ describe("@nous/cli", () => {
       "nous_browser_inspect",
       "nous_browser_sso_probe",
       "nous_browser_close",
-      "L1",
-      "L2",
-      "L0",
+      "full_access",
+      "read_only",
       "allowedRoots",
       "ArtifactRef",
       "nous browser profiles",
@@ -4043,16 +4042,16 @@ describe("@nous/cli", () => {
     for (const expected of [
       "node.desktopCua.enabled",
       "DESKTOP_CUA_DISABLED",
-      "L0",
-      "allowlistApps",
-      "approvalScopeKey",
-      "denyAllowSession",
+      "Default-Allow",
+      "read_only",
+      "denylistApps",
       "APP_DENYLISTED",
       "[REDACTED_PASSWORD]",
       "PASSWORD_FIELD_BLOCKED",
       "ArtifactRef",
       "900_000",
       "INSECURE_TRANSPORT_BLOCKED",
+      "--allow-public-insecure-cua-transport",
       "nous computer capabilities",
       "nous computer apps",
       "nous computer windows",
@@ -4095,7 +4094,13 @@ describe("@nous/cli", () => {
       ?.commands.find((c) => c.name() === "start");
     const aioCmd = cli.commands.find((c) => c.name() === "all-in-one");
     expect(
+      hubStartCmd?.options.some((o) => o.long === "--allow-public-insecure-cua-transport"),
+    ).toBe(true);
+    expect(
       hubStartCmd?.options.some((o) => o.long === "--allow-insecure-desktop-cua-transport"),
+    ).toBe(true);
+    expect(
+      aioCmd?.options.some((o) => o.long === "--allow-public-insecure-cua-transport"),
     ).toBe(true);
     expect(
       aioCmd?.options.some((o) => o.long === "--allow-insecure-desktop-cua-transport"),

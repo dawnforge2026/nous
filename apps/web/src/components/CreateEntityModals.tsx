@@ -7,16 +7,15 @@ import {
   formatByteSize,
   formatNodeDisplay,
   hubFetch,
-  MCP_TOOL_GROUP_PRESETS,
   utf8ByteLength,
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_PHASE_LABELS,
   type BotSummary,
   type GitRepoCandidate,
   type NodeSummary,
-  type PermissionCapability,
   type ProjectSummary,
   type ProviderCatalogEntry,
+  type SessionPermissionMode,
   type WorkstreamBlueprint,
   type WorkstreamCreateResponse,
   type WorkstreamPhase,
@@ -60,10 +59,8 @@ export function CreateBotDialog({
   const [provider, setProvider] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<"low" | "medium" | "high" | "xhigh">("medium");
-  const [permissionPolicy, setPermissionPolicy] = useState<PermissionCapability>("L1");
-  const [toolGroupPreset, setToolGroupPreset] = useState<
-    "default" | keyof typeof MCP_TOOL_GROUP_PRESETS
-  >("default");
+  const [permissionMode, setPermissionMode] = useState<SessionPermissionMode>("full_access");
+  const [allowLifecycleTools, setAllowLifecycleTools] = useState(false);
   const [homeDir, setHomeDir] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [catalog, setCatalog] = useState<ProviderCatalogEntry[]>([]);
@@ -100,8 +97,8 @@ export function CreateBotDialog({
       setProvider("");
       setModel("");
       setEffort("medium");
-      setPermissionPolicy("L1");
-      setToolGroupPreset("default");
+      setPermissionMode("full_access");
+      setAllowLifecycleTools(false);
       setHomeDir("");
       userEditedModelRef.current = false;
     }
@@ -206,10 +203,8 @@ export function CreateBotDialog({
           defaultProvider: resolvedProvider,
           defaultModel: resolvedModel,
           defaultEffort: effort,
-          permissionPolicy,
-          ...(toolGroupPreset !== "default"
-            ? { toolGroups: [...MCP_TOOL_GROUP_PRESETS[toolGroupPreset].groups] }
-            : {}),
+          permissionMode,
+          allowLifecycleTools,
           homeDir: resolvedHomeDir,
         }),
       });
@@ -349,37 +344,40 @@ export function CreateBotDialog({
 
             <div>
               <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                Bot 能力上限
+                默认会话权限模式 (permissionMode)
               </label>
               <select
+                data-testid="create-bot-permission-mode-select"
                 className="ui-select"
-                value={permissionPolicy}
-                onChange={(e) => setPermissionPolicy(e.target.value as PermissionCapability)}
+                value={permissionMode}
+                onChange={(e) => setPermissionMode(e.target.value as SessionPermissionMode)}
               >
-                <option value="L1">L1 · 可读写（高危操作强制审批）</option>
-                <option value="L0">L0 · 只读（禁止写文件/执行命令）</option>
+                <option value="full_access">Full Access · 完全访问（默认）</option>
+                <option value="auto_edit">Auto Edit · 自动编辑，命令需确认</option>
+                <option value="ask">Ask · 文件修改与命令均需确认</option>
+                <option value="read_only">Read Only · 严格只读</option>
               </select>
             </div>
 
-            <div>
-              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                MCP 工具分组预设 (toolGroups)
-              </label>
-              <select
-                className="ui-select"
-                value={toolGroupPreset}
-                onChange={(e) =>
-                  setToolGroupPreset(e.target.value as "default" | keyof typeof MCP_TOOL_GROUP_PRESETS)
-                }
-              >
-                <option value="default">默认 · 自动检测（无桌面 CUA 节点时自动隐藏 computer）</option>
-                <option value="coordinator">Coordinator · 协调者（委派/事项/通道/定时/决策）</option>
-                <option value="coder">Coder · 研发（事项/Git Worktree/定时/决策）</option>
-                <option value="ops-cua">Ops / CUA · 运维操控（浏览器/桌面 CUA/通道/定时/决策）</option>
-                <option value="readonly">Read-only · 最小核心只读集合 (core)</option>
-                <option value="all">All · 全部工具组</option>
-              </select>
-            </div>
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                data-testid="create-bot-allow-lifecycle-toggle"
+                checked={allowLifecycleTools}
+                onChange={(e) => setAllowLifecycleTools(e.target.checked)}
+              />
+              <span>
+                允许生命周期管理工具 (<code className="mono">nous_lifecycle_manage</code>，默认关闭)
+              </span>
+            </label>
 
             {projects.length > 0 && (
               <div>

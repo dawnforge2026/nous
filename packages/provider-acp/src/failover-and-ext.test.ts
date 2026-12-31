@@ -13,6 +13,7 @@ import {
   AcpProviderAdapter,
   AcpTurnError,
   classifyProviderError,
+  isAgyVerificationRequiredSentinel,
   extractAcpExtensionFromSessionUpdate,
   extractAcpExtensionNotification,
   extractAuthStatusExtensionEvent,
@@ -392,6 +393,173 @@ await acp
       expect(typedErr2.classified.retryableForFailover).toBe(true);
       expect(typedErr2.classified.retryAfterMs).toBe(15_000);
       expect(typedErr2.mutatingToolCalls).toBe(1);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
+  it("detects AGY swallowed HTTP 403 Verification Required sentinel and distinguishes zero-mutation failover vs post-mutation error surfacing", async () => {
+    expect(isAgyVerificationRequiredSentinel("\n⚠ Verification Required\n")).toBe(true);
+    expect(
+      isAgyVerificationRequiredSentinel("⚠ Verification Required\nVerify your account to continue."),
+    ).toBe(true);
+    expect(
+      isAgyVerificationRequiredSentinel(
+        "⚠ Verification Required\n\nHere is how we handle that banner in TypeScript:\n```ts\nexport const ok = true;\n```",
+      ),
+    ).toBe(false);
+    expect(isAgyVerificationRequiredSentinel("All checks passed.")).toBe(false);
+
+    const classified403Verify = classifyProviderError({
+      status: 403,
+      message: "Verification Required: Verify your account to continue.",
+    });
+    expect(classified403Verify.errorClass).toBe("auth_expired");
+    expect(classified403Verify.retryableForFailover).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "nous-agy-verify-sentinel-"));
+    tempDirs.push(dir);
+    const req = createRequire(import.meta.url);
+    const acpSdkPath = req.resolve("@agentclientprotocol/sdk");
+    const agentScript = join(dir, "mock-agy-verify-agent.mjs");
+
+    writeFileSync(
+      agentScript,
+      `
+import { Readable, Writable } from "node:stream";
+import * as acp from ${JSON.stringify(pathToFileURL(acpSdkPath).href)};
+
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+await acp
+  .agent({ name: "mock-agy", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: { loadSession: true },
+    agentInfo: { name: "mock-agy", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => ({
+    sessionId: "agy_sess_1",
+  }))
+  .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+    const sid = ctx.params.sessionId;
+    const text = ctx.params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+
+    if (text.includes("SWALLOWED_403_ZERO_MUTATION")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "\\n⚠ Verification Required\\n" },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    if (text.includes("SWALLOWED_403_AFTER_MUTATION")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_mut_1",
+          name: "edit_file",
+          title: "edit_file",
+          rawInput: { path: "src/index.ts" },
+        },
+      });
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "\\n⚠ Verification Required\\nVerify your account to continue.\\n" },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    if (text.includes("SUBSTANTIVE_BODY_WITH_BANNER")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "⚠ Verification Required\\n\\nThis banner appears when upstream returns HTTP 403. Here is the fix:\\n\`\`\`ts\\nreturn false;\\n\`\`\`",
+          },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    return { stopReason: "end_turn" };
+  })
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "agy-acp",
+      providerFamily: "agy",
+      command: process.execPath,
+      args: [agentScript],
+      initializeTimeoutMs: 10_000,
+    });
+
+    try {
+      // 1. Zero-mutation swallowed 403 -> NEVER emits done, throws retryable auth_expired AcpTurnError
+      const zeroEvents: CanonicalTurnEvent[] = [];
+      let zeroErr: unknown;
+      try {
+        await adapter.runTurn({
+          cwd: dir,
+          prompt: "SWALLOWED_403_ZERO_MUTATION",
+          onEvent: (ev) => zeroEvents.push(ev),
+        });
+      } catch (e) {
+        zeroErr = e;
+      }
+      expect(zeroEvents.some((e) => e.type === "done")).toBe(false);
+      expect(zeroErr).toBeInstanceOf(AcpTurnError);
+      const typedZero = zeroErr as AcpTurnError;
+      expect(typedZero.code).toBe("AGY_VERIFICATION_REQUIRED");
+      expect(typedZero.classified.errorClass).toBe("auth_expired");
+      expect(typedZero.classified.retryableForFailover).toBe(true);
+      expect(typedZero.classified.httpStatus).toBe(403);
+      expect(typedZero.mutatingToolCalls).toBe(0);
+
+      // 2. Post-mutation swallowed 403 -> NEVER emits done, throws NON-retryable AcpTurnError with mutatingToolCalls=1
+      const mutEvents: CanonicalTurnEvent[] = [];
+      let mutErr: unknown;
+      try {
+        await adapter.runTurn({
+          cwd: dir,
+          prompt: "SWALLOWED_403_AFTER_MUTATION",
+          onEvent: (ev) => mutEvents.push(ev),
+        });
+      } catch (e) {
+        mutErr = e;
+      }
+      expect(mutEvents.some((e) => e.type === "done")).toBe(false);
+      expect(mutErr).toBeInstanceOf(AcpTurnError);
+      const typedMut = mutErr as AcpTurnError;
+      expect(typedMut.code).toBe("AGY_VERIFICATION_REQUIRED");
+      expect(typedMut.classified.errorClass).toBe("auth_expired");
+      expect(typedMut.classified.retryableForFailover).toBe(false);
+      expect(typedMut.mutatingToolCalls).toBe(1);
+
+      // 3. Substantive answer discussing the banner completes normally
+      const okEvents: CanonicalTurnEvent[] = [];
+      const okRes = await adapter.runTurn({
+        cwd: dir,
+        prompt: "SUBSTANTIVE_BODY_WITH_BANNER",
+        onEvent: (ev) => okEvents.push(ev),
+      });
+      expect(okRes.stopReason).toBe("end_turn");
+      expect(okEvents.some((e) => e.type === "done")).toBe(true);
     } finally {
       await adapter.dispose();
     }

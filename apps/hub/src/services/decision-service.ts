@@ -1,26 +1,12 @@
-import { GuardrailError, type UpsertApprovalGrantParams } from "@nous/core-engine";
+import { GuardrailError } from "@nous/core-engine";
 import {
-  DECISION_GRANT_BUNDLE_DEFAULT_TTL_MS,
-  DECISION_GRANT_BUNDLE_MAX_TTL_MS,
-  DECISION_GRANT_BUNDLE_MIN_TTL_MS,
-  isHardL2Rule,
+  isNonCacheableHubRedline,
   isSafeGrantBundleRule,
   type ApprovalGrantRecord,
-  type DecisionGrantBundleItem,
   type DecisionOptionInput,
   type DecisionRequestRecord,
 } from "@nous/protocol";
 import type { DecisionServiceFacade, HubContext } from "../context.js";
-
-function clampGrantBundleTtlMs(rawTtlMs: number | undefined): number {
-  if (typeof rawTtlMs !== "number" || !Number.isFinite(rawTtlMs)) {
-    return DECISION_GRANT_BUNDLE_DEFAULT_TTL_MS;
-  }
-  return Math.max(
-    DECISION_GRANT_BUNDLE_MIN_TTL_MS,
-    Math.min(DECISION_GRANT_BUNDLE_MAX_TTL_MS, Math.trunc(rawTtlMs)),
-  );
-}
 
 export class DecisionService implements DecisionServiceFacade {
   constructor(private readonly ctx: HubContext) {}
@@ -53,10 +39,10 @@ export class DecisionService implements DecisionServiceFacade {
             `Decision option "${opt.label}" contains an empty grantBundle matchedRule`,
           );
         }
-        if (isHardL2Rule(rule)) {
+        if (isNonCacheableHubRedline(rule)) {
           throw new GuardrailError(
             "HARD_L2_CANNOT_BE_BUNDLED",
-            `Hard L2 rule "${rule}" cannot be bundled into decision option "${opt.label}"`,
+            `Non-cacheable redline rule "${rule}" cannot be bundled into decision option "${opt.label}"`,
           );
         }
         if (!isSafeGrantBundleRule(rule)) {
@@ -70,8 +56,8 @@ export class DecisionService implements DecisionServiceFacade {
   }
 
   /**
-   * Atomically mints all Soft L2 grants declared on the answered decision's selected
-   * option(s) onto `scopeKind: "tree"` (`ws:<workstreamId>` when bound, else `rootSessionId`).
+   * Persistent approval grants are deprecated and removed; returns an empty array
+   * after running validation for backward-compatible callers.
    */
   public mintDecisionGrantBundle(
     decision: DecisionRequestRecord,
@@ -82,92 +68,12 @@ export class DecisionService implements DecisionServiceFacade {
     }
     const selectedIds = decision.selectedOptionIds ?? [];
     if (selectedIds.length === 0) return [];
-
     const optionById = new Map(decision.options.map((o) => [o.id, o]));
     const selectedOptions = selectedIds
       .map((id) => optionById.get(id))
       .filter((o): o is NonNullable<typeof o> => Boolean(o));
-
     this.validateOptionGrantBundles(selectedOptions);
-
-    // Deduplicate identical (matchedRule, targetScope) items across multi-select options, keeping max TTL
-    const deduped = new Map<string, DecisionGrantBundleItem>();
-    for (const opt of selectedOptions) {
-      for (const item of opt.grantBundle ?? []) {
-        const matchedRule = item.matchedRule.trim();
-        const targetScope = item.targetScope?.trim() || "*";
-        const ttlMs = clampGrantBundleTtlMs(item.ttlMs);
-        const key = `${matchedRule}\0${targetScope}`;
-        const prev = deduped.get(key);
-        if (!prev || ttlMs > (prev.ttlMs ?? DECISION_GRANT_BUNDLE_DEFAULT_TTL_MS)) {
-          deduped.set(key, {
-            matchedRule,
-            targetScope,
-            ttlMs,
-            ...(item.label?.trim() ? { label: item.label.trim() } : {}),
-          });
-        }
-      }
-    }
-
-    if (deduped.size === 0) return [];
-
-    const session = this.ctx.orchestrator.getSession(decision.sessionId);
-    if (!session) return [];
-
-    const scopeId = session.workstreamId?.trim()
-      ? `ws:${session.workstreamId.trim()}`
-      : session.rootSessionId;
-    const now = opts?.now ?? Date.now();
-    const grantedBy = `owner:decision:${decision.id}`;
-
-    const grantParams: UpsertApprovalGrantParams[] = [];
-    for (const item of deduped.values()) {
-      // Defense-in-depth re-check immediately before minting
-      if (isHardL2Rule(item.matchedRule)) {
-        throw new GuardrailError(
-          "HARD_L2_CANNOT_BE_BUNDLED",
-          `Hard L2 rule "${item.matchedRule}" cannot be minted from decision ${decision.id}`,
-        );
-      }
-      if (!isSafeGrantBundleRule(item.matchedRule)) {
-        throw new GuardrailError(
-          "INVALID_GRANT_BUNDLE_RULE",
-          `Invalid grantBundle matchedRule "${item.matchedRule}" on decision ${decision.id}`,
-        );
-      }
-      grantParams.push({
-        scopeKind: "tree",
-        scopeId,
-        botId: session.botId,
-        matchedRule: item.matchedRule,
-        targetScope: item.targetScope,
-        grantedBy,
-        expiresAt: now + clampGrantBundleTtlMs(item.ttlMs),
-        now,
-      });
-    }
-
-    const mintedGrants = this.ctx.orchestrator.upsertApprovalGrantsBatch(grantParams);
-    if (mintedGrants.length > 0) {
-      this.ctx.broadcastUi({
-        scope: "durable",
-        event: {
-          kind: "approvals_updated",
-          sessionId: decision.sessionId,
-          payload: {
-            reason: "decision_grant_bundle_minted",
-            decisionId: decision.id,
-            sessionId: decision.sessionId,
-            scopeKind: "tree",
-            scopeId,
-            mintedGrants,
-          },
-          createdAt: now,
-        },
-      });
-    }
-    return mintedGrants;
+    return [];
   }
 
   public answerDecisionWithGrantBundle(

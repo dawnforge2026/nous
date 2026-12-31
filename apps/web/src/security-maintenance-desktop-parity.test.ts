@@ -11,23 +11,14 @@ import {
 } from "./components/FindInPageBar.js";
 import { HubDrainRibbon } from "./components/HubDrainRibbon.js";
 import { HubMaintenancePanel } from "./components/HubMaintenancePanel.js";
-import {
-  SecurityGovernancePanel,
-  filterApprovalGrantsList,
-} from "./components/SecurityGovernancePanel.js";
-import {
-  ActiveApprovalGrantsCard,
-  formatGrantTtlLabel,
-} from "./components/inspector/ActiveApprovalGrantsCard.js";
+import { SecurityGovernancePanel } from "./components/SecurityGovernancePanel.js";
 import { classifyCockpitShortcut } from "./hooks/useCockpitShortcuts.js";
 import { dispatchPrimaryNativeNotification } from "./hooks/useHubWebSocket.js";
 import {
   HubApiError,
   extractActiveSessionsConflict,
-  type ApprovalGrantRecord,
   type BotSummary,
   type LifecycleDrainStatusResponse,
-  type PolicySimulationResult,
 } from "./lib/api.js";
 import {
   UI_ZOOM_DEFAULT,
@@ -72,21 +63,6 @@ afterEach(() => {
   }
 });
 
-function makeGrant(overrides: Partial<ApprovalGrantRecord> = {}): ApprovalGrantRecord {
-  return {
-    id: "grant_1",
-    scopeKind: "lane",
-    scopeId: "lane_alpha",
-    botId: "bot_1",
-    matchedRule: "rm_recursive_force",
-    targetScope: "*",
-    grantedBy: "owner",
-    createdAt: 1_750_000_000_000,
-    expiresAt: null,
-    ...overrides,
-  };
-}
-
 function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
   return {
     id: "bot_1",
@@ -97,87 +73,14 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     defaultModel: "gpt-5.4",
     defaultEffort: "high",
     permissionPolicy: "L1",
-    acpPermissionPolicy: "auto_l1",
+    permissionMode: "full_access",
     homeDir: "/tmp/dev-bot",
     ...overrides,
   };
 }
 
-describe("L2 Security Center, Hub Maintenance & Drain Deck, Desktop Bridge Parity, and Find-in-Page", () => {
-  it("renders ActiveApprovalGrantsCard with standing grants & TTL labels", () => {
-    const html = renderToStaticMarkup(
-      createElement(ActiveApprovalGrantsCard, {
-        active: true,
-        hubUrl: "http://127.0.0.1:8787",
-        sessionId: "sess_1",
-        initialGrants: [
-          makeGrant({ id: "grant_lane_1", scopeKind: "lane", matchedRule: "rm_recursive_force" }),
-          makeGrant({
-            id: "grant_tree_2",
-            scopeKind: "tree",
-            matchedRule: "git_push_feature",
-            targetScope: "feat/demo",
-          }),
-        ],
-      }),
-    );
-
-    expect(html).toContain('data-testid="active-approval-grants-card"');
-    expect(html).toContain("rm_recursive_force");
-    expect(html).toContain("git_push_feature");
-    expect(html).toContain("feat/demo");
-    expect(html).toContain('data-testid="revoke-session-grant-btn-grant_lane_1"');
-
-    const now = 1_750_000_000_000;
-    expect(formatGrantTtlLabel(null, now)).toContain("持久化");
-    expect(formatGrantTtlLabel(now + 20 * 60_000, now)).toBe("剩余 20 分钟");
-    expect(formatGrantTtlLabel(now - 1000, now)).toBe("已过期");
-  });
-
-  it("filters global grants accurately and renders SecurityGovernancePanel with Policy Simulator verdicts", () => {
-    const grants: ApprovalGrantRecord[] = [
-      makeGrant({ id: "g1", scopeKind: "lane", botId: "bot_1", matchedRule: "rm_recursive_force" }),
-      makeGrant({
-        id: "g2",
-        scopeKind: "tree",
-        botId: "bot_2",
-        matchedRule: "git_push_feature",
-        targetScope: "feat/x",
-      }),
-      makeGrant({
-        id: "g3",
-        scopeKind: "bot",
-        scopeId: "bot_1",
-        botId: "bot_1",
-        matchedRule: "hub_tool:nous_worktree_remove",
-      }),
-    ];
-
-    expect(filterApprovalGrantsList(grants, { scopeKind: "all", botId: "", query: "" })).toHaveLength(3);
-    expect(filterApprovalGrantsList(grants, { scopeKind: "tree", botId: "", query: "" }).map((g) => g.id)).toEqual(["g2"]);
-    expect(filterApprovalGrantsList(grants, { scopeKind: "all", botId: "bot_1", query: "" }).map((g) => g.id)).toEqual(["g1", "g3"]);
-    expect(filterApprovalGrantsList(grants, { scopeKind: "all", botId: "", query: "feat/x" }).map((g) => g.id)).toEqual(["g2"]);
-
-    const simResult: PolicySimulationResult = {
-      ok: true,
-      botId: "bot_1",
-      botName: "DevBot",
-      toolName: "run_command",
-      verdict: "ask_l2",
-      effectiveLevel: "L2",
-      winningLayer: "approval_rules",
-      reason: "Pushing to protected branch main requires Hard L2 approval",
-      matchedRules: [
-        {
-          layer: "approval_rules",
-          ruleId: "git_push_dangerous",
-          action: "ask_l2",
-          detail: "Protected branch push",
-          riskTier: "hard_l2",
-        },
-      ],
-    };
-
+describe("Security Redlines Overview, Hub Maintenance & Drain Deck, Desktop Bridge Parity, and Find-in-Page", () => {
+  it("renders SecurityGovernancePanel as concise Security Redlines Overview with 3 Hub redlines and Hooks Studio link", () => {
     const html = renderToStaticMarkup(
       createElement(
         ConfirmProvider,
@@ -185,16 +88,21 @@ describe("L2 Security Center, Hub Maintenance & Drain Deck, Desktop Bridge Parit
         createElement(SecurityGovernancePanel, {
           hubUrl: "http://127.0.0.1:8787",
           bots: [makeBot()],
-          initialGrants: grants,
-          initialSimulation: simResult,
         }),
       ),
     );
-    expect(html).toContain('data-testid="security-governance-panel"');
-    expect(html).toContain('data-testid="policy-sim-result"');
-    expect(html).toContain("触发 L2 审批");
-    expect(html).toContain("git_push_dangerous");
-    expect(html).toContain('data-testid="bulk-revoke-grants-btn"');
+    expect(html).toContain('data-testid="security-redlines-overview"');
+    expect(html).toContain('data-testid="security-redline-outbound-im-channel"');
+    expect(html).toContain('data-testid="security-redline-protected-devices-and-credentials"');
+    expect(html).toContain('data-testid="security-redline-hub-lifecycle-guard-hooks"');
+    expect(html).toContain("nous_channel_send");
+    expect(html).toContain("protectedDevices");
+    expect(html).toContain("APP_DENYLISTED");
+    expect(html).toContain("before_tool_call");
+    expect(html).toContain('data-testid="security-redlines-hooks-link"');
+    expect(html).toContain('href="#lifecycle-hooks-studio"');
+    expect(html).not.toContain("policy-simulator-section");
+    expect(html).not.toContain("global-grants-table");
   });
 
   it("handles 409 ACTIVE_SESSIONS_RUNNING conflict in HubMaintenancePanel and renders HubDrainRibbon when draining", () => {

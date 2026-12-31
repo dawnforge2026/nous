@@ -506,22 +506,6 @@ export class DelegationService implements DelegationServiceFacade {
     const useSandbox =
       typeof task.useSandbox === "boolean" ? task.useSandbox : this.ctx.defaultUseSandbox;
 
-    // Strictly intersection-checked Soft L2 grant inheritance (never self-mints unapproved or Hard L2 grants)
-    let inheritedSoftGrants: string[] | undefined;
-    if (Array.isArray(task.inheritedSoftGrants) && task.inheritedSoftGrants.length > 0) {
-      const copied = this.ctx.orchestrator.copyInheritedSoftGrants({
-        fromSessionId: callerSess.id,
-        toSessionId: childSess.id,
-        requestedRules: task.inheritedSoftGrants,
-        grantedBy: `delegate:${callerSess.id}`,
-      });
-      if (copied.length > 0) {
-        inheritedSoftGrants = copied.map((g) =>
-          g.targetScope === "*" ? g.matchedRule : `${g.matchedRule}:${g.targetScope}`,
-        );
-      }
-    }
-
     const targetPaths = Array.isArray(task.targetPaths)
       ? task.targetPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
       : undefined;
@@ -538,7 +522,6 @@ export class DelegationService implements DelegationServiceFacade {
       createdNewSession,
       ...(turnEffortOverride !== undefined ? { turnEffortOverride } : {}),
       ...(turnFastOverride !== undefined ? { turnFastOverride } : {}),
-      ...(inheritedSoftGrants ? { inheritedSoftGrants } : {}),
       ...(createdNewWorktree ? { createdNewWorktree } : {}),
       ...(targetPaths && targetPaths.length > 0 ? { targetPaths } : {}),
       ...(skipContextPack ? { skipContextPack } : {}),

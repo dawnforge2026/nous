@@ -204,7 +204,7 @@ export function isDesktopCuaPasswordNode(
 }
 
 /**
- * Maps verified app identity metadata to a clear security policy badge (`L1 白名单` / `L2 需审批` / `硬黑名单 APP_DENYLISTED`).
+ * Maps verified app identity metadata to a clear security policy badge (`允许操控` / `需确认` / `硬黑名单 APP_DENYLISTED`).
  */
 export function classifyDesktopCuaAppPolicy(
   app: Pick<DesktopCuaVerifiedAppIdentity, "sensitiveCategory" | "elevated"> | null | undefined,
@@ -221,14 +221,14 @@ export function classifyDesktopCuaAppPolicy(
   if (cat !== "none" || app?.elevated === true) {
     return {
       level: "l2",
-      label: "L2 需审批",
+      label: "敏感应用",
       badgeClass: "ui-badge-warn",
       blocked: false,
     };
   }
   return {
     level: "l1",
-    label: "L1 白名单",
+    label: "允许操控",
     badgeClass: "ui-badge-ok",
     blocked: false,
   };
@@ -340,7 +340,7 @@ export function classifyDesktopCuaBanner(opts: {
       description:
         code === "HELPER_UNAVAILABLE"
           ? "请在节点管理页运行「节点体检 / Doctor Sync」安装与当前平台匹配的原生 CUA Helper。"
-          : "Desktop CUA 默认关闭（Opt-In）。请在目标节点的 profile 配置中启用 node.desktopCua.enabled 并配置应用白名单后重试。",
+          : "Desktop CUA 默认关闭（Opt-In）。请在目标节点的 profile 配置中启用 node.desktopCua.enabled 后重试。",
       showMacPermissionPanel: isMac && code === "HELPER_UNAVAILABLE",
     };
   }

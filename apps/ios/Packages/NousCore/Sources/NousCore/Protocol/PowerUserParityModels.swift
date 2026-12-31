@@ -1498,6 +1498,10 @@ public struct SidechatSummary: Codable, Sendable, Equatable, Identifiable {
         return "Side Chat"
     }
 
+    public var resolvedEffectivePermissionMode: SessionPermissionMode {
+        SessionPermissionMode.from(effectivePermissionMode, fallback: canRun ? .fullAccess : .readOnly)
+    }
+
     public var isActiveTurn: Bool {
         status == "running" || status == "awaiting_approval" || status == "checkpointing"
     }

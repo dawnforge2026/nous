@@ -73,7 +73,7 @@ public enum ProviderModeSemantic: String, Codable, Sendable, Equatable {
     case bypass
     case custom
 
-    /// True for CLI permission-tier modes shadowed by Nous's L0/L1/L2 permission model.
+    /// True for CLI permission-tier modes shadowed by Nous's canonical `SessionPermissionMode` (`full_access` / `auto_edit` / `ask` / `read_only`).
     public var isPermissionShadowed: Bool {
         switch self {
         case .default, .acceptEdits, .auto, .bypass:

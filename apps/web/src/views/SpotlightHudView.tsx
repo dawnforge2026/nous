@@ -99,9 +99,9 @@ export type SpotlightNeedsYouItem =
  * expose a 1-click inline approve button in Spotlight HUD.
  */
 export function isHardL2Approval(
-  item: Pick<PendingApprovalRecord, "denyAllowSession" | "riskTier">,
+  item: Pick<PendingApprovalRecord, "denyAllowSession">,
 ): boolean {
-  return Boolean(item.denyAllowSession === true || item.riskTier === "hard_l2");
+  return item.denyAllowSession === true;
 }
 
 function readSavedSpotlightBotId(): string | null {

@@ -17,9 +17,12 @@ import {
   inferClientUploadMimeType,
   isAbortError,
   isCrossOriginHub,
+  isSessionNonOwnerLocked,
   normalizePermissionCapability,
   refreshSessionTitleFromGoal,
+  resolveSessionEffectivePermissionMode,
   triggerCronJobNow,
+  updateSessionPermissionMode,
   uploadArtifact,
   type ApprovalDecision,
   type BotSummary,
@@ -31,6 +34,7 @@ import {
   type RolloverChainResponse,
   type SessionContextMode,
   type SessionExportFormat,
+  type SessionPermissionMode,
   type SessionSummary,
   type SteerStrategy,
   type UploadArtifactProgress,
@@ -681,9 +685,20 @@ export function useConversationActions({
     };
   }, []);
 
-  const [permissionLevel, setPermissionLevel] = useState<PermissionCapability>(() =>
-    normalizePermissionCapability(bot?.permissionPolicy),
+  const isNonOwnerLocked = useMemo(
+    () => isSessionNonOwnerLocked(session),
+    [session.ownerLockedReadonly, session.source],
   );
+  const [permissionMode, setPermissionModeState] = useState<SessionPermissionMode>(() =>
+    resolveSessionEffectivePermissionMode(session, bot),
+  );
+  const permissionLevel: PermissionCapability =
+    permissionMode === "read_only" ? "L0" : "L1";
+  const setPermissionLevel = useCallback((next: PermissionCapability) => {
+    setPermissionModeState((prev) =>
+      next === "L0" ? "read_only" : prev === "read_only" ? "full_access" : prev,
+    );
+  }, []);
   const [sending, setSending] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(session.title ?? "");
@@ -998,12 +1013,7 @@ export function useConversationActions({
     setWsDraftId(session.workstreamId ?? "");
     setWsDraftStageTag(session.stageTag ?? "");
     setWsDraftContextMode(session.contextMode ?? "standard");
-    const botCap = normalizePermissionCapability(bot?.permissionPolicy);
-    setPermissionLevel((prev) => {
-      const ceiling = PERMISSION_RANK[botCap];
-      const curr = PERMISSION_RANK[prev];
-      return curr > ceiling ? botCap : prev;
-    });
+    setPermissionModeState(resolveSessionEffectivePermissionMode(session, bot));
   }, [
     session.id,
     session.title,
@@ -1011,8 +1021,30 @@ export function useConversationActions({
     session.workstreamId,
     session.stageTag,
     session.contextMode,
+    session.permissionMode,
+    session.ownerLockedReadonly,
+    session.source,
+    bot?.permissionMode,
     bot?.permissionPolicy,
+    bot?.acpPermissionPolicy,
   ]);
+
+  const handleChangePermissionMode = useCallback(
+    async (next: SessionPermissionMode) => {
+      if (isNonOwnerLocked) return;
+      const prev = permissionMode;
+      if (prev === next) return;
+      setPermissionModeState(next);
+      try {
+        await updateSessionPermissionMode(hubUrl, activeStreamSessionIdRef.current, next);
+        onRefresh();
+      } catch (err) {
+        setPermissionModeState(prev);
+        toast.error(err instanceof Error ? err.message : "切换会话权限模式失败");
+      }
+    },
+    [hubUrl, isNonOwnerLocked, onRefresh, permissionMode],
+  );
 
   // Listen for Inspector File Preview `@path#Lstart-Lend` quote insertions scoped to active/focused pane
   useEffect(() => {
@@ -1708,7 +1740,8 @@ export function useConversationActions({
         userPrompt: textToSend,
         clientMessageId,
         ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
-        permissionLevel,
+        permissionMode: isNonOwnerLocked ? "read_only" : permissionMode,
+        permissionLevel: isNonOwnerLocked || permissionMode === "read_only" ? "L0" : "L1",
         ...(artifactRefs.length > 0 ? { artifacts: artifactRefs } : {}),
       }),
     });
@@ -2026,12 +2059,10 @@ export function useConversationActions({
       });
       toast.success(
         decision === "reject"
-          ? "已拒绝该 L2 操作"
-          : decision === "allow_tree"
-            ? "已批准（本任务树生效）"
-            : decision === "allow_session"
-              ? "已批准（本会话生效）"
-              : "已批准（仅本次）",
+          ? "已拒绝该操作"
+          : decision === "allow_session"
+            ? "已批准（本会话生效）"
+            : "已批准（仅本次）",
       );
       onRefresh();
     } catch (err) {
@@ -2557,6 +2588,9 @@ export function useConversationActions({
     attachments,
     clearAllAttachments,
     removeAttachmentById,
+    permissionMode,
+    isNonOwnerLocked,
+    handleChangePermissionMode,
     permissionLevel,
     setPermissionLevel,
     sending,

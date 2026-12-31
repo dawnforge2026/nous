@@ -11,12 +11,14 @@ struct NeedsYouView: View {
     @State private var isDismissingAllFailedJobs = false
     @State private var isBatchApprovingRoutine = false
 
-    private var hardApprovals: [ApprovalRequest] {
-        store.snapshot.inbox.pendingApprovals.filter { $0.isHardL2 }
+    private var orderedApprovals: [ApprovalRequest] {
+        let redlines = store.snapshot.inbox.pendingApprovals.filter { $0.isNonCacheableRedline }
+        let cacheable = store.snapshot.inbox.pendingApprovals.filter { !$0.isNonCacheableRedline }
+        return redlines + cacheable
     }
 
-    private var softApprovals: [ApprovalRequest] {
-        store.snapshot.inbox.pendingApprovals.filter { !$0.isHardL2 }
+    private var hasNonCacheableRedline: Bool {
+        store.snapshot.inbox.pendingApprovals.contains { $0.isNonCacheableRedline }
     }
 
     private var eligibleBatchRoutineApprovals: [ApprovalRequest] {
@@ -57,34 +59,8 @@ struct NeedsYouView: View {
                 }
                 .accessibilityIdentifier("needs-you-empty-state")
             } else {
-                // 1. Hard L2 Approvals (Urgent First, Face ID Required, allow_session strictly hidden)
-                if !hardApprovals.isEmpty {
-                    Section {
-                        ForEach(hardApprovals) { approval in
-                            ApprovalCardView(
-                                approval: approval,
-                                bot: botFor(approval.botId),
-                                requireFaceId: store.requireFaceIdForHardL2,
-                                store: store,
-                                onOpenSession: { jumpToApprovalSession(approval) },
-                                onResolve: { decision in
-                                    await store.resolveApproval(approval, decision: decision)
-                                }
-                            )
-                            .listRowBackground(NousTheme.cardBackground)
-                        }
-                    } header: {
-                        Label(
-                            L10n.t("Hard L2 · Face ID Required (\(hardApprovals.count))", "高危 L2 · 需面容 ID 授权 (\(hardApprovals.count))"),
-                            systemImage: "exclamationmark.shield.fill"
-                        )
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(NousTheme.danger)
-                    }
-                }
-
-                // 2. Soft L2 Approvals (with >=2 Batch Allow All Routine + Native Swipe Actions)
-                if !softApprovals.isEmpty {
+                // 1. Unified Confirmations (Non-cacheable redlines first with Face ID; cacheable confirmations allow session caching)
+                if !orderedApprovals.isEmpty {
                     Section {
                         if eligibleBatchRoutineApprovals.count >= 2 {
                             Button {
@@ -112,10 +88,10 @@ struct NeedsYouView: View {
                                             "批量放行常规项 (\(eligibleBatchRoutineApprovals.count))"
                                         ))
                                         .font(.subheadline.weight(.semibold))
-                                        if !hardApprovals.isEmpty {
+                                        if hasNonCacheableRedline {
                                             Text(L10n.t(
-                                                "Soft L2 only · Hard L2 remains Face ID gated",
-                                                "仅常规 Soft L2 · 高危 Hard L2 仍需逐项面容 ID 确认"
+                                                "Cacheable confirmations only · Redline actions remain Face ID gated",
+                                                "仅常规可放行项 · 安全红线仍需逐项面容 ID 确认"
                                             ))
                                             .font(.caption2)
                                             .opacity(0.88)
@@ -141,11 +117,12 @@ struct NeedsYouView: View {
                             .accessibilityIdentifier("needs-you-batch-approve-routine-button")
                         }
 
-                        ForEach(softApprovals) { approval in
+                        ForEach(orderedApprovals) { approval in
+                            let isRedline = approval.isNonCacheableRedline
                             ApprovalCardView(
                                 approval: approval,
                                 bot: botFor(approval.botId),
-                                requireFaceId: false,
+                                requireFaceId: isRedline && store.requireFaceIdForHardL2,
                                 store: store,
                                 onOpenSession: { jumpToApprovalSession(approval) },
                                 onResolve: { decision in
@@ -153,31 +130,35 @@ struct NeedsYouView: View {
                                 }
                             )
                             .listRowBackground(NousTheme.cardBackground)
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                Button {
-                                    Haptics.medium()
-                                    Task { await store.resolveApproval(approval, decision: .allowOnce) }
-                                } label: {
-                                    Label(L10n.t("Allow Once", "仅此一次"), systemImage: "checkmark.circle.fill")
+                            .swipeActions(edge: .leading, allowsFullSwipe: !isRedline) {
+                                if !isRedline {
+                                    Button {
+                                        Haptics.medium()
+                                        Task { await store.resolveApproval(approval, decision: .allowOnce) }
+                                    } label: {
+                                        Label(L10n.t("Confirm Once", "仅此一次"), systemImage: "checkmark.circle.fill")
+                                    }
+                                    .tint(NousTheme.okButtonBg)
                                 }
-                                .tint(NousTheme.okButtonBg)
                             }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                Button(role: .destructive) {
-                                    Haptics.warning()
-                                    Task { await store.resolveApproval(approval, decision: .reject) }
-                                } label: {
-                                    Label(L10n.t("Deny", "拒绝"), systemImage: "xmark.circle.fill")
+                            .swipeActions(edge: .trailing, allowsFullSwipe: !isRedline) {
+                                if !isRedline {
+                                    Button(role: .destructive) {
+                                        Haptics.warning()
+                                        Task { await store.resolveApproval(approval, decision: .reject) }
+                                    } label: {
+                                        Label(L10n.t("Reject", "拒绝"), systemImage: "xmark.circle.fill")
+                                    }
                                 }
                             }
                         }
                     } header: {
                         Label(
-                            L10n.t("Soft L2 Approvals (\(softApprovals.count))", "常规 L2 审批 (\(softApprovals.count))"),
-                            systemImage: "checkmark.shield"
+                            L10n.t("Confirmations (\(orderedApprovals.count))", "待确认操作 (\(orderedApprovals.count))"),
+                            systemImage: hasNonCacheableRedline ? "exclamationmark.shield.fill" : "checkmark.shield"
                         )
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.warn)
+                        .foregroundStyle(hasNonCacheableRedline ? NousTheme.danger : NousTheme.warn)
                     }
                 }
 
@@ -553,13 +534,13 @@ struct ApprovalCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Header: Risk Tier Pill + Scoped Countdown
+            // Header: Confirmation Pill + Scoped Countdown
             HStack(spacing: 8) {
-                if approval.isHardL2 {
+                if approval.isNonCacheableRedline {
                     HStack(spacing: 5) {
                         Image(systemName: "exclamationmark.shield.fill")
                             .font(.caption2.weight(.bold))
-                        Text(approval.matchedRule ?? "Hard L2")
+                        Text(approval.matchedRule ?? L10n.t("Security Redline", "安全红线"))
                             .font(.caption2.weight(.bold))
                             .lineLimit(1)
                     }
@@ -679,8 +660,8 @@ struct ApprovalCardView: View {
             }
 
             // Action Buttons
-            if approval.isHardL2 {
-                // Hard L2: STRICTLY Allow Once + Reject (allow_session / allow_tree NEVER shown)
+            if approval.isNonCacheableRedline {
+                // Non-cacheable Redline: STRICTLY Confirm Once (with Face ID) + Reject
                 HStack(spacing: 10) {
                     Button(role: .destructive) {
                         submit(.reject)
@@ -710,8 +691,8 @@ struct ApprovalCardView: View {
                                 Image(systemName: requireFaceId ? "faceid" : "checkmark")
                                     .font(.footnote.weight(.semibold))
                                 Text(requireFaceId
-                                    ? L10n.t("Face ID · Allow Once", "面容 ID · 仅此一次")
-                                    : L10n.t("Allow Once", "仅此一次"))
+                                    ? L10n.t("Face ID · Confirm Once", "面容 ID · 仅此一次")
+                                    : L10n.t("Confirm Once", "仅此一次"))
                                     .font(.footnote.weight(.semibold))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.85)
@@ -728,7 +709,7 @@ struct ApprovalCardView: View {
                     .accessibilityIdentifier("approval-allow-once-\(approval.approvalId)")
                 }
             } else {
-                // Soft L2: Clean 2-row non-overflow layout with matched heights
+                // Cacheable Confirmation: Reject / Confirm Once + Allow This Session
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
                         Button(role: .destructive) {
@@ -745,6 +726,7 @@ struct ApprovalCardView: View {
                         .buttonStyle(CalmPressButtonStyle())
                         .disabled(actionDisabled)
                         .opacity(actionDisabled ? 0.45 : 1.0)
+                        .accessibilityIdentifier("approval-reject-\(approval.approvalId)")
 
                         Button {
                             submit(.allowOnce)
@@ -755,7 +737,7 @@ struct ApprovalCardView: View {
                                         .controlSize(.mini)
                                         .tint(.white)
                                 }
-                                Text(L10n.t("Allow Once", "仅此一次"))
+                                Text(L10n.t("Confirm Once", "仅此一次"))
                                     .lineLimit(1)
                             }
                             .font(.footnote.weight(.semibold))
@@ -767,49 +749,28 @@ struct ApprovalCardView: View {
                         .buttonStyle(CalmPressButtonStyle())
                         .disabled(actionDisabled)
                         .opacity(actionDisabled ? 0.45 : 1.0)
+                        .accessibilityIdentifier("approval-allow-once-\(approval.approvalId)")
                     }
 
-                    HStack(spacing: 8) {
-                        Button {
-                            submit(.allowSession)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark.circle")
-                                    .font(.caption2)
-                                Text(L10n.t("Allow Session", "本会话放行"))
-                                    .font(.caption.weight(.medium))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(NousTheme.inkPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    Button {
+                        submit(.allowSession)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.caption2)
+                            Text(L10n.t("Allow This Session", "本会话放行"))
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
                         }
-                        .buttonStyle(CalmPressButtonStyle())
-                        .disabled(actionDisabled)
-                        .opacity(actionDisabled ? 0.45 : 1.0)
-                        .accessibilityIdentifier("approval-allow-session-\(approval.approvalId)")
-
-                        Button {
-                            submit(.allowTree)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "point.3.connected.trianglepath.dotted")
-                                    .font(.caption2)
-                                Text(L10n.t("Task Tree", "整条任务树"))
-                                    .font(.caption.weight(.medium))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(NousTheme.inkPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        }
-                        .buttonStyle(CalmPressButtonStyle())
-                        .disabled(actionDisabled)
-                        .opacity(actionDisabled ? 0.45 : 1.0)
-                        .accessibilityIdentifier("approval-allow-tree-\(approval.approvalId)")
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(actionDisabled)
+                    .opacity(actionDisabled ? 0.45 : 1.0)
+                    .accessibilityIdentifier("approval-allow-session-\(approval.approvalId)")
 
                     if let scopeHint = approval.grantScopeHint, !scopeHint.isEmpty {
                         Text(scopeHint)
@@ -897,7 +858,7 @@ struct ApprovalCardView: View {
 
             HStack(spacing: 0) {
                 Rectangle()
-                    .fill(approval.isHardL2 ? NousTheme.danger : NousTheme.warn)
+                    .fill(approval.isNonCacheableRedline ? NousTheme.danger : NousTheme.warn)
                     .frame(width: 3)
 
                 ScrollView(.horizontal, showsIndicators: true) {

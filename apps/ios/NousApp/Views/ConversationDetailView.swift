@@ -1993,7 +1993,7 @@ struct ConversationDetailView: View {
                         )
                     } else if isHard {
                         SystemCardMetaPill(
-                            text: "Hard L2",
+                            text: L10n.t("Security Redline", "安全红线"),
                             tint: NousTheme.danger,
                             background: NousTheme.danger.opacity(0.14)
                         )

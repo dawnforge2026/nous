@@ -1620,7 +1620,6 @@ function ConversationTurnBlockInner({
                     turn.cancelled,
                 )}
                 onResolve={(id, decision) => void onResolveApproval(id, decision)}
-                onViewActiveGrants={() => onOpenInspector("info")}
                 onQuickCapture={
                   onQuickCapture
                     ? (appr, opts) =>

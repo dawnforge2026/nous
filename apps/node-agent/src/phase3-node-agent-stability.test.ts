@@ -569,16 +569,10 @@ rl.on("line", (line) => {
       defaultNodeId: "node-p3-rec",
       defaultProvider: "agy-acp",
       defaultModel: "gemini-2.5-pro",
-      permissionPolicy: "L1",
+      permissionMode: "read_only",
       homeDir: dir,
       additionalReadDirs: [extraReadDir],
     });
-    // Use declarative INVARIANTS.md path guard via hub.knowledge to trigger deterministic policy rejection + recovery
-    await hub.knowledge.writeKnowledgeFile(
-      `bots/${bot.slug}/INVARIANTS.md`,
-      `# INVARIANTS\n\n- [deny-ro-dir] (verified_at: 2026-12-28) Never write into protected dir. [guard:deny:path=${roDir}]\n`,
-      { target: { slug: bot.slug, name: bot.name, botId: bot.id }, commitMessage: "test: seed invariant guard" },
-    );
     const sess = hub.orchestrator.createSession({ botId: bot.id });
     hub.orchestrator.setSessionMode(sess.id, "plan");
     hub.orchestrator.setSessionConfigOption(sess.id, "fast", "on");

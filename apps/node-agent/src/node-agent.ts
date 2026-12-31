@@ -105,7 +105,6 @@ import {
   HostExecParamsSchema,
   isToolCallMutating,
   isWriteCapableModeId,
-  mergeApprovalRulesConfig,
   MOBILE_CUA_JSONRPC_ERROR_CODES,
   MobileCuaActionParamsSchema,
   MobileCuaCapabilitiesParamsSchema,
@@ -125,7 +124,6 @@ import {
   NodeDoctorSyncParamsSchema,
   NodeEnterDrainHandoverParamsSchema,
   NodeProviderQuotaParamsSchema,
-  parseApprovalTargetScope,
   PtyAttachParamsSchema,
   PtyDetachParamsSchema,
   PtyInputParamsSchema,
@@ -197,7 +195,6 @@ import {
 } from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots, resolveAuthorizedSymlinkRoots } from "./allowed-roots.js";
-import { NodeApprovalGrantStore } from "./approval-grants.js";
 import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { openFileExternally, readFilePreview } from "./file-preview.js";
 import { executeLocalHttpProxy } from "./http-proxy.js";
@@ -367,12 +364,8 @@ interface PendingFlushRunState {
 interface PendingApprovalEntry {
   runId: string;
   sessionId: string;
-  logicalLaneId?: string;
-  rootSessionId?: string;
   matchedRule?: string;
-  targetScope: string;
   denyAllowSession: boolean;
-  riskTier?: ApprovalRiskTier;
   request: ApprovalRequest;
   settle: (decision: ApprovalDecision) => void;
   timer: NodeJS.Timeout;
@@ -717,7 +710,8 @@ export class NodeAgent {
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
   private readonly fencedGenerations = new Map<string, number>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
-  private readonly approvalGrants = new NodeApprovalGrantStore();
+  /** Lightweight per-session in-memory `allow_session` cache (cleared on session close/delete/restart). */
+  private readonly sessionAllowedRules = new Map<string, Set<string>>();
   private readonly allowedRoots: string[];
   private readonly workspaceRoots: string[];
   private readonly readOnlyRoots: string[];
@@ -2496,19 +2490,6 @@ export class NodeAgent {
             permissionLevel: parsed.permissionLevel,
             acpPermissionPolicy: parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy,
           });
-          const mergedApprovalRules = mergeApprovalRulesConfig(
-            this.approvalRules,
-            parsed.approvalRules,
-          );
-          this.approvalGrants.syncTurnGrants(
-            {
-              sessionId: parsed.sessionId,
-              logicalLaneId: parsed.logicalLaneId,
-              rootSessionId: parsed.rootSessionId,
-              workstreamId: parsed.workstreamId,
-            },
-            parsed.activeApprovalGrants,
-          );
           const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
           const thinkingTimer = new ThinkingTimer();
           const mutatingToolCallIds = new Set<string>();
@@ -2720,31 +2701,16 @@ export class NodeAgent {
               permissionMode: parsed.permissionMode ?? (parsed.acpPermissionPolicy ? undefined : effectivePermissionMode),
               policy: effectiveAcpPolicy,
               req,
-              cwd: parsed.cwd,
               profileRootDir: this.profileRootDir,
-              customL2Patterns: this.l2CommandPatterns,
-              approvalRules: mergedApprovalRules,
-              invariantGuards: parsed.invariantGuards,
-              currentBranch: parsed.currentBranch,
-              isSoftGrantActive: (matchedRule, targetScope) =>
-                this.approvalGrants.hasMatchingGrant({
-                  sessionId: parsed.sessionId,
-                  logicalLaneId: parsed.logicalLaneId,
-                  rootSessionId: parsed.rootSessionId,
-                  workstreamId: parsed.workstreamId,
-                  matchedRule,
-                  targetScope,
-                }),
+              isSessionAllowed: (matchedRule) =>
+                Boolean(this.sessionAllowedRules.get(parsed.sessionId)?.has(matchedRule)),
             });
             if (verdict.action === "allow") {
               return verdict.decision;
             }
             if (verdict.action === "reject") {
               if (policyRejections.length < 32) {
-                const rawSummary =
-                  verdict.reason === "invariant_guard_denied" && verdict.detail
-                    ? verdict.detail
-                    : verdict.commandPreview || req.title || "";
+                const rawSummary = verdict.commandPreview || req.title || "";
                 const redactedSummary = redactPolicySnippet(rawSummary).trim().slice(0, 200);
                 const redactedMatchedPath = verdict.matchedPath
                   ? redactPolicySnippet(verdict.matchedPath).trim().slice(0, 512)
@@ -2761,10 +2727,6 @@ export class NodeAgent {
             }
 
             const approvalId = `appr_${randomUUID().slice(0, 12)}`;
-            const targetScope = parseApprovalTargetScope(
-              verdict.matchedRule,
-              verdict.grantScopeHint,
-            );
             return new Promise<ApprovalDecision>((resolveDecision) => {
               let settled = false;
               const settle = (decision: ApprovalDecision) => {
@@ -2786,11 +2748,8 @@ export class NodeAgent {
               }, this.approvalTimeoutMs);
               timer.unref?.();
 
-              const baseSanitizedSummary =
+              const sanitizedSummary =
                 redactPolicySnippet(req.title).trim() || (req.kind?.trim() || "execute");
-              const sanitizedSummary = verdict.matchedInvariantGuard
-                ? `[Invariant Guard: ${verdict.matchedInvariantGuard.invariantId}] ${redactPolicySnippet(verdict.matchedInvariantGuard.rule)} — ${baseSanitizedSummary}`
-                : baseSanitizedSummary;
               const approvalRequest: ApprovalRequest = {
                 approvalId,
                 sessionId: parsed.sessionId,
@@ -2806,11 +2765,6 @@ export class NodeAgent {
                 ...(verdict.denyAllowSession !== undefined
                   ? { denyAllowSession: verdict.denyAllowSession }
                   : {}),
-                ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
-                ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
-                ...(verdict.matchedInvariantGuard
-                  ? { matchedInvariantGuard: verdict.matchedInvariantGuard }
-                  : {}),
                 rawInput: req.rawInput,
                 createdAt: Date.now(),
               };
@@ -2818,12 +2772,8 @@ export class NodeAgent {
               this.pendingApprovals.set(approvalId, {
                 runId: parsed.runId,
                 sessionId: parsed.sessionId,
-                logicalLaneId: parsed.logicalLaneId,
-                rootSessionId: parsed.rootSessionId,
                 matchedRule: verdict.matchedRule,
-                targetScope,
                 denyAllowSession: Boolean(verdict.denyAllowSession),
-                riskTier: verdict.riskTier,
                 request: approvalRequest,
                 settle,
                 timer,
@@ -3221,7 +3171,7 @@ export class NodeAgent {
           }
           if (parsed.reason === "session_deleted" || parsed.reason === "bot_deleted") {
             this.fencedGenerations.delete(parsed.sessionId);
-            this.approvalGrants.clearSession(parsed.sessionId);
+            this.sessionAllowedRules.delete(parsed.sessionId);
             this.sessionPermissionLevels.delete(parsed.sessionId);
           } else {
             const prevFence = this.fencedGenerations.get(parsed.sessionId) ?? 0;
@@ -3410,24 +3360,18 @@ export class NodeAgent {
         case "policy.approval_resolve": {
           const parsed = ApprovalResolutionSchema.parse(params);
           const pending = this.pendingApprovals.get(parsed.approvalId);
-          if (parsed.grant) {
-            this.approvalGrants.recordGrant(parsed.grant);
-          } else if (
+          if (
             pending &&
             !pending.denyAllowSession &&
-            pending.riskTier !== "hard_l2" &&
             pending.matchedRule &&
             parsed.decision === "allow_session"
           ) {
-            const scopeKind = "lane";
-            const scopeId =
-              parsed.logicalLaneId ?? pending.logicalLaneId ?? parsed.sessionId;
-            this.approvalGrants.recordGrant({
-              scopeKind,
-              scopeId,
-              matchedRule: pending.matchedRule,
-              targetScope: pending.targetScope,
-            });
+            let allowed = this.sessionAllowedRules.get(pending.sessionId);
+            if (!allowed) {
+              allowed = new Set<string>();
+              this.sessionAllowedRules.set(pending.sessionId, allowed);
+            }
+            allowed.add(pending.matchedRule);
           }
           if (pending) {
             this.pendingApprovals.delete(parsed.approvalId);

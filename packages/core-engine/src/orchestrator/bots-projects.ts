@@ -7,7 +7,6 @@ import {
   BotSoftRolloverStepsSchema,
   DEFAULT_MCP_TOOL_GROUPS,
   EffortLevelSchema,
-  inspectApprovalRuleOverrides,
   isReservedMcpServerName,
   McpServerConfigSchema,
   McpToolGroupSchema,
@@ -220,21 +219,7 @@ export class BotProjectService {
           parsedRules.error.issues.map((i) => `${i.path.join(".") || "approvalRules"}: ${i.message}`).join("; "),
         );
       }
-      const checked = inspectApprovalRuleOverrides(parsedRules.data.ruleOverrides);
-      if (checked.blockedHardL2Downgrades.length > 0) {
-        throw new GuardrailError(
-          "HARD_L2_DOWNGRADE_FORBIDDEN",
-          `Cannot downgrade immutable Hard L2 rule(s): ${checked.blockedHardL2Downgrades.join(", ")}`,
-        );
-      }
-      validatedApprovalRules = {
-        ...parsedRules.data,
-        safeCleanRoots: [...new Set(parsedRules.data.safeCleanRoots.map((r) => r.trim()).filter(Boolean))],
-        protectedBranchPatterns: [
-          ...new Set(parsedRules.data.protectedBranchPatterns.map((p) => p.trim()).filter(Boolean)),
-        ],
-        ruleOverrides: checked.sanitized,
-      };
+      validatedApprovalRules = parsedRules.data;
     }
     const validatedMcpServers = validateBotMcpServers(params.mcpServers ?? []);
     let validatedToolGroups: McpToolGroup[] | undefined;
@@ -434,21 +419,7 @@ export class BotProjectService {
           parsedRules.error.issues.map((i) => `${i.path.join(".") || "approvalRules"}: ${i.message}`).join("; "),
         );
       }
-      const checked = inspectApprovalRuleOverrides(parsedRules.data.ruleOverrides);
-      if (checked.blockedHardL2Downgrades.length > 0) {
-        throw new GuardrailError(
-          "HARD_L2_DOWNGRADE_FORBIDDEN",
-          `Cannot downgrade immutable Hard L2 rule(s): ${checked.blockedHardL2Downgrades.join(", ")}`,
-        );
-      }
-      nextApprovalRules = {
-        ...parsedRules.data,
-        safeCleanRoots: [...new Set(parsedRules.data.safeCleanRoots.map((r) => r.trim()).filter(Boolean))],
-        protectedBranchPatterns: [
-          ...new Set(parsedRules.data.protectedBranchPatterns.map((p) => p.trim()).filter(Boolean)),
-        ],
-        ruleOverrides: checked.sanitized,
-      };
+      nextApprovalRules = parsedRules.data;
     }
 
     let nextMcpServers = existing.mcpServers;
@@ -726,11 +697,7 @@ export class BotProjectService {
     if (parsedCfg.approvalRules && typeof parsedCfg.approvalRules === "object") {
       const parsedRules = ApprovalRulesConfigSchema.safeParse(parsedCfg.approvalRules);
       if (parsedRules.success) {
-        const checked = inspectApprovalRuleOverrides(parsedRules.data.ruleOverrides);
-        approvalRules = {
-          ...parsedRules.data,
-          ruleOverrides: checked.sanitized,
-        };
+        approvalRules = parsedRules.data;
       }
     }
     const mcpServers: McpServerConfig[] = [];

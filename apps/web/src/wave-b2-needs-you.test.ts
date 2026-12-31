@@ -710,7 +710,7 @@ describe("Wave B2: Needs You Layered Governance", () => {
     expect(childApprovalHtml).toContain("查看子会话");
     expect(childApprovalHtml).toContain('data-testid="approval-card"');
     expect(childApprovalHtml).toContain("本会话允许同类（npm_publish）");
-    expect(childApprovalHtml).toContain("本任务树允许");
+    expect(childApprovalHtml).not.toContain("本任务树允许");
     expect(childApprovalHtml).not.toContain("Should Not Leak");
 
     // 2. Switching active item to Decision renders DecisionCard
@@ -768,13 +768,13 @@ describe("Wave B2: Needs You Layered Governance", () => {
       hubUrl: "http://127.0.0.1:4317",
       approvalId: childApproval.approvalId,
       sessionId: childApproval.sessionId,
-      decision: "allow_tree",
+      decision: "allow_session",
       onResolveApproval: (id, sid, dec) => {
         resolveCalls.push({ id, sid, dec });
       },
     });
     expect(resolveCalls).toEqual([
-      { id: "appr_child_1", sid: "sess_child", dec: "allow_tree" },
+      { id: "appr_child_1", sid: "sess_child", dec: "allow_session" },
     ]);
 
     const answerSpy = vi.fn();

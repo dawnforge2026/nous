@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HubServer } from "./hub-server.js";
 
-describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tree & nous_bot_delegate inheritedSoftGrants", () => {
+describe("Hub ControlledToolGateway: non-cacheable redlines, in-memory allow_session & deprecated governance stubs", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
@@ -20,15 +20,15 @@ describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tr
     return d;
   }
 
-  it("enforces Hard L2 on nous_channel_send, propagates Soft L2 allow_tree across sessions, and strictly intersection-checks delegated inheritedSoftGrants", async () => {
-    const dir = makeDir("nous-hub-a1");
+  it("enforces non-cacheable nous_channel_send redline, caches regular confirm tools in-memory per session, and serves deprecated stubs cleanly", async () => {
+    const dir = makeDir("nous-hub-redlines");
     const hub = new HubServer({
       host: "127.0.0.1",
       port: 0,
       dbPath: join(dir, "hub.sqlite"),
       artifactDir: join(dir, "artifacts"),
       knowledgeDir: join(dir, "knowledge"),
-      apiToken: "nous_hub_a1_token",
+      apiToken: "nous_hub_redlines_token",
       outboxPollMs: 40,
       lifecycleResumeDelayMs: 0,
     });
@@ -36,44 +36,28 @@ describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tr
     await hub.start();
 
     hub.orchestrator.upsertNode({
-      id: "node-hub-a1",
-      name: "Hub A1 Node",
+      id: "node-hub-r1",
+      name: "Hub Redline Node",
       platform: "linux",
       arch: "x64",
-      publicKey: "pk-a1",
+      publicKey: "pk-r1",
       capabilities: { acpProviders: [], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
       allowedRoots: [dir],
       status: "online",
     });
 
-    const parentBot = hub.orchestrator.createBot({
-      id: "bot-parent-a1",
-      name: "ParentBot",
-      defaultNodeId: "node-hub-a1",
+    const bot = hub.orchestrator.createBot({
+      id: "bot-r1",
+      name: "RedlineBot",
+      defaultNodeId: "node-hub-r1",
       defaultProvider: "mock",
       defaultModel: "m1",
       homeDir: dir,
-      permissionPolicy: "L1",
+      permissionMode: "full_access",
     });
-    const workerBot = hub.orchestrator.createBot({
-      id: "bot-worker-a1",
-      name: "WorkerBot",
-      defaultNodeId: "node-hub-a1",
-      defaultProvider: "mock",
-      defaultModel: "m1",
-      homeDir: dir,
-      permissionPolicy: "L1",
-    });
+    const sessA = hub.orchestrator.createSession({ botId: bot.id, title: "Session A" });
+    const sessB = hub.orchestrator.createSession({ botId: bot.id, title: "Session B" });
 
-    const parentSess = hub.orchestrator.createSession({ botId: parentBot.id, title: "Parent" });
-    const childSess = hub.orchestrator.createSession({
-      botId: workerBot.id,
-      parentSessionId: parentSess.id,
-      title: "Child",
-    });
-    const unrelatedSess = hub.orchestrator.createSession({ botId: workerBot.id, title: "Unrelated" });
-
-    // Register a mock channel adapter so nous_channel_send succeeds once approved
     let channelSentCount = 0;
     hub.channels.register({
       id: "mock-ch",
@@ -99,7 +83,6 @@ describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tr
       sessionId: string;
       matchedRule?: string;
       denyAllowSession?: boolean;
-      riskTier?: string;
     }> = [];
     const unsub = hub.eventBus.onDurable((evt) => {
       if (evt.kind === "approval_req") {
@@ -108,8 +91,8 @@ describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tr
     });
     cleanups.push(unsub);
 
-    // 1. nous_channel_send is Hard L2 (`denyAllowSession: true`): resolving with `allow_session` MUST NOT cache!
-    const send1 = hub.tools.invokeTool(parentSess.id, "nous_channel_send", {
+    // 1. nous_channel_send is a non-bypassable redline even under full_access: allow_session MUST NOT cache
+    const send1 = hub.tools.invokeTool(sessA.id, "nous_channel_send", {
       channelId: "mock-ch",
       conversationKey: "conv-1",
       markdown: "First message",
@@ -119,11 +102,10 @@ describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tr
     expect(approvals[0]).toMatchObject({
       matchedRule: "hub_tool:nous_channel_send",
       denyAllowSession: true,
-      riskTier: "hard_l2",
     });
     hub.orchestrator.resolveApproval({
       approvalId: approvals[0]!.approvalId,
-      sessionId: parentSess.id,
+      sessionId: sessA.id,
       decision: "allow_session",
       resolvedBy: "owner",
       dispatchToNode: false,
@@ -131,8 +113,7 @@ describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tr
     expect((await send1).ok).toBe(true);
     expect(channelSentCount).toBe(1);
 
-    // Second nous_channel_send MUST still prompt (Hard L2 never caches)
-    const send2 = hub.tools.invokeTool(parentSess.id, "nous_channel_send", {
+    const send2 = hub.tools.invokeTool(sessA.id, "nous_channel_send", {
       channelId: "mock-ch",
       conversationKey: "conv-1",
       markdown: "Second message",
@@ -141,7 +122,7 @@ describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tr
     expect(approvals).toHaveLength(2);
     hub.orchestrator.resolveApproval({
       approvalId: approvals[1]!.approvalId,
-      sessionId: parentSess.id,
+      sessionId: sessA.id,
       decision: "allow_once",
       resolvedBy: "owner",
       dispatchToNode: false,
@@ -149,124 +130,76 @@ describe("Wave A1 Hub: Hard L2 nous_channel_send, ControlledToolGateway allow_tr
     expect((await send2).ok).toBe(true);
     expect(channelSentCount).toBe(2);
 
-    // 2. Soft L2 Hub tool resolved with `allow_tree` auto-allows childSess, NOT unrelatedSess
-    let softRuns = 0;
+    // 2. Cacheable confirm tool uses per-session in-memory Set (allow_tree coerces to allow_session, never leaks to sessB)
+    let confirmRuns = 0;
     hub.tools.registerTool(
       {
-        name: "soft_hub_cleanup",
-        description: "Soft L2 cleanup tool",
-        level: "L2",
-        inputSchema: { type: "object", properties: { target: { type: "string" } } },
+        name: "cacheable_confirm_tool",
+        description: "Cacheable confirm tool",
+        access: "confirm",
+        inputSchema: { type: "object", properties: {} },
       },
       async () => {
-        softRuns++;
-        return { cleaned: true };
+        confirmRuns++;
+        return { ok: true };
       },
-      () => ({
-        summary: "Cleanup soft resource",
-        matchedRule: "hub_tool:soft_hub_cleanup",
-      }),
     );
 
-    const soft1 = hub.tools.invokeTool(parentSess.id, "soft_hub_cleanup", { target: "a" });
+    const c1 = hub.tools.invokeTool(sessA.id, "cacheable_confirm_tool", {});
     await new Promise((r) => setTimeout(r, 30));
     expect(approvals).toHaveLength(3);
-    expect(approvals[2]).toMatchObject({
-      matchedRule: "hub_tool:soft_hub_cleanup",
-      denyAllowSession: false,
-      riskTier: "soft_l2",
-    });
     hub.orchestrator.resolveApproval({
       approvalId: approvals[2]!.approvalId,
-      sessionId: parentSess.id,
+      sessionId: sessA.id,
       decision: "allow_tree",
       resolvedBy: "owner",
       dispatchToNode: false,
     });
-    expect((await soft1).ok).toBe(true);
-    expect(softRuns).toBe(1);
+    expect((await c1).ok).toBe(true);
+    expect(confirmRuns).toBe(1);
 
-    // Child under same rootSessionId runs with 0 prompts!
-    const softChild = await hub.tools.invokeTool(childSess.id, "soft_hub_cleanup", { target: "b" });
-    expect(softChild.ok).toBe(true);
-    expect(softRuns).toBe(2);
+    // Same session hits in-memory cache
+    const c2 = await hub.tools.invokeTool(sessA.id, "cacheable_confirm_tool", {});
+    expect(c2.ok).toBe(true);
+    expect(confirmRuns).toBe(2);
     expect(approvals).toHaveLength(3);
 
-    // Unrelated session is NOT in the tree -> MUST prompt!
-    const softUnrelated = hub.tools.invokeTool(unrelatedSess.id, "soft_hub_cleanup", { target: "c" });
+    // Separate session is isolated -> still prompts
+    const cB = hub.tools.invokeTool(sessB.id, "cacheable_confirm_tool", {});
     await new Promise((r) => setTimeout(r, 30));
     expect(approvals).toHaveLength(4);
     hub.orchestrator.resolveApproval({
       approvalId: approvals[3]!.approvalId,
-      sessionId: unrelatedSess.id,
+      sessionId: sessB.id,
       decision: "reject",
       resolvedBy: "owner",
       dispatchToNode: false,
     });
-    expect((await softUnrelated).ok).toBe(false);
+    expect((await cB).ok).toBe(false);
 
-    // 3. Delegation MCP tools (`nous_bot_delegate` & `nous_bot_delegate_batch`) `inheritedSoftGrants`:
-    //    strictly intersection-checks owner-approved caller lane grants (cannot self-mint unapproved or Hard L2 rules!)
-    hub.orchestrator.grantApproval({
-      scopeKind: "lane",
-      scopeId: parentSess.logicalLaneId,
-      botId: parentBot.id,
-      matchedRule: "git_push_feature",
-      targetScope: "fix/delegated-a1",
-      grantedBy: "owner",
+    // 3. Deprecated REST endpoints degrade gracefully
+    const headers = { Authorization: "Bearer nous_hub_redlines_token" };
+    const grantsRes = await fetch(`${hub.baseUrl}/api/v1/approval-grants`, { headers });
+    expect(grantsRes.status).toBe(200);
+    expect(await grantsRes.json()).toEqual({ grants: [], deprecated: true });
+
+    const delGrantRes = await fetch(`${hub.baseUrl}/api/v1/approval-grants/g_old`, {
+      method: "DELETE",
+      headers,
     });
+    expect(delGrantRes.status).toBe(200);
+    expect(await delGrantRes.json()).toMatchObject({ ok: true, deprecated: true });
 
-    const delRes = await hub.tools.invokeTool(parentSess.id, "nous_bot_delegate", {
-      targetBot: workerBot.id,
-      prompt: "Push the verified feature branch",
-      cwd: dir,
-      inheritedSoftGrants: [
-        "git_push_feature", // approved on caller lane -> MUST inherit!
-        "rm_recursive_force", // NOT approved on caller -> MUST NOT self-mint!
-        "privilege_escalation", // Hard L2 -> MUST NEVER inherit!
-        "git_push_dangerous", // Hard L2 -> MUST NEVER inherit!
-      ],
+    const rulesRes = await fetch(`${hub.baseUrl}/api/v1/bots/${bot.id}/approval-rules`, { headers });
+    expect(rulesRes.status).toBe(410);
+    expect(await rulesRes.json()).toMatchObject({ deprecated: true });
+
+    const simRes = await fetch(`${hub.baseUrl}/api/v1/bots/${bot.id}/policy/simulate`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ toolName: "bash", command: "ls" }),
     });
-    expect(delRes.ok).toBe(true);
-    const delResult = delRes.result as {
-      childSessionId: string;
-      inheritedSoftGrants?: string[];
-    };
-    expect(delResult.inheritedSoftGrants).toEqual(["git_push_feature:fix/delegated-a1"]);
-
-    const childGrants = hub.orchestrator.listActiveApprovalGrantsForSession(delResult.childSessionId);
-    expect(
-      childGrants.some(
-        (g) => g.matchedRule === "git_push_feature" && g.targetScope === "fix/delegated-a1",
-      ),
-    ).toBe(true);
-    expect(childGrants.some((g) => g.matchedRule === "rm_recursive_force")).toBe(false);
-    expect(childGrants.some((g) => g.matchedRule === "privilege_escalation")).toBe(false);
-    expect(childGrants.some((g) => g.matchedRule === "git_push_dangerous")).toBe(false);
-
-    // Batch delegation also enforces strict intersection per task
-    const batchRes = await hub.tools.invokeTool(parentSess.id, "nous_bot_delegate_batch", {
-      tasks: [
-        {
-          targetBot: workerBot.id,
-          prompt: "Batch task 1",
-          cwd: dir,
-          inheritedSoftGrants: ["git_push_feature", "privilege_escalation"],
-        },
-        {
-          targetBot: workerBot.id,
-          prompt: "Batch task 2",
-          cwd: dir,
-          inheritedSoftGrants: ["rm_recursive_force"],
-        },
-      ],
-    });
-    expect(batchRes.ok).toBe(true);
-    const batchResult = batchRes.result as {
-      tasks: Array<{ childSessionId: string; inheritedSoftGrants?: string[] }>;
-    };
-    expect(batchResult.tasks).toHaveLength(2);
-    expect(batchResult.tasks[0]?.inheritedSoftGrants).toEqual(["git_push_feature:fix/delegated-a1"]);
-    expect(batchResult.tasks[1]?.inheritedSoftGrants).toBeUndefined();
+    expect(simRes.status).toBe(410);
+    expect(await simRes.json()).toMatchObject({ deprecated: true });
   });
 });

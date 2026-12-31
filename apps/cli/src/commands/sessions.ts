@@ -1,6 +1,12 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
-import { EffortLevelSchema, type EffortLevel, type SessionBroadcastResponse } from "@nous/protocol";
+import {
+  EffortLevelSchema,
+  SessionPermissionModeSchema,
+  type EffortLevel,
+  type SessionBroadcastResponse,
+  type SessionPermissionMode,
+} from "@nous/protocol";
 import {
   CliError,
   parseBoundedIntOption,
@@ -121,6 +127,27 @@ function extractEventText(ev: SessionEventRow): string {
   return "";
 }
 
+function parsePermissionModeOption(
+  raw: string,
+  opts?: { allowClear?: boolean },
+): SessionPermissionMode | null {
+  const trimmed = String(raw).trim();
+  if (
+    opts?.allowClear &&
+    (trimmed === "" || trimmed.toLowerCase() === "clear" || trimmed.toLowerCase() === "inherit")
+  ) {
+    return null;
+  }
+  const parsed = SessionPermissionModeSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new CliError(
+      `Invalid --permission-mode "${raw}". Expected one of: ${SessionPermissionModeSchema.options.join(", ")}${opts?.allowClear ? ", inherit, clear" : ""}.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
+  }
+  return parsed.data;
+}
+
 export function registerSessionCommands(ctx: CliContext): void {
   const { program, hubApi, hubFetchRaw } = ctx;
 
@@ -151,6 +178,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--provider <id>", "Optional ACP provider override (e.g. agy-acp, claude-acp, codex-acp, pi-acp)")
     .option("--model <id>", "Optional model override")
     .option("--effort <level>", "Optional effort override (off|minimal|low|medium|high|xhigh|max)")
+    .option("--permission-mode <mode>", "Optional session permission mode override (full_access|auto_edit|ask|read_only)")
     .option("--entity <key>")
     .option("--title <title>", "Optional human-readable session title")
     .option("--worktree <id>", "Managed worktree ID to enable automatic per-turn checkpoints")
@@ -159,6 +187,10 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const permissionMode =
+        opts.permissionMode !== undefined
+          ? (parsePermissionModeOption(String(opts.permissionMode)) ?? undefined)
+          : undefined;
       printOut(
         await hubApi("/api/v1/sessions", {
           method: "POST",
@@ -168,6 +200,7 @@ export function registerSessionCommands(ctx: CliContext): void {
             ...(opts.provider ? { provider: String(opts.provider).trim() } : {}),
             ...(opts.model ? { model: String(opts.model).trim() } : {}),
             ...(opts.effort ? { effort: String(opts.effort).trim() } : {}),
+            ...(permissionMode !== undefined ? { permissionMode } : {}),
             entityKey: opts.entity,
             title: opts.title,
             worktreeId: opts.worktree,
@@ -257,6 +290,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--include-subtree", "When changing --workstream, bind/unbind the entire rootSessionId subtree", false)
     .option("--stage <tag>", "Stage tag within the workstream (or `clear` to unset)")
     .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
+    .option("--permission-mode <mode>", "Session permission mode override (full_access|auto_edit|ask|read_only|inherit|clear)")
     .option("--tags <csv>", "Replace session tags with comma-separated list (empty string clears)")
     .action(async (sessionId: string | undefined, opts) => {
       const g = program.opts<{ json: boolean }>();
@@ -267,6 +301,11 @@ export function registerSessionCommands(ctx: CliContext): void {
       if (opts.unarchive) patch.archived = false;
       if (opts.pin) patch.pinned = true;
       if (opts.unpin) patch.pinned = false;
+      if (opts.permissionMode !== undefined) {
+        patch.permissionMode = parsePermissionModeOption(String(opts.permissionMode), {
+          allowClear: true,
+        });
+      }
       if (opts.tags !== undefined) {
         patch.tags = splitCsv(opts.tags) ?? [];
       }
@@ -411,7 +450,8 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--artifact <artifactIds...>", "Hub Artifact IDs to attach to this turn (e.g. images/files)")
     .option("--effort <level>", "Optional per-turn effort override (off|minimal|low|medium|high|xhigh|max)")
     .option("--fast", "Enable per-turn fast mode override (applies only to this turn)", false)
-    .option("--acp-policy <policy>", "Optional per-turn ACP permission policy (auto_l1|strict_ask|bypass)")
+    .option("--permission-mode <mode>", "Optional per-turn permission mode override (full_access|auto_edit|ask|read_only)")
+    .option("--acp-policy <policy>", "Legacy alias: per-turn ACP permission policy (auto_l1|strict_ask|bypass); prefer --permission-mode")
     .option(
       "--allow-new-root",
       "Rotate to a fresh root session when ROOT_TOKEN_BUDGET_EXCEEDED (preserves unconsumed child reports and IM bindings)",
@@ -481,6 +521,10 @@ export function registerSessionCommands(ctx: CliContext): void {
         }
         validatedEffort = parsedEffort.data;
       }
+      let validatedPermissionMode: SessionPermissionMode | undefined;
+      if (opts.permissionMode !== undefined) {
+        validatedPermissionMode = parsePermissionModeOption(String(opts.permissionMode)) ?? undefined;
+      }
       const turnResp = (await hubApi(`/api/v1/sessions/${encodedSessionId}/turns`, {
         method: "POST",
         headers: opts.requestId
@@ -493,6 +537,7 @@ export function registerSessionCommands(ctx: CliContext): void {
           ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
           ...(validatedEffort !== undefined ? { effort: validatedEffort } : {}),
           ...(opts.fast ? { fast: true } : {}),
+          ...(validatedPermissionMode !== undefined ? { permissionMode: validatedPermissionMode } : {}),
           ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
           ...(opts.allowNewRoot ? { allowNewRootOnBudgetExceeded: true } : {}),
           ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
@@ -1327,16 +1372,31 @@ export function registerSessionCommands(ctx: CliContext): void {
     .command("approve")
     .requiredOption("--approval <approvalId>")
     .requiredOption("--session <sessionId>")
-    .requiredOption("--decision <decision>", "allow_once|allow_session|allow_tree|reject")
+    .requiredOption(
+      "--decision <decision>",
+      "allow_once|allow_session|reject (legacy allow_tree maps to allow_session)",
+    )
     .option("--by <actor>", "Approver identity", "owner-cli")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const rawDecision = String(opts.decision ?? "").trim();
+      const canonicalDecision = rawDecision === "allow_tree" ? "allow_session" : rawDecision;
+      if (
+        canonicalDecision !== "allow_once" &&
+        canonicalDecision !== "allow_session" &&
+        canonicalDecision !== "reject"
+      ) {
+        throw new CliError(
+          `Invalid --decision "${rawDecision}". Expected one of: allow_once, allow_session, reject.`,
+          { code: "CLI_USAGE_ERROR", exitCode: 2 },
+        );
+      }
       printOut(
         await hubApi(`/api/v1/approvals/${encodeURIComponent(opts.approval)}/resolve`, {
           method: "POST",
           body: JSON.stringify({
             sessionId: opts.session,
-            decision: opts.decision,
+            decision: canonicalDecision,
             resolvedBy: opts.by,
           }),
         }),
@@ -1346,14 +1406,15 @@ export function registerSessionCommands(ctx: CliContext): void {
 
   const grantsCmd = program
     .command("approval-grants")
-    .description("List or revoke persisted Soft L2 approval grants (lane / tree / bot)");
+    .description("[DEPRECATED] Persisted approval grants have been removed; sessions use canonical SessionPermissionMode plus in-memory session approvals");
   grantsCmd
     .command("list")
-    .option("--session <sessionId>", "List active grants applicable to a session")
-    .option("--bot <botId>", "Filter grants by Bot ID or name")
-    .option("--scope-kind <kind>", "Filter by scope kind: lane|tree|bot")
-    .option("--scope-id <id>", "Filter by exact scope ID")
-    .option("--include-expired", "Include expired grants", false)
+    .description("[DEPRECATED] Returns empty grants list with deprecated: true")
+    .option("--session <sessionId>", "[Deprecated] Filter grants by session ID")
+    .option("--bot <botId>", "[Deprecated] Filter grants by Bot ID or name")
+    .option("--scope-kind <kind>", "[Deprecated] Filter by scope kind: lane|tree|bot")
+    .option("--scope-id <id>", "[Deprecated] Filter by exact scope ID")
+    .option("--include-expired", "[Deprecated] Include expired grants", false)
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const qs = new URLSearchParams();
@@ -1363,18 +1424,62 @@ export function registerSessionCommands(ctx: CliContext): void {
       if (opts.scopeId) qs.set("scopeId", String(opts.scopeId).trim());
       if (opts.includeExpired) qs.set("includeExpired", "true");
       const query = qs.toString();
-      printOut(await hubApi(`/api/v1/approval-grants${query ? `?${query}` : ""}`), g.json);
+      let resObj: Record<string, unknown> = { grants: [], deprecated: true };
+      try {
+        const res = await hubApi(`/api/v1/approval-grants${query ? `?${query}` : ""}`);
+        if (res && typeof res === "object" && !Array.isArray(res)) {
+          resObj = res as Record<string, unknown>;
+        }
+      } catch (err) {
+        if (!(err instanceof CliError && err.status === 410)) {
+          throw err;
+        }
+      }
+      const payload = {
+        ...resObj,
+        grants: Array.isArray(resObj.grants) ? resObj.grants : [],
+        deprecated: true,
+      };
+      if (g.json) {
+        printOut(payload, true);
+      } else {
+        printOut(
+          "[DEPRECATED] approval-grants has been removed. Sessions use canonical 4-mode SessionPermissionMode (full_access | auto_edit | ask | read_only) with in-memory session approvals.\nActive grants: 0",
+          false,
+        );
+      }
     });
   grantsCmd
     .command("revoke <grantId>")
-    .description("Revoke an active Soft L2 approval grant by ID")
+    .description("[DEPRECATED] No-op returning { ok: true, deprecated: true }")
     .action(async (grantId: string) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      printOut(
-        await hubApi(`/api/v1/approval-grants/${encodeURIComponent(grantId)}`, {
+      let resObj: Record<string, unknown> = { ok: true, id: grantId, deprecated: true };
+      try {
+        const res = await hubApi(`/api/v1/approval-grants/${encodeURIComponent(grantId)}`, {
           method: "DELETE",
-        }),
-        g.json,
-      );
+        });
+        if (res && typeof res === "object" && !Array.isArray(res)) {
+          resObj = res as Record<string, unknown>;
+        }
+      } catch (err) {
+        if (!(err instanceof CliError && err.status === 410)) {
+          throw err;
+        }
+      }
+      const payload = {
+        ...resObj,
+        ok: true,
+        id: grantId,
+        deprecated: true,
+      };
+      if (g.json) {
+        printOut(payload, true);
+      } else {
+        printOut(
+          `[DEPRECATED] approval-grants revoke is a no-op for "${grantId}". Persisted approval grants have been removed; configure --permission-mode instead.`,
+          false,
+        );
+      }
     });
 }

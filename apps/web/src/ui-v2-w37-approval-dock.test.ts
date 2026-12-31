@@ -25,7 +25,6 @@ import {
 } from "./components/conversation/SessionActionDock.js";
 import {
   resolveApprovalCardDisplay,
-  shouldShowGrantScopeHint,
   StructuredApprovalCard,
 } from "./components/conversation/StructuredApprovalCard.js";
 
@@ -577,33 +576,17 @@ describe("UI v2 Wave 3.7 — Zero Duplicate In-Session Dock Cards & Unified Stru
     });
   });
 
-  it("suppresses redundant grantScopeHint badges matching matchedRule or rule:<matchedRule> while keeping scoped hints", () => {
-    // Redundant cases -> suppressed
-    expect(shouldShowGrantScopeHint("rm_recursive_force", "rm_recursive_force")).toBe(false);
-    expect(shouldShowGrantScopeHint("rm_recursive_force", "rule:rm_recursive_force")).toBe(false);
-    expect(shouldShowGrantScopeHint("rm_recursive_force", "  RULE:RM_RECURSIVE_FORCE  ")).toBe(false);
-    expect(shouldShowGrantScopeHint("git_push_dangerous", "rule:git_push_dangerous")).toBe(false);
-    expect(shouldShowGrantScopeHint("rm_recursive_force", "")).toBe(false);
-    expect(shouldShowGrantScopeHint("rm_recursive_force", "   ")).toBe(false);
-
-    // Real scope specificity -> shown
-    expect(shouldShowGrantScopeHint("git_push_feature", "rule:git_push_feature:fix/w37")).toBe(true);
-    expect(shouldShowGrantScopeHint("shell_write", "lane:sess_root")).toBe(true);
-    expect(shouldShowGrantScopeHint("cua_launch", "app:com.example.tool")).toBe(true);
-    expect(shouldShowGrantScopeHint(undefined, "rule:rm_recursive_force")).toBe(true);
-
-    // Rendered card keeps scoped badge when informative
-    const scopedHtml = renderToStaticMarkup(
+  it("renders simplified approval cards driven cleanly by denyAllowSession without risk-tier, scope-hint, or allow_tree bloat", () => {
+    const cacheableHtml = renderToStaticMarkup(
       createElement(StructuredApprovalCard, {
         approval: {
-          approvalId: "appr_scoped",
+          approvalId: "appr_cacheable",
           toolName: "execute",
           summary: "Push branch",
           commandPreview: "git push origin feat/w37",
           matchedRule: "git_push_feature",
           matchedSnippet: "git push origin feat/w37",
           grantScopeHint: "rule:git_push_feature:feat/w37",
-          riskTier: "soft_l2",
           denyAllowSession: false,
           level: "L2",
           createdAt: 1_750_000_010_000,
@@ -612,8 +595,35 @@ describe("UI v2 Wave 3.7 — Zero Duplicate In-Session Dock Cards & Unified Stru
         onResolve: () => undefined,
       }),
     );
-    expect(scopedHtml).toContain('data-testid="approval-matched-rule"');
-    expect(scopedHtml).toContain('data-testid="approval-scope-hint"');
-    expect(scopedHtml).toContain("rule:git_push_feature:feat/w37");
+    expect(cacheableHtml).toContain('data-testid="approval-matched-rule"');
+    expect(cacheableHtml).toContain('data-testid="approval-allow-once-btn"');
+    expect(cacheableHtml).toContain('data-testid="approval-allow-session-btn"');
+    expect(cacheableHtml).toContain('data-testid="approval-deny-btn"');
+    expect(cacheableHtml).not.toContain('data-testid="approval-scope-hint"');
+    expect(cacheableHtml).not.toContain('data-testid="approval-risk-tier"');
+    expect(cacheableHtml).not.toContain('data-testid="approval-allow-tree-btn"');
+    expect(cacheableHtml).not.toContain("高危必审");
+    expect(cacheableHtml).not.toContain("常规审批");
+
+    const redlineHtml = renderToStaticMarkup(
+      createElement(StructuredApprovalCard, {
+        approval: {
+          approvalId: "appr_redline",
+          toolName: "nous_channel_send",
+          summary: "Send outbound IM message",
+          matchedRule: "nous_channel_send",
+          denyAllowSession: true,
+          level: "L2",
+          createdAt: 1_750_000_010_000,
+        },
+        isCancelled: false,
+        onResolve: () => undefined,
+      }),
+    );
+    expect(redlineHtml).toContain('data-non-cacheable="true"');
+    expect(redlineHtml).toContain('data-testid="approval-allow-once-btn"');
+    expect(redlineHtml).toContain('data-testid="approval-deny-btn"');
+    expect(redlineHtml).not.toContain('data-testid="approval-allow-session-btn"');
+    expect(redlineHtml).not.toContain('data-testid="approval-allow-tree-btn"');
   });
 });

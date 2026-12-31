@@ -56,12 +56,11 @@ import {
   DecisionAnswerInputSchema,
   DecisionRequestRecordSchema,
   DEFAULT_MCP_TOOL_GROUPS,
-  HARD_L2_RULE_IDS,
   HubHealthResponseSchema,
-  inspectApprovalRuleOverrides,
   InvariantGuardActionSchema,
   InvariantGuardMatchKindSchema,
   InvariantGuardRuleSchema,
+  isNonCacheableHubRedline,
   isNousHubMcpServerName,
   isReservedMcpServerName,
   isToolCallMutating,
@@ -69,8 +68,11 @@ import {
   MatchedInvariantGuardSchema,
   isHardL2Rule,
   isOptInMcpToolGroup,
+  ControlledToolAccessSchema,
+  ControlledToolSpecSchema,
+  legacyLevelToToolAccess,
+  toolAccessToLegacyLevel,
   LifecycleManageToolInputSchema,
-  SOFT_L2_RULE_IDS,
   LifecycleRestartRequestSchema,
   LifecycleStatusFileSchema,
   LifecycleUpgradeRequestSchema,
@@ -3092,48 +3094,51 @@ describe("@nous/protocol schemas", () => {
     expect(health.nodes.online).toBe(1);
   });
 
-  it("classifies nous_lifecycle_manage and nous_computer_launch_app as Soft L2 while preserving immutable Hard L2 rules", () => {
-    expect(HARD_L2_RULE_IDS).not.toContain("nous_lifecycle_manage");
-    expect(HARD_L2_RULE_IDS).not.toContain("hub_tool:nous_lifecycle_manage");
-    expect(SOFT_L2_RULE_IDS).toContain("nous_lifecycle_manage");
-    expect(SOFT_L2_RULE_IDS).toContain("hub_tool:nous_lifecycle_manage");
-    expect(SOFT_L2_RULE_IDS).toContain("hub_tool:nous_computer_launch_app");
+  it("classifies immutable non-cacheable Hub redlines and supports bidirectional 3-value ControlledToolAccess", () => {
+    expect(isNonCacheableHubRedline("nous_lifecycle_manage")).toBe(false);
+    expect(isNonCacheableHubRedline("hub_tool:nous_lifecycle_manage")).toBe(false);
+    expect(isNonCacheableHubRedline("hub_tool:nous_computer_launch_app")).toBe(false);
 
-    expect(isHardL2Rule("nous_lifecycle_manage")).toBe(false);
-    expect(isHardL2Rule("hub_tool:nous_lifecycle_manage")).toBe(false);
-    expect(isHardL2Rule("hub_tool:nous_lifecycle_manage:upgrade")).toBe(false);
-    expect(isHardL2Rule("hub_tool:nous_lifecycle_manage:restart")).toBe(false);
-    expect(isHardL2Rule("hub_tool:nous_computer_launch_app")).toBe(false);
-
-    // Truly dangerous rules remain strictly immutable Hard L2
-    for (const hardRule of [
+    // Non-bypassable Hub redlines remain strictly non-cacheable
+    for (const redline of [
       "nous_channel_send",
       "hub_tool:nous_channel_send",
       "hub_tool:nous_channel_send:feishu",
-      "privilege_escalation",
-      "git_push_dangerous",
-      "git_reset_hard",
-      "git_clean_force",
-      "system_destructive_cmd",
-      "sql_destructive_ddl",
-      "remote_script_pipe_shell",
-      "chmod_recursive_777",
+      "mobile_protected_device",
+      "mobile_sensitive_app",
       "hub_hook:guard_1",
     ]) {
-      expect(isHardL2Rule(hardRule), `expected Hard L2 for ${hardRule}`).toBe(true);
+      expect(isNonCacheableHubRedline(redline), `expected non-cacheable redline for ${redline}`).toBe(true);
+      expect(isHardL2Rule(redline)).toBe(true);
     }
 
-    const inspected = inspectApprovalRuleOverrides({
-      "hub_tool:nous_lifecycle_manage": "allow_l1",
-      "hub_tool:nous_computer_launch_app": "allow_l1",
-      nous_channel_send: "allow_l1",
-      git_push_dangerous: "allow_l1",
+    // Clean 3-value ControlledToolAccess bidirectional compatibility with legacy L0/L1/L2
+    expect(ControlledToolAccessSchema.options).toEqual(["read", "write", "confirm"]);
+    expect(toolAccessToLegacyLevel("read")).toBe("L0");
+    expect(toolAccessToLegacyLevel("write")).toBe("L1");
+    expect(toolAccessToLegacyLevel("confirm")).toBe("L2");
+    expect(legacyLevelToToolAccess("L0")).toBe("read");
+    expect(legacyLevelToToolAccess("L1")).toBe("write");
+    expect(legacyLevelToToolAccess("L2")).toBe("confirm");
+
+    const fromAccess = ControlledToolSpecSchema.parse({
+      name: "nous_channel_send",
+      description: "Send message",
+      access: "confirm",
+      allowSessionCache: false,
+      inputSchema: { type: "object" },
     });
-    expect(inspected.sanitized["hub_tool:nous_lifecycle_manage"]).toBe("allow_l1");
-    expect(inspected.sanitized["hub_tool:nous_computer_launch_app"]).toBe("allow_l1");
-    expect(inspected.sanitized["nous_channel_send"]).toBe("hard_l2");
-    expect(inspected.sanitized["git_push_dangerous"]).toBe("hard_l2");
-    expect(inspected.blockedHardL2Downgrades).toEqual(["nous_channel_send", "git_push_dangerous"]);
+    expect(fromAccess.access).toBe("confirm");
+    expect(fromAccess.level).toBe("L2");
+
+    const fromLegacy = ControlledToolSpecSchema.parse({
+      name: "nous_session_status",
+      description: "Read status",
+      level: "L0",
+      inputSchema: { type: "object" },
+    });
+    expect(fromLegacy.access).toBe("read");
+    expect(fromLegacy.level).toBe("L0");
   });
 
   it("builds deterministic session-scoped Hub MCP server names, matches reserved namespace, and classifies suffixed MCP tools", () => {
@@ -3196,7 +3201,7 @@ describe("@nous/protocol schemas", () => {
       }),
     ).toThrow();
 
-    expect(isHardL2Rule("invariant_guard:global-protected-cfg")).toBe(true);
+    expect(isNonCacheableHubRedline("hub_hook:guard_1")).toBe(true);
 
     const runTurn = RunTurnParamsSchema.parse({
       runId: "run-guard-1",

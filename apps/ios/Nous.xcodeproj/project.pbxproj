@@ -49,7 +49,6 @@
 		A100002A2C00000100000001 /* FleetQuotaSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002B2C00000100000001 /* FleetQuotaSectionView.swift */; };
 		A100002B2C00000100000001 /* SideChatSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002C2C00000100000001 /* SideChatSheetView.swift */; };
 		A1000F012C00000100000001 /* RaceArenaSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F012C00000100000001 /* RaceArenaSheetView.swift */; };
-		A1000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift */; };
 		A1000F032C00000100000001 /* HubMaintenanceSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F032C00000100000001 /* HubMaintenanceSectionView.swift */; };
 		A12700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift */; };
 		A12700022C00000100000001 /* PromptTemplatePickerSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22700022C00000100000001 /* PromptTemplatePickerSheetView.swift */; };
@@ -156,7 +155,6 @@
 		A200002B2C00000100000001 /* FleetQuotaSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FleetQuotaSectionView.swift; sourceTree = "<group>"; };
 		A200002C2C00000100000001 /* SideChatSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SideChatSheetView.swift; sourceTree = "<group>"; };
 		A2000F012C00000100000001 /* RaceArenaSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RaceArenaSheetView.swift; sourceTree = "<group>"; };
-		A2000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActiveApprovalGrantsSectionView.swift; sourceTree = "<group>"; };
 		A2000F032C00000100000001 /* HubMaintenanceSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubMaintenanceSectionView.swift; sourceTree = "<group>"; };
 		A22700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObservatoryAnomaliesSheetView.swift; sourceTree = "<group>"; };
 		A22700022C00000100000001 /* PromptTemplatePickerSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptTemplatePickerSheetView.swift; sourceTree = "<group>"; };
@@ -290,7 +288,6 @@
 				A200000A2C00000100000001 /* QRScannerSheetView.swift */,
 				A200000B2C00000100000001 /* VoiceDispatchOverlay.swift */,
 				A2000F012C00000100000001 /* RaceArenaSheetView.swift */,
-				A2000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift */,
 				A2000F032C00000100000001 /* HubMaintenanceSectionView.swift */,
 				A22700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift */,
 				A22700022C00000100000001 /* PromptTemplatePickerSheetView.swift */,
@@ -573,7 +570,6 @@
 				A10000152C00000100000001 /* OnboardingView.swift in Sources */,
 				A10000172C00000100000001 /* NousAppIntents.swift in Sources */,
 				A1000F012C00000100000001 /* RaceArenaSheetView.swift in Sources */,
-				A1000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift in Sources */,
 				A1000F032C00000100000001 /* HubMaintenanceSectionView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

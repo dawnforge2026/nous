@@ -929,9 +929,6 @@ export class HubServer {
         },
       },
     });
-    this.tools.setNodeApprovalRulesProvider((nodeId) =>
-      this.rawNodeBridge.getNodeApprovalRules?.(nodeId),
-    );
 
     // Delegate bridge calls through HubServer public methods so external spies/stubs on HubServer stay honored
     this.nodeBridge = {

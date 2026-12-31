@@ -161,45 +161,30 @@ describe("PR #15 Multi-Component NodeAgent + Hub + Feishu E2E Hardening", () => 
       }).action,
     ).toBe("reject");
 
-    // 4. auto_l1: auto-allows normal dev commands, asks L2 for high-risk or custom l2CommandPatterns
+    // 4. Canonical 4-mode dispatch: full_access allows, auto_edit allows edits & asks shell, ask asks both
     expect(
       evaluateAcpPermissionRequest({
         req: { title: "Run shell: git rev-parse --show-toplevel", kind: "execute", rawInput: { command: "git rev-parse --show-toplevel" } },
         permissionLevel: "L1",
-        policy: "auto_l1",
+        permissionMode: "full_access",
       }).action,
     ).toBe("allow");
     expect(
       evaluateAcpPermissionRequest({
-        req: { title: "Run shell: git push origin main", kind: "execute", rawInput: { command: "git push origin main" } },
+        req: { title: "Edit file", kind: "edit", rawInput: { path: "src/index.ts" } },
         permissionLevel: "L1",
-        policy: "auto_l1",
+        permissionMode: "auto_edit",
       }).action,
-    ).toBe("ask_l2");
+    ).toBe("allow");
     expect(
       evaluateAcpPermissionRequest({
-        req: { title: "Run shell: rm -rf ./dist", kind: "execute", rawInput: { command: "rm -rf ./dist" } },
+        req: { title: "Run shell: pnpm test", kind: "execute", rawInput: { command: "pnpm test" } },
         permissionLevel: "L1",
-        policy: "auto_l1",
-      }).action,
-    ).toBe("ask_l2");
-    expect(
-      evaluateAcpPermissionRequest({
-        req: { title: "Run shell: rm -rf /tmp/*", kind: "execute", rawInput: { command: "rm -rf /tmp/*" } },
-        permissionLevel: "L1",
-        policy: "auto_l1",
-      }).action,
-    ).toBe("ask_l2");
-    expect(
-      evaluateAcpPermissionRequest({
-        req: { title: "Run shell: kubectl apply -f prod.yaml", kind: "execute", rawInput: { command: "kubectl apply -f prod.yaml" } },
-        permissionLevel: "L1",
-        policy: "auto_l1",
-        customL2Patterns: ["kubectl\\s+apply"],
+        permissionMode: "auto_edit",
       }).action,
     ).toBe("ask_l2");
 
-    // 5. strict_ask asks on safe exec; bypass allows even high-risk for L1/L2
+    // 5. Legacy policy compat: strict_ask maps to ask; bypass maps to full_access
     expect(
       evaluateAcpPermissionRequest({
         req: { title: "Run shell: git rev-parse HEAD", kind: "execute", rawInput: { command: "git rev-parse HEAD" } },

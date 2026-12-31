@@ -52,7 +52,7 @@ nous worktree pool acquire [--node <nodeId>] --repo <absRepoPath> --pool <absPoo
 nous worktree pool release [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --slot slot-1 [--base main] [--delete-branch] --json
 
 # Project-level automatic pooling:
-# When a Project sets `--worktree-pool-root <absPoolRoot>` (validated within node allowedRoots),
+# When a Project sets `--worktree-pool-root <absPoolRoot>` (respecting optional node allowedRoots if configured; unrestricted by default when allowedRoots is []),
 # `new_worktree` sessions automatically acquire an idle slot in < 1s with preserved `node_modules`
 # (falling back transparently to `worktree.create` if the pool is full or unavailable), and
 # Workstream archive releases pooled slots back to `idle` via `worktree.pool.release` instead of destructive removal.

@@ -26,6 +26,7 @@ import {
   ImageOff,
   ListPlus,
   Loader2,
+  Lock,
   Mic,
   MicOff,
   Paperclip,
@@ -46,7 +47,10 @@ import {
 import "../../styles/stage-composer-craft3.css";
 import {
   formatNodeDisplay,
+  isSessionNonOwnerLocked,
   refreshArtifactDownloadUrl,
+  SESSION_PERMISSION_MODE_META,
+  SESSION_PERMISSION_MODES,
   type BotSummary,
   type NodeSummary,
   type PermissionCapability,
@@ -55,6 +59,7 @@ import {
   type ProviderNativeCapabilitiesSnapshot,
   type ProviderSlashCommand,
   type SessionNativeGoalState,
+  type SessionPermissionMode,
   type SessionSummary,
   type WorkstreamSummary,
 } from "../../lib/api.js";
@@ -552,10 +557,15 @@ export interface ConversationComposerProps {
   onSwitchModel: (nextModel: string, nextEffort?: string, nextProvider?: string) => Promise<void>;
   /** Optional callback triggered when the model/provider/effort popover opens to refresh live catalog capabilities. */
   onModelMenuOpen?: () => void;
-  permissionLevel: PermissionCapability;
-  setPermissionLevel: (val: PermissionCapability) => void;
-  botPermissionCeiling: number;
-  botPermissionBadgeShortLabel: string;
+  /** Canonical 4-mode session permission mode (`full_access` | `auto_edit` | `ask` | `read_only`). */
+  permissionMode?: SessionPermissionMode;
+  onChangePermissionMode?: (next: SessionPermissionMode) => void | Promise<void>;
+  /** True when the session is irreversibly locked to read-only for non-owner guest traffic. */
+  isNonOwnerLocked?: boolean;
+  permissionLevel?: PermissionCapability;
+  setPermissionLevel?: (val: PermissionCapability) => void;
+  botPermissionCeiling?: number;
+  botPermissionBadgeShortLabel?: string;
   pasteShortcutLabel: string;
   rollbackEdit?: RollbackEditSession<PendingAttachment> | null;
   onCancelRollbackEdit?: () => void;
@@ -650,10 +660,13 @@ export function ConversationComposer({
   setCustomModelInput,
   onSwitchModel,
   onModelMenuOpen,
-  permissionLevel,
+  permissionMode,
+  onChangePermissionMode,
+  isNonOwnerLocked,
+  permissionLevel = "L1",
   setPermissionLevel,
-  botPermissionCeiling,
-  botPermissionBadgeShortLabel,
+  botPermissionCeiling: _botPermissionCeiling = 1,
+  botPermissionBadgeShortLabel: _botPermissionBadgeShortLabel = "Full Access",
   pasteShortcutLabel,
   rollbackEdit = null,
   onCancelRollbackEdit,
@@ -1520,22 +1533,30 @@ export function ConversationComposer({
     sending ||
     (isRollbackEdit && (isRunning || rollingBackTurn !== null)) ||
     !canSendCurrentPrompt;
-  const permissionCode =
-    session.status === "awaiting_approval"
-      ? "L2"
-      : permissionLevel === "L0"
-        ? "L0"
-        : "L1";
-  const permissionDesc =
-    session.status === "awaiting_approval"
-      ? "审批"
-      : permissionLevel === "L0"
-        ? "只读"
-        : "自动";
-  const permissionTooltip =
-    permissionLevel === "L0"
-      ? `L0 只读模式：仅允许读取与检索，禁止修改文件或执行命令（Bot 上限：${botPermissionBadgeShortLabel}）`
-      : `L1 自动读写：常规编辑自动执行，L2 高危操作仍强制人工审批（Bot 上限：${botPermissionBadgeShortLabel}）`;
+  const effectiveNonOwnerLocked = Boolean(isNonOwnerLocked || isSessionNonOwnerLocked(session));
+  const effectivePermissionMode: SessionPermissionMode = effectiveNonOwnerLocked
+    ? "read_only"
+    : permissionMode ??
+      (session.permissionMode === "full_access" ||
+      session.permissionMode === "auto_edit" ||
+      session.permissionMode === "ask" ||
+      session.permissionMode === "read_only"
+        ? session.permissionMode
+        : permissionLevel === "L0"
+          ? "read_only"
+          : "full_access");
+  const effectivePermissionMeta = SESSION_PERMISSION_MODE_META[effectivePermissionMode];
+  const permissionTooltip = effectiveNonOwnerLocked
+    ? "Read Only（访客锁定）：非 Owner 外部会话已强制锁定为只读，无法切换写权限"
+    : `${effectivePermissionMeta.label} — ${effectivePermissionMeta.description}`;
+  const handleSelectPermissionMode = (nextMode: SessionPermissionMode) => {
+    if (effectiveNonOwnerLocked) return;
+    if (onChangePermissionMode) {
+      void onChangePermissionMode(nextMode);
+    } else if (setPermissionLevel) {
+      setPermissionLevel(nextMode === "read_only" ? "L0" : "L1");
+    }
+  };
 
   return (
     <div className="nous-composer-container" style={{ padding: "6px 16px 14px", flexShrink: 0 }}>
@@ -3086,7 +3107,8 @@ export function ConversationComposer({
                       </div>
                       {customWorkflowModes.map((m) => {
                         const isSelected = activeCustomMode?.id === m.id;
-                        const blockedByL0 = permissionLevel === "L0" && m.requiresWritePermission;
+                        const blockedByL0 =
+                          effectivePermissionMode === "read_only" && m.requiresWritePermission;
                         return (
                           <DropdownMenu.Item
                             key={m.id}
@@ -3143,67 +3165,62 @@ export function ConversationComposer({
                 </DropdownMenu.Root>
               )}
 
-              {/* Group 1c: Clear Shield Permission Pill */}
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    type="button"
-                    data-testid="composer-permission-trigger"
-                    className="nous-composer-pill"
-                    title={permissionTooltip}
+              {/* Group 1c: 4-Mode Session Permission Selector (orthogonal to /plan) */}
+              {effectiveNonOwnerLocked ? (
+                <span
+                  data-testid="session-permission-locked-readonly"
+                  data-permission-mode="read_only"
+                  data-locked="true"
+                  className="nous-composer-pill nous-composer-permission-locked"
+                  title={permissionTooltip}
+                  aria-label="只读（访客锁定）"
+                >
+                  <Lock size={12} style={{ flexShrink: 0 }} />
+                  <span className="nous-composer-permission-label">
+                    <span>Read Only</span>
+                    <span className="nous-composer-permission-desc"> · 已锁定</span>
+                  </span>
+                </span>
+              ) : (
+                <span
+                  data-testid="composer-permission-trigger"
+                  data-permission-mode={effectivePermissionMode}
+                  className="nous-composer-pill"
+                  title={permissionTooltip}
+                >
+                  <Shield
+                    size={13}
+                    color={
+                      session.status === "awaiting_approval"
+                        ? "var(--status-warn)"
+                        : effectivePermissionMode === "read_only"
+                          ? "var(--text-muted)"
+                          : "var(--accent-teal)"
+                    }
+                    style={{ flexShrink: 0 }}
+                  />
+                  <select
+                    data-testid="session-permission-mode-select"
+                    aria-label="会话权限模式"
+                    className="nous-composer-permission-select"
+                    value={effectivePermissionMode}
+                    onChange={(e) =>
+                      handleSelectPermissionMode(e.target.value as SessionPermissionMode)
+                    }
                   >
-                    <Shield
-                      size={13}
-                      color={
-                        session.status === "awaiting_approval"
-                          ? "var(--status-warn)"
-                          : permissionLevel === "L0"
-                            ? "var(--text-muted)"
-                            : "var(--accent-teal)"
-                      }
-                      style={{ flexShrink: 0 }}
-                    />
-                    <span className="nous-composer-permission-label">
-                      <span>{permissionCode}</span>
-                      <span className="nous-composer-permission-desc"> {permissionDesc}</span>
-                    </span>
-                    <ChevronDown size={12} className="nous-composer-pill-chevron" />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content className="radix-menu" side="top" align="start" sideOffset={6}>
-                    {(
-                      [
-                        ["L0", "L0 只读 · 禁止写文件与执行命令"],
-                        ["L1", "L1 自动 · 常规读写自动放行，L2 高危需审批"],
-                      ] as const
-                    ).map(([lvl, label]) => {
-                      const exceedsCeiling = PERMISSION_RANK[lvl] > botPermissionCeiling;
-                      return (
-                        <DropdownMenu.Item
-                          key={lvl}
-                          disabled={exceedsCeiling}
-                          className="radix-menu-item"
-                          style={exceedsCeiling ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
-                          onSelect={() => {
-                            if (!exceedsCeiling) setPermissionLevel(lvl);
-                          }}
-                        >
-                          <span>
-                            {label}
-                            {exceedsCeiling && (
-                              <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: 6 }}>
-                                (超出 Bot 上限 {botPermissionBadgeShortLabel})
-                              </span>
-                            )}
-                          </span>
-                          {lvl === permissionLevel && <Check size={12} color="var(--accent-primary)" />}
-                        </DropdownMenu.Item>
-                      );
-                    })}
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
+                    {SESSION_PERMISSION_MODES.map((mode) => (
+                      <option key={mode} value={mode}>
+                        {SESSION_PERMISSION_MODE_META[mode].shortLabel}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    size={12}
+                    className="nous-composer-pill-chevron"
+                    style={{ pointerEvents: "none" }}
+                  />
+                </span>
+              )}
             </div>
 
             {/* Right Action Group: Voice Dictation + Stop + Primary Send / Split Busy Action Button */}

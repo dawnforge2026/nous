@@ -124,34 +124,23 @@ export function getTerminalAttentionStateMeta(state: TerminalAgentState | string
 }
 
 // ---------------------------------------------------------------------------
-// Security Invariant: Hard L2 Classification & Soft L2 Batch Filtering
+// Security Invariant: Non-Cacheable Redline (`denyAllowSession`) Filtering
 // ---------------------------------------------------------------------------
 
-const DESTRUCTIVE_RULE_RE =
-  /\b(rm|rmdir|drop|truncate|delete|destroy|force[-_ ]?push|reset[-_ ]?hard|format|mkfs|dd|shutdown|reboot|kill(?:\s+-|[-_ ]?)9|chmod(?:\s+-R)?[-_ ]?777|sudo|su|eval|curl.*\|\s*(?:ba)?sh)\b|\bgit\s+push\b[^\n]*(?:\s--force(?:-with-lease)?\b|\s-f\b)|\bgit\s+reset\b[^\n]*\s--hard\b|\bgit\s+clean\b[^\n]*\s-[a-z]*f/i;
-
 /**
- * Classifies whether a pending approval is Hard L2 (destructive / non-session-grantable).
- * HARD SECURITY INVARIANT: Hard L2 items MUST NEVER be included in Soft L2 batch approve
+ * Classifies whether a pending approval is a non-cacheable Hub redline (`denyAllowSession === true`).
+ * HARD SECURITY INVARIANT: Non-cacheable items MUST NEVER be included in batch approve
  * and MUST NEVER accept `allow_session` / `A` keyboard shortcut.
  */
 export function isHardL2ApprovalItem(
-  item: Pick<PendingApprovalRecord, "denyAllowSession" | "riskTier" | "matchedRule" | "commandPreview">,
+  item: Pick<PendingApprovalRecord, "denyAllowSession">,
 ): boolean {
-  if (item.denyAllowSession === true) return true;
-  if (item.riskTier === "hard_l2") return true;
-  if (item.matchedRule && /hard_l2|destructive|irreversible|credential|secret/i.test(item.matchedRule)) {
-    return true;
-  }
-  if (item.commandPreview && DESTRUCTIVE_RULE_RE.test(item.commandPreview)) {
-    return true;
-  }
-  return false;
+  return item.denyAllowSession === true;
 }
 
 /**
- * Filters a list of pending approvals strictly down to Soft L2 items eligible for 1-click
- * batch approval, guaranteeing ALL Hard L2 / destructive items are excluded.
+ * Filters a list of pending approvals strictly down to cacheable items eligible for 1-click
+ * batch approval, guaranteeing ALL non-cacheable Hub redline items (`denyAllowSession === true`) are excluded.
  */
 export function filterSoftL2BatchApprovals(
   approvals: readonly PendingApprovalRecord[],
@@ -183,20 +172,20 @@ export function describeApprovalRiskSummary(item: PendingApprovalRecord): {
   tierLabel: string;
   explanation: string;
 } {
-  const isHardL2 = isHardL2ApprovalItem(item);
-  if (isHardL2) {
-    const rulePart = item.matchedRule ? `触发高危规则「${item.matchedRule}」，` : "";
+  const isNonCacheable = isHardL2ApprovalItem(item);
+  if (isNonCacheable) {
+    const rulePart = item.matchedRule ? `触发红线规则「${item.matchedRule}」，` : "";
     return {
       isHardL2: true,
-      tierLabel: "高危必审 (Hard L2)",
-      explanation: `${rulePart}可能产生不可逆变更或影响关键环境，必须逐项人工确认（禁止批量或本会话放行）。`,
+      tierLabel: "单次确认",
+      explanation: `${rulePart}属于 Hub 不可缓存红线，必须逐项人工单次确认（禁止批量或本会话放行）。`,
     };
   }
-  const rulePart = item.matchedRule ? `命中常规策略「${item.matchedRule}」，` : "";
+  const rulePart = item.matchedRule ? `命中规则「${item.matchedRule}」，` : "";
   return {
     isHardL2: false,
-    tierLabel: "常规审批 (Soft L2)",
-    explanation: `${rulePart}属于可审查的常规写入或命令操作，支持单次放行、本会话同类放行或一键批量放行。`,
+    tierLabel: "操作确认",
+    explanation: `${rulePart}当前会话权限模式要求确认，支持仅本次允许、本会话允许同类或一键批量放行。`,
   };
 }
 
@@ -475,11 +464,9 @@ export async function dispatchDrawerApprovalResolve(args: {
     toast.success(
       args.decision === "reject"
         ? "已拒绝操作"
-        : args.decision === "allow_tree"
-          ? "已批准操作（本任务树生效）"
-          : args.decision === "allow_session"
-            ? "已批准操作（本会话生效）"
-            : "已批准操作",
+        : args.decision === "allow_session"
+          ? "已批准操作（本会话生效）"
+          : "已批准操作",
     );
     args.onRefresh?.();
   } catch (err) {
@@ -572,8 +559,6 @@ export function toApprovalCardItem(appr: PendingApprovalRecord): TurnApprovalIte
     ...(appr.matchedRule ? { matchedRule: appr.matchedRule } : {}),
     ...(appr.matchedSnippet ? { matchedSnippet: appr.matchedSnippet } : {}),
     ...(appr.denyAllowSession !== undefined ? { denyAllowSession: appr.denyAllowSession } : {}),
-    ...(appr.riskTier ? { riskTier: appr.riskTier } : {}),
-    ...(appr.grantScopeHint ? { grantScopeHint: appr.grantScopeHint } : {}),
     level: appr.level || "L2",
     createdAt: appr.createdAt,
   };

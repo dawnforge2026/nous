@@ -1,13 +1,10 @@
 import type {
   AcpPermissionPolicy,
-  ActiveApprovalGrant,
   ActiveRunReport,
   AgentAnomaly,
   AgentAnomalyStatus,
   AgentAnomalySummary,
   ApprovalDecision,
-  ApprovalGrantRecord,
-  ApprovalGrantScopeKind,
   ApprovalRequest,
   ApprovalRulesConfigInput,
   BrowserProfileMeta,
@@ -111,11 +108,6 @@ import {
   type AgentAnomalyScanOptions,
   type AgentAnomalyScanResult,
 } from "./orchestrator/anomaly-engine.js";
-import {
-  ApprovalGrantService,
-  type ListApprovalGrantsFilter,
-  type UpsertApprovalGrantParams,
-} from "./orchestrator/approval-grants.js";
 import {
   BookmarksTagsService,
   type BulkOperateSessionsParams,
@@ -352,10 +344,6 @@ export {
   type AgentAnomalyScanResult,
 } from "./orchestrator/anomaly-engine.js";
 export {
-  type ListApprovalGrantsFilter,
-  type UpsertApprovalGrantParams,
-} from "./orchestrator/approval-grants.js";
-export {
   computeSessionDerivedState,
   type SessionDerivedStateResult,
   type SessionDerivedStateSignals,
@@ -475,7 +463,6 @@ export class CoreOrchestrator {
   private readonly sessionDerivedState: SessionDerivedStateService;
   private readonly sessionTitle: SessionTitleService;
   private readonly rollover: RolloverService;
-  private readonly approvalGrants: ApprovalGrantService;
   private readonly turns: TurnService;
   private readonly sessionControl: SessionControlService;
   private readonly sessionFork: SessionForkService;
@@ -590,9 +577,6 @@ export class CoreOrchestrator {
       listSessionEvents: (sessionId, limitOrOpts, beforeSeqArg) => this.historySearch.listSessionEvents(sessionId, limitOrOpts, beforeSeqArg),
       maybeAutoEvolveTitleInTx: (params) => this.sessionTitle.maybeAutoEvolveTitleInTx(params),
     });
-    this.approvalGrants = new ApprovalGrantService(this.ctx, {
-      getSession: (sessionId) => this.sessions.getSession(sessionId),
-    });
     this.turns = new TurnService(this.ctx, {
       assessRollover: (sessionId) => this.assessRollover(sessionId),
       getBot: (botId) => this.getBot(botId),
@@ -605,7 +589,6 @@ export class CoreOrchestrator {
       recordProviderSuccess: (target, now) => this.failover.recordProviderSuccess(target, now),
       rolloverSessionInTx: (params) => this.rollover.rolloverSessionInTx(params),
       submitTurn: (params) => this.submitTurn(params),
-      upsertApprovalGrantInTx: (params) => this.approvalGrants.upsertGrantInTx(params),
       registerSessionCompletionCallbackInTx: (params) => this.completionCallbacks.registerInTx(params),
       evaluateTurnBudgets: (params) => this.costBudgets.evaluateTurnBudgets(params),
     });
@@ -1460,77 +1443,8 @@ export class CoreOrchestrator {
     resolvedBy: string;
     reason?: string;
     dispatchToNode?: boolean;
-  }): { generation: number; nodeId: string; grant?: ApprovalGrantRecord } {
+  }): { generation: number; nodeId: string } {
     return this.turns.resolveApproval(params);
-  }
-
-  public grantApproval(params: UpsertApprovalGrantParams): ApprovalGrantRecord {
-    return this.approvalGrants.grantApproval(params);
-  }
-
-  public upsertApprovalGrant(params: UpsertApprovalGrantParams): ApprovalGrantRecord {
-    return this.approvalGrants.grantApproval(params);
-  }
-
-  public upsertApprovalGrantsBatch(paramsList: UpsertApprovalGrantParams[]): ApprovalGrantRecord[] {
-    if (paramsList.length === 0) return [];
-    return this.ctx.coreDb.transaction(() =>
-      paramsList.map((params) => this.approvalGrants.upsertGrantInTx(params)),
-    );
-  }
-
-  public getApprovalGrant(grantId: string): ApprovalGrantRecord | null {
-    return this.approvalGrants.getGrant(grantId);
-  }
-
-  public revokeApprovalGrant(grantId: string): boolean {
-    return this.approvalGrants.revokeGrant(grantId);
-  }
-
-  public revokeApprovalGrantsForScope(
-    scopeKind: ApprovalGrantScopeKind,
-    scopeId: string,
-  ): number {
-    return this.approvalGrants.revokeGrantsForScope(scopeKind, scopeId);
-  }
-
-  public listApprovalGrants(filter?: ListApprovalGrantsFilter): ApprovalGrantRecord[] {
-    return this.approvalGrants.listGrants(filter);
-  }
-
-  public listActiveApprovalGrantsForSession(
-    sessionId: string,
-    opts?: { includeExpired?: boolean; now?: number },
-  ): ApprovalGrantRecord[] {
-    return this.approvalGrants.listActiveGrantsForSession(sessionId, opts);
-  }
-
-  public listActiveWireApprovalGrantsForSession(
-    sessionId: string,
-    now?: number,
-  ): ActiveApprovalGrant[] {
-    return this.approvalGrants.toActiveWireGrants(
-      this.approvalGrants.listActiveGrantsForSession(sessionId, { now }),
-    );
-  }
-
-  public hasMatchingApprovalGrant(
-    sessionId: string,
-    matchedRule: string,
-    targetScope = "*",
-    now = Date.now(),
-  ): boolean {
-    return this.approvalGrants.hasMatchingGrantForSession(sessionId, matchedRule, targetScope, now);
-  }
-
-  public copyInheritedSoftGrants(params: {
-    fromSessionId: string;
-    toSessionId: string;
-    requestedRules: string[];
-    grantedBy: string;
-    now?: number;
-  }): ApprovalGrantRecord[] {
-    return this.approvalGrants.copyInheritedSoftGrants(params);
   }
 
   public switchModel(params: {
