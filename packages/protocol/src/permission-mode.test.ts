@@ -82,8 +82,10 @@ describe("PR 1 Protocol: canonical SessionPermissionMode, legacy back-compat, al
     const parsed = ApprovalResolutionSchema.parse({
       approvalId: "appr_1",
       sessionId: "sess_1",
+      generation: 1,
       decision: "allow_tree",
       resolvedBy: "owner",
+      resolvedAt: Date.now(),
     });
     expect(parsed.decision).toBe("allow_session");
   });
