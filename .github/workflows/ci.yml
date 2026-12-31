@@ -36,6 +36,20 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-latest
     outputs:
+      ci_mode: ${{ steps.filter.outputs.ci_mode }}
+      run_build: ${{ steps.filter.outputs.run_build }}
+      build_filters: ${{ steps.filter.outputs.build_filters }}
+      run_ubuntu_packages: ${{ steps.filter.outputs.run_ubuntu_packages }}
+      run_ubuntu_packages_node: ${{ steps.filter.outputs.run_ubuntu_packages_node }}
+      packages_typecheck_filters: ${{ steps.filter.outputs.packages_typecheck_filters }}
+      packages_test_filters: ${{ steps.filter.outputs.packages_test_filters }}
+      run_script_tests: ${{ steps.filter.outputs.run_script_tests }}
+      script_tests: ${{ steps.filter.outputs.script_tests }}
+      run_ubuntu_apps: ${{ steps.filter.outputs.run_ubuntu_apps }}
+      apps_typecheck_filters: ${{ steps.filter.outputs.apps_typecheck_filters }}
+      apps_test_filters: ${{ steps.filter.outputs.apps_test_filters }}
+      run_web_budget: ${{ steps.filter.outputs.run_web_budget }}
+      run_ubuntu_node_agent: ${{ steps.filter.outputs.run_ubuntu_node_agent }}
       run_macos: ${{ steps.filter.outputs.run_macos }}
       run_windows: ${{ steps.filter.outputs.run_windows }}
       run_tauri_rust: ${{ steps.filter.outputs.run_tauri_rust }}
@@ -44,13 +58,12 @@ jobs:
       preview_macos_cua: ${{ steps.filter.outputs.preview_macos_cua }}
       preview_win_cua: ${{ steps.filter.outputs.preview_win_cua }}
     steps:
-      - name: Checkout git history for PR path diff
-        if: github.event_name == 'pull_request'
+      - name: Checkout repository for change detection
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
-      - name: Classify changed paths
+      - name: Classify changed paths and compute affected CI shards
         id: filter
         shell: bash
         env:
@@ -73,36 +86,88 @@ jobs:
             fi
           }
 
-          # Manual workflow_dispatch: honor explicit opt-in flags (all default to false -> fast Linux-only).
+          emit_outputs() {
+            local plan_json="$1"
+            local ci_mode run_build build_filters
+            local packages_ts_run packages_typecheck_filters packages_test_filters script_tests run_script_tests
+            local run_ubuntu_packages_node run_ubuntu_packages
+            local run_ubuntu_apps apps_typecheck_filters apps_test_filters run_web_budget
+            local run_ubuntu_node_agent
+
+            ci_mode="$(printf '%s' "${plan_json}" | jq -r '.mode')"
+            run_build="$(printf '%s' "${plan_json}" | jq -r '.ciShards.runBuild')"
+            build_filters="$(printf '%s' "${plan_json}" | jq -r '.ciShards.buildFilters')"
+            packages_ts_run="$(printf '%s' "${plan_json}" | jq -r '.ciShards.packages.run')"
+            packages_typecheck_filters="$(printf '%s' "${plan_json}" | jq -r '.ciShards.packages.typecheckFilters')"
+            packages_test_filters="$(printf '%s' "${plan_json}" | jq -r '.ciShards.packages.testFilters')"
+            script_tests="$(printf '%s' "${plan_json}" | jq -r '.ciShards.packages.scriptTests | join(" ")')"
+            run_script_tests="$(printf '%s' "${plan_json}" | jq -r '(.ciShards.packages.scriptTests | length) > 0')"
+            run_ubuntu_apps="$(printf '%s' "${plan_json}" | jq -r '.ciShards.apps.run')"
+            apps_typecheck_filters="$(printf '%s' "${plan_json}" | jq -r '.ciShards.apps.typecheckFilters')"
+            apps_test_filters="$(printf '%s' "${plan_json}" | jq -r '.ciShards.apps.testFilters')"
+            run_web_budget="$(printf '%s' "${plan_json}" | jq -r '.ciShards.apps.runWebBundleBudget')"
+            run_ubuntu_node_agent="$(printf '%s' "${plan_json}" | jq -r '.ciShards.nodeAgent.run')"
+
+            run_ubuntu_packages_node="${packages_ts_run}"
+            run_ubuntu_packages="false"
+            if [ "${packages_ts_run}" = "true" ] || [ "${run_tauri_rust}" = "true" ] || [ "${run_win_cua_rust}" = "true" ] || [ "${run_linux_cua_rust}" = "true" ]; then
+              run_ubuntu_packages="true"
+            fi
+
+            {
+              echo "ci_mode=${ci_mode}"
+              echo "run_build=${run_build}"
+              echo "build_filters=${build_filters}"
+              echo "run_ubuntu_packages=${run_ubuntu_packages}"
+              echo "run_ubuntu_packages_node=${run_ubuntu_packages_node}"
+              echo "packages_typecheck_filters=${packages_typecheck_filters}"
+              echo "packages_test_filters=${packages_test_filters}"
+              echo "run_script_tests=${run_script_tests}"
+              echo "script_tests=${script_tests}"
+              echo "run_ubuntu_apps=${run_ubuntu_apps}"
+              echo "apps_typecheck_filters=${apps_typecheck_filters}"
+              echo "apps_test_filters=${apps_test_filters}"
+              echo "run_web_budget=${run_web_budget}"
+              echo "run_ubuntu_node_agent=${run_ubuntu_node_agent}"
+              echo "run_macos=${run_macos}"
+              echo "run_windows=${run_windows}"
+              echo "run_tauri_rust=${run_tauri_rust}"
+              echo "run_win_cua_rust=${run_win_cua_rust}"
+              echo "run_linux_cua_rust=${run_linux_cua_rust}"
+              echo "preview_macos_cua=${preview_macos_cua}"
+              echo "preview_win_cua=${preview_win_cua}"
+            } >> "${GITHUB_OUTPUT}"
+
+            echo "CI shard plan: mode=${ci_mode} run_build=${run_build} packages=${run_ubuntu_packages} (node=${run_ubuntu_packages_node}) apps=${run_ubuntu_apps} (web_budget=${run_web_budget}) node_agent=${run_ubuntu_node_agent}"
+            echo "Cross-OS/Rust decisions: run_macos=${run_macos} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} run_linux_cua_rust=${run_linux_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
+          }
+
+          run_macos=false
+          run_windows=false
+          run_tauri_rust=false
+          run_win_cua_rust=false
+          run_linux_cua_rust=false
+          preview_macos_cua=false
+          preview_win_cua=false
+
+          # Manual workflow_dispatch: always enforce full Ubuntu 3-shard CI + honor explicit opt-in flags.
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             run_macos="$(to_bool "${INPUT_RUN_MACOS:-false}")"
             run_windows="$(to_bool "${INPUT_RUN_WINDOWS:-false}")"
             run_rust="$(to_bool "${INPUT_RUN_RUST:-false}")"
-            {
-              echo "run_macos=${run_macos}"
-              echo "run_windows=${run_windows}"
-              echo "run_tauri_rust=${run_rust}"
-              echo "run_win_cua_rust=${run_rust}"
-              echo "run_linux_cua_rust=${run_rust}"
-              echo "preview_macos_cua=false"
-              echo "preview_win_cua=false"
-            } >> "${GITHUB_OUTPUT}"
-            echo "workflow_dispatch decisions: run_macos=${run_macos} run_windows=${run_windows} run_rust=${run_rust}"
+            run_tauri_rust="${run_rust}"
+            run_win_cua_rust="${run_rust}"
+            run_linux_cua_rust="${run_rust}"
+            PLAN_JSON="$(node scripts/verify-affected.mjs --full --dry-run --json)"
+            emit_outputs "${PLAN_JSON}"
             exit 0
           fi
 
-          # Push to main (or any non-PR event): fast deterministic Linux-only gate by default.
+          # Push to main (or any non-PR event): always enforce full 3-shard Ubuntu CI safety net.
           if [ "${EVENT_NAME}" != "pull_request" ]; then
-            {
-              echo "run_macos=false"
-              echo "run_windows=false"
-              echo "run_tauri_rust=false"
-              echo "run_win_cua_rust=false"
-              echo "run_linux_cua_rust=false"
-              echo "preview_macos_cua=false"
-              echo "preview_win_cua=false"
-            } >> "${GITHUB_OUTPUT}"
-            echo "Non-PR event (${EVENT_NAME}): running fast Linux-only CI gate by default."
+            echo "Non-PR event (${EVENT_NAME}): enforcing full 3-shard Ubuntu CI safety net."
+            PLAN_JSON="$(node scripts/verify-affected.mjs --full --dry-run --json)"
+            emit_outputs "${PLAN_JSON}"
             exit 0
           fi
 
@@ -113,15 +178,10 @@ jobs:
             git fetch --no-tags --depth=1 origin "${HEAD_SHA}" || true
           fi
 
-          run_macos=false
-          run_windows=false
-          run_tauri_rust=false
-          run_win_cua_rust=false
-          run_linux_cua_rust=false
-          preview_macos_cua=false
-          preview_win_cua=false
           touched_macos_cua=false
           touched_win_cua=false
+          force_full=false
+          diff_ok=true
 
           CHANGED_FILES=""
           if git diff --name-only "${BASE_SHA}...${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
@@ -129,7 +189,9 @@ jobs:
           elif git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
             CHANGED_FILES="$(cat /tmp/changed_files.txt)"
           else
-            echo "::warning::Unable to compute git diff for PR; keeping fast Linux-only default unless opt-in label is set."
+            echo "::warning::Unable to compute git diff for PR; falling back to full Ubuntu 3-shard CI."
+            force_full=true
+            diff_ok=false
           fi
 
           if [ -n "${CHANGED_FILES}" ]; then
@@ -162,13 +224,14 @@ jobs:
             done <<< "${CHANGED_FILES}"
           fi
 
-          # PR cross-OS opt-in: macOS and Windows runners are only enabled when labeled `run-cross-os-ci`.
+          # PR cross-OS opt-in: macOS, Windows, Rust, and full TS shards are enabled when labeled `run-cross-os-ci`.
           has_cross_os_label=false
           if printf '%s' "${PR_LABELS_JSON:-[]}" | jq -e 'if type == "array" then index("run-cross-os-ci") != null else false end' >/dev/null 2>&1; then
             has_cross_os_label=true
           fi
 
           if [ "${has_cross_os_label}" = "true" ]; then
+            force_full=true
             run_macos=true
             run_windows=true
             run_tauri_rust=true
@@ -180,27 +243,28 @@ jobs:
             if [ "${touched_win_cua}" = "true" ]; then
               preview_win_cua=true
             fi
-            echo "PR carries 'run-cross-os-ci' label: enabling macOS, Windows, and Rust verification."
+            echo "PR carries 'run-cross-os-ci' label: enabling full Ubuntu shards, macOS, Windows, and Rust verification."
           else
-            echo "PR without 'run-cross-os-ci' label (draft=${PR_DRAFT:-false}): running fast Linux-only CI gate."
+            echo "PR without 'run-cross-os-ci' label (draft=${PR_DRAFT:-false}): computing incremental Linux CI plan."
           fi
 
-          {
-            echo "run_macos=${run_macos}"
-            echo "run_windows=${run_windows}"
-            echo "run_tauri_rust=${run_tauri_rust}"
-            echo "run_win_cua_rust=${run_win_cua_rust}"
-            echo "run_linux_cua_rust=${run_linux_cua_rust}"
-            echo "preview_macos_cua=${preview_macos_cua}"
-            echo "preview_win_cua=${preview_win_cua}"
-          } >> "${GITHUB_OUTPUT}"
+          if [ "${force_full}" = "true" ]; then
+            if [ "${diff_ok}" = "true" ]; then
+              PLAN_JSON="$(node scripts/verify-affected.mjs --base "${BASE_SHA}" --head "${HEAD_SHA}" --committed-only --full --dry-run --json)"
+            else
+              PLAN_JSON="$(node scripts/verify-affected.mjs --full --dry-run --json)"
+            fi
+          else
+            PLAN_JSON="$(node scripts/verify-affected.mjs --base "${BASE_SHA}" --head "${HEAD_SHA}" --committed-only --dry-run --json)"
+          fi
 
-          echo "Matrix decisions: run_macos=${run_macos} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} run_linux_cua_rust=${run_linux_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
+          emit_outputs "${PLAN_JSON}"
 
-  verify-ubuntu-packages:
-    name: Verify Ubuntu (Packages, CLI & Typecheck)
+  build-ubuntu:
+    name: Build Ubuntu (Affected Workspace)
     needs: [changes]
-    timeout-minutes: 20
+    if: needs.changes.outputs.run_build == 'true'
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -215,17 +279,112 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build all packages and apps
-        run: pnpm build
+      - name: Build affected packages and apps
+        shell: bash
+        env:
+          CI_MODE: ${{ needs.changes.outputs.ci_mode }}
+          BUILD_FILTERS: ${{ needs.changes.outputs.build_filters }}
+        run: |
+          set -euo pipefail
+          if [ "${CI_MODE}" = "full" ]; then
+            echo "Running full monorepo build..."
+            pnpm build
+          else
+            echo "Running incremental affected build: ${BUILD_FILTERS}"
+            read -r -a FILTER_ARGS <<< "${BUILD_FILTERS}"
+            pnpm -r "${FILTER_ARGS[@]}" --workspace-concurrency=2 --if-present build
+          fi
 
-      - name: Typecheck all packages and apps
-        run: pnpm typecheck
+      - name: Archive built dist directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          DIST_DIRS=(packages/*/dist apps/*/dist)
+          if [ "${#DIST_DIRS[@]}" -eq 0 ]; then
+            echo "::error::No dist directories produced by build-ubuntu."
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/dist-artifact"
+          tar -cf - "${DIST_DIRS[@]}" | gzip -1 > "${RUNNER_TEMP}/dist-artifact/ubuntu-dist.tar.gz"
+          echo "Archived ${#DIST_DIRS[@]} dist directories:"
+          printf '  - %s\n' "${DIST_DIRS[@]}"
+          ls -lh "${RUNNER_TEMP}/dist-artifact/ubuntu-dist.tar.gz"
 
-      - name: Run affected-graph verifier tests
-        run: node --test scripts/verify-affected.test.mjs
+      - name: Upload built dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ubuntu-dist
+          path: ${{ runner.temp }}/dist-artifact/ubuntu-dist.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
-      - name: Run unit & E2E tests (packages, CLI & desktop-tauri)
-        run: pnpm -r --filter "./packages/*" --filter "@nous/cli" --filter "@nous/desktop-tauri" --workspace-concurrency=2 --if-present test --maxWorkers=2
+  verify-ubuntu-packages:
+    name: Verify Ubuntu (Packages, CLI & Typecheck)
+    needs: [changes, build-ubuntu]
+    if: always() && needs.changes.result == 'success' && (needs.build-ubuntu.result == 'success' || needs.build-ubuntu.result == 'skipped') && needs.changes.outputs.run_ubuntu_packages == 'true'
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        if: needs.changes.outputs.run_ubuntu_packages_node == 'true'
+
+      - uses: actions/setup-node@v7
+        if: needs.changes.outputs.run_ubuntu_packages_node == 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        if: needs.changes.outputs.run_ubuntu_packages_node == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Download built dist artifact
+        if: needs.changes.outputs.run_ubuntu_packages_node == 'true' && needs.changes.outputs.run_build == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: ubuntu-dist
+          path: ${{ runner.temp }}/dist-artifact
+
+      - name: Extract built dist artifact
+        if: needs.changes.outputs.run_ubuntu_packages_node == 'true' && needs.changes.outputs.run_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf "${RUNNER_TEMP}/dist-artifact/ubuntu-dist.tar.gz"
+
+      - name: Typecheck affected packages and CLI
+        if: needs.changes.outputs.packages_typecheck_filters != ''
+        shell: bash
+        env:
+          TYPECHECK_FILTERS: ${{ needs.changes.outputs.packages_typecheck_filters }}
+        run: |
+          set -euo pipefail
+          read -r -a FILTER_ARGS <<< "${TYPECHECK_FILTERS}"
+          pnpm -r "${FILTER_ARGS[@]}" --workspace-concurrency=2 --if-present typecheck
+
+      - name: Run affected script tests
+        if: needs.changes.outputs.run_script_tests == 'true'
+        shell: bash
+        env:
+          SCRIPT_TESTS: ${{ needs.changes.outputs.script_tests }}
+        run: |
+          set -euo pipefail
+          read -r -a SCRIPT_TEST_ARGS <<< "${SCRIPT_TESTS}"
+          node --test "${SCRIPT_TEST_ARGS[@]}"
+
+      - name: Run unit & E2E tests (affected packages, CLI & desktop-tauri)
+        if: needs.changes.outputs.packages_test_filters != ''
+        shell: bash
+        env:
+          TEST_FILTERS: ${{ needs.changes.outputs.packages_test_filters }}
+        run: |
+          set -euo pipefail
+          read -r -a FILTER_ARGS <<< "${TEST_FILTERS}"
+          pnpm -r "${FILTER_ARGS[@]}" --workspace-concurrency=2 --if-present test --maxWorkers=2
 
       - name: Install Linux Tauri v2 system libraries
         if: needs.changes.outputs.run_tauri_rust == 'true'
@@ -257,8 +416,9 @@ jobs:
         run: cargo test --manifest-path native/nous-cua-linux/Cargo.toml
 
   verify-ubuntu-apps:
-    name: Verify Ubuntu (Hub, Node-Agent & Web)
-    needs: [changes]
+    name: Verify Ubuntu (Hub & Web)
+    needs: [changes, build-ubuntu]
+    if: always() && needs.changes.result == 'success' && (needs.build-ubuntu.result == 'success' || needs.build-ubuntu.result == 'skipped') && needs.changes.outputs.run_ubuntu_apps == 'true'
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -274,14 +434,82 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build all packages and apps
-        run: pnpm build
+      - name: Download built dist artifact
+        if: needs.changes.outputs.run_build == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: ubuntu-dist
+          path: ${{ runner.temp }}/dist-artifact
+
+      - name: Extract built dist artifact
+        if: needs.changes.outputs.run_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf "${RUNNER_TEMP}/dist-artifact/ubuntu-dist.tar.gz"
 
       - name: Enforce Web critical bundle budget gate
+        if: needs.changes.outputs.run_web_budget == 'true'
         run: node scripts/check-web-bundle-budget.mjs
 
-      - name: Run unit & E2E tests (Hub, Node-Agent & Web)
-        run: pnpm -r --filter "./apps/*" --filter "!@nous/cli" --filter "!@nous/desktop-tauri" --workspace-concurrency=2 --if-present test --maxWorkers=2
+      - name: Typecheck affected Hub & Web apps
+        if: needs.changes.outputs.apps_typecheck_filters != ''
+        shell: bash
+        env:
+          TYPECHECK_FILTERS: ${{ needs.changes.outputs.apps_typecheck_filters }}
+        run: |
+          set -euo pipefail
+          read -r -a FILTER_ARGS <<< "${TYPECHECK_FILTERS}"
+          pnpm -r "${FILTER_ARGS[@]}" --workspace-concurrency=2 --if-present typecheck
+
+      - name: Run unit & E2E tests (affected Hub & Web)
+        if: needs.changes.outputs.apps_test_filters != ''
+        shell: bash
+        env:
+          TEST_FILTERS: ${{ needs.changes.outputs.apps_test_filters }}
+        run: |
+          set -euo pipefail
+          read -r -a FILTER_ARGS <<< "${TEST_FILTERS}"
+          pnpm -r "${FILTER_ARGS[@]}" --workspace-concurrency=2 --if-present test --maxWorkers=2
+
+  verify-ubuntu-node-agent:
+    name: Verify Ubuntu (Node-Agent E2E)
+    needs: [changes, build-ubuntu]
+    if: always() && needs.changes.result == 'success' && (needs.build-ubuntu.result == 'success' || needs.build-ubuntu.result == 'skipped') && needs.changes.outputs.run_ubuntu_node_agent == 'true'
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download built dist artifact
+        if: needs.changes.outputs.run_build == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: ubuntu-dist
+          path: ${{ runner.temp }}/dist-artifact
+
+      - name: Extract built dist artifact
+        if: needs.changes.outputs.run_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf "${RUNNER_TEMP}/dist-artifact/ubuntu-dist.tar.gz"
+
+      - name: Typecheck @nous/node-agent
+        run: pnpm -r --filter @nous/node-agent --workspace-concurrency=1 --if-present typecheck
+
+      - name: Run multi-component E2E tests (@nous/node-agent)
+        run: pnpm -r --filter @nous/node-agent --workspace-concurrency=1 --if-present test --maxWorkers=2
 
   verify-macos:
     name: Verify (macos-15)
@@ -402,47 +630,81 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, verify-ubuntu-packages, verify-ubuntu-apps, verify-macos, verify-windows]
+    needs:
+      - changes
+      - build-ubuntu
+      - verify-ubuntu-packages
+      - verify-ubuntu-apps
+      - verify-ubuntu-node-agent
+      - verify-macos
+      - verify-windows
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Verify all applicable CI jobs succeeded
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          CI_MODE: ${{ needs.changes.outputs.ci_mode }}
           CHANGES_RESULT: ${{ needs.changes.result }}
+          BUILD_UBUNTU_RESULT: ${{ needs.build-ubuntu.result }}
           UBUNTU_PACKAGES_RESULT: ${{ needs.verify-ubuntu-packages.result }}
           UBUNTU_APPS_RESULT: ${{ needs.verify-ubuntu-apps.result }}
+          UBUNTU_NODE_AGENT_RESULT: ${{ needs.verify-ubuntu-node-agent.result }}
           MACOS_RESULT: ${{ needs.verify-macos.result }}
           WINDOWS_RESULT: ${{ needs.verify-windows.result }}
+          RUN_BUILD: ${{ needs.changes.outputs.run_build }}
+          RUN_UBUNTU_PACKAGES: ${{ needs.changes.outputs.run_ubuntu_packages }}
+          RUN_UBUNTU_APPS: ${{ needs.changes.outputs.run_ubuntu_apps }}
+          RUN_UBUNTU_NODE_AGENT: ${{ needs.changes.outputs.run_ubuntu_node_agent }}
           RUN_MACOS: ${{ needs.changes.outputs.run_macos }}
           RUN_WINDOWS: ${{ needs.changes.outputs.run_windows }}
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RESULT} verify-ubuntu-packages=${UBUNTU_PACKAGES_RESULT} verify-ubuntu-apps=${UBUNTU_APPS_RESULT} verify-macos=${MACOS_RESULT} (expected=${RUN_MACOS}) verify-windows=${WINDOWS_RESULT} (expected=${RUN_WINDOWS})"
+          echo "event=${EVENT_NAME} mode=${CI_MODE} changes=${CHANGES_RESULT} build-ubuntu=${BUILD_UBUNTU_RESULT} (expected=${RUN_BUILD}) packages=${UBUNTU_PACKAGES_RESULT} (expected=${RUN_UBUNTU_PACKAGES}) apps=${UBUNTU_APPS_RESULT} (expected=${RUN_UBUNTU_APPS}) node-agent=${UBUNTU_NODE_AGENT_RESULT} (expected=${RUN_UBUNTU_NODE_AGENT}) macos=${MACOS_RESULT} (expected=${RUN_MACOS}) windows=${WINDOWS_RESULT} (expected=${RUN_WINDOWS})"
 
-          if [ "${CHANGES_RESULT}" != "success" ] || [ "${UBUNTU_PACKAGES_RESULT}" != "success" ] || [ "${UBUNTU_APPS_RESULT}" != "success" ]; then
-            echo "::error::Core CI job failed (changes=${CHANGES_RESULT}, verify-ubuntu-packages=${UBUNTU_PACKAGES_RESULT}, verify-ubuntu-apps=${UBUNTU_APPS_RESULT})."
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "::error::changes job failed (result=${CHANGES_RESULT})."
             exit 1
           fi
 
-          if [ "${RUN_MACOS}" = "true" ]; then
-            if [ "${MACOS_RESULT}" != "success" ]; then
-              echo "::error::verify-macos was required but finished with result=${MACOS_RESULT}."
+          if [ "${CI_MODE}" != "full" ] && [ "${CI_MODE}" != "affected" ]; then
+            echo "::error::Invalid or missing ci_mode output from changes job (ci_mode='${CI_MODE}')."
+            exit 1
+          fi
+
+          if [ "${EVENT_NAME}" = "push" ] || [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${CI_MODE}" != "full" ] || [ "${RUN_BUILD}" != "true" ] || [ "${RUN_UBUNTU_PACKAGES}" != "true" ] || [ "${RUN_UBUNTU_APPS}" != "true" ] || [ "${RUN_UBUNTU_NODE_AGENT}" != "true" ]; then
+              echo "::error::Non-PR event (${EVENT_NAME}) must enforce full 3-shard Ubuntu CI."
               exit 1
             fi
-          elif [ "${MACOS_RESULT}" != "success" ] && [ "${MACOS_RESULT}" != "skipped" ]; then
-            echo "::error::verify-macos finished with unexpected result=${MACOS_RESULT}."
-            exit 1
           fi
 
-          if [ "${RUN_WINDOWS}" = "true" ]; then
-            if [ "${WINDOWS_RESULT}" != "success" ]; then
-              echo "::error::verify-windows was required but finished with result=${WINDOWS_RESULT}."
+          check_job() {
+            local job_name="$1"
+            local expected="$2"
+            local actual="$3"
+            if [ "${expected}" = "true" ]; then
+              if [ "${actual}" != "success" ]; then
+                echo "::error::${job_name} was required (expected=true) but finished with result=${actual}."
+                exit 1
+              fi
+            elif [ "${expected}" = "false" ]; then
+              if [ "${actual}" != "success" ] && [ "${actual}" != "skipped" ]; then
+                echo "::error::${job_name} was skipped by matrix (expected=false) but finished with unexpected result=${actual}."
+                exit 1
+              fi
+            else
+              echo "::error::Invalid expected flag '${expected}' for ${job_name}."
               exit 1
             fi
-          elif [ "${WINDOWS_RESULT}" != "success" ] && [ "${WINDOWS_RESULT}" != "skipped" ]; then
-            echo "::error::verify-windows finished with unexpected result=${WINDOWS_RESULT}."
-            exit 1
-          fi
+          }
 
-          echo "All applicable CI checks passed."
+          check_job "build-ubuntu" "${RUN_BUILD}" "${BUILD_UBUNTU_RESULT}"
+          check_job "verify-ubuntu-packages" "${RUN_UBUNTU_PACKAGES}" "${UBUNTU_PACKAGES_RESULT}"
+          check_job "verify-ubuntu-apps" "${RUN_UBUNTU_APPS}" "${UBUNTU_APPS_RESULT}"
+          check_job "verify-ubuntu-node-agent" "${RUN_UBUNTU_NODE_AGENT}" "${UBUNTU_NODE_AGENT_RESULT}"
+          check_job "verify-macos" "${RUN_MACOS}" "${MACOS_RESULT}"
+          check_job "verify-windows" "${RUN_WINDOWS}" "${WINDOWS_RESULT}"
+
+          echo "All applicable CI checks passed (mode=${CI_MODE})."

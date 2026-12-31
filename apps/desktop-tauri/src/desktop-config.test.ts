@@ -315,19 +315,22 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(ciDoc.on?.workflow_dispatch?.inputs?.run_windows?.default).toBe(false);
     expect(ciDoc.on?.workflow_dispatch?.inputs?.run_rust?.default).toBe(false);
 
-    // Bounded test concurrency across CI runners (2-way Ubuntu shards + single-shard macOS/Windows);
-    // run pnpm typecheck once on Linux (verify-ubuntu-packages) and avoid redundant typecheck elsewhere
-    for (const jobId of ["verify-ubuntu-packages", "verify-ubuntu-apps"]) {
+    // Bounded test concurrency across CI runners (deduplicated build-ubuntu + 3-way Ubuntu shards + single-shard macOS/Windows)
+    const buildSteps = ciDoc.jobs?.["build-ubuntu"]?.steps ?? [];
+    expect(buildSteps.some((s) => s.run?.includes("ubuntu-dist.tar.gz"))).toBe(true);
+    for (const jobId of ["verify-ubuntu-packages", "verify-ubuntu-apps", "verify-ubuntu-node-agent"]) {
       const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
       expect(
         steps.some(
           (s) =>
             s.run?.includes("pnpm -r ") &&
-            s.run?.includes("--workspace-concurrency=2 --if-present test --maxWorkers=2"),
+            s.run?.includes("--if-present test --maxWorkers=2"),
         ),
       ).toBe(true);
-      const hasTypecheck = steps.some((s) => s.run?.includes("pnpm typecheck"));
-      expect(hasTypecheck).toBe(jobId === "verify-ubuntu-packages");
+      expect(
+        steps.some((s) => s.run?.includes("pnpm -r ") && s.run?.includes("--if-present typecheck")),
+      ).toBe(true);
+      expect(steps.some((s) => s.run?.includes("pnpm build"))).toBe(false);
     }
     for (const jobId of ["verify-macos", "verify-windows"]) {
       const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
@@ -340,11 +343,27 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
       expect(hasTypecheck).toBe(false);
     }
 
-    // CI Gate depends on both Ubuntu shards and runs always(), allowing skipped macOS/Windows when not requested
-    expect(ciDoc.jobs?.["ci-gate"]?.if).toBe("always()");
-    expect(ciYml).toContain("needs: [changes, verify-ubuntu-packages, verify-ubuntu-apps, verify-macos, verify-windows]");
-    expect(ciYml).toContain('elif [ "${MACOS_RESULT}" != "success" ] && [ "${MACOS_RESULT}" != "skipped" ]');
-    expect(ciYml).toContain('elif [ "${WINDOWS_RESULT}" != "success" ] && [ "${WINDOWS_RESULT}" != "skipped" ]');
+    // CI Gate depends on build-ubuntu, all 3 Ubuntu shards, and optional macOS/Windows jobs,
+    // running always() with fail-closed validation across expected vs actual job results
+    const ciGateJob = ciDoc.jobs?.["ci-gate"] as
+      | { if?: string; needs?: string[]; steps?: Array<{ run?: string }> }
+      | undefined;
+    expect(ciGateJob?.if).toBe("always()");
+    expect(ciGateJob?.needs).toEqual([
+      "changes",
+      "build-ubuntu",
+      "verify-ubuntu-packages",
+      "verify-ubuntu-apps",
+      "verify-ubuntu-node-agent",
+      "verify-macos",
+      "verify-windows",
+    ]);
+    expect(ciYml).toContain('check_job "build-ubuntu" "${RUN_BUILD}" "${BUILD_UBUNTU_RESULT}"');
+    expect(ciYml).toContain('check_job "verify-ubuntu-packages" "${RUN_UBUNTU_PACKAGES}" "${UBUNTU_PACKAGES_RESULT}"');
+    expect(ciYml).toContain('check_job "verify-ubuntu-apps" "${RUN_UBUNTU_APPS}" "${UBUNTU_APPS_RESULT}"');
+    expect(ciYml).toContain('check_job "verify-ubuntu-node-agent" "${RUN_UBUNTU_NODE_AGENT}" "${UBUNTU_NODE_AGENT_RESULT}"');
+    expect(ciYml).toContain('check_job "verify-macos" "${RUN_MACOS}" "${MACOS_RESULT}"');
+    expect(ciYml).toContain('check_job "verify-windows" "${RUN_WINDOWS}" "${WINDOWS_RESULT}"');
 
     // Release workflow: no retired macos-15-intel, cross-compile arm64+x64 on macos-15, deduplicated web build,
     // Windows CARGO_INCREMENTAL=0, selective targets dispatch, and slash-safe artifact tags

@@ -13,14 +13,43 @@ const FULL_FALLBACK_PATTERNS = [
   /^tsconfig(?:\.[^/]+)?\.json$/,
   /^vitest\.config\.[^/]+$/,
   /^binary-manifest\.json$/,
+  /^\.github\/workflows\/ci\.yml$/,
 ];
 
 const SCRIPT_TEST_TRIGGERS = [
   {
     pattern: /^scripts\/verify-affected(?:\.test)?\.mjs$/,
     testFile: "scripts/verify-affected.test.mjs",
+    includeOnFull: true,
+  },
+  {
+    pattern: /^scripts\/cli-conformance(?:-[^/]+)?(?:\.test)?\.mjs$/,
+    testFile: "scripts/cli-conformance.test.mjs",
+    includeOnFull: false,
   },
 ];
+
+const EXTRA_PACKAGE_TRIGGERS = [
+  {
+    pattern: /^scripts\/check-web-bundle-budget\.mjs$/,
+    packages: ["@nous/web"],
+  },
+  {
+    pattern: /^scripts\/cli-conformance(?:-[^/]+)?(?:\.test)?\.mjs$/,
+    packages: ["@nous/cli"],
+  },
+];
+
+/**
+ * Implicit build-only dependencies required by runtime/Playwright test fixtures
+ * that load sibling dist outputs without declaring a package.json workspace dep.
+ * Expanded only in the upstream build closure so affected test scope stays minimal.
+ */
+const IMPLICIT_TEST_BUILD_DEPS = {
+  "@nous/web": ["@nous/hub"],
+  "@nous/hub": ["@nous/web"],
+  "@nous/node-agent": ["@nous/web"],
+};
 
 /**
  * Normalize a file path to POSIX forward slashes with no leading `./`.
@@ -182,8 +211,119 @@ export function isFullFallbackPath(posixPath) {
 }
 
 /**
+ * Classify a workspace into its Ubuntu CI test shard.
+ * - `nodeAgent`: `@nous/node-agent` (`apps/node-agent`)
+ * - `apps`: `@nous/hub` (`apps/hub`) and `@nous/web` (`apps/web`)
+ * - `packages`: all `packages/*`, `@nous/cli`, `@nous/desktop-tauri`, and any other workspace
+ * @param {{ name: string; dir: string }} ws
+ * @returns {"packages" | "apps" | "nodeAgent"}
+ */
+export function classifyWorkspaceShard(ws) {
+  if (ws.name === "@nous/node-agent" || ws.dir === "apps/node-agent") {
+    return "nodeAgent";
+  }
+  if (
+    ws.name === "@nous/hub" ||
+    ws.dir === "apps/hub" ||
+    ws.name === "@nous/web" ||
+    ws.dir === "apps/web"
+  ) {
+    return "apps";
+  }
+  return "packages";
+}
+
+/**
+ * Format package names into pnpm `--filter <pkg>` flags.
+ * @param {string[]} packages
+ * @returns {string}
+ */
+export function formatPnpmFilterString(packages) {
+  return packages.map((pkg) => `--filter ${pkg}`).join(" ");
+}
+
+/**
+ * Build deterministic CI shard assignments for Ubuntu CI jobs.
+ * @param {{
+ *   graph: ReturnType<typeof buildWorkspaceGraph>;
+ *   workspaces: ReturnType<typeof discoverWorkspaces>;
+ *   buildOrder: string[];
+ *   typecheckOrder: string[];
+ *   testOrder: string[];
+ *   affected: string[];
+ *   scriptTests: string[];
+ *   fullFallback: boolean;
+ * }} params
+ */
+export function buildCiShards({
+  graph,
+  workspaces,
+  buildOrder,
+  typecheckOrder,
+  testOrder,
+  affected,
+  scriptTests,
+  fullFallback,
+}) {
+  const inShard = (name, shard) => {
+    const ws = graph.byName.get(name);
+    return ws ? classifyWorkspaceShard(ws) === shard : false;
+  };
+
+  const packagesTypecheckOrder = typecheckOrder.filter((name) => inShard(name, "packages"));
+  const packagesTestOrder = testOrder.filter((name) => inShard(name, "packages"));
+
+  const appsTypecheckOrder = typecheckOrder.filter((name) => inShard(name, "apps"));
+  const appsTestOrder = testOrder.filter((name) => inShard(name, "apps"));
+
+  const nodeAgentTypecheckOrder = typecheckOrder.filter((name) => inShard(name, "nodeAgent"));
+  const nodeAgentTestOrder = testOrder.filter((name) => inShard(name, "nodeAgent"));
+
+  const hasWebWorkspace = workspaces.some(
+    (ws) => ws.name === "@nous/web" || ws.dir === "apps/web",
+  );
+  const webAffected = affected.some((name) => {
+    const ws = graph.byName.get(name);
+    return name === "@nous/web" || ws?.dir === "apps/web";
+  });
+  const runWebBundleBudget = hasWebWorkspace && (fullFallback || webAffected);
+
+  return {
+    runBuild: buildOrder.length > 0,
+    buildOrder,
+    buildFilters: formatPnpmFilterString(buildOrder),
+    packages: {
+      run:
+        packagesTypecheckOrder.length > 0 ||
+        packagesTestOrder.length > 0 ||
+        scriptTests.length > 0,
+      typecheckOrder: packagesTypecheckOrder,
+      testOrder: packagesTestOrder,
+      typecheckFilters: formatPnpmFilterString(packagesTypecheckOrder),
+      testFilters: formatPnpmFilterString(packagesTestOrder),
+      scriptTests,
+    },
+    apps: {
+      run: appsTypecheckOrder.length > 0 || appsTestOrder.length > 0 || runWebBundleBudget,
+      typecheckOrder: appsTypecheckOrder,
+      testOrder: appsTestOrder,
+      typecheckFilters: formatPnpmFilterString(appsTypecheckOrder),
+      testFilters: formatPnpmFilterString(appsTestOrder),
+      runWebBundleBudget,
+    },
+    nodeAgent: {
+      run: nodeAgentTypecheckOrder.length > 0 || nodeAgentTestOrder.length > 0,
+      typecheckOrder: nodeAgentTypecheckOrder,
+      testOrder: nodeAgentTestOrder,
+      typecheckFilters: formatPnpmFilterString(nodeAgentTypecheckOrder),
+      testFilters: formatPnpmFilterString(nodeAgentTestOrder),
+    },
+  };
+}
+
+/**
  * Compute affected packages, reverse dependency closure, upstream build closure,
- * and skipped packages in deterministic topological order.
+ * CI shards, and skipped packages in deterministic topological order.
  * @param {{
  *   workspaces: ReturnType<typeof discoverWorkspaces>;
  *   changedFiles: string[];
@@ -212,12 +352,24 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
         break;
       }
     }
+    for (const trigger of EXTRA_PACKAGE_TRIGGERS) {
+      if (trigger.pattern.test(file)) {
+        for (const pkgName of trigger.packages) {
+          if (graph.byName.has(pkgName)) {
+            directlyAffectedSet.add(pkgName);
+          }
+        }
+      }
+    }
   }
 
   const fullFallback = forceFull || fullFallbackReasons.length > 0;
   const scriptTestsSet = new Set();
   for (const trigger of SCRIPT_TEST_TRIGGERS) {
-    if (fullFallback || normalizedFiles.some((file) => trigger.pattern.test(file))) {
+    if (
+      (fullFallback && trigger.includeOnFull) ||
+      normalizedFiles.some((file) => trigger.pattern.test(file))
+    ) {
       scriptTestsSet.add(trigger.testFile);
     }
   }
@@ -248,7 +400,7 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
       }
     }
 
-    // 2. Expand upstream build closure (all affected packages + all transitive upstream deps)
+    // 2. Expand upstream build closure (all affected packages + implicit test build fixtures + upstream deps)
     const upQueue = [...affectedSet];
     for (const name of affectedSet) buildClosureSet.add(name);
     while (upQueue.length > 0) {
@@ -257,6 +409,12 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
         if (!buildClosureSet.has(upstreamDep)) {
           buildClosureSet.add(upstreamDep);
           upQueue.push(upstreamDep);
+        }
+      }
+      for (const implicitDep of IMPLICIT_TEST_BUILD_DEPS[current] ?? []) {
+        if (graph.byName.has(implicitDep) && !buildClosureSet.has(implicitDep)) {
+          buildClosureSet.add(implicitDep);
+          upQueue.push(implicitDep);
         }
       }
     }
@@ -270,6 +428,16 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
   const typecheckOrder = affected.filter((name) => graph.byName.get(name)?.scripts.typecheck);
   const testOrder = affected.filter((name) => graph.byName.get(name)?.scripts.test);
   const scriptTests = Array.from(scriptTestsSet).sort((a, b) => a.localeCompare(b));
+  const ciShards = buildCiShards({
+    graph,
+    workspaces,
+    buildOrder,
+    typecheckOrder,
+    testOrder,
+    affected,
+    scriptTests,
+    fullFallback,
+  });
 
   return {
     mode: fullFallback ? "full" : "affected",
@@ -284,6 +452,7 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
     typecheckOrder,
     testOrder,
     scriptTests,
+    ciShards,
     skipped,
     workspaceCount: workspaces.length,
   };
@@ -326,13 +495,19 @@ export function resolveBaseRef(repoRoot, explicitBase) {
 }
 
 /**
- * Collect changed files from `<base>...HEAD`, unstaged `HEAD`, staged `--cached`,
- * and untracked non-ignored files.
+ * Collect changed files from `<base>...<head>`, plus (unless `committedOnly` is true)
+ * unstaged `HEAD`, staged `--cached`, and untracked non-ignored files.
  * @param {string} repoRoot
  * @param {string | undefined} explicitBase
+ * @param {{ headRef?: string; committedOnly?: boolean }} [options]
  */
-export function collectChangedFiles(repoRoot, explicitBase) {
+export function collectChangedFiles(repoRoot, explicitBase, options = {}) {
   const baseRef = resolveBaseRef(repoRoot, explicitBase);
+  const headRef =
+    typeof options.headRef === "string" && options.headRef.trim()
+      ? options.headRef.trim()
+      : "HEAD";
+  const committedOnly = options.committedOnly === true;
   const files = new Set();
 
   const addLines = (output) => {
@@ -343,28 +518,38 @@ export function collectChangedFiles(repoRoot, explicitBase) {
   };
 
   // Committed changes relative to merge-base with baseRef
-  const threeDot = runGit(repoRoot, ["diff", "--name-only", `${baseRef}...HEAD`]);
+  const threeDot = runGit(repoRoot, ["diff", "--name-only", `${baseRef}...${headRef}`]);
   if (threeDot.ok) {
     addLines(threeDot.stdout);
   } else {
-    const twoDot = runGit(repoRoot, ["diff", "--name-only", baseRef, "HEAD"]);
-    if (twoDot.ok) addLines(twoDot.stdout);
+    const twoDot = runGit(repoRoot, ["diff", "--name-only", baseRef, headRef]);
+    if (twoDot.ok) {
+      addLines(twoDot.stdout);
+    } else if (committedOnly) {
+      throw new Error(
+        `Failed to compute committed git diff between "${baseRef}" and "${headRef}"`,
+      );
+    }
   }
 
-  // Working tree (unstaged) changes
-  const unstaged = runGit(repoRoot, ["diff", "--name-only", "HEAD"]);
-  if (unstaged.ok) addLines(unstaged.stdout);
+  if (!committedOnly) {
+    // Working tree (unstaged) changes
+    const unstaged = runGit(repoRoot, ["diff", "--name-only", "HEAD"]);
+    if (unstaged.ok) addLines(unstaged.stdout);
 
-  // Staged changes
-  const staged = runGit(repoRoot, ["diff", "--name-only", "--cached"]);
-  if (staged.ok) addLines(staged.stdout);
+    // Staged changes
+    const staged = runGit(repoRoot, ["diff", "--name-only", "--cached"]);
+    if (staged.ok) addLines(staged.stdout);
 
-  // Untracked non-ignored files
-  const untracked = runGit(repoRoot, ["ls-files", "--others", "--exclude-standard"]);
-  if (untracked.ok) addLines(untracked.stdout);
+    // Untracked non-ignored files
+    const untracked = runGit(repoRoot, ["ls-files", "--others", "--exclude-standard"]);
+    if (untracked.ok) addLines(untracked.stdout);
+  }
 
   return {
     baseRef,
+    headRef,
+    committedOnly,
     changedFiles: Array.from(files).sort((a, b) => a.localeCompare(b)),
   };
 }
@@ -374,9 +559,11 @@ export function collectChangedFiles(repoRoot, explicitBase) {
  * @param {string[]} argv
  */
 export function parseCliArgs(argv) {
-  /** @type {{ base?: string; dryRun: boolean; json: boolean; full: boolean; help: boolean; maxWorkers: number; workspaceConcurrency: number }} */
+  /** @type {{ base?: string; head: string; committedOnly: boolean; dryRun: boolean; json: boolean; full: boolean; help: boolean; maxWorkers: number; workspaceConcurrency: number }} */
   const opts = {
     base: undefined,
+    head: "HEAD",
+    committedOnly: false,
     dryRun: false,
     json: false,
     full: false,
@@ -393,6 +580,8 @@ export function parseCliArgs(argv) {
       opts.json = true;
     } else if (arg === "--full") {
       opts.full = true;
+    } else if (arg === "--committed-only") {
+      opts.committedOnly = true;
     } else if (arg === "--help" || arg === "-h") {
       opts.help = true;
     } else if (arg === "--base") {
@@ -403,6 +592,14 @@ export function parseCliArgs(argv) {
       const value = arg.slice("--base=".length);
       if (!value) throw new Error("Missing value for --base=<ref>");
       opts.base = value;
+    } else if (arg === "--head") {
+      const value = argv[++i];
+      if (!value) throw new Error("Missing value for --head <ref>");
+      opts.head = value;
+    } else if (arg.startsWith("--head=")) {
+      const value = arg.slice("--head=".length);
+      if (!value) throw new Error("Missing value for --head=<ref>");
+      opts.head = value;
     } else if (arg === "--max-workers") {
       const value = Number.parseInt(argv[++i] ?? "", 10);
       if (!Number.isFinite(value) || value < 1) {
@@ -475,8 +672,10 @@ function printHelp() {
       "",
       "Options:",
       "  --base <ref>                    Git base ref (default: origin/main -> main -> HEAD)",
+      "  --head <ref>                    Git head ref (default: HEAD)",
+      "  --committed-only                Compare only committed <base>...<head> diff (ignore worktree/untracked)",
       "  --dry-run                       Print the computed plan without executing commands",
-      "  --json                          Output structured JSON",
+      "  --json                          Output structured JSON (including ciShards)",
       "  --full                          Force full workspace verification",
       "  --max-workers <n>               Vitest --maxWorkers value (default: 2)",
       "  --workspace-concurrency <n>     pnpm --workspace-concurrency value (default: 2)",
@@ -499,7 +698,14 @@ export function main(argv = process.argv.slice(2), repoRoot = process.cwd()) {
   }
 
   const workspaces = discoverWorkspaces(repoRoot);
-  const { baseRef, changedFiles } = collectChangedFiles(repoRoot, opts.base);
+  const { baseRef, headRef, committedOnly, changedFiles } = collectChangedFiles(
+    repoRoot,
+    opts.base,
+    {
+      headRef: opts.head,
+      committedOnly: opts.committedOnly,
+    },
+  );
   const plan = computeAffectedPlan({
     workspaces,
     changedFiles,
@@ -509,6 +715,17 @@ export function main(argv = process.argv.slice(2), repoRoot = process.cwd()) {
   const existingScriptTests = plan.scriptTests.filter((relPath) =>
     existsSync(join(repoRoot, relPath)),
   );
+  const ciShards = {
+    ...plan.ciShards,
+    packages: {
+      ...plan.ciShards.packages,
+      scriptTests: existingScriptTests,
+      run:
+        plan.ciShards.packages.typecheckOrder.length > 0 ||
+        plan.ciShards.packages.testOrder.length > 0 ||
+        existingScriptTests.length > 0,
+    },
+  };
 
   const commands = [];
   if (plan.buildOrder.length > 0) {
@@ -561,9 +778,12 @@ export function main(argv = process.argv.slice(2), repoRoot = process.cwd()) {
 
   const summary = {
     baseRef,
+    headRef,
+    committedOnly,
     dryRun: opts.dryRun,
     ...plan,
     scriptTests: existingScriptTests,
+    ciShards,
     commands: commands.map((c) => ({
       step: c.step,
       cmd: `${c.command === process.execPath ? "node" : c.command} ${c.args.join(" ")}`,
