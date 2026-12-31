@@ -1,4 +1,9 @@
-import type { BotSummary, SessionPermissionMode } from "../../lib/api.js";
+import {
+  SESSION_PERMISSION_MODE_META,
+  SESSION_PERMISSION_MODES,
+  type BotSummary,
+  type SessionPermissionMode,
+} from "../../lib/api.js";
 import { PERMISSION_MODE_HELP } from "./helpers.js";
 
 export interface BotPermissionsGuardrailsSectionProps {
@@ -53,10 +58,12 @@ export function BotPermissionsGuardrailsSection({
             value={permissionMode}
             onChange={(e) => onPermissionModeChange(e.target.value as SessionPermissionMode)}
           >
-            <option value="full_access">Full Access · 完全访问（默认，交由原生 Harness 放行）</option>
-            <option value="auto_edit">Auto Edit · 自动编辑文件，执行命令时确认</option>
-            <option value="ask">Ask · 文件编辑与命令执行均需确认</option>
-            <option value="read_only">Read Only · 严格只读，禁止写文件与执行命令</option>
+            {SESSION_PERMISSION_MODES.map((mode) => (
+              <option key={mode} value={mode}>
+                {SESSION_PERMISSION_MODE_META[mode].label}
+                {mode === "full_access" ? "（默认）" : ""}
+              </option>
+            ))}
           </select>
           <div className="nous-field-hint" style={{ marginTop: 4 }}>
             {PERMISSION_MODE_HELP[permissionMode]}

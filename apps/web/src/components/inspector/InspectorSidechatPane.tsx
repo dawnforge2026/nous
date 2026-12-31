@@ -10,7 +10,6 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
@@ -51,6 +50,8 @@ import {
   hubFetch,
   inferClientUploadMimeType,
   isAbortError,
+  SESSION_PERMISSION_INHERIT_META,
+  SESSION_PERMISSION_MODE_META,
   SESSION_PERMISSION_MODE_RANK,
   updateSidechat,
   uploadArtifact,
@@ -115,9 +116,11 @@ import {
 } from "../conversation/PromptTemplatePicker.js";
 import {
   formatProviderShortBadge,
+  normalizeProviderKey,
   reconcileEffortForProvider,
-  resolveModelEffortState,
+  resolveComposerEffortContext,
   useProviderModelCatalog,
+  useSessionNativeCapabilitiesSnapshot,
 } from "../conversation/useSessionNativeCapabilities.js";
 import {
   PROGRAMMATIC_SCROLL_GUARD_MS,
@@ -165,6 +168,7 @@ import {
   QuickKnowledgeCaptureModal,
   type QuickKnowledgeCapturePrefill,
 } from "../QuickKnowledgeCaptureModal.js";
+import { PermissionModePicker } from "../ui/PermissionModePicker.js";
 import { ProviderBrandIcon } from "../ui/ProviderBrandIcon.js";
 import {
   consumePendingOpenSidechatEvents,
@@ -183,16 +187,6 @@ import {
   type SidechatCitation,
   type SidechatWsEventDetail,
 } from "./sidechat-helpers.js";
-
-const EFFORT_LABELS: Readonly<Record<string, string>> = {
-  off: "关",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-  max: "最大",
-};
 
 export interface InspectorSidechatPaneProps {
   active: boolean;
@@ -2101,14 +2095,11 @@ function InspectorSidechatPaneInner({
         setSidechats((prev) =>
           prev.map((s) => (s.id === activeSidechat.id ? res.sidechat : s)),
         );
-        const modeLabels: Record<string, string> = {
-          inherit: "跟随主会话",
-          full_access: "完全访问 (Full Access)",
-          auto_edit: "自动编辑 (Auto Edit)",
-          ask: "每次询问 (Ask)",
-          read_only: "只读 (Read Only)",
-        };
-        toast.success(`旁聊权限已切换为：${modeLabels[nextMode ?? "inherit"] ?? nextMode}`);
+        const nextModeLabel =
+          nextMode === null
+            ? SESSION_PERMISSION_INHERIT_META.label
+            : SESSION_PERMISSION_MODE_META[nextMode].label;
+        toast.success(`旁聊权限已切换为：${nextModeLabel}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "更新权限失败");
         void loadSidechats();
@@ -2652,6 +2643,18 @@ function InspectorSidechatPaneInner({
   const currentModel = activeSidechat?.model ?? draftModel;
   const currentEffort = activeSidechat?.effort ?? draftEffort;
 
+  // Live native capabilities for the active SideChat session (or parent session while in draft mode,
+  // provider-matched inside resolveComposerEffortContext so cross-provider drafts stay isolated)
+  const sidechatNativeCaps = useSessionNativeCapabilitiesSnapshot({
+    hubUrl,
+    sessionId: activeSidechat?.id ?? session?.id ?? null,
+    nodeId: activeSidechat?.nodeId ?? session?.nodeId ?? node?.id ?? null,
+    provider: currentProvider,
+    model: currentModel,
+    active,
+    reconnectTick,
+  });
+
   useEffect(() => {
     if (modelPopoverOpen) {
       setSidechatProviderTab(currentProvider);
@@ -2660,14 +2663,9 @@ function InspectorSidechatPaneInner({
     }
   }, [modelPopoverOpen, currentProvider, refreshProviderCatalog]);
 
-  const normSidechatProv = (p?: string | null) => {
-    const t = (p ?? "").trim();
-    return t === "claude-code-acp" ? "claude-acp" : t;
-  };
-
   const currentModelLabel = useMemo(() => {
     const provMatch = availableProviders.find(
-      (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+      (p) => normalizeProviderKey(p.id) === normalizeProviderKey(currentProvider),
     );
     const found =
       provMatch?.models.find((m) => m.id === currentModel) ??
@@ -2678,10 +2676,10 @@ function InspectorSidechatPaneInner({
   const activeSidechatProviderEntry = useMemo(() => {
     return (
       availableProviders.find(
-        (p) => normSidechatProv(p.id) === normSidechatProv(sidechatProviderTab),
+        (p) => normalizeProviderKey(p.id) === normalizeProviderKey(sidechatProviderTab),
       ) ??
       availableProviders.find(
-        (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+        (p) => normalizeProviderKey(p.id) === normalizeProviderKey(currentProvider),
       ) ??
       availableProviders[0] ??
       null
@@ -2689,13 +2687,11 @@ function InspectorSidechatPaneInner({
   }, [availableProviders, sidechatProviderTab, currentProvider]);
 
   const activeSidechatTabProviderId = activeSidechatProviderEntry?.id ?? currentProvider;
-  const isSidechatCrossProviderTab =
-    normSidechatProv(activeSidechatTabProviderId) !== normSidechatProv(currentProvider);
 
   const currentSidechatProviderEntry = useMemo(
     () =>
       availableProviders.find(
-        (p) => normSidechatProv(p.id) === normSidechatProv(currentProvider),
+        (p) => normalizeProviderKey(p.id) === normalizeProviderKey(currentProvider),
       ) ?? null,
     [availableProviders, currentProvider],
   );
@@ -2705,126 +2701,44 @@ function InspectorSidechatPaneInner({
     [currentSidechatProviderEntry, currentModel],
   );
 
-  // Trigger-level effort state strictly tied to the CURRENT SideChat provider/model (never flickers while browsing other popover tabs)
-  const currentSidechatEffortState = useMemo(
+  const sidechatEffortContext = useMemo(
     () =>
-      resolveModelEffortState({
-        provider: currentProvider,
+      resolveComposerEffortContext({
+        currentProvider,
+        currentModel,
         currentEffort,
-        modelSupportedEfforts: activeSidechatModelMeta?.supportedEfforts,
-        modelSupportsEffort: activeSidechatModelMeta?.supportsEffort,
-        providerAvailableEfforts: currentSidechatProviderEntry?.availableEfforts,
-        providerSupportsEffort: currentSidechatProviderEntry?.supportsEffort,
-        includeCurrentEffort: false,
+        currentModelMeta: activeSidechatModelMeta,
+        currentProviderMeta: currentSidechatProviderEntry,
+        nativeCapabilities: sidechatNativeCaps,
+        activeTabProviderId: activeSidechatTabProviderId,
+        activeTabProviderMeta: activeSidechatProviderEntry,
+        pendingEffortForActiveTab:
+          sidechatPendingEffortByProvider[activeSidechatTabProviderId] ?? null,
       }),
     [
       currentProvider,
+      currentModel,
       currentEffort,
-      activeSidechatModelMeta?.supportedEfforts,
-      activeSidechatModelMeta?.supportsEffort,
-      currentSidechatProviderEntry?.availableEfforts,
-      currentSidechatProviderEntry?.supportsEffort,
+      activeSidechatModelMeta,
+      currentSidechatProviderEntry,
+      sidechatNativeCaps,
+      activeSidechatTabProviderId,
+      activeSidechatProviderEntry,
+      sidechatPendingEffortByProvider,
     ],
   );
 
-  const displayedCurrentSidechatEffort = useMemo(() => {
-    if (!currentSidechatEffortState.supportsEffort || currentSidechatEffortState.choices.length === 0) {
-      return currentEffort;
-    }
-    return reconcileEffortForProvider(
-      currentEffort,
-      currentProvider,
-      currentSidechatEffortState.choices,
-    );
-  }, [
-    currentSidechatEffortState.supportsEffort,
-    currentSidechatEffortState.choices,
-    currentEffort,
-    currentProvider,
-  ]);
-
-  const activeSidechatEffortState = useMemo(() => {
-    if (!isSidechatCrossProviderTab) {
-      return resolveModelEffortState({
-        provider: currentProvider,
-        currentEffort,
-        modelSupportedEfforts: activeSidechatModelMeta?.supportedEfforts,
-        modelSupportsEffort: activeSidechatModelMeta?.supportsEffort,
-        providerAvailableEfforts: activeSidechatProviderEntry?.availableEfforts,
-        providerSupportsEffort: activeSidechatProviderEntry?.supportsEffort,
-        includeCurrentEffort: false,
-      });
-    }
-    const allModelsUnsupported =
-      Boolean(activeSidechatProviderEntry?.models.length) &&
-      activeSidechatProviderEntry!.models.every(
-        (m) =>
-          m.supportsEffort === false ||
-          (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length === 0),
-      );
-    return resolveModelEffortState({
-      provider: activeSidechatTabProviderId,
-      currentEffort: sidechatPendingEffortByProvider[activeSidechatTabProviderId] ?? null,
-      providerAvailableEfforts: activeSidechatProviderEntry?.availableEfforts,
-      providerSupportsEffort:
-        activeSidechatProviderEntry?.supportsEffort !== undefined
-          ? activeSidechatProviderEntry.supportsEffort
-          : allModelsUnsupported
-            ? false
-            : undefined,
-      includeCurrentEffort: false,
-    });
-  }, [
-    isSidechatCrossProviderTab,
-    currentProvider,
-    currentEffort,
-    activeSidechatModelMeta?.supportedEfforts,
-    activeSidechatModelMeta?.supportsEffort,
-    activeSidechatProviderEntry,
-    activeSidechatTabProviderId,
-    sidechatPendingEffortByProvider,
-  ]);
-
-  const displayedSidechatEffort = useMemo(() => {
-    if (!activeSidechatEffortState.supportsEffort || activeSidechatEffortState.choices.length === 0) {
-      return currentEffort;
-    }
-    return reconcileEffortForProvider(
-      currentEffort,
-      currentProvider,
-      activeSidechatEffortState.choices,
-    );
-  }, [
-    activeSidechatEffortState.supportsEffort,
-    activeSidechatEffortState.choices,
-    currentEffort,
-    currentProvider,
-  ]);
-
-  const sidechatActiveEffortValue = useMemo(() => {
-    if (!isSidechatCrossProviderTab) return displayedSidechatEffort;
-    return (
-      sidechatPendingEffortByProvider[activeSidechatTabProviderId] ??
-      reconcileEffortForProvider(
-        displayedSidechatEffort,
-        activeSidechatTabProviderId,
-        activeSidechatEffortState.supportsEffort ? activeSidechatEffortState.choices : [],
-      )
-    );
-  }, [
-    isSidechatCrossProviderTab,
-    displayedSidechatEffort,
-    sidechatPendingEffortByProvider,
-    activeSidechatTabProviderId,
-    activeSidechatEffortState.supportsEffort,
-    activeSidechatEffortState.choices,
-  ]);
+  const isSidechatCrossProviderTab = sidechatEffortContext.isCrossProviderTab;
+  const currentSidechatEffortState = sidechatEffortContext.currentEffortState;
+  const displayedCurrentSidechatEffort = sidechatEffortContext.displayedCurrentEffort;
+  const activeSidechatEffortState = sidechatEffortContext.activeTabEffortState;
+  const sidechatActiveEffortValue = sidechatEffortContext.activeTabEffortValue;
 
   const sidechatEffortChoices = useMemo(
     () =>
       activeSidechatEffortState.choices.map((id) => ({
         id,
-        label: EFFORT_LABELS[id] ?? id,
+        label: id,
       })),
     [activeSidechatEffortState.choices],
   );
@@ -2846,12 +2760,6 @@ function InspectorSidechatPaneInner({
   const showSharedWorkspaceConcurrencyBadge = Boolean(
     isParentStreaming && currentSharesParentWorkspace && currentEffectivePermissionMode !== "read_only",
   );
-  const PERM_SHORT_LABELS: Record<SessionPermissionMode, string> = {
-    full_access: "Full Access",
-    auto_edit: "Auto Edit",
-    ask: "Ask",
-    read_only: "Read Only",
-  };
   const isCrossModel = Boolean(
     session && currentModel && currentModel !== session.model,
   );
@@ -3831,7 +3739,7 @@ function InspectorSidechatPaneInner({
                   data-model={currentModel}
                   data-supports-effort={currentSidechatEffortState.supportsEffort ? "true" : "false"}
                   data-open={modelPopoverOpen ? "true" : "false"}
-                  className="sidechat-model-picker-btn nous-model-picker-trigger"
+                  className="nous-composer-pill nous-composer-model-pill nous-model-picker-trigger sidechat-model-picker-btn"
                   title={
                     currentSidechatEffortState.supportsEffort && displayedCurrentSidechatEffort
                       ? `${formatProviderShortBadge(currentProvider)} · ${currentModelLabel} · ${displayedCurrentSidechatEffort}`
@@ -3882,10 +3790,10 @@ function InspectorSidechatPaneInner({
                       >
                         {availableProviders.map((prov) => {
                           const isTabActive =
-                            normSidechatProv(prov.id) ===
-                            normSidechatProv(activeSidechatTabProviderId);
+                            normalizeProviderKey(prov.id) ===
+                            normalizeProviderKey(activeSidechatTabProviderId);
                           const isCurrentProv =
-                            normSidechatProv(prov.id) === normSidechatProv(currentProvider);
+                            normalizeProviderKey(prov.id) === normalizeProviderKey(currentProvider);
                           return (
                             <button
                               key={prov.id}
@@ -3923,12 +3831,12 @@ function InspectorSidechatPaneInner({
                         )}
                         {prov.models.map((m) => {
                           const isPicked =
-                            normSidechatProv(currentProvider) === normSidechatProv(prov.id) &&
+                            normalizeProviderKey(currentProvider) === normalizeProviderKey(prov.id) &&
                             currentModel === m.id;
                           const ctxBadge = formatContextWindowBadge(m.contextWindowTokens);
                           const showSubId = shouldShowModelIdSubtitle(m.id, m.label);
                           const isCrossProv =
-                            normSidechatProv(prov.id) !== normSidechatProv(currentProvider);
+                            normalizeProviderKey(prov.id) !== normalizeProviderKey(currentProvider);
                           return (
                             <button
                               key={`${prov.id}:${m.id}`}
@@ -4040,124 +3948,39 @@ function InspectorSidechatPaneInner({
               </Popover.Portal>
             </Popover.Root>
 
-              {/* Dynamic Inheritance & Monotonic Permission Selector (Follow Parent / Full Access / Auto Edit / Ask / Read Only) */}
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    type="button"
-                    data-testid="sidechat-permission-trigger"
-                    data-permission-level={currentCanRun ? "L1" : "L0"}
-                    data-permission-mode={currentPermissionMode ?? "inherit"}
-                    data-effective-permission-mode={currentEffectivePermissionMode}
-                    data-parent-readonly={parentIsReadOnly ? "true" : "false"}
-                    className="nous-composer-pill sidechat-permission-pill"
-                    disabled={togglingCanRun || parentIsNonOwnerLocked}
-                    aria-label={
-                      currentPermissionMode === null
-                        ? `切换旁聊权限 (跟随主会话 · ${PERM_SHORT_LABELS[currentEffectivePermissionMode]})`
-                        : `切换旁聊权限 (${PERM_SHORT_LABELS[currentEffectivePermissionMode]})`
-                    }
-                    title={
-                      parentIsNonOwnerLocked
-                        ? "只读 · 主会话为非 Owner 锁定只读，不可修改权限"
-                        : currentPermissionMode === null
-                          ? `跟随主会话 · 当前生效 ${PERM_SHORT_LABELS[currentEffectivePermissionMode]}`
-                          : `${PERM_SHORT_LABELS[currentEffectivePermissionMode]}（受主会话权限上限 ${PERM_SHORT_LABELS[parentEffectivePermissionMode]} 约束）`
-                    }
-                  >
-                    <Shield
-                      size={13}
-                      color={currentCanRun ? "var(--accent-teal)" : "var(--text-muted)"}
-                      style={{ flexShrink: 0 }}
-                    />
-                    <span className="nous-composer-permission-label">
-                      <span>
-                        {currentPermissionMode === null
-                          ? "跟随"
-                          : PERM_SHORT_LABELS[currentEffectivePermissionMode]}
-                      </span>
-                      {currentPermissionMode === null && (
-                        <span className="nous-composer-permission-desc sidechat-permission-desc">
-                          {" "}
-                          · {PERM_SHORT_LABELS[currentEffectivePermissionMode]}
-                        </span>
-                      )}
-                    </span>
-                    <ChevronDown size={12} className="nous-composer-pill-chevron" />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    data-testid="sidechat-permission-menu"
-                    className="radix-menu"
-                    side="top"
-                    align="start"
-                    sideOffset={6}
-                  >
-                    <DropdownMenu.Item
-                      data-testid="sidechat-permission-option-inherit"
-                      className="radix-menu-item"
-                      disabled={parentIsNonOwnerLocked}
-                      onSelect={() => void handleSetPermissionMode(null)}
-                    >
-                      <span>
-                        跟随主会话 (Follow Parent · {PERM_SHORT_LABELS[parentEffectivePermissionMode]})
-                      </span>
-                      {currentPermissionMode === null && (
-                        <Check size={12} color="var(--accent-primary)" />
-                      )}
-                    </DropdownMenu.Item>
-                    {(
-                      [
-                        {
-                          mode: "full_access" as const,
-                          label: "Full Access · 完全访问",
-                        },
-                        {
-                          mode: "auto_edit" as const,
-                          label: "Auto Edit · 自动编辑，命令需确认",
-                        },
-                        {
-                          mode: "ask" as const,
-                          label: "Ask · 修改与命令均需确认",
-                        },
-                        {
-                          mode: "read_only" as const,
-                          label: "Read Only · 只读（禁止写文件与执行命令）",
-                        },
-                      ] as const
-                    ).map(({ mode, label }) => {
-                      const exceedsParent =
-                        SESSION_PERMISSION_MODE_RANK[mode] >
-                        SESSION_PERMISSION_MODE_RANK[parentEffectivePermissionMode];
-                      const isDisabled = parentIsNonOwnerLocked || exceedsParent;
-                      const isSelected = currentPermissionMode === mode;
-                      return (
-                        <DropdownMenu.Item
-                          key={mode}
-                          data-testid={`sidechat-permission-option-${mode}`}
-                          disabled={isDisabled}
-                          className="radix-menu-item"
-                          style={isDisabled ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
-                          onSelect={() => {
-                            if (!isDisabled) void handleSetPermissionMode(mode);
-                          }}
-                        >
-                          <span>
-                            {label}
-                            {exceedsParent && (
-                              <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: 6 }}>
-                                (超出主会话上限)
-                              </span>
-                            )}
-                          </span>
-                          {isSelected && <Check size={12} color="var(--accent-primary)" />}
-                        </DropdownMenu.Item>
-                      );
-                    })}
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
+              {/* Dynamic Inheritance & Monotonic Permission Selector (shared Radix DropdownMenu) */}
+              <PermissionModePicker
+                value={currentPermissionMode}
+                effectiveMode={currentEffectivePermissionMode}
+                onChange={(next) => void handleSetPermissionMode(next)}
+                allowInherit
+                parentEffectiveMode={parentEffectivePermissionMode}
+                lockedReadOnly={parentIsNonOwnerLocked}
+                lockedBehavior="disabled"
+                disabled={togglingCanRun}
+                menuHeader="旁聊权限模式"
+                triggerClassName="sidechat-permission-pill"
+                descClassName="sidechat-permission-desc"
+                triggerTestId="sidechat-permission-trigger"
+                menuTestId="sidechat-permission-menu"
+                optionTestIdPrefix="sidechat-permission-option"
+                triggerDataAttributes={{
+                  "data-permission-level": currentCanRun ? "L1" : "L0",
+                  "data-parent-readonly": parentIsReadOnly ? "true" : "false",
+                }}
+                ariaLabel={
+                  currentPermissionMode === null
+                    ? `切换旁聊权限 (跟随主会话 · ${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].shortLabel})`
+                    : `切换旁聊权限 (${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].shortLabel})`
+                }
+                title={
+                  parentIsNonOwnerLocked
+                    ? "只读 · 主会话为非 Owner 锁定只读，不可修改权限"
+                    : currentPermissionMode === null
+                      ? `跟随主会话 · 当前生效 ${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].shortLabel}`
+                      : `${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].label}（受主会话权限上限 ${SESSION_PERMISSION_MODE_META[parentEffectivePermissionMode].shortLabel} 约束）`
+                }
+              />
             </div>
 
             <div className="sidechat-toolbar-right">
