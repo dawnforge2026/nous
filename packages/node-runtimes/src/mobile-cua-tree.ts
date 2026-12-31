@@ -1302,14 +1302,61 @@ export function computeMobileCuaTreeDiff(
   return { baseSnapshotId, added, removedRefs, changed };
 }
 
+function mobileRectArea(bounds?: MobileCuaRect): number {
+  if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+  return bounds.width * bounds.height;
+}
+
+function strictlyEnclosesMobileBounds(outer?: MobileCuaRect, inner?: MobileCuaRect): boolean {
+  if (
+    !outer ||
+    !inner ||
+    outer.width <= 0 ||
+    outer.height <= 0 ||
+    inner.width <= 0 ||
+    inner.height <= 0
+  ) {
+    return false;
+  }
+  if (outer.width * outer.height <= inner.width * inner.height) {
+    return false;
+  }
+  return (
+    outer.x <= inner.x &&
+    outer.y <= inner.y &&
+    outer.x + outer.width >= inner.x + inner.width &&
+    outer.y + outer.height >= inner.y + inner.height
+  );
+}
+
+function isActionableMobileNode(node: MobileCuaElementNode): boolean {
+  if (node.clickable === true || node.editable === true) return true;
+  return (
+    node.role === "button" ||
+    node.role === "image_button" ||
+    node.role === "pop_up_button" ||
+    node.role === "link" ||
+    node.role === "switch" ||
+    node.role === "checkbox" ||
+    node.role === "radio_button" ||
+    node.role === "text_field" ||
+    node.role === "secure_text_field" ||
+    node.role === "search_field"
+  );
+}
+
 /**
  * Semantic element matcher used by Code-Mode `dev.find`, `dev.exists`, `dev.waitFor`, and `dev.tapMatch`.
+ * Ranks leaf / non-enclosing matches ahead of ancestor containers (which often aggregate descendant
+ * text), preferring exact text matches, actionable controls, and deeper specificity while keeping
+ * stable document order among same-level siblings so `index` remains deterministic across platforms.
  */
 export function findMobileCuaElements(
   tree: readonly MobileCuaElementNode[],
   query: MobileCuaElementQuery,
 ): MobileCuaElementNode[] {
-  const flat = flattenMobileCuaTree(tree);
   const roleNeedle = query.role?.trim().toLowerCase();
   const textExact = query.text?.trim().toLowerCase();
   const textContains = query.textContains?.trim().toLowerCase();
@@ -1319,8 +1366,7 @@ export function findMobileCuaElements(
   const interactiveOnly = query.interactiveOnly === true;
   const limit = query.limit !== undefined ? Math.max(1, Math.min(200, Math.trunc(query.limit))) : 25;
 
-  const out: MobileCuaElementNode[] = [];
-  for (const node of flat) {
+  const matchesQuery = (node: MobileCuaElementNode): boolean => {
     if (
       interactiveOnly &&
       !node.interactive &&
@@ -1328,35 +1374,133 @@ export function findMobileCuaElements(
       !node.editable &&
       !node.scrollable
     ) {
-      continue;
+      return false;
     }
-    if (roleNeedle && node.role.toLowerCase() !== roleNeedle) continue;
+    if (roleNeedle && node.role.toLowerCase() !== roleNeedle) return false;
     if (textExact !== undefined) {
       const t = (node.text ?? "").trim().toLowerCase();
       const cd = (node.contentDesc ?? "").trim().toLowerCase();
-      if (t !== textExact && cd !== textExact) continue;
+      if (t !== textExact && cd !== textExact) return false;
     }
     if (textContains) {
       const hay = `${node.text ?? ""} ${node.contentDesc ?? ""}`.toLowerCase();
-      if (!hay.includes(textContains)) continue;
+      if (!hay.includes(textContains)) return false;
     }
     if (resourceIdNeedle && !(node.resourceId ?? "").toLowerCase().includes(resourceIdNeedle)) {
-      continue;
+      return false;
     }
     if (
       accessibilityIdNeedle &&
       !(node.accessibilityId ?? "").toLowerCase().includes(accessibilityIdNeedle)
     ) {
-      continue;
+      return false;
     }
     if (
       contentDescContains &&
       !(node.contentDesc ?? "").toLowerCase().includes(contentDescContains)
     ) {
-      continue;
+      return false;
     }
-    out.push(stripChildren(node));
-    if (out.length >= limit) break;
+    return true;
+  };
+
+  const isExactTextMatch = (node: MobileCuaElementNode): boolean => {
+    const t = (node.text ?? "").trim().toLowerCase();
+    const cd = (node.contentDesc ?? "").trim().toLowerCase();
+    if (textExact !== undefined) {
+      return t === textExact || cd === textExact;
+    }
+    if (textContains) {
+      return t === textContains || cd === textContains;
+    }
+    if (contentDescContains) {
+      return cd === contentDescContains;
+    }
+    return false;
+  };
+
+  interface RankedCandidate {
+    node: MobileCuaElementNode;
+    depth: number;
+    docOrder: number;
+    hasMatchingDescendant: boolean;
+    isEnclosingMatch: boolean;
+    exactTextMatch: boolean;
+    isActionable: boolean;
+    area: number;
   }
-  return out;
+
+  const candidates: RankedCandidate[] = [];
+  let docOrder = 0;
+
+  const walk = (nodes: readonly MobileCuaElementNode[], depth: number): boolean => {
+    let anyMatchInList = false;
+    for (const node of nodes) {
+      const order = docOrder++;
+      const selfMatches = matchesQuery(node);
+      const childMatched =
+        node.children && node.children.length > 0 ? walk(node.children, depth + 1) : false;
+      if (selfMatches) {
+        candidates.push({
+          node,
+          depth,
+          docOrder: order,
+          hasMatchingDescendant: childMatched,
+          isEnclosingMatch: childMatched,
+          exactTextMatch: isExactTextMatch(node),
+          isActionable: isActionableMobileNode(node),
+          area: mobileRectArea(node.bounds),
+        });
+      }
+      if (selfMatches || childMatched) {
+        anyMatchInList = true;
+      }
+    }
+    return anyMatchInList;
+  };
+
+  walk(tree, 0);
+
+  // Also detect spatial containment for flat/promoted trees where an outer container's bounds
+  // strictly enclose another matched target.
+  if (candidates.length > 1) {
+    for (let i = 0; i < candidates.length; i += 1) {
+      const outer = candidates[i]!;
+      if (outer.isEnclosingMatch || !outer.node.bounds) continue;
+      for (let j = 0; j < candidates.length; j += 1) {
+        if (i === j) continue;
+        if (strictlyEnclosesMobileBounds(outer.node.bounds, candidates[j]!.node.bounds)) {
+          outer.isEnclosingMatch = true;
+          break;
+        }
+      }
+    }
+  }
+
+  candidates.sort((a, b) => {
+    // 1. Leaf / non-enclosing matches always precede ancestor / enclosing containers
+    if (a.isEnclosingMatch !== b.isEnclosingMatch) {
+      return a.isEnclosingMatch ? 1 : -1;
+    }
+    // 2. Exact text / contentDesc match precedes partial substring match
+    if (a.exactTextMatch !== b.exactTextMatch) {
+      return a.exactTextMatch ? -1 : 1;
+    }
+    // 3. Actionable / clickable control precedes non-clickable node
+    if (a.isActionable !== b.isActionable) {
+      return a.isActionable ? -1 : 1;
+    }
+    // 4. Deeper nesting precedes shallower nesting
+    if (a.depth !== b.depth) {
+      return b.depth - a.depth;
+    }
+    // 5. Among enclosing containers at the same depth, prefer the smaller / tighter container
+    if (a.isEnclosingMatch && b.isEnclosingMatch && a.area !== b.area) {
+      return a.area - b.area;
+    }
+    // 6. Preserve stable document order for same-level siblings
+    return a.docOrder - b.docOrder;
+  });
+
+  return candidates.slice(0, limit).map((c) => stripChildren(c.node));
 }

@@ -13,6 +13,33 @@ import { DefaultMobileCuaDriverBackend, MobileCuaBridge } from "./mobile-cua.js"
 import { HarmonyHdcAdapter } from "./mobile-harmony-driver.js";
 import { IosCliAdapter } from "./mobile-hot-driver.js";
 
+function makePngWithDimensions(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(24);
+  // PNG signature
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  // IHDR chunk length (13) + "IHDR"
+  buf.writeUInt32BE(13, 8);
+  buf.write("IHDR", 12, "ascii");
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+
+function makeJpegWithDimensions(width: number, height: number): Buffer {
+  // SOI (FFD8) + SOF0 (FFC0) with length 11, precision 8, height, width, 1 component
+  const buf = Buffer.alloc(17);
+  buf[0] = 0xff;
+  buf[1] = 0xd8;
+  buf[2] = 0xff;
+  buf[3] = 0xc0;
+  buf.writeUInt16BE(11, 4);
+  buf[6] = 8;
+  buf.writeUInt16BE(height, 7);
+  buf.writeUInt16BE(width, 9);
+  buf[11] = 1;
+  return buf;
+}
+
 function makeAndroidDevice(overrides: Partial<MobileCuaDeviceInfo> = {}): MobileCuaDeviceInfo {
   return {
     deviceId: "R5CT00099",
@@ -270,5 +297,175 @@ describe("DefaultMobileCuaDriverBackend AndroidScrcpyHotDriver Wiring", () => {
     expect(hotRes).toEqual({ driverUsed: "android_hot_http" });
     expect(scrcpyFactory).not.toHaveBeenCalled();
     await backendHotHttp.dispose();
+  });
+
+  it("preserves physical Android screenSize on cold-start captureScreenshot(maxWidth: 720) so subsequent screen_norm taps never drift", async () => {
+    const raw1080x2374Png = makePngWithDimensions(1080, 2374);
+    const resized720x1582Jpeg = makeJpegWithDimensions(720, 1582);
+
+    // 1. Cold-start adb_wire screenshot(maxWidth: 720) + immediate screen_norm tap (both scrcpy & adb_wire)
+    const mockSrv = await startMockScrcpyServer();
+    const scrcpyDriver = new AndroidScrcpyHotDriver({
+      serial: "ANDROID-COLD-1",
+      host: "127.0.0.1",
+    });
+    await scrcpyDriver.connectToForwardedPort(mockSrv.port);
+    const setSizeSpy = vi.spyOn(scrcpyDriver, "setScreenSize");
+
+    const adbShellCalls: string[] = [];
+    const adbWire = {
+      ping: vi.fn(async () => true),
+      listDevices: vi.fn(async () => [
+        {
+          deviceId: "ANDROID-COLD-1",
+          state: "online" as const,
+          kind: "emulator" as const,
+          name: "Pixel 16",
+        },
+      ]),
+      screencapPng: vi.fn(async () => raw1080x2374Png),
+      shell: vi.fn(async (_serial: string, cmd: string) => {
+        adbShellCalls.push(cmd);
+        if (cmd === "wm size") return "Physical size: 1080x2374\n";
+        return "";
+      }),
+    } as unknown as AdbWireClient;
+
+    const transcodeImage = vi.fn(async () => ({
+      data: resized720x1582Jpeg,
+      mimeType: "image/jpeg" as const,
+    }));
+
+    const bridgeScrcpy = new MobileCuaBridge({
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistDevices: [{ deviceId: "ANDROID-COLD-1", platform: "android", allowWrite: true }],
+      },
+      adbWire,
+      iosCli: new IosCliAdapter({ platform: "linux", xcrunBin: null, idbBin: null }),
+      harmonyHdc: new HarmonyHdcAdapter({ hdcBin: null, agentSoPath: null }),
+      transcodeImage,
+      createScrcpyDriver: () => scrcpyDriver,
+    });
+
+    // Cold screenshot BEFORE any snapshot(): imageSizePx is 720x1582, screenSize MUST be 1080x2374!
+    const shot = await bridgeScrcpy.screenshot({
+      deviceId: "ANDROID-COLD-1",
+      format: "jpeg",
+      maxWidth: 720,
+    });
+    expect(shot.imageSizePx).toEqual({ width: 720, height: 1582 });
+    expect(shot.screenSize).toEqual({ width: 1080, height: 2374 });
+    // Physical size came from raw PNG header without even needing an extra `wm size` shell call
+    expect(adbShellCalls.filter((c) => c === "wm size")).toHaveLength(0);
+
+    // Immediate screen_norm tap at (0.5, 0.5) MUST compute (540, 1187) on 1080x2374, NOT (360, 791) on 720x1582!
+    const tapRes = await bridgeScrcpy.action({
+      deviceId: "ANDROID-COLD-1",
+      action: "tap",
+      point: { x: 0.5, y: 0.5, space: "screen_norm" },
+    });
+    expect(tapRes).toMatchObject({ ok: true, driverUsed: "android_scrcpy" });
+    expect(setSizeSpy).toHaveBeenCalledWith(1080, 2374);
+    await new Promise((r) => setTimeout(r, 30));
+    const touchFrames = Buffer.concat(mockSrv.received);
+    expect(touchFrames.readUInt8(0)).toBe(SCRCPY_CONTROL_MSG_TYPE.INJECT_TOUCH_EVENT);
+    expect(touchFrames.readInt32BE(10)).toBe(540);
+    expect(touchFrames.readInt32BE(14)).toBe(1187);
+    expect(touchFrames.readUInt16BE(18)).toBe(1080);
+    expect(touchFrames.readUInt16BE(20)).toBe(2374);
+    await bridgeScrcpy.dispose();
+
+    // 2. Cold-start adb_wire (no scrcpy) when raw image header is unparseable -> best-effort `wm size` fallback & cache
+    const adbFallbackCalls: string[] = [];
+    const adbWireWmFallback = {
+      ping: vi.fn(async () => true),
+      listDevices: vi.fn(async () => [
+        {
+          deviceId: "ANDROID-WM-FB",
+          state: "online" as const,
+          kind: "emulator" as const,
+          name: "Pixel Fallback",
+        },
+      ]),
+      screencapPng: vi.fn(async () => Buffer.from("not-a-valid-png-header")),
+      shell: vi.fn(async (_serial: string, cmd: string) => {
+        adbFallbackCalls.push(cmd);
+        if (cmd === "wm size") return "Physical size: 1080x2374\n";
+        return "";
+      }),
+    } as unknown as AdbWireClient;
+
+    const bridgeAdbOnly = new MobileCuaBridge({
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistDevices: [{ deviceId: "ANDROID-WM-FB", platform: "android", allowWrite: true }],
+      },
+      adbWire: adbWireWmFallback,
+      iosCli: new IosCliAdapter({ platform: "linux", xcrunBin: null, idbBin: null }),
+      harmonyHdc: new HarmonyHdcAdapter({ hdcBin: null, agentSoPath: null }),
+      transcodeImage,
+      env: {},
+    });
+    const fbShot = await bridgeAdbOnly.screenshot({
+      deviceId: "ANDROID-WM-FB",
+      format: "jpeg",
+      maxWidth: 720,
+    });
+    expect(fbShot.imageSizePx).toEqual({ width: 720, height: 1582 });
+    expect(fbShot.screenSize).toEqual({ width: 1080, height: 2374 });
+    expect(adbFallbackCalls.filter((c) => c === "wm size")).toHaveLength(1);
+
+    await bridgeAdbOnly.action({
+      deviceId: "ANDROID-WM-FB",
+      action: "tap",
+      point: { x: 0.5, y: 0.5, space: "screen_norm" },
+    });
+    expect(adbFallbackCalls).toContain("input tap 540 1187");
+    await bridgeAdbOnly.dispose();
+
+    // 3. Cold-start android_hot_http captureScreenshot(maxWidth: 720) returns physical screenSize
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const s = String(url);
+      if (s.endsWith("/screenshot")) {
+        return new Response(
+          JSON.stringify({ mimeType: "image/png", base64: raw1080x2374Png.toString("base64") }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ package: "com.example.demo" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const backendHot = new DefaultMobileCuaDriverBackend(
+      () =>
+        MobileCuaPolicySchema.parse({
+          enabled: true,
+          mode: "allowlist_only",
+          hotDriverUrls: { "ANDROID-HOT-COLD": "http://127.0.0.1:18999" },
+        }),
+      {
+        adbWire,
+        iosCli: new IosCliAdapter({ platform: "linux", xcrunBin: null, idbBin: null }),
+        harmonyHdc: new HarmonyHdcAdapter({ hdcBin: null, agentSoPath: null }),
+        fetchImpl: fetchMock,
+        transcodeImage,
+      },
+    );
+    const hotShot = await backendHot.captureScreenshot(
+      makeAndroidDevice({
+        deviceId: "ANDROID-HOT-COLD",
+        driver: "android_hot_http",
+        screenSize: undefined,
+      }),
+      { format: "jpeg", maxWidth: 720 },
+    );
+    expect(hotShot.driverUsed).toBe("android_hot_http");
+    expect(hotShot.screenSize).toEqual({ width: 1080, height: 2374 });
+    await backendHot.dispose();
   });
 });

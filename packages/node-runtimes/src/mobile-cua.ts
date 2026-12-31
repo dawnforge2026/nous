@@ -984,7 +984,7 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
 
   private getAndroidScrcpyDriver(device: MobileCuaDeviceInfo): AndroidScrcpyHotDriver | null {
     const key = normalizeMobileCuaDeviceId(device.deviceId);
-    const knownSize = device.screenSize ?? this.androidScreenSizeCache.get(key);
+    const knownSize = this.androidScreenSizeCache.get(key) ?? device.screenSize;
     let driver = this.androidScrcpyDrivers.get(key);
     if (driver) {
       if (knownSize) {
@@ -1395,6 +1395,32 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
     return device.screenSize;
   }
 
+  private async resolveAndroidScreenSize(
+    device: MobileCuaDeviceInfo,
+    opts?: { rawImageSizePx?: MobileCuaScreenSize; signal?: AbortSignal },
+  ): Promise<MobileCuaScreenSize | undefined> {
+    const key = normalizeMobileCuaDeviceId(device.deviceId);
+    if (opts?.rawImageSizePx && opts.rawImageSizePx.width > 0 && opts.rawImageSizePx.height > 0) {
+      this.androidScreenSizeCache.set(key, opts.rawImageSizePx);
+      return opts.rawImageSizePx;
+    }
+    const cached = this.androidScreenSizeCache.get(key);
+    if (cached) return cached;
+    if (device.screenSize && device.screenSize.width > 0 && device.screenSize.height > 0) {
+      this.androidScreenSizeCache.set(key, device.screenSize);
+      return device.screenSize;
+    }
+    const wmOut = await this.adbWire
+      .shell(device.deviceId, "wm size", { timeoutMs: 2_000, signal: opts?.signal })
+      .catch(() => "");
+    const parsed = parseAndroidWmSize(wmOut);
+    if (parsed) {
+      this.androidScreenSizeCache.set(key, parsed);
+      return parsed;
+    }
+    return undefined;
+  }
+
   public async getScreenSize(
     device: MobileCuaDeviceInfo,
     opts?: { signal?: AbortSignal },
@@ -1413,6 +1439,9 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
       if (device.kind === "simulator") {
         return this.resolveIosSimulatorLogicalScreenSize(device, { signal: opts?.signal });
       }
+    }
+    if (device.platform === "android") {
+      return this.resolveAndroidScreenSize(device, { signal: opts?.signal });
     }
     return undefined;
   }
@@ -1652,11 +1681,16 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
           transcode: this.transcodeImage,
         },
       );
+      const screenSize = await this.resolveAndroidScreenSize(device, {
+        rawImageSizePx: compacted.rawImageSizePx,
+        signal: opts.signal,
+      });
       return {
         driverUsed: "android_hot_http",
         ...(fg ? { foregroundApp: fg } : {}),
         mimeType: compacted.mimeType,
         data: compacted.data,
+        ...(screenSize ? { screenSize } : {}),
       };
     }
 
@@ -1675,11 +1709,16 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
       signal: opts.signal,
       transcode: this.transcodeImage,
     });
+    const screenSize = await this.resolveAndroidScreenSize(device, {
+      rawImageSizePx: compacted.rawImageSizePx,
+      signal: opts.signal,
+    });
     return {
       driverUsed: "adb_wire",
       ...(fg ? { foregroundApp: fg } : {}),
       mimeType: compacted.mimeType,
       data: compacted.data,
+      ...(screenSize ? { screenSize } : {}),
     };
   }
 
@@ -1980,7 +2019,7 @@ export class DefaultMobileCuaDriverBackend implements MobileCuaDriverBackend {
     }
 
     const key = normalizeMobileCuaDeviceId(device.deviceId);
-    let knownSize = device.screenSize ?? this.androidScreenSizeCache.get(key);
+    let knownSize = this.androidScreenSizeCache.get(key) ?? device.screenSize;
     if (
       !knownSize &&
       (action === "tap" || action === "double_tap" || action === "long_press" || action === "swipe")
@@ -2138,6 +2177,15 @@ const FATAL_SCRIPT_ERROR_CODES = new Set<MobileCuaErrorCode>([
   "SCRIPT_TIMEOUT",
   "SCRIPT_MAX_OPS_EXCEEDED",
 ]);
+
+function isRecoverableFinalSnapshotError(err: unknown): boolean {
+  if (err instanceof MobileCuaError) {
+    if (FATAL_SCRIPT_ERROR_CODES.has(err.code)) return false;
+    if (err.code === "DRIVER_UNAVAILABLE") return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /could not get idle state|idle state|timed?\s*out|timeout|uiautomator/i.test(msg);
+}
 
 function scrubSensitiveString(text: string, typedSecrets: readonly string[]): string {
   let out = redactBrowserText(text);
@@ -3027,6 +3075,14 @@ export class MobileCuaBridge {
     const latestSnap = this.findSnapshotRecord(device.deviceId);
     const screenSize =
       captured.screenSize ?? device.screenSize ?? latestSnap?.screenSize ?? imageSizePx;
+    const cachedDeviceEntry = this.deviceCache.get(normalizeMobileCuaDeviceId(device.deviceId));
+    if (cachedDeviceEntry && (captured.screenSize || liveFg)) {
+      cachedDeviceEntry.device = {
+        ...cachedDeviceEntry.device,
+        ...(captured.screenSize ? { screenSize: captured.screenSize } : {}),
+        ...(liveFg ? { foregroundApp: liveFg } : {}),
+      };
+    }
     this.recordScreenshot(device.deviceId, {
       screenshotId,
       imageSizePx,
@@ -3089,7 +3145,14 @@ export class MobileCuaBridge {
     if (existing) return existing;
     if (this.backend.getScreenSize) {
       try {
-        return await this.backend.getScreenSize(device, { signal: opts?.signal });
+        const resolved = await this.backend.getScreenSize(device, { signal: opts?.signal });
+        if (resolved) {
+          const cachedEntry = this.deviceCache.get(normalizeMobileCuaDeviceId(device.deviceId));
+          if (cachedEntry && !cachedEntry.device.screenSize) {
+            cachedEntry.device = { ...cachedEntry.device, screenSize: resolved };
+          }
+        }
+        return resolved;
       } catch {
         return undefined;
       }
@@ -3350,15 +3413,29 @@ export class MobileCuaBridge {
 
     let finalSnapshot: MobileCuaSnapshotResult | undefined;
     let finalScreenshot: MobileCuaScreenshotResult | undefined;
+    let finalObserveWarning: string | undefined;
 
     if (params.finalObserve === "snapshot" || params.finalObserve === "delta_snapshot") {
-      finalSnapshot = await this.snapshotUnlocked(
-        MobileCuaSnapshotParamsSchema.parse({
-          deviceId: device.deviceId,
-          delta: params.finalObserve === "delta_snapshot",
-        }),
-        { signal: opts?.signal, device: actionDevice, onDriverCall: opts?.onDriverCall },
-      );
+      try {
+        finalSnapshot = await this.snapshotUnlocked(
+          MobileCuaSnapshotParamsSchema.parse({
+            deviceId: device.deviceId,
+            delta: params.finalObserve === "delta_snapshot",
+            ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+          }),
+          { signal: opts?.signal, device: actionDevice, onDriverCall: opts?.onDriverCall },
+        );
+      } catch (obsErr) {
+        if (opts?.signal?.aborted || !isRecoverableFinalSnapshotError(obsErr)) {
+          throw obsErr;
+        }
+        const rawReason = obsErr instanceof Error ? obsErr.message : String(obsErr);
+        const safeReason = scrubSensitiveString(
+          rawReason,
+          params.action === "type_text" && typeof params.text === "string" ? [params.text] : [],
+        );
+        finalObserveWarning = `Action "${params.action}" succeeded, but finalObserve="${params.finalObserve}" snapshot failed: ${safeReason}`;
+      }
     } else if (params.finalObserve === "screenshot") {
       finalScreenshot = await this.screenshotUnlocked(
         MobileCuaScreenshotParamsSchema.parse({
@@ -3378,6 +3455,7 @@ export class MobileCuaBridge {
       ...(res.detail ? { detail: res.detail } : {}),
       ...(finalSnapshot ? { finalSnapshot } : {}),
       ...(finalScreenshot ? { finalScreenshot } : {}),
+      ...(finalObserveWarning ? { finalObserveWarning } : {}),
     });
   }
 
@@ -3975,6 +4053,18 @@ export class MobileCuaBridge {
             }
 
             case "typeText": {
+              if ((first === undefined || first === null) && typeof second === "string") {
+                throw new MobileCuaError(
+                  "UNSUPPORTED_ACTION",
+                  "dev.typeText(target, text) received undefined `target` — note that `dev.find(q)` returns an array `node[]`, so use `nodes[0]?.ref` or pass `{ text }` to type into the currently focused field",
+                );
+              }
+              if (Array.isArray(first) && typeof second === "string") {
+                throw new MobileCuaError(
+                  "UNSUPPORTED_ACTION",
+                  "dev.typeText(target, text) received an array as `target` — `dev.find(q)` returns `node[]`, so pass `nodes[0]?.ref` or `{ target: nodes[0]?.ref, text }`",
+                );
+              }
               let merged: Record<string, unknown>;
               if (typeof first === "string") {
                 if (typeof second === "string") {
@@ -4283,27 +4373,38 @@ export class MobileCuaBridge {
 
         let finalSnapshot: MobileCuaSnapshotResult | undefined;
         let finalScreenshot: MobileCuaScreenshotResult | undefined;
+        let finalObserveWarning: string | undefined;
 
         if (params.finalObserve === "snapshot" || params.finalObserve === "delta_snapshot") {
-          finalSnapshot = await this.snapshotUnlocked(
-            MobileCuaSnapshotParamsSchema.parse({
-              deviceId: device.deviceId,
-              maxDepth: params.snapshotMaxDepth ?? 12,
-              interactiveOnly: params.snapshotInteractiveOnly ?? true,
-              delta: params.finalObserve === "delta_snapshot",
-              ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
-            }),
-            {
-              signal: opts?.signal,
-              device,
-              onDriverCall: () => {
-                driverCalls += 1;
+          try {
+            finalSnapshot = await this.snapshotUnlocked(
+              MobileCuaSnapshotParamsSchema.parse({
+                deviceId: device.deviceId,
+                maxDepth: params.snapshotMaxDepth ?? 12,
+                interactiveOnly: params.snapshotInteractiveOnly ?? true,
+                delta: params.finalObserve === "delta_snapshot",
+                ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
+              }),
+              {
+                signal: opts?.signal,
+                device,
+                onDriverCall: () => {
+                  driverCalls += 1;
+                },
               },
-            },
-          );
-          lastDriverUsed = finalSnapshot.driverUsed;
-          lastSnapshotId = finalSnapshot.snapshotId;
-          if (finalSnapshot.foregroundApp) lastForegroundApp = finalSnapshot.foregroundApp;
+            );
+            lastDriverUsed = finalSnapshot.driverUsed;
+            lastSnapshotId = finalSnapshot.snapshotId;
+            if (finalSnapshot.foregroundApp) lastForegroundApp = finalSnapshot.foregroundApp;
+          } catch (obsErr) {
+            if (opts?.signal?.aborted || !isRecoverableFinalSnapshotError(obsErr)) {
+              throw obsErr;
+            }
+            const safeReason = redactText(
+              obsErr instanceof Error ? obsErr.message : String(obsErr),
+            );
+            finalObserveWarning = `Script completed (opsExecuted=${runResult.opsExecuted}), but finalObserve="${params.finalObserve}" snapshot failed: ${safeReason}`;
+          }
         } else if (params.finalObserve === "screenshot") {
           finalScreenshot = await this.screenshotUnlocked(
             MobileCuaScreenshotParamsSchema.parse({
@@ -4351,6 +4452,7 @@ export class MobileCuaBridge {
           ...(keyframes.length > 0 ? { keyframes } : {}),
           ...(finalSnapshot ? { finalSnapshot } : {}),
           ...(finalScreenshot ? { finalScreenshot } : {}),
+          ...(finalObserveWarning ? { finalObserveWarning } : {}),
           ...(params.replSessionId ? { replSessionId: params.replSessionId } : {}),
           ...(replReused !== undefined ? { replReused } : {}),
         });

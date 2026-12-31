@@ -171,4 +171,79 @@ describe("AdbWireClient (Zero-Spawn Loopback TCP ADB Server Wire Protocol)", () 
     setTimeout(() => ac.abort(), 50);
     await expect(pending).rejects.toThrow(/aborted/i);
   });
+
+  it("fails fast in dumpUiXml on Android 'could not get idle state' without running double uiautomator dump, and falls back once for /dev/tty incompatibility", async () => {
+    const idleShellCmds: string[] = [];
+    const fallbackShellCmds: string[] = [];
+    const budgetShellCmds: string[] = [];
+
+    const port = await startMockAdb((cmd, socket) => {
+      if (
+        cmd === "host:transport:anim-1" ||
+        cmd === "host:transport:notty-1" ||
+        cmd === "host:transport:slow-dump"
+      ) {
+        (socket as Socket & { serial?: string }).serial = cmd.slice("host:transport:".length);
+        socket.write(Buffer.from("OKAY"));
+        return;
+      }
+      if (cmd.startsWith("shell:")) {
+        const shellCmd = cmd.slice("shell:".length);
+        const serial = (socket as Socket & { serial?: string }).serial;
+        if (serial === "anim-1") {
+          idleShellCmds.push(shellCmd);
+          socket.write(Buffer.from("OKAY"));
+          socket.end(Buffer.from("ERROR: could not get idle state.\n", "utf8"));
+          return;
+        }
+        if (serial === "notty-1") {
+          fallbackShellCmds.push(shellCmd);
+          socket.write(Buffer.from("OKAY"));
+          if (shellCmd === "uiautomator dump /dev/tty") {
+            socket.end(Buffer.from("ERROR: failed to open /dev/tty\n", "utf8"));
+          } else {
+            socket.end(
+              Buffer.from(
+                '<hierarchy rotation="0"><node text="OK" class="android.widget.Button" clickable="true" bounds="[0,0][100,50]" /></hierarchy>',
+                "utf8",
+              ),
+            );
+          }
+          return;
+        }
+        if (serial === "slow-dump") {
+          budgetShellCmds.push(shellCmd);
+          socket.write(Buffer.from("OKAY"));
+          setTimeout(() => {
+            socket.end(Buffer.from("UI hierchary dumped to: /dev/tty\n", "utf8"));
+          }, 260);
+          return;
+        }
+      }
+      socket.write(Buffer.concat([Buffer.from("FAIL"), lenPrefix("unknown command")]));
+      socket.end();
+    });
+
+    const client = new AdbWireClient({ host: "127.0.0.1", port, defaultTimeoutMs: 2_000 });
+
+    // 1. UI-not-idle fails fast with clear guidance and ONLY 1 shell invocation (no double hang!)
+    await expect(client.dumpUiXml("anim-1", { timeoutMs: 2_000 })).rejects.toMatchObject({
+      code: "DRIVER_UNAVAILABLE",
+      message: expect.stringMatching(/did not reach idle state.*screenshot/i),
+    });
+    expect(idleShellCmds).toEqual(["uiautomator dump /dev/tty"]);
+
+    // 2. Non-idle /dev/tty error still falls back once to file dump and returns XML
+    const xml = await client.dumpUiXml("notty-1", { timeoutMs: 2_000 });
+    expect(xml).toContain("<hierarchy");
+    expect(xml).toContain('text="OK"');
+    expect(fallbackShellCmds).toHaveLength(2);
+
+    // 3. When first dump consumes the timeout budget without XML, fallback is skipped instead of exceeding budget
+    await expect(client.dumpUiXml("slow-dump", { timeoutMs: 320 })).rejects.toMatchObject({
+      code: "DRIVER_UNAVAILABLE",
+      message: expect.stringMatching(/timed out/i),
+    });
+    expect(budgetShellCmds).toHaveLength(1);
+  });
 });

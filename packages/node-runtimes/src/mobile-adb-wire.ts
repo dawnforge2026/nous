@@ -625,21 +625,62 @@ export class AdbWireClient {
     serial: string,
     opts?: AdbWireRequestOptions,
   ): Promise<string> {
-    const ttyOutput = await this.shell(serial, "uiautomator dump /dev/tty", opts);
-    const startIdx = ttyOutput.indexOf("<hierarchy");
-    const endIdx = ttyOutput.lastIndexOf("</hierarchy>");
-    if (startIdx >= 0 && endIdx > startIdx) {
-      return ttyOutput.slice(startIdx, endIdx + "</hierarchy>".length);
+    const totalTimeoutMs = Math.max(200, opts?.timeoutMs ?? this.defaultTimeoutMs);
+    const deadlineMs = Date.now() + totalTimeoutMs;
+
+    const extractHierarchyXml = (raw: string): string | null => {
+      const startIdx = raw.indexOf("<hierarchy");
+      const endIdx = raw.lastIndexOf("</hierarchy>");
+      if (startIdx >= 0 && endIdx > startIdx) {
+        return raw.slice(startIdx, endIdx + "</hierarchy>".length);
+      }
+      return null;
+    };
+
+    const notIdleRe = /could not get idle state/i;
+    const throwNotIdleError = (): never => {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        "Android uiautomator dump failed: UI did not reach idle state (active animation/timer on screen); use screenshot + visual grounding or point coordinates",
+      );
+    };
+
+    const ttyOutput = await this.shell(serial, "uiautomator dump /dev/tty", {
+      ...opts,
+      timeoutMs: Math.max(200, deadlineMs - Date.now()),
+    });
+    const ttyXml = extractHierarchyXml(ttyOutput);
+    if (ttyXml) {
+      return ttyXml;
     }
+    // Fail fast on UI-not-idle errors instead of running a second full `uiautomator dump`
+    // that doubles the hang (~20s) and exhausts the caller's timeout budget.
+    if (notIdleRe.test(ttyOutput)) {
+      throwNotIdleError();
+    }
+
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs < 200) {
+      throw new MobileCuaError(
+        "DRIVER_UNAVAILABLE",
+        "Android uiautomator dump timed out before file fallback could run",
+      );
+    }
+
     const fallbackOutput = await this.shell(
       serial,
-      "uiautomator dump /data/local/tmp/nous_ui.xml >/dev/null 2>&1 && cat /data/local/tmp/nous_ui.xml && rm -f /data/local/tmp/nous_ui.xml",
-      opts,
+      "out=$(uiautomator dump /data/local/tmp/nous_ui.xml 2>&1) && cat /data/local/tmp/nous_ui.xml && rm -f /data/local/tmp/nous_ui.xml || printf '%s\\n' \"$out\"",
+      {
+        ...opts,
+        timeoutMs: remainingMs,
+      },
     );
-    const fbStart = fallbackOutput.indexOf("<hierarchy");
-    const fbEnd = fallbackOutput.lastIndexOf("</hierarchy>");
-    if (fbStart >= 0 && fbEnd > fbStart) {
-      return fallbackOutput.slice(fbStart, fbEnd + "</hierarchy>".length);
+    const fbXml = extractHierarchyXml(fallbackOutput);
+    if (fbXml) {
+      return fbXml;
+    }
+    if (notIdleRe.test(fallbackOutput)) {
+      throwNotIdleError();
     }
     return ttyOutput;
   }

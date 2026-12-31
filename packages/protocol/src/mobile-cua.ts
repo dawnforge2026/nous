@@ -1023,6 +1023,7 @@ export const MobileCuaActionResultSchema = z.object({
   detail: z.string().optional(),
   finalSnapshot: MobileCuaSnapshotResultSchema.optional(),
   finalScreenshot: MobileCuaScreenshotResultSchema.optional(),
+  finalObserveWarning: z.string().optional(),
 });
 export type MobileCuaActionResult = z.infer<typeof MobileCuaActionResultSchema>;
 
@@ -1065,6 +1066,7 @@ export const MobileCuaScriptResultSchema = z.object({
   keyframes: z.array(MobileCuaScriptKeyframeSchema).max(4).optional(),
   finalSnapshot: MobileCuaSnapshotResultSchema.optional(),
   finalScreenshot: MobileCuaScreenshotResultSchema.optional(),
+  finalObserveWarning: z.string().optional(),
   recoverySnapshot: MobileCuaSnapshotResultSchema.optional(),
   replSessionId: z.string().min(1).optional(),
   replReused: z.boolean().optional(),
