@@ -155,7 +155,13 @@ describe("NodeAgent <-> Hub Mobile CUA E2E (Zero-Spawn ADB Wire + Loopback WDA H
     });
     expect(devRes.status).toBe(200);
     const devJson = (await devRes.json()) as { devices: Array<{ deviceId: string; driver: string }> };
-    expect(devJson.devices.map((d) => `${d.deviceId}:${d.driver}`).sort()).toEqual([
+    // Ignore live host HarmonyOS `hdc` targets when running E2E on a machine with physical devices attached
+    expect(
+      devJson.devices
+        .filter((d) => d.driver !== "harmony_hdc")
+        .map((d) => `${d.deviceId}:${d.driver}`)
+        .sort(),
+    ).toEqual([
       "emulator-5554:adb_wire",
       "ios-sim-1:ios_wda_http",
     ]);

@@ -396,4 +396,104 @@ describe("Unified Mobile Accessibility Tree (@mN refs, Password Redaction, Diff 
     });
     expect(interactiveBtn).toHaveLength(1);
   });
+
+  it("ranks leaf/specific targets ahead of enclosing full-screen containers across Android, iOS, and HarmonyOS while keeping stable sibling order", () => {
+    // 1. Android: full-screen scrollable/clickable container aggregates descendant text ("Home Settings Profile")
+    const androidXml = `<hierarchy>
+      <node class="android.widget.ScrollView" scrollable="true" clickable="true" enabled="true" bounds="[0,0][1080,2374]">
+        <node class="android.widget.LinearLayout" clickable="true" enabled="true" bounds="[0,80][1080,240]">
+          <node text="Home" class="android.widget.Button" clickable="true" enabled="true" bounds="[40,100][280,180]" />
+          <node text="Settings &amp; Privacy" class="android.widget.Button" clickable="true" enabled="true" bounds="[300,100][700,180]" />
+          <node text="Settings" resource-id="com.demo:id/btn_settings" class="android.widget.Button" clickable="true" enabled="true" bounds="[800,100][1040,180]" />
+        </node>
+      </node>
+    </hierarchy>`;
+    const parsedAndroid = parseAndroidUiAutomatorXml(androidXml, { interactiveOnly: true });
+    const androidMatches = findMobileCuaElements(parsedAndroid.tree, { textContains: "Settings" });
+    expect(androidMatches.length).toBeGreaterThanOrEqual(3);
+    // Exact leaf button "Settings" MUST be index 0 (not the 1080x2374 ScrollView container!)
+    expect(androidMatches[0]).toMatchObject({
+      text: "Settings",
+      resourceId: "com.demo:id/btn_settings",
+      bounds: { x: 800, y: 100, width: 240, height: 80 },
+    });
+    // Partial leaf button "Settings & Privacy" ranks ahead of enclosing ancestors
+    expect(androidMatches[1]?.text).toBe("Settings & Privacy");
+    // Full-screen ScrollView container is demoted to the end
+    expect(androidMatches[androidMatches.length - 1]?.bounds).toEqual({
+      x: 0,
+      y: 0,
+      width: 1080,
+      height: 2374,
+    });
+
+    // 2. Same-level siblings keep deterministic document order (index 0, index 1)
+    const siblingsXml = `<hierarchy>
+      <node text="Delete" resource-id="com.demo:id/del_first" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,200][300,280]" />
+      <node text="Delete" resource-id="com.demo:id/del_second" class="android.widget.Button" clickable="true" enabled="true" bounds="[20,320][260,390]" />
+    </hierarchy>`;
+    const parsedSiblings = parseAndroidUiAutomatorXml(siblingsXml, { interactiveOnly: true });
+    const deleteMatches = findMobileCuaElements(parsedSiblings.tree, { textContains: "Delete" });
+    expect(deleteMatches.map((n) => n.resourceId)).toEqual([
+      "com.demo:id/del_first",
+      "com.demo:id/del_second",
+    ]);
+
+    // 3. Actionable leaf ranks ahead of non-clickable header with identical text
+    const headerVsBtnXml = `<hierarchy>
+      <node text="Settings" resource-id="com.demo:id/title" class="android.widget.TextView" clickable="false" enabled="true" bounds="[40,100][240,160]" />
+      <node text="Settings" resource-id="com.demo:id/action_btn" class="android.widget.Button" clickable="true" enabled="true" bounds="[40,1800][320,1900]" />
+    </hierarchy>`;
+    const parsedHeader = parseAndroidUiAutomatorXml(headerVsBtnXml, { interactiveOnly: false });
+    const headerMatches = findMobileCuaElements(parsedHeader.tree, { textContains: "Settings" });
+    expect(headerMatches[0]?.resourceId).toBe("com.demo:id/action_btn");
+
+    // 4. iOS & HarmonyOS trees also prioritize leaf button over enclosing root container
+    const iosTree = parseIosWdaOrIdbTree(
+      {
+        type: "XCUIElementTypeScrollView",
+        frame: { x: 0, y: 0, width: 390, height: 844 },
+        scrollable: true,
+        children: [
+          {
+            type: "XCUIElementTypeButton",
+            label: "Settings",
+            name: "settings_btn",
+            frame: { x: 260, y: 60, width: 100, height: 44 },
+          },
+        ],
+      },
+      { interactiveOnly: true },
+    );
+    expect(findMobileCuaElements(iosTree.tree, { textContains: "Settings" })[0]).toMatchObject({
+      accessibilityId: "settings_btn",
+      bounds: { x: 260, y: 60, width: 100, height: 44 },
+    });
+
+    const harmonyTree = parseHarmonyUitestLayoutJson(
+      {
+        attributes: {
+          type: "Scroll",
+          scrollable: "true",
+          bounds: "[0,0][1080,2406]",
+        },
+        children: [
+          {
+            attributes: {
+              type: "Button",
+              id: "harmony_settings",
+              text: "Settings",
+              clickable: "true",
+              bounds: "[760,120][1020,200]",
+            },
+          },
+        ],
+      },
+      { interactiveOnly: true },
+    );
+    expect(findMobileCuaElements(harmonyTree.tree, { textContains: "Settings" })[0]).toMatchObject({
+      resourceId: "harmony_settings",
+      bounds: { x: 760, y: 120, width: 260, height: 80 },
+    });
+  });
 });

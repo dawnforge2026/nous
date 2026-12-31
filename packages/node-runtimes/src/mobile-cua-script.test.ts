@@ -772,4 +772,137 @@ describe("Mobile CUA Sandboxed Code-Mode Script Runner & Bridge Security", () =>
 
     await bridge.dispose();
   });
+
+  it("preserves ok:true with finalObserveWarning when finalObserve snapshot fails due to Android UI-not-idle/timeout, while failing closed on security errors", async () => {
+    let failSnapshotWith: Error | null = null;
+    const base = createMockBackend();
+    const wrappedBackend: MobileCuaDriverBackend = {
+      ...base.backend,
+      async captureTree(device, opts) {
+        if (failSnapshotWith) {
+          throw failSnapshotWith;
+        }
+        return base.backend.captureTree(device, opts);
+      },
+    };
+    const bridge = new MobileCuaBridge({
+      backend: wrappedBackend,
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistDevices: [{ deviceId: "emulator-5554", allowWrite: true }],
+      },
+    });
+
+    // 1. nous_mobile_act: tap succeeds, finalObserve="snapshot" hits UI-not-idle -> ok:true + finalObserveWarning
+    failSnapshotWith = new MobileCuaError(
+      "DRIVER_UNAVAILABLE",
+      "Android uiautomator dump failed: UI did not reach idle state (active animation/timer on screen); use screenshot + visual grounding or point coordinates",
+    );
+    const actRes = await bridge.action({
+      deviceId: "emulator-5554",
+      action: "tap",
+      point: { x: 0.5, y: 0.5, space: "screen_norm" },
+      finalObserve: "snapshot",
+    });
+    expect(actRes.ok).toBe(true);
+    expect(actRes.finalSnapshot).toBeUndefined();
+    expect(actRes.finalObserveWarning).toMatch(/did not reach idle state/i);
+    expect(base.executedActions).toContain("tap:");
+
+    // 2. nous_mobile_script: steps succeed, finalObserve="delta_snapshot" hits timeout -> ok:true + result + finalObserveWarning
+    failSnapshotWith = new MobileCuaError("DRIVER_UNAVAILABLE", "ADB wire request timed out");
+    const scriptRes = await bridge.script({
+      deviceId: "emulator-5554",
+      script: `await dev.back(); return { tapped: true };`,
+      finalObserve: "delta_snapshot",
+    });
+    expect(scriptRes.ok).toBe(true);
+    expect(scriptRes.result).toEqual({ tapped: true });
+    expect(scriptRes.opsExecuted).toBe(1);
+    expect(scriptRes.finalSnapshot).toBeUndefined();
+    expect(scriptRes.finalObserveWarning).toMatch(/timed out/i);
+
+    // 3. Fatal security/device errors during finalObserve MUST still fail closed!
+    failSnapshotWith = new MobileCuaError("APP_DENYLISTED", "Blocked password manager");
+    await expect(
+      bridge.action({
+        deviceId: "emulator-5554",
+        action: "back",
+        finalObserve: "snapshot",
+      }),
+    ).rejects.toMatchObject({ code: "APP_DENYLISTED" });
+    await expect(
+      bridge.script({
+        deviceId: "emulator-5554",
+        script: `await dev.back(); return "ok";`,
+        finalObserve: "snapshot",
+      }),
+    ).rejects.toMatchObject({ code: "APP_DENYLISTED" });
+  });
+
+  it("dev.tapMatch hits nested leaf button instead of enclosing full-screen container, and dev.typeText gives actionable error on undefined/array target", async () => {
+    const tappedCoords: Array<{ x?: number; y?: number; ref?: string }> = [];
+    const multiLayerXml = `<hierarchy>
+      <node class="android.widget.ScrollView" scrollable="true" clickable="true" enabled="true" bounds="[0,0][1080,2374]">
+        <node class="android.widget.LinearLayout" clickable="true" enabled="true" bounds="[0,80][1080,240]">
+          <node text="Home" class="android.widget.Button" clickable="true" enabled="true" bounds="[40,100][280,180]" />
+          <node text="Settings" resource-id="com.demo:id/btn_settings" class="android.widget.Button" clickable="true" enabled="true" bounds="[800,100][1040,180]" />
+        </node>
+      </node>
+    </hierarchy>`;
+    const base = createMockBackend({ onCaptureTree: () => multiLayerXml });
+    const backend: MobileCuaDriverBackend = {
+      ...base.backend,
+      async executeAction(payload, opts) {
+        if (payload.action === "tap") {
+          tappedCoords.push({ x: payload.x, y: payload.y, ref: payload.targetNode?.ref });
+        }
+        return base.backend.executeAction(payload, opts);
+      },
+    };
+    const bridge = new MobileCuaBridge({
+      backend,
+      policy: {
+        enabled: true,
+        mode: "allowlist_only",
+        allowlistDevices: [{ deviceId: "emulator-5554", allowWrite: true }],
+      },
+    });
+
+    // 1. tapMatch targets the leaf Settings button center (920, 140), NOT screen center (540, 1187)
+    const tapRes = await bridge.script({
+      deviceId: "emulator-5554",
+      script: `return await dev.tapMatch({ textContains: "Settings" });`,
+      finalObserve: "none",
+    });
+    expect(tapRes.ok).toBe(true);
+    expect(tappedCoords).toEqual([
+      expect.objectContaining({ x: 920, y: 140 }),
+    ]);
+
+    // 2. dev.typeText(undefined, "secret-token-xyz") gives clear DX guidance and never leaks typed text
+    const badUndefined = await bridge.script({
+      deviceId: "emulator-5554",
+      script: `const nodes = await dev.find({ textContains: "Settings" }); await dev.typeText(nodes.ref, "secret-token-xyz");`,
+      finalObserve: "none",
+    });
+    expect(badUndefined.ok).toBe(false);
+    expect(badUndefined.error).toMatch(/undefined.*target/i);
+    expect(badUndefined.error).toContain("dev.find(q)");
+    expect(badUndefined.error).toContain("[0]?.ref");
+    expect(badUndefined.error).toContain("{ text }");
+    expect(badUndefined.error).not.toContain("secret-token-xyz");
+
+    // 3. Passing the array returned by dev.find(q) directly also returns clear guidance
+    const badArray = await bridge.script({
+      deviceId: "emulator-5554",
+      script: `const nodes = await dev.find({ textContains: "Settings" }); await dev.typeText(nodes, "secret-token-xyz");`,
+      finalObserve: "none",
+    });
+    expect(badArray.ok).toBe(false);
+    expect(badArray.error).toMatch(/array.*target/i);
+    expect(badArray.error).toContain("node[]");
+    expect(badArray.error).not.toContain("secret-token-xyz");
+  });
 });

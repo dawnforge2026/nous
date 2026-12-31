@@ -345,7 +345,10 @@ export function registerMobileCommands(ctx: CliContext): void {
     )
     .requiredOption("--device <deviceId>", "Target mobile device ID")
     .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
-    .option("--script <code>", "Inline JavaScript async function body receiving frozen `dev` and `log`")
+    .option(
+      "--script <code>",
+      "Inline JavaScript async function body receiving frozen `dev` (`dev.find(q) -> node[]`, `dev.tapMatch(q)`, `dev.typeText(targetRef, text)` or `{ target?, text }`) and `log`",
+    )
     .option("--script-file <path>", "Path to a file containing the JavaScript async function body")
     .option("--max-ops <n>", "Maximum operations permitted inside the script (1..80)")
     .option("--timeout-ms <n>", "Hard wall-clock script timeout in ms (1000..60000)")

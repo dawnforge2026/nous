@@ -379,6 +379,7 @@ describe("Hub Mobile CUA REPL MCP & Per-Turn Effort / Fast Override", () => {
     const tools = await listMcpTools(baseUrl, hub, session.id);
     const scriptTool = tools.find((t) => t.name === "nous_mobile_script");
     const actTool = tools.find((t) => t.name === "nous_mobile_act");
+    expect(scriptTool?.description).toContain("dev.find(q) -> node[]");
     expect(scriptTool?.description).toContain("dev.scrollUntil");
     expect(scriptTool?.description).toContain("dev.launchApp");
     expect(scriptTool?.description).toContain("Example:");
