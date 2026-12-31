@@ -397,8 +397,8 @@ describe("Wave 4.6 — Item 2: Zero-Jump User Bubble & Composer Baseline Stabili
         botPermissionBadgeShortLabel: "L1",
         pasteShortcutLabel: "Cmd+V",
         sendShortcut: "enter",
+        isMac: true,
         busySendMode: "queue",
-        onChangeBusySendMode: () => undefined,
         onCancel: async () => undefined,
         onSendOrSteer: async () => undefined,
       }),
@@ -408,7 +408,7 @@ describe("Wave 4.6 — Item 2: Zero-Jump User Bubble & Composer Baseline Stabili
     expect(textareaMatch).toContain(`height:${COMPOSER_TEXTAREA_MIN_HEIGHT_PX}px`);
     expect(textareaMatch).toContain(`min-height:${COMPOSER_TEXTAREA_MIN_HEIGHT_PX}px`);
     expect(textareaMatch).toContain(
-      'placeholder="运行中 · Enter 排队（本轮结束后执行），Alt+Enter 立即打断并纠偏…"',
+      'placeholder="Enter 排队 · ⌘Enter 打断纠偏 · Esc 停止"',
     );
   });
 });

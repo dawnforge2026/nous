@@ -890,13 +890,14 @@
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.sidechat-stop-btn--icon {
+.sidechat-stop-btn--icon,
+.sidechat-stop-btn--circle {
   width: 28px;
   min-width: 28px;
   height: 28px;
   padding: 0;
   gap: 0;
-  border-radius: 8px;
+  border-radius: 999px;
 }
 
 .sidechat-stop-btn:hover {

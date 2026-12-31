@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Keyboard,
+  ListOrdered,
   Minus,
   Monitor,
   Moon,
@@ -13,6 +14,7 @@ import {
 } from "lucide-react";
 import type { NodeSummary, ResolvedTheme, ThemePreference } from "../../lib/api.js";
 import type { ComposerSendShortcut } from "../../lib/ime.js";
+import type { ComposerBusySendMode } from "../../components/conversation/useSessionQueue.js";
 import {
   stepUiZoomFactor,
   UI_ZOOM_DEFAULT,
@@ -32,6 +34,7 @@ export interface AppearanceSettingsSectionProps {
   themePreference: ThemePreference;
   resolvedTheme: ResolvedTheme;
   sendShortcut: ComposerSendShortcut;
+  busySendMode?: ComposerBusySendMode;
   shortcutLabels: {
     enterOptionLabel: string;
     modEnterOptionLabel: string;
@@ -48,6 +51,7 @@ export interface AppearanceSettingsSectionProps {
   nodes: NodeSummary[];
   onChangeThemePreference: (pref: ThemePreference) => void;
   onChangeSendShortcut: (next: ComposerSendShortcut) => void;
+  onChangeBusySendMode?: (next: ComposerBusySendMode) => void;
   onChangeUiDensity: (next: UiDensityPreference) => void;
   onChangeUiZoom: (nextFactor: number) => void | Promise<void>;
   onToggleAutostart: () => void | Promise<void>;
@@ -60,6 +64,7 @@ export function AppearanceSettingsSection({
   themePreference,
   resolvedTheme,
   sendShortcut,
+  busySendMode = "queue",
   shortcutLabels,
   uiDensity,
   uiZoomFactor,
@@ -73,6 +78,7 @@ export function AppearanceSettingsSection({
   nodes,
   onChangeThemePreference,
   onChangeSendShortcut,
+  onChangeBusySendMode,
   onChangeUiDensity,
   onChangeUiZoom,
   onToggleAutostart,
@@ -169,6 +175,45 @@ export function AppearanceSettingsSection({
                 onClick={() => onChangeSendShortcut("mod_enter")}
               >
                 {shortcutLabels.modEnterOptionLabel}
+              </button>
+            </div>
+          </div>
+
+          {/* Default Busy-Send Mode Preference (Queue vs Steer while running) */}
+          <div className="v2-settings-row" data-testid="settings-busy-send-mode-row">
+            <div style={{ flex: "1 1 240px" }}>
+              <div className="v2-settings-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <ListOrdered size={14} color="var(--accent-primary)" />
+                <span>运行中默认发送行为</span>
+              </div>
+              <div className="v2-settings-row-desc">
+                Agent 执行中按下默认发送键时的行为；仍可随时用{" "}
+                <code className="mono">{sendShortcut === "enter" ? `${runningOnMac ? "⌘" : "Ctrl"}+Enter` : "Alt+Enter"}</code>{" "}
+                临时触发另一动作，按 <code className="mono">Esc</code> 停止。
+              </div>
+            </div>
+            <div className="nous-segmented" role="radiogroup" aria-label="运行中默认发送行为">
+              <button
+                type="button"
+                role="radio"
+                data-testid="settings-busy-mode-queue"
+                aria-checked={busySendMode === "queue"}
+                className="nous-segmented-item"
+                data-active={busySendMode === "queue"}
+                onClick={() => onChangeBusySendMode?.("queue")}
+              >
+                加入队列（推荐）
+              </button>
+              <button
+                type="button"
+                role="radio"
+                data-testid="settings-busy-mode-steer"
+                aria-checked={busySendMode === "steer"}
+                className="nous-segmented-item"
+                data-active={busySendMode === "steer"}
+                onClick={() => onChangeBusySendMode?.("steer")}
+              >
+                立即插话
               </button>
             </div>
           </div>
