@@ -65,7 +65,7 @@ function isAgyLaunchConfig(config: AgyLaunchConfigLike): boolean {
   return false;
 }
 
-function resolveAgyBrainDir(config: AgyLaunchConfigLike): string | undefined {
+export function resolveAgyBrainDir(config: AgyLaunchConfigLike): string | undefined {
   if (!isAgyLaunchConfig(config)) return undefined;
   const args = config.args ?? [];
   const geminiDirRaw = readCliFlagValue(args, "--gemini-dir");
@@ -74,6 +74,22 @@ function resolveAgyBrainDir(config: AgyLaunchConfigLike): string | undefined {
   const appDataDir = appDataDirRaw || "antigravity-cli";
   const appDataRoot = isAbsolute(appDataDir) ? resolve(appDataDir) : resolve(geminiDir, appDataDir);
   return resolve(appDataRoot, "brain");
+}
+
+function validateSafeAgySessionId(sessionId: string): string | undefined {
+  if (typeof sessionId !== "string") return undefined;
+  const cleanId = sessionId.trim();
+  if (
+    !cleanId ||
+    cleanId.includes("/") ||
+    cleanId.includes("\\") ||
+    cleanId.includes("..") ||
+    cleanId.includes("\0") ||
+    (!SAFE_UUID_RE.test(cleanId) && !SAFE_SESSION_ID_RE.test(cleanId))
+  ) {
+    return undefined;
+  }
+  return cleanId;
 }
 
 /**
@@ -88,18 +104,8 @@ export function deriveAgySessionTasksDir(
 ): string | undefined {
   const brainDir = resolveAgyBrainDir(config);
   if (!brainDir) return undefined;
-  if (typeof sessionId !== "string") return undefined;
-  const cleanId = sessionId.trim();
-  if (
-    !cleanId ||
-    cleanId.includes("/") ||
-    cleanId.includes("\\") ||
-    cleanId.includes("..") ||
-    cleanId.includes("\0") ||
-    (!SAFE_UUID_RE.test(cleanId) && !SAFE_SESSION_ID_RE.test(cleanId))
-  ) {
-    return undefined;
-  }
+  const cleanId = validateSafeAgySessionId(sessionId);
+  if (!cleanId) return undefined;
 
   const tasksDir = resolve(brainDir, cleanId, ".system_generated", "tasks");
   const rel = relative(brainDir, tasksDir);
@@ -108,6 +114,30 @@ export function deriveAgySessionTasksDir(
   }
 
   return tasksDir;
+}
+
+/**
+ * Deterministically derives an AGY session's local `.system_generated/swarm` directory
+ * (`<appDataRoot>/brain/<sessionId>/.system_generated/swarm`) using strict path-traversal
+ * containment under `resolveAgyBrainDir(config)`. Returns `undefined` for non-AGY launch
+ * configs or invalid/traversal `sessionId` values.
+ */
+export function deriveAgySessionSwarmDir(
+  config: AgyLaunchConfigLike,
+  sessionId: string,
+): string | undefined {
+  const brainDir = resolveAgyBrainDir(config);
+  if (!brainDir) return undefined;
+  const cleanId = validateSafeAgySessionId(sessionId);
+  if (!cleanId) return undefined;
+
+  const swarmDir = resolve(brainDir, cleanId, ".system_generated", "swarm");
+  const rel = relative(brainDir, swarmDir);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    return undefined;
+  }
+
+  return swarmDir;
 }
 
 /**

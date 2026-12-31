@@ -83,12 +83,21 @@ import {
   type ClassifiedProviderError,
 } from "./error-classifier.js";
 import {
+  deriveAgySessionSwarmDir,
   deriveAgySessionTasksDir,
   deriveAgySubagentLogUri,
   readSubagentInitialPromptFromTranscript,
   SubagentTranscriptReader,
   unwrapJsonQuotedString,
 } from "./subagent-transcript.js";
+import {
+  AgySwarmBoardReader,
+  collectSwarmAndSubagentFileSignatures,
+  readAgySwarmMembers,
+  readAgySwarmPlan,
+  stripAgySwarmOpenBoardHint,
+  type SwarmFileSignature,
+} from "./agy-swarm.js";
 import {
   AcpWarmPool,
   NEUTRAL_WARM_POOL_CWD_KEY,
@@ -308,8 +317,21 @@ interface PendingSubagentSpawnMeta {
   promptPreview?: string;
   prompt?: string;
   isAsyncLauncher: boolean;
+  isSwarmSpawn?: boolean;
+  swarmBaseName?: string;
+  swarmTasks?: string[];
+  swarmCopyCount?: number;
   startedAt: number;
   subagentId?: string;
+}
+
+interface TrackedSwarmMemberMeta {
+  name: string;
+  wakeMode?: string;
+  hadWorkingState: boolean;
+  hasBoardPost: boolean;
+  lastBoardPostText?: string;
+  killed: boolean;
 }
 
 export interface OpenClientScheduleTimerInfo {
@@ -347,6 +369,13 @@ interface ActiveTurnContext {
   transcriptReaders: Map<string, SubagentTranscriptReader>;
   transcriptPollTimer: ReturnType<typeof setInterval> | null;
   bgHeartbeatTimer: ReturnType<typeof setInterval> | null;
+  swarmDir?: string;
+  swarmActive: boolean;
+  swarmToolInvoked: boolean;
+  swarmPromptHint: boolean;
+  swarmBoardReader?: AgySwarmBoardReader;
+  swarmMembersByConvId: Map<string, TrackedSwarmMemberMeta>;
+  subagentActivitySeq: number;
   lastToolPlanSignatureByCallId: Map<string, string>;
   hasNativePlan: boolean;
   usageUpdates: AcpUsageMetrics[];
@@ -2345,16 +2374,52 @@ export function extractSubagentSpawnInputMeta(
     ) ||
     (runInBackground && isClaudeAgentOrTaskTool);
 
+  const isSwarmTool = isAgySwarmToolCall(name, title, rawInput);
+  const swarmTasks = isSwarmTool.isSwarm
+    ? extractStringArrayField(rec, ["tasks", "Tasks"])
+    : undefined;
+  const rawSwarmN = isSwarmTool.isSwarm ? rec?.n ?? rec?.N : undefined;
+  const swarmCopyCount =
+    typeof rawSwarmN === "number" && Number.isFinite(rawSwarmN) && rawSwarmN > 1
+      ? Math.trunc(rawSwarmN)
+      : swarmTasks && swarmTasks.length > 0
+        ? swarmTasks.length
+        : undefined;
+  const swarmBaseName = isSwarmTool.isSwarm
+    ? pickNonEmptyString(rec, ["name", "Name"])?.slice(0, 128)
+    : undefined;
+
   return {
     ...(role ? { role } : {}),
-    ...(agentType ? { agentType } : {}),
+    ...(agentType ? { agentType } : isSwarmTool.isSwarm ? { agentType: "swarm" } : {}),
     ...(model ? { model } : {}),
     ...(promptPreview ? { promptPreview } : {}),
     ...(prompt ? { prompt } : {}),
     isAsyncLauncher,
+    ...(isSwarmTool.isSwarm ? { isSwarmSpawn: true } : {}),
+    ...(swarmBaseName ? { swarmBaseName } : {}),
+    ...(swarmTasks && swarmTasks.length > 0 ? { swarmTasks } : {}),
+    ...(swarmCopyCount !== undefined ? { swarmCopyCount } : {}),
     startedAt: Date.now(),
     ...(explicitSubagentId ? { explicitSubagentId } : {}),
   };
+}
+
+function isAgySwarmToolCall(
+  name?: string | null,
+  title?: string | null,
+  rawInput?: unknown,
+): { isSwarm: boolean; action?: string } {
+  const candidates = [name, title]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.replace(/\s+/g, " ").trim());
+  const matchesSwarm = candidates.some((c) =>
+    /^(?:run\s+)?(?:(?:[^\s:/]+[:/])*)?swarm(?:\s*\(.*\)|\s*[:：].*)?$/i.test(c),
+  );
+  if (!matchesSwarm) return { isSwarm: false };
+  const rec = tryParseJsonRecord(rawInput);
+  const action = pickNonEmptyString(rec, ["action", "Action"])?.toLowerCase();
+  return { isSwarm: true, ...(action ? { action } : {}) };
 }
 
 /**
@@ -2501,6 +2566,7 @@ function createTrackedSubagentState(params: {
 
 function emitSubagentSpawnEvent(turn: ActiveTurnContext, state: TrackedSubagentState): void {
   state.spawnEmitted = true;
+  turn.subagentActivitySeq += 1;
   turn.onEvent({
     type: "subagent_spawn",
     subagentId: state.subagentId,
@@ -2528,6 +2594,7 @@ function emitSubagentProgressIfDue(
     return;
   }
   state.lastProgressEmittedAt = now;
+  turn.subagentActivitySeq += 1;
   const errorGroups = toSortedSubagentErrorGroups(state.errorGroups);
   turn.onEvent({
     type: "subagent_progress",
@@ -2558,6 +2625,7 @@ function emitSubagentDoneEvent(
 ): void {
   if (state.doneEmitted) return;
   state.doneEmitted = true;
+  turn.subagentActivitySeq += 1;
   const completedAt = Math.max(state.startedAt, opts.completedAt);
   state.completedAt = completedAt;
   const durationMs = Math.max(0, completedAt - state.startedAt);
@@ -2682,6 +2750,8 @@ function pollSubagentTranscripts(
       } else {
         state.lastEmittedMessageText = ev.text;
       }
+      state.lastActivityAt = Math.max(state.lastActivityAt, ev.createdAt ?? Date.now());
+      turn.subagentActivitySeq += 1;
       turn.onEvent(ev);
     }
 
@@ -2706,9 +2776,448 @@ function pollSubagentTranscripts(
     }
   }
 
-  if (!opts?.subagentId && !hasActiveOpenReader) {
+  if (!opts?.subagentId && !hasActiveOpenReader && !hasActiveSwarmWork(turn)) {
     stopSubagentTranscriptPoller(turn);
   }
+}
+
+function hasActiveSwarmWork(turn: ActiveTurnContext): boolean {
+  if (!turn.swarmActive) return false;
+  if (turn.swarmMembersByConvId.size === 0) return true;
+  for (const [convId, meta] of turn.swarmMembersByConvId.entries()) {
+    if (meta.killed) continue;
+    const state = turn.subagentsById.get(convId);
+    if (!state || !state.doneEmitted || meta.wakeMode === "working") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasActiveTrackedAsyncSubagents(turn: ActiveTurnContext): boolean {
+  if (hasActiveSwarmWork(turn)) return true;
+  for (const sub of turn.subagentsById.values()) {
+    if (!sub.doneEmitted && sub.isAsyncLauncher) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectActiveSubagentsForDiagnostics(turn: ActiveTurnContext): TrackedSubagentState[] {
+  const out: TrackedSubagentState[] = [];
+  for (const sub of turn.subagentsById.values()) {
+    const swarmMeta = turn.swarmMembersByConvId.get(sub.subagentId);
+    if (!sub.doneEmitted || (swarmMeta && !swarmMeta.killed && swarmMeta.wakeMode === "working")) {
+      out.push(sub);
+    }
+  }
+  return out;
+}
+
+function ensureSubagentPollerRunning(turn: ActiveTurnContext): void {
+  if (turn.transcriptPollTimer) return;
+  const timer = setInterval(() => {
+    try {
+      pollAgySwarm(turn, { flushFinal: false });
+      pollSubagentTranscripts(turn, { flushFinal: false });
+    } catch {
+      // Never allow background poll errors to disturb active turns
+    }
+  }, SUBAGENT_TRANSCRIPT_POLL_INTERVAL_MS);
+  timer.unref?.();
+  turn.transcriptPollTimer = timer;
+}
+
+function linkSwarmPendingSpawn(
+  turn: ActiveTurnContext,
+  memberName: string,
+  subagentId: string,
+  knownMemberNamesLower?: ReadonlySet<string>,
+): { parentCallId?: string; meta?: PendingSubagentSpawnMeta; shardTask?: string } {
+  const normMember = memberName.trim().toLowerCase();
+  // Remove already-linked single spawns
+  for (let i = turn.unlinkedPendingSpawns.length - 1; i >= 0; i--) {
+    const entry = turn.unlinkedPendingSpawns[i]!;
+    const isMultiShard =
+      entry.meta.isSwarmSpawn &&
+      ((entry.meta.swarmCopyCount ?? 1) > 1 || (entry.meta.swarmTasks?.length ?? 0) > 0);
+    if (entry.meta.subagentId && !isMultiShard) {
+      turn.unlinkedPendingSpawns.splice(i, 1);
+    }
+  }
+  if (turn.unlinkedPendingSpawns.length === 0) return {};
+
+  // 1. Exact member name match against pending swarm(add) spawn
+  for (let i = 0; i < turn.unlinkedPendingSpawns.length; i++) {
+    const entry = turn.unlinkedPendingSpawns[i]!;
+    const candidateName = (entry.meta.swarmBaseName ?? entry.meta.role)?.trim().toLowerCase();
+    if (candidateName && candidateName === normMember && !entry.meta.subagentId) {
+      turn.unlinkedPendingSpawns.splice(i, 1);
+      entry.meta.subagentId = subagentId;
+      return { parentCallId: entry.callId, meta: entry.meta };
+    }
+  }
+
+  // 2. Sharded/multi-copy swarm(add) match: `<baseName>-<k>`
+  for (let i = 0; i < turn.unlinkedPendingSpawns.length; i++) {
+    const entry = turn.unlinkedPendingSpawns[i]!;
+    if (!entry.meta.isSwarmSpawn) continue;
+    const baseName = (entry.meta.swarmBaseName ?? entry.meta.role)?.trim().toLowerCase();
+    if (!baseName) continue;
+    const shardPrefix = `${baseName}-`;
+    if (normMember.startsWith(shardPrefix)) {
+      const suffix = normMember.slice(shardPrefix.length);
+      if (/^\d+$/.test(suffix)) {
+        const idx = Number.parseInt(suffix, 10) - 1;
+        const shardTask =
+          idx >= 0 && entry.meta.swarmTasks && idx < entry.meta.swarmTasks.length
+            ? entry.meta.swarmTasks[idx]
+            : undefined;
+        if (!entry.meta.subagentId) {
+          entry.meta.subagentId = subagentId;
+        }
+        return { parentCallId: entry.callId, meta: entry.meta, ...(shardTask ? { shardTask } : {}) };
+      }
+    }
+  }
+
+  // 3. FIFO fallback (never steal a pending spawn whose explicit name matches another known member)
+  const canUseForFifo = (entry: { meta: PendingSubagentSpawnMeta }): boolean => {
+    if (entry.meta.subagentId) return false;
+    const named = entry.meta.swarmBaseName?.trim().toLowerCase();
+    if (named && knownMemberNamesLower?.has(named) && named !== normMember) {
+      return false;
+    }
+    return true;
+  };
+  const swarmFifoIdx = turn.unlinkedPendingSpawns.findIndex(
+    (entry) => entry.meta.isSwarmSpawn && canUseForFifo(entry),
+  );
+  if (swarmFifoIdx >= 0) {
+    const [matched] = turn.unlinkedPendingSpawns.splice(swarmFifoIdx, 1);
+    if (matched) {
+      matched.meta.subagentId = subagentId;
+      return { parentCallId: matched.callId, meta: matched.meta };
+    }
+  }
+
+  const anyFifoIdx = turn.unlinkedPendingSpawns.findIndex(canUseForFifo);
+  if (anyFifoIdx >= 0) {
+    const [matched] = turn.unlinkedPendingSpawns.splice(anyFifoIdx, 1);
+    if (matched) {
+      matched.meta.subagentId = subagentId;
+      return { parentCallId: matched.callId, meta: matched.meta };
+    }
+  }
+
+  return {};
+}
+
+function pollAgySwarm(
+  turn: ActiveTurnContext,
+  opts?: { flushFinal?: boolean },
+): boolean {
+  const swarmDir =
+    turn.swarmDir ?? deriveAgySessionSwarmDir(turn.providerConfig, turn.sessionId);
+  if (!swarmDir) return false;
+  turn.swarmDir = swarmDir;
+
+  const snapshot = readAgySwarmMembers(swarmDir);
+  if (!snapshot) return false;
+
+  // For opportunistic discovery (no swarm tool invoked in this turn yet), only activate
+  // if there is at least one non-killed worker so historical dead swarms don't resurrect.
+  if (!turn.swarmToolInvoked && !turn.swarmActive) {
+    const hasAliveWorker = snapshot.members.some((m) => !m.killed);
+    if (!hasAliveWorker) return false;
+  }
+
+  turn.swarmActive = true;
+  if (!turn.swarmBoardReader) {
+    turn.swarmBoardReader = new AgySwarmBoardReader(swarmDir);
+  }
+
+  const plan = readAgySwarmPlan(swarmDir);
+  const now = Date.now();
+  let changed = false;
+
+  // Map member name (lowercase) -> conversationId for board.jsonl author resolution
+  const convIdByMemberName = new Map<string, string>();
+  const knownMemberNamesLower = new Set<string>(snapshot.members.map((m) => m.name.toLowerCase()));
+  const prevWakeModeByConvId = new Map<string, string | undefined>();
+
+  for (const member of snapshot.members) {
+    const existingState = turn.subagentsById.get(member.conversationId);
+    // For purely opportunistic discovery, skip pre-existing killed workers not tracked in this turn
+    if (!turn.swarmToolInvoked && member.killed && !existingState) {
+      continue;
+    }
+
+    convIdByMemberName.set(member.name.toLowerCase(), member.conversationId);
+    const prevTracker = turn.swarmMembersByConvId.get(member.conversationId);
+    prevWakeModeByConvId.set(member.conversationId, prevTracker?.wakeMode);
+
+    const nextWakeMode = member.wakeMode?.toLowerCase();
+    const effectiveModel = member.appliedModel ?? member.model;
+    const planTask =
+      plan?.tasksByMember.get(member.name) ?? plan?.tasksByMember.get(member.name.toLowerCase());
+
+    let state = existingState;
+    if (!state) {
+      const linked = linkSwarmPendingSpawn(
+        turn,
+        member.name,
+        member.conversationId,
+        knownMemberNamesLower,
+      );
+      const rawPrompt = linked.shardTask
+        ? linked.meta?.prompt
+          ? `${linked.shardTask}\n\n${linked.meta.prompt}`
+          : linked.shardTask
+        : linked.meta?.prompt ?? planTask;
+      const prompt = rawPrompt ? rawPrompt.trim().slice(0, SUBAGENT_MAX_PROMPT_CHARS) : undefined;
+      const promptPreview = rawPrompt
+        ? rawPrompt.replace(/\s+/g, " ").trim().slice(0, SUBAGENT_MAX_PROMPT_PREVIEW_CHARS)
+        : linked.meta?.promptPreview;
+
+      state = createTrackedSubagentState({
+        subagentId: member.conversationId,
+        ...(linked.parentCallId ? { parentCallId: linked.parentCallId } : {}),
+        role: member.name,
+        agentType: linked.meta?.agentType ?? "swarm",
+        ...(effectiveModel ?? linked.meta?.model
+          ? { model: effectiveModel ?? linked.meta?.model }
+          : {}),
+        ...(promptPreview ? { promptPreview } : {}),
+        ...(prompt ? { prompt } : {}),
+        startedAt: linked.meta?.startedAt ?? member.createdAtMs ?? now,
+        isAsyncLauncher: true,
+      });
+      turn.subagentsById.set(member.conversationId, state);
+      changed = true;
+    } else {
+      const hadModelBefore = Boolean(state.model);
+      const hadParentCallIdBefore = Boolean(state.parentCallId);
+      if (!state.parentCallId) {
+        const linked = linkSwarmPendingSpawn(
+          turn,
+          member.name,
+          member.conversationId,
+          knownMemberNamesLower,
+        );
+        if (linked.parentCallId) {
+          state.parentCallId = linked.parentCallId;
+          if (!state.promptPreview && linked.meta?.promptPreview) {
+            state.promptPreview = linked.meta.promptPreview;
+          }
+          if (!state.prompt && linked.meta?.prompt) {
+            state.prompt = linked.meta.prompt;
+          }
+          changed = true;
+        }
+      }
+      if (!state.role) state.role = member.name;
+      if (!state.agentType) state.agentType = "swarm";
+      if (effectiveModel && state.model !== effectiveModel) {
+        state.model = effectiveModel;
+        changed = true;
+      }
+      if (!state.promptPreview && planTask) {
+        state.promptPreview = planTask
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, SUBAGENT_MAX_PROMPT_PREVIEW_CHARS);
+        if (!state.prompt) {
+          state.prompt = planTask.trim().slice(0, SUBAGENT_MAX_PROMPT_CHARS);
+        }
+        changed = true;
+      }
+      if (
+        ((!hadModelBefore && Boolean(state.model)) ||
+          (!hadParentCallIdBefore && Boolean(state.parentCallId))) &&
+        state.spawnEmitted
+      ) {
+        emitSubagentSpawnEvent(turn, state);
+      }
+    }
+
+    const tracker: TrackedSwarmMemberMeta = prevTracker ?? {
+      name: member.name,
+      hadWorkingState: false,
+      hasBoardPost: false,
+      killed: false,
+    };
+    tracker.name = member.name;
+    tracker.wakeMode = nextWakeMode;
+    if (nextWakeMode === "working") {
+      tracker.hadWorkingState = true;
+      if (state.doneEmitted) {
+        // Re-woken worker: refresh activity timestamp gracefully without crashing or regressing state
+        state.lastActivityAt = Math.max(state.lastActivityAt, member.updatedAtMs ?? now);
+      }
+    }
+    tracker.killed = member.killed;
+    turn.swarmMembersByConvId.set(member.conversationId, tracker);
+
+    if (!state.spawnEmitted) {
+      emitSubagentSpawnEvent(turn, state);
+      changed = true;
+    }
+
+    if (!state.doneEmitted && !member.killed) {
+      ensureSubagentTranscriptReader(turn, state);
+    }
+  }
+
+  // Incrementally process board.jsonl posts
+  const boardEntries = turn.swarmBoardReader.poll({ flushFinal: opts?.flushFinal });
+  for (const entry of boardEntries) {
+    // Ignore coordinator posts (e.g. briefs mentioning `[done]` instructions)
+    if (
+      entry.authorConversationId === turn.sessionId ||
+      entry.agent?.toLowerCase() === "coordinator"
+    ) {
+      continue;
+    }
+
+    let workerConvId: string | undefined;
+    if (entry.authorConversationId && turn.subagentsById.has(entry.authorConversationId)) {
+      workerConvId = entry.authorConversationId;
+    } else if (entry.agent) {
+      workerConvId = convIdByMemberName.get(entry.agent.toLowerCase());
+      if (!workerConvId) {
+        for (const [cid, meta] of turn.swarmMembersByConvId.entries()) {
+          if (meta.name.toLowerCase() === entry.agent.toLowerCase()) {
+            workerConvId = cid;
+            break;
+          }
+        }
+      }
+    }
+    if (!workerConvId) continue;
+
+    const state = turn.subagentsById.get(workerConvId);
+    const tracker = turn.swarmMembersByConvId.get(workerConvId);
+    if (!state || !tracker) continue;
+
+    const entryTime = entry.timeMs ?? now;
+    state.lastActivityAt = Math.max(state.lastActivityAt, entryTime);
+    tracker.hasBoardPost = true;
+    tracker.lastBoardPostText = entry.text;
+    changed = true;
+
+    const singleLine = entry.text.replace(/\s+/g, " ").trim();
+    const cappedMsg = entry.text.slice(0, SUBAGENT_MAX_FINAL_REPORT_CHARS);
+    const summaryPreview = singleLine
+      ? singleLine.slice(0, SUBAGENT_MAX_SUMMARY_PREVIEW_CHARS)
+      : undefined;
+
+    if (entry.isDonePost) {
+      pollSubagentTranscripts(turn, { subagentId: state.subagentId, flushFinal: true });
+      state.reportedBack = true;
+      state.finalReport = cappedMsg;
+      if (summaryPreview) state.summaryPreview = summaryPreview;
+
+      if (state.lastEmittedMessageText !== cappedMsg) {
+        state.lastEmittedMessageText = cappedMsg;
+        turn.subagentActivitySeq += 1;
+        turn.onEvent({
+          type: "subagent_message",
+          subagentId: state.subagentId,
+          text: cappedMsg,
+          role: "assistant",
+          isFinalReport: true,
+          createdAt: entryTime,
+        });
+      }
+
+      if (!state.doneEmitted) {
+        emitSubagentDoneEvent(turn, state, {
+          status: "completed",
+          completedAt: entryTime,
+          ...(summaryPreview ? { summaryPreview } : {}),
+          finalReport: cappedMsg,
+        });
+      }
+    } else {
+      if (singleLine) {
+        state.currentAction = singleLine.slice(0, 240);
+        if (!state.finalReport && !state.doneEmitted) {
+          state.summaryPreview = summaryPreview;
+        }
+      }
+      const cappedProgressMsg = entry.text.slice(0, 24_000);
+      if (state.lastEmittedMessageText !== cappedProgressMsg) {
+        state.lastEmittedMessageText = cappedProgressMsg;
+        turn.subagentActivitySeq += 1;
+        turn.onEvent({
+          type: "subagent_message",
+          subagentId: state.subagentId,
+          text: cappedProgressMsg,
+          role: "assistant",
+          createdAt: entryTime,
+        });
+      }
+      if (!state.doneEmitted) {
+        emitSubagentProgressIfDue(turn, state, now, true);
+      }
+    }
+  }
+
+  // Handle killed members and wake_mode transitions out of "working" after reporting
+  for (const member of snapshot.members) {
+    const state = turn.subagentsById.get(member.conversationId);
+    const tracker = turn.swarmMembersByConvId.get(member.conversationId);
+    if (!state || !tracker || state.doneEmitted) continue;
+
+    if (member.killed) {
+      pollSubagentTranscripts(turn, { subagentId: state.subagentId, flushFinal: true });
+      emitSubagentDoneEvent(turn, state, {
+        status: "cancelled",
+        completedAt: member.updatedAtMs ?? now,
+      });
+      changed = true;
+      continue;
+    }
+
+    const prevWakeMode = prevWakeModeByConvId.get(member.conversationId);
+    const nextWakeMode = member.wakeMode?.toLowerCase();
+    const transitionedOutOfWorking =
+      prevWakeMode === "working" && Boolean(nextWakeMode) && nextWakeMode !== "working";
+    const hasReported =
+      tracker.hasBoardPost ||
+      state.reportedBack ||
+      Boolean(state.finalReport || state.summaryPreview);
+
+    if (transitionedOutOfWorking && hasReported) {
+      pollSubagentTranscripts(turn, { subagentId: state.subagentId, flushFinal: true });
+      const resolvedFinalReport =
+        state.finalReport ??
+        tracker.lastBoardPostText ??
+        turn.transcriptReaders.get(state.subagentId)?.getLatestProse();
+      const resolvedSummary =
+        state.summaryPreview ??
+        (resolvedFinalReport
+          ? resolvedFinalReport.replace(/\s+/g, " ").trim().slice(0, SUBAGENT_MAX_SUMMARY_PREVIEW_CHARS)
+          : undefined);
+      emitSubagentDoneEvent(turn, state, {
+        status: "completed",
+        completedAt:
+          member.updatedAtMs ??
+          (state.lastActivityAt > state.startedAt ? state.lastActivityAt : now),
+        ...(resolvedSummary ? { summaryPreview: resolvedSummary } : {}),
+        ...(resolvedFinalReport ? { finalReport: resolvedFinalReport } : {}),
+      });
+      changed = true;
+    }
+  }
+
+  if (hasActiveSwarmWork(turn)) {
+    ensureSubagentPollerRunning(turn);
+  }
+
+  return changed;
 }
 
 function ensureSubagentTranscriptReader(
@@ -2733,16 +3242,8 @@ function ensureSubagentTranscriptReader(
   }
   // Immediate incremental poll to hydrate early thinking/model/usage right away
   pollSubagentTranscripts(turn, { subagentId: state.subagentId, flushFinal: false });
-  if (!state.doneEmitted && !turn.transcriptPollTimer) {
-    const timer = setInterval(() => {
-      try {
-        pollSubagentTranscripts(turn, { flushFinal: false });
-      } catch {
-        // Never allow background transcript poll errors to disturb active turns
-      }
-    }, SUBAGENT_TRANSCRIPT_POLL_INTERVAL_MS);
-    timer.unref?.();
-    turn.transcriptPollTimer = timer;
+  if (!state.doneEmitted) {
+    ensureSubagentPollerRunning(turn);
   }
 }
 
@@ -5237,6 +5738,12 @@ export class AcpProviderAdapter {
         transcriptReaders: new Map(),
         transcriptPollTimer: null,
         bgHeartbeatTimer: null,
+        swarmDir: deriveAgySessionSwarmDir(this.config, sessionId),
+        swarmActive: false,
+        swarmToolInvoked: false,
+        swarmPromptHint: /^\/swarm(?:\s|$)/i.test(opts.prompt.trimStart()),
+        swarmMembersByConvId: new Map(),
+        subagentActivitySeq: 0,
         lastToolPlanSignatureByCallId: new Map(),
         hasNativePlan: false,
         usageUpdates: [],
@@ -5284,9 +5791,15 @@ export class AcpProviderAdapter {
       let lastRealActivityAt = Date.now();
       let bgHeartbeatCeilingReached = false;
       const bgTaskLogSignatures = new Map<string, TaskLogSignature>();
+      const swarmAndSubagentSignatures = new Map<string, SwarmFileSignature>();
+      let lastHeartbeatSubagentActivitySeq = 0;
       const bgTasksDir =
         this.turnInactivityTimeoutMs > 0 && this.backgroundTaskHeartbeatMaxMs > 0
           ? deriveAgySessionTasksDir(this.config, sessionId)
+          : undefined;
+      const bgSwarmDir =
+        this.turnInactivityTimeoutMs > 0 && this.backgroundTaskHeartbeatMaxMs > 0
+          ? turnCtx.swarmDir
           : undefined;
 
       const inactivityPromise = new Promise<never>((_, reject) => {
@@ -5300,6 +5813,7 @@ export class AcpProviderAdapter {
           turnCtx.bgHeartbeatTimer = null;
         }
         bgTaskLogSignatures.clear();
+        swarmAndSubagentSignatures.clear();
       };
 
       const clearInactivityTimer = () => {
@@ -5339,6 +5853,7 @@ export class AcpProviderAdapter {
             .catch(() => undefined);
           const openTimers = [...turnCtx.openClientScheduleTimers.values()];
           const openBgCommands = collectOpenBlockingBackgroundCommands(turnCtx);
+          const activeSubagents = collectActiveSubagentsForDiagnostics(turnCtx);
           const streamedPartialText = sanitizeErrorPartialText(turnCtx.textChunks.join(""));
           const streamedNote =
             streamedPartialText !== undefined
@@ -5378,6 +5893,20 @@ export class AcpProviderAdapter {
             timeoutMsg +=
               ` — blocked by unresolved non-daemon background command [${cmdSummary}${extraCount}]${ceilingNote}.${streamedNote}` +
               ` Non-daemon background commands keep the ACP turn open until timeout; use \`IsDaemon: true\` / external daemon for long-running processes or Hub MCP \`nous_schedule_wakeup\` for delayed wakeups.`;
+          } else if (turnCtx.swarmActive || activeSubagents.length > 0) {
+            const workerSummary = activeSubagents
+              .slice(0, 3)
+              .map((s) => s.role || s.subagentId.slice(0, 12))
+              .join(", ");
+            const extraCount =
+              activeSubagents.length > 3 ? ` (+${activeSubagents.length - 3} more)` : "";
+            const ceilingNote = bgHeartbeatCeilingReached
+              ? ` (swarm/subagent heartbeat ceiling ${this.backgroundTaskHeartbeatMaxMs}ms reached)`
+              : "";
+            const label = turnCtx.swarmActive ? "active swarm" : "active async subagents";
+            timeoutMsg +=
+              ` — waiting on ${label}${workerSummary ? ` [${workerSummary}${extraCount}]` : ""}${ceilingNote}.${streamedNote}` +
+              ` No coordinator ACP frame or worker transcript/board progress was observed before the inactivity deadline.`;
           }
           const timeoutErr = new Error(timeoutMsg);
           const classified = classifyProviderError(timeoutErr, {
@@ -5404,9 +5933,27 @@ export class AcpProviderAdapter {
         armInactivityTimerWithDelay(this.turnInactivityTimeoutMs);
       };
 
+      const collectActiveSubagentTranscriptUris = (): string[] => {
+        const uris: string[] = [];
+        for (const sub of turnCtx.subagentsById.values()) {
+          const swarmMeta = turnCtx.swarmMembersByConvId.get(sub.subagentId);
+          const isMonitored =
+            !sub.doneEmitted || (Boolean(swarmMeta) && !swarmMeta!.killed && swarmMeta!.wakeMode === "working");
+          if (!isMonitored) continue;
+          const uri =
+            sub.logAbsoluteUri?.trim() || deriveAgySubagentLogUri(turnCtx.providerConfig, sub.subagentId);
+          if (uri) uris.push(uri);
+        }
+        return uris;
+      };
+
+      const hasHeartbeatMonitorTargets = (openBgCommands: BlockingBackgroundCommandInfo[]): boolean =>
+        (Boolean(bgTasksDir) && openBgCommands.length > 0) ||
+        hasActiveTrackedAsyncSubagents(turnCtx) ||
+        (Boolean(bgSwarmDir) && (turnCtx.swarmActive || turnCtx.swarmPromptHint));
+
       const probeBgTaskLogs = (isBaseline: boolean) => {
         if (
-          !bgTasksDir ||
           this.turnInactivityTimeoutMs <= 0 ||
           this.backgroundTaskHeartbeatMaxMs <= 0 ||
           inactivityTimedOut ||
@@ -5416,42 +5963,102 @@ export class AcpProviderAdapter {
           stopBgHeartbeatProbe();
           return;
         }
-        const openBgCommands = collectOpenBlockingBackgroundCommands(turnCtx);
-        if (openBgCommands.length === 0) {
-          stopBgHeartbeatProbe();
-          return;
-        }
-        let earliestStartMs = openBgCommands[0]!.startedAt;
-        for (let i = 1; i < openBgCommands.length; i++) {
-          if (openBgCommands[i]!.startedAt < earliestStartMs) {
-            earliestStartMs = openBgCommands[i]!.startedAt;
+
+        // Hydrate swarm members/board & worker transcripts on every probe tick
+        if (bgSwarmDir && (turnCtx.swarmActive || turnCtx.swarmPromptHint)) {
+          try {
+            pollAgySwarm(turnCtx, { flushFinal: false });
+          } catch {
+            // Never let swarm polling disturb the active turn
           }
         }
-        const minMtimeMs = earliestStartMs - TASK_LOG_CLOCK_TOLERANCE_MS;
-        const scanned = scanActiveAgyTaskLogs(bgTasksDir, minMtimeMs);
-        if (!scanned) {
+        if (turnCtx.transcriptReaders.size > 0) {
+          try {
+            pollSubagentTranscripts(turnCtx, { flushFinal: false });
+          } catch {
+            // Never let transcript polling disturb the active turn
+          }
+        }
+
+        const openBgCommands = collectOpenBlockingBackgroundCommands(turnCtx);
+        if (!hasHeartbeatMonitorTargets(openBgCommands)) {
+          stopBgHeartbeatProbe();
           return;
         }
 
         let sawProgress = false;
-        if (!isBaseline) {
-          for (const [filename, sig] of scanned.entries()) {
-            const prev = bgTaskLogSignatures.get(filename);
-            if (prev) {
-              if (sig.size > prev.size || sig.mtimeMs > prev.mtimeMs) {
-                sawProgress = true;
-                break;
-              }
-            } else if (sig.size > 0 || sig.mtimeMs >= earliestStartMs) {
-              sawProgress = true;
-              break;
+
+        // 1. Existing AGY background command task-*.log progress detection
+        if (bgTasksDir && openBgCommands.length > 0) {
+          let earliestStartMs = openBgCommands[0]!.startedAt;
+          for (let i = 1; i < openBgCommands.length; i++) {
+            if (openBgCommands[i]!.startedAt < earliestStartMs) {
+              earliestStartMs = openBgCommands[i]!.startedAt;
             }
           }
+          const minMtimeMs = earliestStartMs - TASK_LOG_CLOCK_TOLERANCE_MS;
+          const scanned = scanActiveAgyTaskLogs(bgTasksDir, minMtimeMs);
+          if (scanned) {
+            if (!isBaseline) {
+              for (const [filename, sig] of scanned.entries()) {
+                const prev = bgTaskLogSignatures.get(filename);
+                if (prev) {
+                  if (sig.size > prev.size || sig.mtimeMs > prev.mtimeMs) {
+                    sawProgress = true;
+                    break;
+                  }
+                } else if (sig.size > 0 || sig.mtimeMs >= earliestStartMs) {
+                  sawProgress = true;
+                  break;
+                }
+              }
+            }
+            bgTaskLogSignatures.clear();
+            for (const [filename, sig] of scanned.entries()) {
+              bgTaskLogSignatures.set(filename, sig);
+            }
+          }
+        } else {
+          bgTaskLogSignatures.clear();
         }
 
-        bgTaskLogSignatures.clear();
-        for (const [filename, sig] of scanned.entries()) {
-          bgTaskLogSignatures.set(filename, sig);
+        // 2. Swarm control files (members.json, board.jsonl, plan.json) + active worker transcripts + emitted subagent events
+        const monitorSwarmOrSubagents =
+          hasActiveTrackedAsyncSubagents(turnCtx) ||
+          (Boolean(bgSwarmDir) && (turnCtx.swarmActive || turnCtx.swarmPromptHint));
+        if (monitorSwarmOrSubagents) {
+          const transcriptUris = collectActiveSubagentTranscriptUris();
+          const scannedSwarm = collectSwarmAndSubagentFileSignatures(
+            turnCtx.swarmActive || turnCtx.swarmPromptHint ? bgSwarmDir : undefined,
+            transcriptUris,
+          );
+          if (!isBaseline) {
+            if (turnCtx.subagentActivitySeq > lastHeartbeatSubagentActivitySeq) {
+              sawProgress = true;
+            }
+            if (!sawProgress) {
+              for (const [filePath, sig] of scannedSwarm.entries()) {
+                const prev = swarmAndSubagentSignatures.get(filePath);
+                if (prev) {
+                  if (sig.size > prev.size || sig.mtimeMs > prev.mtimeMs) {
+                    sawProgress = true;
+                    break;
+                  }
+                } else if (sig.size > 0) {
+                  sawProgress = true;
+                  break;
+                }
+              }
+            }
+          }
+          swarmAndSubagentSignatures.clear();
+          for (const [filePath, sig] of scannedSwarm.entries()) {
+            swarmAndSubagentSignatures.set(filePath, sig);
+          }
+          lastHeartbeatSubagentActivitySeq = turnCtx.subagentActivitySeq;
+        } else {
+          swarmAndSubagentSignatures.clear();
+          lastHeartbeatSubagentActivitySeq = turnCtx.subagentActivitySeq;
         }
 
         if (!sawProgress) {
@@ -5472,7 +6079,6 @@ export class AcpProviderAdapter {
 
       const syncBgHeartbeatProbe = () => {
         if (
-          !bgTasksDir ||
           this.turnInactivityTimeoutMs <= 0 ||
           this.backgroundTaskHeartbeatMaxMs <= 0 ||
           inactivityTimedOut ||
@@ -5484,7 +6090,7 @@ export class AcpProviderAdapter {
           return;
         }
         const openBgCommands = collectOpenBlockingBackgroundCommands(turnCtx);
-        if (openBgCommands.length === 0) {
+        if (!hasHeartbeatMonitorTargets(openBgCommands)) {
           stopBgHeartbeatProbe();
           return;
         }
@@ -5496,6 +6102,15 @@ export class AcpProviderAdapter {
           turnCtx.bgHeartbeatTimer.unref?.();
         }
       };
+
+      // Opportunistically hydrate an already-active AGY swarm on resumed sessions
+      if (turnCtx.swarmDir) {
+        try {
+          pollAgySwarm(turnCtx, { flushFinal: false });
+        } catch {
+          // ignore opportunistic hydration error
+        }
+      }
 
       turnCtx.onActivity = () => {
         lastRealActivityAt = Date.now();
@@ -5734,6 +6349,7 @@ export class AcpProviderAdapter {
           lastRealActivityAt = Date.now();
           bgHeartbeatCeilingReached = false;
           armInactivityTimer();
+          syncBgHeartbeatProbe();
           const initialReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
             sessionId,
             prompt: activePromptBlocks,
@@ -5808,6 +6424,7 @@ export class AcpProviderAdapter {
             lastRealActivityAt = Date.now();
             bgHeartbeatCeilingReached = false;
             armInactivityTimer();
+            syncBgHeartbeatProbe();
 
             const retryPromptBlocks: acp.ContentBlock[] = useContinuationPrompt
               ? [{ type: "text", text: AGY_VERIFICATION_SENTINEL_CONTINUATION_PROMPT }]
@@ -5894,8 +6511,13 @@ export class AcpProviderAdapter {
           });
         }
 
-        // Final synchronous transcript flush before settling any still-open async native subagents
-        // so final send_message reports, prose, thoughts, model, and usage are captured cleanly.
+        // Final synchronous swarm & transcript flush before settling any still-open async native subagents
+        // so final board posts, send_message reports, prose, thoughts, model, and usage are captured cleanly.
+        try {
+          pollAgySwarm(turnCtx, { flushFinal: true });
+        } catch {
+          // ignore final swarm flush error
+        }
         for (const sub of turnCtx.subagentsById.values()) {
           if (!sub.doneEmitted) {
             ensureSubagentTranscriptReader(turnCtx, sub);
@@ -5931,18 +6553,21 @@ export class AcpProviderAdapter {
           });
         }
 
-        const finalText = turnCtx.textChunks.join("");
+        const rawFinalText = turnCtx.textChunks.join("");
         const trailingText = turnCtx.trailingTextChunks.join("");
         if (
           promptRes.stopReason !== "cancelled" &&
           !opts.signal?.aborted &&
           !turnCtx.externalAborted &&
           isAgyAcpConfig(this.config) &&
-          (isAgyVerificationRequiredSentinel(finalText) ||
+          (isAgyVerificationRequiredSentinel(rawFinalText) ||
             (trailingText.length > 0 && isAgyVerificationRequiredSentinel(trailingText)))
         ) {
           throw buildAgyVerificationSentinelError();
         }
+        const finalText = isAgyAcpConfig(this.config)
+          ? stripAgySwarmOpenBoardHint(rawFinalText)
+          : rawFinalText;
         closeDanglingToolCalls(
           turnCtx,
           promptRes.stopReason === "cancelled" || Boolean(opts.signal?.aborted),
@@ -6936,6 +7561,24 @@ export class AcpProviderAdapter {
             }
           }
 
+          // Trigger #3: AGY native `swarm` tool call -> hydrate `.system_generated/swarm/`
+          // (`members.json`, `plan.json`, `board.jsonl`) even when ACP `tool_call_update` omits worker IDs (`output: "{}"`)
+          if (!isSubagentTool) {
+            const swarmToolInfo = isAgySwarmToolCall(effName, effTitle, effRawInput);
+            if (swarmToolInfo.isSwarm) {
+              turn.swarmToolInvoked = true;
+              turn.swarmActive = true;
+              try {
+                pollAgySwarm(turn, { flushFinal: false });
+              } catch {
+                // Never allow swarm filesystem errors to break tool completion
+              }
+              if (hasActiveSwarmWork(turn)) {
+                ensureSubagentPollerRunning(turn);
+              }
+            }
+          }
+
           const spawnMeta = !isSubagentTool
             ? turn.subagentSpawnByParentCallId.get(toolCallId)
             : undefined;
@@ -7039,6 +7682,7 @@ export class AcpProviderAdapter {
             ...(resolvedSubagentId ? { subagentId: resolvedSubagentId } : {}),
             ...(resolvedSubagentRole ? { subagentRole: resolvedSubagentRole } : {}),
           });
+          turn.onToolStateChanged?.();
         };
 
         switch (u.sessionUpdate) {
@@ -7060,6 +7704,7 @@ export class AcpProviderAdapter {
                     subState.lastActivityAt = Date.now();
                     subState.lastEmittedMessageText = subText.slice(0, 24_000);
                   }
+                  turn.subagentActivitySeq += 1;
                   turn.onEvent({
                     type: "subagent_message",
                     subagentId: chunkSubId,
@@ -7097,6 +7742,7 @@ export class AcpProviderAdapter {
                     subState.thinkingPreview = subThought.replace(/\s+/g, " ").trim().slice(0, 400);
                     subState.lastEmittedThoughtText = subThought.slice(0, 8_000);
                   }
+                  turn.subagentActivitySeq += 1;
                   turn.onEvent({
                     type: "subagent_thought",
                     subagentId: chunkSubId,
@@ -7181,7 +7827,17 @@ export class AcpProviderAdapter {
               turn.mutatingToolCallIds.add(u.toolCallId);
             }
 
-            const isSpawnTool = isNativeSubagentSpawnTool(u.name, u.title, u.rawInput);
+            const swarmToolInfo = isAgySwarmToolCall(u.name, u.title, u.rawInput);
+            if (swarmToolInfo.isSwarm) {
+              turn.swarmToolInvoked = true;
+              turn.swarmActive = true;
+            }
+            const isSpawnTool =
+              isNativeSubagentSpawnTool(u.name, u.title, u.rawInput) ||
+              (swarmToolInfo.isSwarm &&
+                (!swarmToolInfo.action ||
+                  swarmToolInfo.action === "add" ||
+                  swarmToolInfo.action === "spawn"));
             const subagentChildCtx = extractSubagentMetaFromUpdateEnvelope(
               u.toolCallId,
               rawMeta,
@@ -7295,6 +7951,14 @@ export class AcpProviderAdapter {
                 if (!state.spawnEmitted) {
                   emitSubagentSpawnEvent(turn, state);
                 }
+              }
+            }
+
+            if (swarmToolInfo.isSwarm && !isSubagentTool) {
+              try {
+                pollAgySwarm(turn, { flushFinal: false });
+              } catch {
+                // ignore swarm hydration error on tool start
               }
             }
 
