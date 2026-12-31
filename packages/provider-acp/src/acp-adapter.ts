@@ -168,12 +168,24 @@ export interface AcpServerLaunchConfig {
   backgroundTaskHeartbeatProbeMs?: number;
   /** Bounded grace timeout (ms) waiting for an in-flight `session/prompt` to settle after sending `session/cancel` for a `cancel_redirect` steer (default 5_000 ms). */
   interruptCancelGraceMs?: number;
+  /** Bounded same-session retries when AGY swallows a transient HTTP 403 Verification Required banner (default 1, 0 disables). */
+  agyVerificationSentinelMaxRetries?: number;
+  /** Backoff delay (ms) before retrying an AGY swallowed HTTP 403 sentinel on the same session (default 6_000 ms). */
+  agyVerificationSentinelRetryDelayMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
   idleTimeoutMs?: number;
   /** Maximum simultaneous warm processes per adapter (default 8). */
   maxWarmProcesses?: number;
   /** Optional external pre-initialized Warm ACP Process Pool to eliminate cold-start `initialize` latency. */
   warmPool?: AcpWarmPool;
+}
+
+export interface AcpAdapterOptions {
+  warmPool?: AcpWarmPool;
+  /** Bounded same-session retries when AGY swallows a transient HTTP 403 Verification Required banner (default 1, 0 disables). */
+  agyVerificationSentinelMaxRetries?: number;
+  /** Backoff delay (ms) before retrying an AGY swallowed HTTP 403 sentinel on the same session (default 6_000 ms). */
+  agyVerificationSentinelRetryDelayMs?: number;
 }
 
 export interface AcpApprovalPrompt {
@@ -316,6 +328,8 @@ interface ActiveTurnContext {
   onEvent: (event: CanonicalTurnEvent) => void;
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   textChunks: string[];
+  /** Assistant text chunks emitted since the last parent `tool_call` or prompt round boundary (for mid-turn AGY 403 sentinel detection). */
+  trailingTextChunks: string[];
   toolStartTimes: Map<string, number>;
   closedToolCallIds: Set<string>;
   toolNamesByCallId: Map<
@@ -3615,6 +3629,10 @@ export const DEFAULT_TURN_INACTIVITY_TIMEOUT_MS = 300_000;
 export const DEFAULT_BACKGROUND_TASK_HEARTBEAT_MAX_MS = 30 * 60 * 1_000;
 export const DEFAULT_BACKGROUND_TASK_HEARTBEAT_PROBE_MS = 10_000;
 export const DEFAULT_INTERRUPT_CANCEL_GRACE_MS = 5_000;
+export const DEFAULT_AGY_VERIFICATION_SENTINEL_MAX_RETRIES = 1;
+export const DEFAULT_AGY_VERIFICATION_SENTINEL_RETRY_DELAY_MS = 6_000;
+const AGY_VERIFICATION_SENTINEL_CONTINUATION_PROMPT =
+  "Your previous step ended abruptly due to a transient provider HTTP 403 (Verification Required) response. Continue from where you left off without repeating already-completed mutating tool calls.";
 
 function isAcpCancelledPromptError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -3735,6 +3753,8 @@ export class AcpProviderAdapter {
   private readonly backgroundTaskHeartbeatMaxMs: number;
   private readonly backgroundTaskHeartbeatProbeMs: number;
   private readonly interruptCancelGraceMs: number;
+  private readonly agyVerificationSentinelMaxRetries: number;
+  private readonly agyVerificationSentinelRetryDelayMs: number;
   private readonly idleTimeoutMs: number;
   private readonly maxWarmProcesses: number;
   private readonly warmPool?: AcpWarmPool;
@@ -3766,7 +3786,7 @@ export class AcpProviderAdapter {
 
   constructor(
     private readonly config: AcpServerLaunchConfig,
-    opts?: { warmPool?: AcpWarmPool },
+    opts?: AcpAdapterOptions,
   ) {
     this.warmPool = opts?.warmPool ?? config.warmPool;
     this.initTimeoutMs = config.initializeTimeoutMs ?? 35_000;
@@ -3795,6 +3815,18 @@ export class AcpProviderAdapter {
       typeof rawInterruptGraceMs === "number" && Number.isFinite(rawInterruptGraceMs) && rawInterruptGraceMs > 0
         ? Math.max(50, Math.trunc(rawInterruptGraceMs))
         : DEFAULT_INTERRUPT_CANCEL_GRACE_MS;
+    const rawSentinelMaxRetries =
+      opts?.agyVerificationSentinelMaxRetries ?? config.agyVerificationSentinelMaxRetries;
+    this.agyVerificationSentinelMaxRetries =
+      typeof rawSentinelMaxRetries === "number" && Number.isFinite(rawSentinelMaxRetries)
+        ? Math.max(0, Math.trunc(rawSentinelMaxRetries))
+        : DEFAULT_AGY_VERIFICATION_SENTINEL_MAX_RETRIES;
+    const rawSentinelRetryDelayMs =
+      opts?.agyVerificationSentinelRetryDelayMs ?? config.agyVerificationSentinelRetryDelayMs;
+    this.agyVerificationSentinelRetryDelayMs =
+      typeof rawSentinelRetryDelayMs === "number" && Number.isFinite(rawSentinelRetryDelayMs)
+        ? Math.max(0, Math.trunc(rawSentinelRetryDelayMs))
+        : DEFAULT_AGY_VERIFICATION_SENTINEL_RETRY_DELAY_MS;
     this.idleTimeoutMs = config.idleTimeoutMs ?? 300_000;
     this.maxWarmProcesses = config.maxWarmProcesses ?? 8;
   }
@@ -5193,6 +5225,7 @@ export class AcpProviderAdapter {
         onEvent: opts.onEvent,
         onApprovalRequest: opts.onApprovalRequest,
         textChunks: [],
+        trailingTextChunks: [],
         toolStartTimes: new Map(),
         closedToolCallIds: new Set(),
         toolNamesByCallId: new Map(),
@@ -5528,8 +5561,42 @@ export class AcpProviderAdapter {
         interruptCancelGraceTimer.unref?.();
       };
 
+      let cancelBackoffSleep: (() => void) | null = null;
+      const sleepWithAbort = (delayMs: number): Promise<boolean> => {
+        if (opts.signal?.aborted || turnCtx.externalAborted) {
+          return Promise.resolve(false);
+        }
+        if (delayMs <= 0) {
+          return Promise.resolve(true);
+        }
+        return new Promise<boolean>((resolveSleep) => {
+          let settled = false;
+          const finish = (completed: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            opts.signal?.removeEventListener("abort", onSleepAbort);
+            if (cancelBackoffSleep === onSleepAbort) {
+              cancelBackoffSleep = null;
+            }
+            resolveSleep(completed);
+          };
+          const onSleepAbort = () => finish(false);
+          cancelBackoffSleep = onSleepAbort;
+          opts.signal?.addEventListener("abort", onSleepAbort, { once: true });
+          const timer = setTimeout(() => {
+            finish(!opts.signal?.aborted && !turnCtx.externalAborted);
+          }, delayMs);
+          timer.unref?.();
+          if (opts.signal?.aborted || turnCtx.externalAborted) {
+            finish(false);
+          }
+        });
+      };
+
       const onAbort = () => {
         turnCtx.externalAborted = true;
+        cancelBackoffSleep?.();
         clearInterruptCancelGraceTimer();
         interruptCancelInFlight = false;
         clearInactivityTimer();
@@ -5617,17 +5684,147 @@ export class AcpProviderAdapter {
           activeEntry.supportsImagePrompt,
         );
         const roundUsages: AcpUsageMetrics[] = [];
-        lastRealActivityAt = Date.now();
-        bgHeartbeatCeilingReached = false;
-        armInactivityTimer();
-        const firstPromptReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
-          sessionId,
-          prompt: promptBlocks,
-        });
-        firstPromptReq.catch(() => undefined);
-        let { promptRes, interruptedByRedirect } = await awaitPromptRound(firstPromptReq, {
-          checkPreQueuedInterrupt: true,
-        });
+        let sentinelRetryCount = 0;
+
+        const buildAgyVerificationSentinelError = (): AcpTurnError => {
+          const mutatingCalls = turnCtx.mutatingToolCallIds.size;
+          const sentinelErr = Object.assign(
+            new Error(
+              "AGY_VERIFICATION_REQUIRED: Upstream AGY provider returned a swallowed HTTP 403 Verification Required banner instead of completing the turn.",
+            ),
+            {
+              code: "AGY_VERIFICATION_REQUIRED",
+              httpStatus: 403,
+            },
+          );
+          const baseClassified = classifyProviderError(sentinelErr, {
+            stderr: activeEntry.stderrBuf,
+            provider: this.config.id,
+            httpStatus: 403,
+          });
+          const classified: ClassifiedProviderError = {
+            ...baseClassified,
+            errorClass: "auth_expired",
+            retryableForFailover: mutatingCalls === 0,
+            httpStatus: 403,
+          };
+          return new AcpTurnError(sentinelErr, classified, mutatingCalls);
+        };
+
+        const stripSwallowedSentinelChunks = (trailingMatched: boolean): void => {
+          if (trailingMatched && turnCtx.trailingTextChunks.length > 0) {
+            const dropCount = Math.min(turnCtx.trailingTextChunks.length, turnCtx.textChunks.length);
+            if (dropCount > 0) {
+              turnCtx.textChunks.splice(turnCtx.textChunks.length - dropCount, dropCount);
+            }
+            if (turnCtx.textChunks.join("").trim().length === 0) {
+              turnCtx.textChunks.length = 0;
+            }
+          } else {
+            turnCtx.textChunks.length = 0;
+          }
+          turnCtx.trailingTextChunks.length = 0;
+        };
+
+        const runPromptRoundWithSentinelRetry = async (
+          activePromptBlocks: acp.ContentBlock[],
+          roundOpts?: { checkPreQueuedInterrupt?: boolean },
+        ): Promise<{ promptRes: acp.PromptResponse; interruptedByRedirect: boolean }> => {
+          turnCtx.trailingTextChunks.length = 0;
+          lastRealActivityAt = Date.now();
+          bgHeartbeatCeilingReached = false;
+          armInactivityTimer();
+          const initialReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
+            sessionId,
+            prompt: activePromptBlocks,
+          });
+          initialReq.catch(() => undefined);
+          let roundResult = await awaitPromptRound(initialReq, roundOpts);
+          let hadPriorToolCallsInRound = false;
+
+          for (;;) {
+            if (
+              roundResult.promptRes.stopReason === "cancelled" ||
+              roundResult.interruptedByRedirect ||
+              opts.signal?.aborted ||
+              turnCtx.externalAborted ||
+              !isAgyAcpConfig(this.config)
+            ) {
+              return roundResult;
+            }
+            const fullTextNow = turnCtx.textChunks.join("");
+            const trailingTextNow = turnCtx.trailingTextChunks.join("");
+            const fullMatched = isAgyVerificationRequiredSentinel(fullTextNow);
+            const trailingMatched =
+              trailingTextNow.length > 0 && isAgyVerificationRequiredSentinel(trailingTextNow);
+            if (!fullMatched && !trailingMatched) {
+              return roundResult;
+            }
+
+            if (
+              sentinelRetryCount >= this.agyVerificationSentinelMaxRetries ||
+              !activeEntry.alive
+            ) {
+              throw buildAgyVerificationSentinelError();
+            }
+
+            clearInactivityTimer();
+            const sleptCleanly = await sleepWithAbort(this.agyVerificationSentinelRetryDelayMs);
+            if (!sleptCleanly || opts.signal?.aborted || turnCtx.externalAborted) {
+              stripSwallowedSentinelChunks(trailingMatched);
+              return {
+                promptRes: { ...roundResult.promptRes, stopReason: "cancelled" },
+                interruptedByRedirect: false,
+              };
+            }
+            if (!activeEntry.alive) {
+              throw buildAgyVerificationSentinelError();
+            }
+
+            const roundUsage = extractTurnUsage(roundResult.promptRes, turnCtx, this.config.id);
+            if (roundUsage) {
+              roundUsages.push(roundUsage);
+              turnCtx.priorRoundUsage = mergeTurnUsageRounds(roundUsages);
+            }
+            if (turnCtx.roundToolCallIds.size > 0 || turnCtx.mutatingToolCallIds.size > 0) {
+              hadPriorToolCallsInRound = true;
+            }
+            const useContinuationPrompt = hadPriorToolCallsInRound;
+
+            sentinelRetryCount += 1;
+            console.warn(
+              `[provider-acp] AGY swallowed HTTP 403 sentinel detected on session ${sessionId}; retrying (${sentinelRetryCount}/${this.agyVerificationSentinelMaxRetries}) after ${this.agyVerificationSentinelRetryDelayMs}ms backoff (${useContinuationPrompt ? "continuation" : "same-prompt"}).`,
+            );
+
+            stripSwallowedSentinelChunks(trailingMatched);
+            turnCtx.usageUpdates = [];
+            turnCtx.lastUsageUpdate = null;
+            turnCtx.peakContextTokens = null;
+            turnCtx.roundToolCallIds.clear();
+            turnCtx.closedToolCallIds.clear();
+            turnCtx.openClientScheduleTimers.clear();
+            turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
+
+            lastRealActivityAt = Date.now();
+            bgHeartbeatCeilingReached = false;
+            armInactivityTimer();
+
+            const retryPromptBlocks: acp.ContentBlock[] = useContinuationPrompt
+              ? [{ type: "text", text: AGY_VERIFICATION_SENTINEL_CONTINUATION_PROMPT }]
+              : activePromptBlocks;
+            const retryReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
+              sessionId,
+              prompt: retryPromptBlocks,
+            });
+            retryReq.catch(() => undefined);
+            roundResult = await awaitPromptRound(retryReq);
+          }
+        };
+
+        let { promptRes, interruptedByRedirect } = await runPromptRoundWithSentinelRetry(
+          promptBlocks,
+          { checkPreQueuedInterrupt: true },
+        );
 
         // Drain any non-native queued steers (including `cancel_redirect` interrupts) seamlessly
         // inside the same `runTurn()` loop reusing the exact same `sessionId` (`nativeSessionRef`),
@@ -5661,15 +5858,9 @@ export class AcpProviderAdapter {
             mode: nextSteer.mode,
             consumedAt: Date.now(),
           });
-          lastRealActivityAt = Date.now();
-          bgHeartbeatCeilingReached = false;
-          armInactivityTimer();
-          const steerPromptReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
-            sessionId,
-            prompt: [{ type: "text", text: nextSteer.text }],
-          });
-          steerPromptReq.catch(() => undefined);
-          ({ promptRes, interruptedByRedirect } = await awaitPromptRound(steerPromptReq));
+          const steerPromptBlocks: acp.ContentBlock[] = [{ type: "text", text: nextSteer.text }];
+          ({ promptRes, interruptedByRedirect } =
+            await runPromptRoundWithSentinelRetry(steerPromptBlocks));
         }
 
         const finalRoundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
@@ -5741,34 +5932,16 @@ export class AcpProviderAdapter {
         }
 
         const finalText = turnCtx.textChunks.join("");
+        const trailingText = turnCtx.trailingTextChunks.join("");
         if (
           promptRes.stopReason !== "cancelled" &&
           !opts.signal?.aborted &&
+          !turnCtx.externalAborted &&
           isAgyAcpConfig(this.config) &&
-          isAgyVerificationRequiredSentinel(finalText)
+          (isAgyVerificationRequiredSentinel(finalText) ||
+            (trailingText.length > 0 && isAgyVerificationRequiredSentinel(trailingText)))
         ) {
-          const mutatingCalls = turnCtx.mutatingToolCallIds.size;
-          const sentinelErr = Object.assign(
-            new Error(
-              "AGY_VERIFICATION_REQUIRED: Upstream AGY provider returned a swallowed HTTP 403 Verification Required banner instead of completing the turn.",
-            ),
-            {
-              code: "AGY_VERIFICATION_REQUIRED",
-              httpStatus: 403,
-            },
-          );
-          const baseClassified = classifyProviderError(sentinelErr, {
-            stderr: activeEntry.stderrBuf,
-            provider: this.config.id,
-            httpStatus: 403,
-          });
-          const classified: ClassifiedProviderError = {
-            ...baseClassified,
-            errorClass: "auth_expired",
-            retryableForFailover: mutatingCalls === 0,
-            httpStatus: 403,
-          };
-          throw new AcpTurnError(sentinelErr, classified, mutatingCalls);
+          throw buildAgyVerificationSentinelError();
         }
         closeDanglingToolCalls(
           turnCtx,
@@ -6901,6 +7074,7 @@ export class AcpProviderAdapter {
                 turn.genTimer.onTokenDelta(Date.now());
               }
               turn.textChunks.push(u.content.text);
+              turn.trailingTextChunks.push(u.content.text);
               turn.onEvent({ type: "text_delta", text: u.content.text });
             }
             break;
@@ -7133,6 +7307,7 @@ export class AcpProviderAdapter {
                   })
                 : {};
             if (!isSubagentTool) {
+              turn.trailingTextChunks.length = 0;
               turn.roundToolCallIds.add(u.toolCallId);
             }
             turn.toolStartTimes.set(u.toolCallId, now);

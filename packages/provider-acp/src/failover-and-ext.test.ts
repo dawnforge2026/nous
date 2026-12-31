@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -507,6 +507,8 @@ await acp
       command: process.execPath,
       args: [agentScript],
       initializeTimeoutMs: 10_000,
+      agyVerificationSentinelMaxRetries: 0,
+      agyVerificationSentinelRetryDelayMs: 10,
     });
 
     try {
@@ -562,6 +564,292 @@ await acp
       expect(okEvents.some((e) => e.type === "done")).toBe(true);
     } finally {
       await adapter.dispose();
+    }
+  });
+
+  it("retries AGY swallowed HTTP 403 sentinel once on the same session (zero-tool, mid-turn post-mutation, exhaustion, and abort during backoff)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-agy-verify-retry-"));
+    tempDirs.push(dir);
+    const req = createRequire(import.meta.url);
+    const acpSdkPath = req.resolve("@agentclientprotocol/sdk");
+    const agentScript = join(dir, "mock-agy-retry-agent.mjs");
+    const promptLogPath = join(dir, "prompts.jsonl");
+
+    writeFileSync(
+      agentScript,
+      `
+import { appendFileSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+import * as acp from ${JSON.stringify(pathToFileURL(acpSdkPath).href)};
+
+const promptLogPath = ${JSON.stringify(promptLogPath)};
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+let sessionCounter = 0;
+const sessionState = new Map();
+
+await acp
+  .agent({ name: "mock-agy-retry", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: { loadSession: true },
+    agentInfo: { name: "mock-agy-retry", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => {
+    sessionCounter += 1;
+    const sessionId = \`agy_retry_sess_\${sessionCounter}\`;
+    sessionState.set(sessionId, { attempts: 0, scenario: "" });
+    return { sessionId };
+  })
+  .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+    const sid = ctx.params.sessionId;
+    const text = ctx.params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+    appendFileSync(promptLogPath, JSON.stringify({ sessionId: sid, text }) + "\\n", "utf-8");
+
+    const st = sessionState.get(sid) ?? { attempts: 0, scenario: "" };
+    st.attempts += 1;
+    if (st.attempts === 1) {
+      st.scenario = text;
+    }
+    sessionState.set(sid, st);
+
+    // 1. Zero-tool transient sentinel -> attempt 1 swallows 403, attempt 2 recovers cleanly
+    if (st.scenario.includes("TRANSIENT_ZERO_TOOL")) {
+      if (st.attempts === 1) {
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "\\n⚠ Verification Required\\n" },
+          },
+        });
+        return { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 10 } };
+      }
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Recovered cleanly on same session." },
+        },
+      });
+      return { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 25 } };
+    }
+
+    // 2. Post-mutating-tool mid-turn transient sentinel with earlier prose before tool call
+    if (st.scenario.includes("TRANSIENT_MID_TURN_MUTATION")) {
+      if (st.attempts === 1) {
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Updating src/app.ts now.\\n" },
+          },
+        });
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_mid_edit_1",
+            name: "edit_file",
+            title: "edit_file",
+            rawInput: { path: "src/app.ts" },
+          },
+        });
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_mid_edit_1",
+            status: "completed",
+            rawOutput: { ok: true },
+          },
+        });
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "\\n⚠ Verification Required\\nVerify your account to continue.\\n",
+            },
+          },
+        });
+        return { stopReason: "end_turn" };
+      }
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Finished updating src/app.ts without repeating edits." },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    // 3. Persistent sentinel across attempt 1 and retry 2
+    if (st.scenario.includes("PERSISTENT_SENTINEL")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "\\n⚠ Verification Required\\n" },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    // 4. Abort during backoff sleep
+    if (st.scenario.includes("ABORT_DURING_BACKOFF")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "\\n⚠ Verification Required\\n" },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    return { stopReason: "end_turn" };
+  })
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const readPromptLog = (): Array<{ sessionId: string; text: string }> => {
+      try {
+        const raw = readFileSync(promptLogPath, "utf-8").trim();
+        if (!raw) return [];
+        return raw.split("\n").map((line) => JSON.parse(line) as { sessionId: string; text: string });
+      } catch {
+        return [];
+      }
+    };
+
+    const adapter = new AcpProviderAdapter(
+      {
+        id: "agy-acp",
+        providerFamily: "agy",
+        command: process.execPath,
+        args: [agentScript],
+        initializeTimeoutMs: 10_000,
+      },
+      {
+        agyVerificationSentinelMaxRetries: 1,
+        agyVerificationSentinelRetryDelayMs: 10,
+      },
+    );
+
+    const abortAdapter = new AcpProviderAdapter(
+      {
+        id: "agy-acp",
+        providerFamily: "agy",
+        command: process.execPath,
+        args: [agentScript],
+        initializeTimeoutMs: 10_000,
+      },
+      {
+        agyVerificationSentinelMaxRetries: 1,
+        agyVerificationSentinelRetryDelayMs: 5_000,
+      },
+    );
+
+    try {
+      // Case 1: Zero-tool transient sentinel -> resends original prompt on same sessionId, clean finalText
+      const case1Events: CanonicalTurnEvent[] = [];
+      const res1 = await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRANSIENT_ZERO_TOOL",
+        onEvent: (ev) => case1Events.push(ev),
+      });
+      expect(res1.stopReason).toBe("end_turn");
+      expect(res1.finalText).toBe("Recovered cleanly on same session.");
+      expect(res1.finalText).not.toContain("Verification Required");
+      expect(res1.mutatingToolCalls).toBe(0);
+      expect(case1Events.some((e) => e.type === "done")).toBe(true);
+      expect(res1.usage?.inputTokens).toBe(220);
+      expect(res1.usage?.outputTokens).toBe(35);
+
+      const case1Prompts = readPromptLog().filter((p) => p.sessionId === res1.sessionId);
+      expect(case1Prompts).toHaveLength(2);
+      expect(case1Prompts[0]?.text).toBe("TRANSIENT_ZERO_TOOL");
+      expect(case1Prompts[1]?.text).toBe("TRANSIENT_ZERO_TOOL");
+
+      // Case 2: Post-mutating-tool mid-turn transient sentinel -> detects trailing sentinel, sends continuation prompt on same sessionId
+      const case2Events: CanonicalTurnEvent[] = [];
+      const res2 = await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRANSIENT_MID_TURN_MUTATION",
+        onEvent: (ev) => case2Events.push(ev),
+      });
+      expect(res2.stopReason).toBe("end_turn");
+      expect(res2.finalText).toContain("Updating src/app.ts now.");
+      expect(res2.finalText).toContain("Finished updating src/app.ts without repeating edits.");
+      expect(res2.finalText).not.toContain("Verification Required");
+      expect(res2.mutatingToolCalls).toBe(1);
+      expect(case2Events.some((e) => e.type === "done")).toBe(true);
+
+      const case2Prompts = readPromptLog().filter((p) => p.sessionId === res2.sessionId);
+      expect(case2Prompts).toHaveLength(2);
+      expect(case2Prompts[0]?.text).toBe("TRANSIENT_MID_TURN_MUTATION");
+      expect(case2Prompts[1]?.text).not.toContain("TRANSIENT_MID_TURN_MUTATION");
+      expect(case2Prompts[1]?.text).toContain("transient provider HTTP 403 (Verification Required)");
+      expect(case2Prompts[1]?.text).toContain("without repeating already-completed mutating tool calls");
+
+      // Case 3: Persistent sentinel across attempt #1 and retry #2 -> retries exactly once then throws AcpTurnError
+      const beforeCase3Count = readPromptLog().length;
+      const case3Events: CanonicalTurnEvent[] = [];
+      let case3Err: unknown;
+      try {
+        await adapter.runTurn({
+          cwd: dir,
+          prompt: "PERSISTENT_SENTINEL",
+          onEvent: (ev) => case3Events.push(ev),
+        });
+      } catch (e) {
+        case3Err = e;
+      }
+      expect(case3Events.some((e) => e.type === "done")).toBe(false);
+      expect(case3Err).toBeInstanceOf(AcpTurnError);
+      const typedCase3 = case3Err as AcpTurnError;
+      expect(typedCase3.code).toBe("AGY_VERIFICATION_REQUIRED");
+      expect(typedCase3.classified.errorClass).toBe("auth_expired");
+      expect(typedCase3.classified.httpStatus).toBe(403);
+      expect(typedCase3.classified.retryableForFailover).toBe(true);
+      expect(typedCase3.mutatingToolCalls).toBe(0);
+
+      const case3Prompts = readPromptLog().slice(beforeCase3Count);
+      expect(case3Prompts).toHaveLength(2);
+      expect(case3Prompts[0]?.sessionId).toBe(case3Prompts[1]?.sessionId);
+
+      // Case 4: Abort signal firing during backoff sleep -> cancels immediately without sending retry prompt
+      const beforeCase4Count = readPromptLog().length;
+      const abortController = new AbortController();
+      const abortStartedAt = Date.now();
+      const res4 = await abortAdapter.runTurn({
+        cwd: dir,
+        prompt: "ABORT_DURING_BACKOFF",
+        signal: abortController.signal,
+        onEvent: (ev) => {
+          if (ev.type === "text_delta" && ev.text.includes("Verification Required")) {
+            setTimeout(() => abortController.abort(), 30);
+          }
+        },
+      });
+      const abortElapsedMs = Date.now() - abortStartedAt;
+      expect(res4.stopReason).toBe("cancelled");
+      expect(res4.finalText).not.toContain("Verification Required");
+      expect(abortElapsedMs).toBeLessThan(2_000);
+
+      const case4Prompts = readPromptLog().slice(beforeCase4Count);
+      expect(case4Prompts).toHaveLength(1);
+    } finally {
+      await adapter.dispose();
+      await abortAdapter.dispose();
     }
   });
 });
