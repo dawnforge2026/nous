@@ -90,6 +90,7 @@ export interface FileOpenExternalResult {
 export interface FilePreviewRuntimeOptions {
   allowedRoots: string[];
   browserProfilesDir?: string;
+  profileRootDir?: string;
   homeDir?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
@@ -379,11 +380,16 @@ function findBlockedSensitivePreviewPath(
   pathToCheck: string,
   opts: {
     browserProfilesDir?: string;
+    profileRootDir?: string;
     homeDir?: string;
     platform?: NodeJS.Platform;
   },
 ): string | null {
-  const blocked = findBlockedSensitivePath(pathToCheck);
+  const blocked = findBlockedSensitivePath(pathToCheck, {
+    profileRootDir: opts.profileRootDir,
+    homeDir: opts.homeDir,
+    platform: opts.platform,
+  });
   if (blocked) {
     return blocked;
   }
@@ -407,14 +413,8 @@ function enforceAllowedRootsStrict(
   const cleanNodeRoots = nodeAllowedRoots.map((r) => r.trim()).filter(Boolean);
   const cleanBaseRoots = allowedBaseRoots?.map((r) => r.trim()).filter(Boolean);
 
-  // Fail closed when neither nodeAllowedRoots nor allowedBaseRoots provides any root
-  if (cleanNodeRoots.length === 0 && (!cleanBaseRoots || cleanBaseRoots.length === 0)) {
-    throw new FilePreviewError(
-      "PATH_OUTSIDE_ALLOWED_ROOTS",
-      `Path "${candidatePath}" denied because allowedRoots is empty (fail-closed)`,
-    );
-  }
-
+  // Unified semantics: empty allowedRoots (`[]`) means unrestricted full filesystem access
+  // (sensitive path denylist & `isSensitiveRepoFile` still always apply).
   if (cleanNodeRoots.length > 0) {
     try {
       assertPathWithinAllowedRoots(candidatePath, cleanNodeRoots);
@@ -425,13 +425,7 @@ function enforceAllowedRootsStrict(
       );
     }
   }
-  if (allowedBaseRoots !== undefined) {
-    if (!cleanBaseRoots || cleanBaseRoots.length === 0) {
-      throw new FilePreviewError(
-        "PATH_OUTSIDE_ALLOWED_ROOTS",
-        `Path "${candidatePath}" is outside allowedRoots`,
-      );
-    }
+  if (cleanBaseRoots && cleanBaseRoots.length > 0) {
     try {
       assertPathWithinAllowedRoots(candidatePath, cleanBaseRoots);
     } catch (err) {
@@ -450,6 +444,7 @@ function resolveSafePreviewTarget(
   allowedBaseRoots: string[] | undefined,
   sensitiveOpts: {
     browserProfilesDir?: string;
+    profileRootDir?: string;
     homeDir?: string;
     platform?: NodeJS.Platform;
   } = {},
@@ -480,6 +475,16 @@ function resolveSafePreviewTarget(
 
   // First containment check (resolves symlinks on deepest existing ancestor)
   enforceAllowedRootsStrict(candidate, nodeAllowedRoots, allowedBaseRoots);
+
+  // Check hardened sensitive path denylist BEFORE lstat/realpath so /proc, /sys, /dev, profileRootDir,
+  // and third-party credential stores always fail with SENSITIVE_FILE_BLOCKED
+  const blockedBeforeStat = findBlockedSensitivePreviewPath(candidate, sensitiveOpts);
+  if (blockedBeforeStat) {
+    throw new FilePreviewError(
+      "SENSITIVE_FILE_BLOCKED",
+      `Access to protected credential/config path "${blockedBeforeStat}" is not allowed`,
+    );
+  }
 
   // Verify entry exists and resolve canonical realpath
   try {
@@ -609,7 +614,10 @@ export function detectFilePreviewKind(
  */
 export function readFilePreview(
   rawParams: FilePreviewReadParams | unknown,
-  opts: Pick<FilePreviewRuntimeOptions, "allowedRoots" | "browserProfilesDir" | "homeDir" | "platform">,
+  opts: Pick<
+    FilePreviewRuntimeOptions,
+    "allowedRoots" | "browserProfilesDir" | "profileRootDir" | "homeDir" | "platform"
+  >,
 ): FilePreviewResult {
   const params = parseFilePreviewReadParams(rawParams);
   const { realPath, size, mtimeMs } = resolveSafePreviewTarget(
@@ -619,6 +627,7 @@ export function readFilePreview(
     params.allowedBaseRoots,
     {
       browserProfilesDir: opts.browserProfilesDir,
+      profileRootDir: opts.profileRootDir,
       homeDir: opts.homeDir,
       platform: opts.platform,
     },
@@ -838,6 +847,7 @@ export async function openFileExternally(
     params.allowedBaseRoots,
     {
       browserProfilesDir: opts.browserProfilesDir,
+      profileRootDir: opts.profileRootDir,
       homeDir: opts.homeDir,
       platform: opts.platform,
     },

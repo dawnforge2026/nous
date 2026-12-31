@@ -44,26 +44,26 @@ describe("validateBrowserUploadFiles (fail-closed browser upload security guard)
     return { root, allowed, outside, fakeHome, profilesDir };
   }
 
-  it("fails closed when allowedRoots is empty or whitespace-only", () => {
+  it("allows unrestricted regular files when allowedRoots is empty while still enforcing sensitive path denylist", () => {
     const { allowed, profilesDir, fakeHome } = makeSandboxDirs();
     const okFile = join(allowed, "report.txt");
     writeFileSync(okFile, "hello", "utf-8");
 
-    expect(() =>
+    expect(
       validateBrowserUploadFiles([okFile], {
         allowedRoots: [],
         browserProfilesDir: profilesDir,
         homeDir: fakeHome,
       }),
-    ).toThrow(/UPLOAD_REQUIRES_ALLOWED_ROOTS/);
+    ).toEqual([realpathSync(okFile)]);
 
-    expect(() =>
+    expect(
       validateBrowserUploadFiles([okFile], {
         allowedRoots: ["   "],
         browserProfilesDir: profilesDir,
         homeDir: fakeHome,
       }),
-    ).toThrow(/UPLOAD_REQUIRES_ALLOWED_ROOTS/);
+    ).toEqual([realpathSync(okFile)]);
   });
 
   it("validates file array cardinality (1..10), missing files, directories, and 50 MiB limit", () => {

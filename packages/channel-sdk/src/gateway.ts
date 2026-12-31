@@ -22,7 +22,7 @@ import type {
   ChannelTestMessageResult,
 } from "./types.js";
 
-export type NonOwnerPolicyMode = "ignore" | "read_only_l0";
+export type NonOwnerPolicyMode = "ignore" | "read_only" | "read_only_l0";
 
 export interface BrowserTakeoverCardInput {
   id: string;
@@ -731,7 +731,7 @@ export class ChannelGateway {
       if (this.nonOwnerMode === "ignore") {
         return { status: "non_owner_ignored" };
       }
-      // nonOwnerMode === 'read_only_l0': strictly locked to L0 read-only context
+      // nonOwnerMode === 'read_only' | 'read_only_l0': strictly locked to read-only (L0) context
       // Isolate non-owner traffic into a dedicated guest binding key so group guests never
       // share the owner's private session history or taint it with hasNonOwnerTraffic.
       const guestExternalKey = buildGuestExternalSessionKey(

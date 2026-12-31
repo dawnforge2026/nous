@@ -20,7 +20,11 @@ import {
   ProviderSlashCommandSchema,
   SessionNativeGoalStateSchema,
 } from "./native-capabilities.js";
-import { AcpPermissionPolicySchema, PermissionLevelSchema } from "./policy.js";
+import {
+  AcpPermissionPolicySchema,
+  PermissionLevelSchema,
+  SessionPermissionModeSchema,
+} from "./policy.js";
 
 /**
  * Ephemeral live mid-turn step usage update (EventBus / WS only — NEVER persisted per-step in SQLite).
@@ -440,6 +444,7 @@ export const SubmitTurnRequestSchema = z.object({
   systemContextUpdate: z.string().optional(),
   allowNewRootOnBudgetExceeded: z.boolean().optional(),
   permissionLevel: PermissionLevelSchema.optional(),
+  permissionMode: SessionPermissionModeSchema.optional(),
   acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
   artifacts: z.array(z.unknown()).optional(),
   mcpServers: z.array(McpServerConfigSchema).optional(),

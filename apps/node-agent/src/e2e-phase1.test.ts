@@ -132,6 +132,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
           defaultNodeId: "node-e2e-1",
           defaultProvider: "mock-acp",
           defaultModel: "mock-v1",
+          permissionMode: "ask",
           homeDir: join(workRoot, "bot-home"),
         }),
       })

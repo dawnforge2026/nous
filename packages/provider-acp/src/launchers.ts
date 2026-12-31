@@ -9,8 +9,10 @@ import {
 } from "@nous/node-runtimes";
 import type { AcpPermissionPolicy, PiMcpExposure, ProfileProviderConfig } from "@nous/protocol";
 import {
+  detectProviderFamily,
   mergeCliBypassArgs,
   stripCliBypassFlags,
+  type AcpProviderFamily,
   type AcpServerLaunchConfig,
 } from "./acp-adapter.js";
 
@@ -139,8 +141,14 @@ const DEFAULT_CODEX_ENV_ALLOWLIST = [
   "OPENAI_BASE_URL",
   "CODEX_HOME",
   "CODEX_CONFIG",
+  "INITIAL_AGENT_MODE",
 ];
-const DEFAULT_CLAUDE_ENV_ALLOWLIST = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
+const DEFAULT_CLAUDE_ENV_ALLOWLIST = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "CLAUDE_CONFIG_DIR",
+  "IS_SANDBOX",
+];
 const DEFAULT_GEMINI_ENV_ALLOWLIST = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT"];
 const DEFAULT_OPENCODE_ENV_ALLOWLIST = [
   "OPENAI_API_KEY",
@@ -152,6 +160,8 @@ const DEFAULT_OPENCODE_ENV_ALLOWLIST = [
   "OPENROUTER_API_KEY",
   "OPENCODE_CONFIG",
   "OPENCODE_CONFIG_DIR",
+  "OPENCODE_PERMISSION",
+  "OPENCODE_CONFIG_CONTENT",
 ];
 const DEFAULT_PI_ENV_ALLOWLIST = [
   "OPENAI_API_KEY",
@@ -305,6 +315,7 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
 
   return {
     id: opts.id ?? "agy-acp",
+    providerFamily: "agy",
     command: resolved.command,
     args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_AGY_ENV_ALLOWLIST,
@@ -334,39 +345,6 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
 
 /** Alias for `buildAgyAcpLaunchConfig` supporting repeatable `--add-dir` mounting. */
 export const createAgyAcpLauncherConfig = buildAgyAcpLaunchConfig;
-
-/**
- * Default Codex CLI config override injected whenever Nous enforces permissions (non-bypass
- * or `suppressCliBypass`), preventing Codex's built-in Guardian auto-reviewer from silently
- * approving writes without sending `session/request_permission` to Nous.
- */
-export const CODEX_USER_APPROVALS_REVIEWER_ARGS = ["-c", 'approvals_reviewer="user"'] as const;
-
-/**
- * Returns true if `args` already explicitly configures Codex's `approvals_reviewer` setting
- * via `-c` / `--config`.
- */
-export function hasCodexApprovalsReviewerOverride(args: readonly string[]): boolean {
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if ((arg === "-c" || arg === "--config") && i + 1 < args.length) {
-      const next = args[i + 1]!.trim();
-      if (/^approvals_reviewer\s*=/i.test(next)) {
-        return true;
-      }
-      i += 1;
-      continue;
-    }
-    const trimmed = arg.trim();
-    if (/^(?:-c|--config)=approvals_reviewer\s*=/i.test(trimmed)) {
-      return true;
-    }
-    if (/^-capprovals_reviewer\s*=/i.test(trimmed)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 /**
  * Returns true if `existingCodexConfig` is a JSON plain object string that already explicitly
@@ -415,6 +393,8 @@ export function mergeCodexNonBypassConfigEnv(existingCodexConfig?: string): stri
 
 /**
  * Builds an ACP launch config for Codex (`codex-acp`).
+ * Note: `codex-acp` ignores `-c approvals_reviewer="user"` CLI flags and reads config
+ * exclusively via `CODEX_CONFIG` JSON env and `INITIAL_AGENT_MODE`.
  */
 export function buildCodexAcpLaunchConfig(
   opts: StandardAcpLauncherOptions = {},
@@ -426,19 +406,14 @@ export function buildCodexAcpLaunchConfig(
   const codexHome = opts.extraEnv?.CODEX_HOME
     ? resolve(opts.extraEnv.CODEX_HOME)
     : resolve(homedir(), ".codex");
-  const cliNonBypassArgs = hasCodexApprovalsReviewerOverride(args)
-    ? undefined
-    : [...CODEX_USER_APPROVALS_REVIEWER_ARGS];
   const cliNonBypassEnv = hasCodexApprovalsReviewerInConfigEnv(opts.extraEnv?.CODEX_CONFIG)
     ? undefined
     : { CODEX_CONFIG: mergeCodexNonBypassConfigEnv(opts.extraEnv?.CODEX_CONFIG) };
   const baseAllowlist = opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST;
-  const allowlistEnvKeys =
-    cliNonBypassEnv && !baseAllowlist.includes("CODEX_CONFIG")
-      ? [...baseAllowlist, "CODEX_CONFIG"]
-      : [...baseAllowlist];
+  const allowlistEnvKeys = [...new Set([...baseAllowlist, "CODEX_CONFIG", "INITIAL_AGENT_MODE"])];
   return {
     id: opts.id ?? "codex-acp",
+    providerFamily: "codex",
     command: resolved.command,
     args,
     allowlistEnvKeys,
@@ -447,7 +422,6 @@ export function buildCodexAcpLaunchConfig(
     sandboxAllowReadDirs: [codexHome],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
-    ...(cliNonBypassArgs ? { cliNonBypassArgs } : {}),
     ...(cliNonBypassEnv ? { cliNonBypassEnv } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
@@ -481,9 +455,12 @@ export function buildClaudeAcpLaunchConfig(
   const claudeSandboxPaths = [...new Set([claudeDir, claudeJson])];
   return {
     id: opts.id ?? "claude-acp",
+    providerFamily: "claude",
     command: resolved.command,
     args,
-    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST,
+    allowlistEnvKeys: [
+      ...new Set([...(opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST), "IS_SANDBOX"]),
+    ],
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: claudeSandboxPaths,
     sandboxAllowReadDirs: claudeSandboxPaths,
@@ -522,6 +499,7 @@ export function buildGeminiAcpLaunchConfig(
     : resolve(homedir(), ".gemini");
   return {
     id: opts.id ?? "gemini-cli",
+    providerFamily: "gemini",
     command: resolved.command,
     args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_GEMINI_ENV_ALLOWLIST,
@@ -568,9 +546,16 @@ export function buildOpenCodeAcpLaunchConfig(
       : [opencodeConfigDir, opencodeDataDir];
   return {
     id: opts.id ?? "opencode",
+    providerFamily: "opencode",
     command: resolved.command,
     args,
-    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_OPENCODE_ENV_ALLOWLIST,
+    allowlistEnvKeys: [
+      ...new Set([
+        ...(opts.allowlistEnvKeys ?? DEFAULT_OPENCODE_ENV_ALLOWLIST),
+        "OPENCODE_PERMISSION",
+        "OPENCODE_CONFIG_CONTENT",
+      ]),
+    ],
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs,
     sandboxAllowReadDirs: [...sandboxAllowWriteDirs],
@@ -627,6 +612,7 @@ export function buildPiAcpLaunchConfig(
 
   return {
     id: opts.id ?? "pi-acp",
+    providerFamily: "pi",
     command: resolved.command,
     args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_PI_ENV_ALLOWLIST,
@@ -681,6 +667,10 @@ function normalizeCustomProvider(
   fallbackPolicy?: AcpPermissionPolicy,
   fallbacks?: CustomProviderFallbacks,
 ): AcpServerLaunchConfig {
+  // Resolve providerFamily BEFORE unwrapWindowsCommandShim so Windows `.cmd` unwrapping
+  // into `node.exe <script.js>` never breaks provider detection.
+  const providerFamily: AcpProviderFamily =
+    (cfg as AcpServerLaunchConfig).providerFamily ?? detectProviderFamily(cfg.id, cfg.command);
   const resolved = resolveDirectExecutable(cfg.command);
   const rawArgs = [...resolved.argsPrefix, ...(cfg.args ?? [])];
 
@@ -699,9 +689,7 @@ function normalizeCustomProvider(
     if (!list.includes(abs)) list.push(abs);
   };
 
-  const cmdBase = (cfg.command.split(/[\\/]/).pop() ?? "").toLowerCase();
-  const isAgyProvider =
-    cfg.id === "agy-acp" || cmdBase === "agy" || cmdBase === "agy.exe" || cmdBase === "agy.cmd";
+  const isAgyProvider = providerFamily === "agy";
   const argGeminiDir = extractGeminiDirFromArgs(rawArgs);
   const effectiveGeminiDir = maybeProfile.geminiDir?.trim() || argGeminiDir;
   if (maybeProfile.appDataDir && !rawArgs.includes("--app-data-dir")) {
@@ -730,24 +718,11 @@ function normalizeCustomProvider(
     pushUniqueDir(sandboxAllowWriteDirs, absAntigravity);
     pushUniqueDir(sandboxAllowReadDirs, absAntigravity);
   }
-  const isPiProvider =
-    cfg.id === "pi-acp" ||
-    cmdBase === "nous-pi-acp" ||
-    cmdBase === "nous-pi-acp.cmd" ||
-    cmdBase === "nous-pi-acp.exe";
-  const isClaudeProvider =
-    cfg.id === "claude-acp" ||
-    cmdBase === "claude-agent-acp" ||
-    cmdBase === "claude-agent-acp.cmd" ||
-    cmdBase === "claude-agent-acp.exe" ||
-    cmdBase === "claude-code-acp" ||
-    cmdBase === "claude-code-acp.cmd" ||
-    cmdBase === "claude-code-acp.exe";
-  const isCodexProvider =
-    cfg.id === "codex-acp" ||
-    cmdBase === "codex-acp" ||
-    cmdBase === "codex-acp.cmd" ||
-    cmdBase === "codex-acp.exe";
+  const isPiProvider = providerFamily === "pi";
+  const isClaudeProvider = providerFamily === "claude";
+  const isCodexProvider = providerFamily === "codex";
+  const isGeminiProvider = providerFamily === "gemini";
+  const isOpenCodeProvider = providerFamily === "opencode";
   if (isClaudeProvider) {
     if (!extraEnv.CLAUDE_CONFIG_DIR && fallbacks?.claudeConfigDir?.trim()) {
       extraEnv.CLAUDE_CONFIG_DIR = resolve(fallbacks.claudeConfigDir.trim());
@@ -770,6 +745,23 @@ function normalizeCustomProvider(
       : resolve(homedir(), ".codex");
     pushUniqueDir(sandboxAllowWriteDirs, codexHome);
     pushUniqueDir(sandboxAllowReadDirs, codexHome);
+  }
+  if (isGeminiProvider) {
+    const geminiHome = extraEnv.GEMINI_CLI_HOME
+      ? resolve(extraEnv.GEMINI_CLI_HOME)
+      : resolve(homedir(), ".gemini");
+    pushUniqueDir(sandboxAllowWriteDirs, geminiHome);
+    pushUniqueDir(sandboxAllowReadDirs, geminiHome);
+  }
+  if (isOpenCodeProvider) {
+    const opencodeConfigDir = extraEnv.OPENCODE_CONFIG_DIR
+      ? resolve(extraEnv.OPENCODE_CONFIG_DIR)
+      : resolve(homedir(), ".config", "opencode");
+    const opencodeDataDir = resolve(homedir(), ".local", "share", "opencode");
+    pushUniqueDir(sandboxAllowWriteDirs, opencodeConfigDir);
+    pushUniqueDir(sandboxAllowReadDirs, opencodeConfigDir);
+    pushUniqueDir(sandboxAllowWriteDirs, opencodeDataDir);
+    pushUniqueDir(sandboxAllowReadDirs, opencodeDataDir);
   }
   const explicitPiAgentDir = maybeProfile.piAgentDir?.trim();
   const effectivePiAgentDir =
@@ -871,12 +863,7 @@ function normalizeCustomProvider(
         : undefined,
   );
   const existingCliNonBypass = (cfg as AcpServerLaunchConfig).cliNonBypassArgs ?? [];
-  const mergedCliNonBypass =
-    isCodexProvider &&
-    !hasCodexApprovalsReviewerOverride(args) &&
-    !hasCodexApprovalsReviewerOverride(existingCliNonBypass)
-      ? [...existingCliNonBypass, ...CODEX_USER_APPROVALS_REVIEWER_ARGS]
-      : [...existingCliNonBypass];
+  const mergedCliNonBypass = [...existingCliNonBypass];
   const existingCliNonBypassEnv = (cfg as AcpServerLaunchConfig).cliNonBypassEnv;
   const mergedCliNonBypassEnv: Record<string, string> = { ...(existingCliNonBypassEnv ?? {}) };
   if (
@@ -889,13 +876,26 @@ function normalizeCustomProvider(
     );
   }
   const hasCliNonBypassEnv = Object.keys(mergedCliNonBypassEnv).length > 0;
-  let allowlistEnvKeys = cfg.allowlistEnvKeys;
-  if (hasCliNonBypassEnv && "CODEX_CONFIG" in mergedCliNonBypassEnv) {
+  let allowlistEnvKeys = cfg.allowlistEnvKeys ? [...cfg.allowlistEnvKeys] : undefined;
+  const ensureAllowlistKeys = (keys: readonly string[]) => {
     if (!allowlistEnvKeys) {
-      allowlistEnvKeys = ["CODEX_CONFIG"];
-    } else if (!allowlistEnvKeys.includes("CODEX_CONFIG")) {
-      allowlistEnvKeys = [...allowlistEnvKeys, "CODEX_CONFIG"];
+      allowlistEnvKeys = [...keys];
+    } else {
+      for (const k of keys) {
+        if (!allowlistEnvKeys.includes(k)) {
+          allowlistEnvKeys.push(k);
+        }
+      }
     }
+  };
+  if (isCodexProvider) {
+    ensureAllowlistKeys(["CODEX_CONFIG", "INITIAL_AGENT_MODE"]);
+  } else if (isClaudeProvider) {
+    ensureAllowlistKeys(["IS_SANDBOX"]);
+  } else if (isOpenCodeProvider) {
+    ensureAllowlistKeys(["OPENCODE_PERMISSION", "OPENCODE_CONFIG_CONTENT"]);
+  } else if (hasCliNonBypassEnv && "CODEX_CONFIG" in mergedCliNonBypassEnv) {
+    ensureAllowlistKeys(["CODEX_CONFIG"]);
   }
 
   for (const wDir of sandboxAllowWriteDirs) {
@@ -929,6 +929,7 @@ function normalizeCustomProvider(
 
   return {
     id: cfg.id,
+    providerFamily,
     command: resolved.command,
     args,
     allowlistEnvKeys,

@@ -809,19 +809,22 @@ describe("@nous/provider-acp", () => {
   it("PR #19 [BE-P0-2]: isolates L0 warm pool from L1+bypass, never injects --dangerously-skip-permissions for L0, and refreshes systemContextUpdate on Turn 2+ resume", async () => {
     const cwd = process.cwd();
 
-    // 1. Pool key strictly separates L0 from L1+bypass and L1+auto_l1 from L1+bypass
+    // 1. Pool key strictly separates 3 trust tiers: read_only (L0), interactive (strict_ask/auto_edit), full_access (L1/L2 + auto_l1/bypass)
     const keyL0Bypass = computePoolKey("agy-acp", cwd, null, "L0", "bypass");
     const keyL0Strict = computePoolKey("agy-acp", cwd, null, "L0", "strict_ask");
     const keyL1Bypass = computePoolKey("agy-acp", cwd, null, "L1", "bypass");
     const keyL1Auto = computePoolKey("agy-acp", cwd, null, "L1", "auto_l1");
+    const keyL1Strict = computePoolKey("agy-acp", cwd, null, "L1", "strict_ask");
     const keyL2Bypass = computePoolKey("agy-acp", cwd, null, "L2", "bypass");
     const keyUnspecifiedBypass = computePoolKey("agy-acp", cwd, null, undefined, "bypass");
 
     expect(keyL0Bypass).not.toBe(keyL1Bypass);
     expect(keyL0Bypass).not.toBe(keyL2Bypass);
-    expect(keyL0Bypass).toBe(keyL0Strict); // L0 clamps bypass -> strict_ask
-    expect(keyL1Auto).not.toBe(keyL1Bypass);
-    expect(keyUnspecifiedBypass).not.toBe(keyL1Bypass);
+    expect(keyL0Bypass).toBe(keyL0Strict); // L0 clamps to isolated read_only tier
+    expect(keyL1Auto).toBe(keyL1Bypass); // L1 + auto_l1 & L1 + bypass both map to full_access tier
+    expect(keyL1Strict).not.toBe(keyL1Bypass); // strict_ask maps to interactive tier
+    expect(keyL1Strict).not.toBe(keyL0Bypass); // interactive tier is distinct from read_only tier
+    expect(keyUnspecifiedBypass).toBe(keyL1Bypass); // Owner default resolves to full_access tier
 
     // 2. Spawn args NEVER inject --dangerously-skip-permissions for L0, unspecified, or non-bypass;
     //    even if a legacy/manual config passes it inside args, it is stripped for L0!
@@ -845,15 +848,14 @@ describe("@nous/provider-acp", () => {
     expect(resolveEffectiveSpawnArgs(rawLegacyCfg, "L0", "bypass")).not.toContain(
       "--dangerously-skip-permissions",
     );
-    expect(resolveEffectiveSpawnArgs(agyBypassCfg, undefined, "bypass")).not.toContain(
-      "--dangerously-skip-permissions",
-    );
-    expect(resolveEffectiveSpawnArgs(agyBypassCfg, "L1", "auto_l1")).not.toContain(
-      "--dangerously-skip-permissions",
-    );
     expect(resolveEffectiveSpawnArgs(agyBypassCfg, "L1", "strict_ask")).not.toContain(
       "--dangerously-skip-permissions",
     );
+    expect(
+      resolveEffectiveSpawnArgs(agyBypassCfg, "L1", "auto_l1", undefined, {
+        permissionMode: "auto_edit",
+      }),
+    ).not.toContain("--dangerously-skip-permissions");
     expect(resolveEffectiveSpawnArgs(agyBypassCfg, "L1", "bypass")).toContain(
       "--dangerously-skip-permissions",
     );
@@ -1093,8 +1095,8 @@ describe("@nous/provider-acp", () => {
     // 6. resolveEffectiveSpawnArgs NEVER leaks bypass flags on L0 / undefined / auto_l1 / strict_ask,
     //    even on un-normalized raw configs, and preserves 2-token pairs intact on L1/L2 + bypass
     const rawUnnormalized = {
-      id: "raw-codex",
-      command: "/usr/local/bin/codex-acp",
+      id: "raw-custom",
+      command: "/usr/local/bin/raw-custom-acp",
       args: [
         "--profile",
         "never",
@@ -1113,8 +1115,6 @@ describe("@nous/provider-acp", () => {
 
     for (const [perm, policy] of [
       ["L0", "bypass"],
-      [undefined, "bypass"],
-      ["L1", "auto_l1"],
       ["L1", "strict_ask"],
       ["L2", "strict_ask"],
     ] as const) {
@@ -1124,8 +1124,6 @@ describe("@nous/provider-acp", () => {
         "o3",
         "--ask-for-approval",
         "on-request",
-        "-c",
-        'approvals_reviewer="user"',
       ]);
       expect(resolveEffectiveSpawnArgs(claudeCfg, perm, policy)).toEqual([
         "--permission-mode",
@@ -1209,7 +1207,7 @@ describe("@nous/provider-acp", () => {
       acpPermissionPolicy: "bypass" as const,
     };
     expect(resolveEffectiveSpawnArgs(adversarialCfg, "L0", "bypass")).toEqual(["acp"]);
-    expect(resolveEffectiveSpawnArgs(adversarialCfg, "L1", "auto_l1")).toEqual(["acp"]);
+    expect(resolveEffectiveSpawnArgs(adversarialCfg, "L1", "strict_ask")).toEqual(["acp"]);
   });
 
   it("v0.7.2 [PR-A-P0-3]: computes peakContextTokens accurately without inflating cumulative multi-step cached input", () => {

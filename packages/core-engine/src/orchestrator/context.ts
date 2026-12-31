@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import {
   McpToolGroupSchema,
   normalizeSessionTags,
+  SessionPermissionModeSchema,
   SessionPlanSnapshotSchema,
   type EffortLevel,
   type McpToolGroup,
   type OutboxLane,
+  type SessionPermissionMode,
   type SessionPlanSnapshot,
   type SessionStatus,
   type SyncEntityType,
@@ -422,6 +424,12 @@ export class OrchestratorContext {
       effectiveToolGroups,
       currentModeId: (row.current_mode_id as string | null) ?? null,
       extraConfigOptions,
+      permissionMode:
+        typeof row.permission_mode === "string" &&
+        SessionPermissionModeSchema.safeParse(row.permission_mode).success
+          ? (row.permission_mode as SessionPermissionMode)
+          : null,
+      ownerLockedReadonly: Boolean(row.owner_locked_readonly),
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
       tags,

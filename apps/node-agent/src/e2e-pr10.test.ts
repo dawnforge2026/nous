@@ -148,6 +148,7 @@ describe("PR #10 E2E: Multi-Channel Instance Routing, Feishu Card Polish & Exter
       defaultNodeId: "node-pr10-1",
       defaultProvider: "mock-acp",
       defaultModel: "mock-v1",
+      permissionMode: "ask",
       homeDir: cwdDir,
     });
 
@@ -253,6 +254,7 @@ describe("PR #10 E2E: Multi-Channel Instance Routing, Feishu Card Polish & Exter
           defaultNodeId: "node-pr10-ext",
           defaultProvider: "mock-acp",
           defaultModel: "mock-v1",
+          permissionMode: "ask",
           homeDir: cwdDir,
         }),
       })

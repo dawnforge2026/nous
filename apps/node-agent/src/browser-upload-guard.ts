@@ -1,7 +1,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, posix, win32 } from "node:path";
-import { isSensitiveRepoFile } from "@nous/git-workspace";
+import { findBlockedSensitivePath, isSensitiveRepoFile } from "@nous/git-workspace";
 import { assertPathWithinAllowedRoots, resolveCanonicalPath } from "./allowed-roots.js";
 
 export const MAX_BROWSER_UPLOAD_FILES = 10;
@@ -12,6 +12,7 @@ const FORBIDDEN_DIR_SEGMENTS = new Set([".git", ".ssh", ".aws", ".gnupg", ".kube
 export interface BrowserUploadGuardOptions {
   allowedRoots: string[];
   browserProfilesDir?: string;
+  profileRootDir?: string;
   homeDir?: string;
   platform?: NodeJS.Platform;
 }
@@ -77,15 +78,18 @@ function findForbiddenDirectorySegment(
 }
 
 /**
- * Fail-closed Node-side security guard for `browser.action` (`action === "upload"`).
+ * Node-side security guard for `browser.action` (`action === "upload"`).
  *
  * Enforces:
- * 1. Non-empty `allowedRoots` (FAIL-CLOSED when empty — prevents arbitrary local file exfiltration).
+ * 1. `allowedRoots: []` = unrestricted full access; when `allowedRoots` is non-empty, canonical
+ *    paths must lie strictly inside `allowedRoots`.
  * 2. 1..10 file paths, each resolving via `realpathSync` (blocks missing files & symlink escapes).
- * 3. Canonical path strictly inside `allowedRoots`.
- * 4. Regular file only (`statSync().isFile()`, blocking directories/FIFOs/devices) and `<= 50 MiB`.
- * 5. Blocks `browserProfilesDir`, `~/.nous*` / `.nous*`, `.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`.
- * 6. Blocks sensitive credential/profile/database files via `@nous/git-workspace`'s `isSensitiveRepoFile()`.
+ * 3. Regular file only (`statSync().isFile()`, blocking directories/FIFOs/devices) and `<= 50 MiB`.
+ * 4. Blocks `browserProfilesDir`, `profileRootDir/{secrets,keys,data,browser-profiles,profile.json}`,
+ *    `/proc/`, `/sys/`, `/dev/`, `~/.nous*` / `.nous*`, `.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`,
+ *    third-party credential stores (`~/.claude/`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`,
+ *    `~/.config/gh/hosts.yml`, `~/.config/gcloud/`, `~/.config/opencode/`), and Keychain/Cookie DBs.
+ * 5. Blocks sensitive credential/profile/database files via `@nous/git-workspace`'s `isSensitiveRepoFile()`.
  *
  * Returns canonical `realpathSync` file paths safe to forward to `BrowserBridge.executeAction()`.
  */
@@ -94,11 +98,6 @@ export function validateBrowserUploadFiles(
   opts: BrowserUploadGuardOptions,
 ): string[] {
   const cleanRoots = opts.allowedRoots.map((r) => r.trim()).filter(Boolean);
-  if (cleanRoots.length === 0) {
-    throw new Error(
-      "UPLOAD_REQUIRES_ALLOWED_ROOTS: browser upload requires non-empty allowedRoots",
-    );
-  }
 
   if (!Array.isArray(files) || files.length === 0) {
     throw new Error("UPLOAD_INVALID_FILES: browser upload requires non-empty files array");
@@ -133,8 +132,29 @@ export function validateBrowserUploadFiles(
       throw new Error("UPLOAD_INVALID_FILES: resolved browser upload path must not start with '-'");
     }
 
-    // Check allowedRoots confinement BEFORE exposing file metadata
-    assertPathWithinAllowedRoots(real, cleanRoots, { platform });
+    // Check allowedRoots confinement ONLY when allowedRoots is non-empty
+    if (cleanRoots.length > 0) {
+      assertPathWithinAllowedRoots(real, cleanRoots, { platform });
+    }
+
+    // Check hardened sensitive path denylist BEFORE stat/read so /proc, /sys, /dev, profileRootDir,
+    // and third-party credential stores always fail with UPLOAD_SENSITIVE_PATH
+    const blockedSensitive =
+      findBlockedSensitivePath(rawPath, {
+        profileRootDir: opts.profileRootDir,
+        homeDir: rawHome,
+        platform,
+      }) ??
+      findBlockedSensitivePath(real, {
+        profileRootDir: opts.profileRootDir,
+        homeDir: rawHome,
+        platform,
+      });
+    if (blockedSensitive) {
+      throw new Error(
+        `UPLOAD_SENSITIVE_PATH: browser upload cannot access files inside protected path "${blockedSensitive}"`,
+      );
+    }
 
     let st;
     try {

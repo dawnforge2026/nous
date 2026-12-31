@@ -184,21 +184,13 @@ describe("@nous/node-agent Git Ship Studio E2E (commit, discard, checkout, push,
     );
     expect(roPrRes.status).toBe(200);
 
-    // 7. ALL 4 mutating operations are HARD-DENIED on readOnlyRepo with 403 READ_ONLY_ROOT
-    for (const [ep, payload] of [
-      ["commit", { worktreePath: readOnlyRepo, message: "blocked", stageAll: true }],
-      ["discard", { worktreePath: readOnlyRepo, paths: ["locked.ts"] }],
-      ["checkout", { worktreePath: readOnlyRepo, branch: "feat/blocked", create: true }],
-      ["push", { worktreePath: readOnlyRepo }],
-    ] as const) {
-      const r = await fetch(`${info.baseUrl}/api/v1/nodes/node-e2e-ship/worktrees/${ep}`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-      });
-      expect(r.status, `${ep} must return 403 on readOnlyRepo`).toBe(403);
-      expect(((await r.json()) as { error: string }).error).toBe("READ_ONLY_ROOT");
-    }
+    // 7. Legacy readOnlyRoots runtime blocking removed in PR 1: mutations within allowedRoots succeed
+    const roCommitRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-e2e-ship/worktrees/commit`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worktreePath: readOnlyRepo, message: "allowed-without-readonly-roots", stageAll: true }),
+    });
+    expect(roCommitRes.status).toBe(200);
 
     // 8. Outside allowedRoots rejected (400)
     const outRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-e2e-ship/worktrees/commit`, {

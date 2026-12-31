@@ -20,7 +20,7 @@ describe("Wave A1: CLI profile validate readOnlyRoots inspection & multi-profile
     return dir;
   }
 
-  it("validates canonical readOnlyRoots, flags malformed relative paths, warns on writable overlaps, and checks cross-profile write boundaries", () => {
+  it("validates profile physical isolation without readOnlyRoots coupling and scaffolds default workspaceRoots with empty allowedRoots", () => {
     const baseDir = makeTempRoot("nous-cli-ro-validate");
     const sharedRepo = join(baseDir, "managed-repo");
     mkdirSync(sharedRepo, { recursive: true });
@@ -28,35 +28,25 @@ describe("Wave A1: CLI profile validate readOnlyRoots inspection & multi-profile
     initProfile({ profile: "work", baseDir, port: 18787 });
     initProfile({ profile: "home", baseDir, port: 18788 });
 
-    // 1. Clean one-way isolation: `work` has read-write access to sharedRepo, `home` has readOnlyRoots on sharedRepo -> 0 violations, 0 cross-profile overlap warnings!
+    // 1. Default initialized profiles use unrestricted allowedRoots: [] + non-blocking workspaceRoots
     const workCfg = loadProfile("work", baseDir);
+    const homeCfg = loadProfile("home", baseDir);
+    expect(workCfg.node.allowedRoots).toEqual([]);
+    expect(workCfg.node.workspaceRoots).toEqual([join(workCfg.paths.rootDir, "workspaces")]);
+    expect(homeCfg.node.allowedRoots).toEqual([]);
+    expect(homeCfg.node.workspaceRoots).toEqual([join(homeCfg.paths.rootDir, "workspaces")]);
+
+    // 2. Physical isolation stays clean even if legacy deprecated readOnlyRoots is present in profile.json
     workCfg.node.allowedRoots = [join(workCfg.paths.rootDir, "workspaces"), sharedRepo];
     writeFileSync(profileConfigPath("work", baseDir), JSON.stringify(workCfg, null, 2), "utf-8");
 
-    const homeCfg = loadProfile("home", baseDir);
     homeCfg.node.allowedRoots = [join(homeCfg.paths.rootDir, "workspaces"), sharedRepo];
     homeCfg.node.readOnlyRoots = [sharedRepo];
     writeFileSync(profileConfigPath("home", baseDir), JSON.stringify(homeCfg, null, 2), "utf-8");
 
-    const cleanReport = validateProfilesIsolation(["work", "home"], baseDir);
-    expect(cleanReport.isolated).toBe(true);
-    expect(cleanReport.violations).toEqual([]);
-    expect(cleanReport.warnings).toEqual([]);
-    expect(cleanReport.readOnlyChecks.find((c) => c.profile === "home")?.canonicalReadOnlyRoots).toHaveLength(1);
-
-    // 2. Removing readOnlyRoots from `home` while both share `sharedRepo` -> emits multi-profile write overlap warning!
-    homeCfg.node.readOnlyRoots = [];
-    writeFileSync(profileConfigPath("home", baseDir), JSON.stringify(homeCfg, null, 2), "utf-8");
-    const overlapReport = validateProfilesIsolation(["work", "home"], baseDir);
-    expect(overlapReport.isolated).toBe(true);
-    expect(overlapReport.warnings.some((w) => w.includes("overlapping writable node.allowedRoots"))).toBe(true);
-
-    // 3. Relative path in readOnlyRoots -> violation; readOnlyRoots overlapping own artifactDir -> warning
-    homeCfg.node.readOnlyRoots = ["relative/bad-path", homeCfg.paths.artifactDir];
-    writeFileSync(profileConfigPath("home", baseDir), JSON.stringify(homeCfg, null, 2), "utf-8");
-    const invalidReport = validateProfilesIsolation(["home"], baseDir);
-    expect(invalidReport.isolated).toBe(false);
-    expect(invalidReport.violations.some((v) => v.includes("must be an absolute path"))).toBe(true);
-    expect(invalidReport.warnings.some((w) => w.includes("overlaps writable"))).toBe(true);
+    const report = validateProfilesIsolation(["work", "home"], baseDir);
+    expect(report.isolated).toBe(true);
+    expect(report.violations).toEqual([]);
+    expect(report.readOnlyChecks).toEqual([]);
   });
 });

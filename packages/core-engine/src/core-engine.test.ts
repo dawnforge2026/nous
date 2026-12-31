@@ -4648,9 +4648,19 @@ describe("@nous/core-engine", () => {
 
     const root = orch.createSession({ botId: bot.id, title: "Owner Root" });
     const childL1 = orch.createSession({ botId: bot.id, parentSessionId: root.id, title: "L1 Child" });
-    const childL0NonOwner = orch.createSession({ botId: bot.id, parentSessionId: root.id, title: "Non-owner L0 Turn" });
+    const childL0NonOwner = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Non-owner L0 Turn",
+      ownerLockedReadonly: true,
+    });
     const childL0Bot = orch.createSession({ botId: botL0.id, parentSessionId: childL1.id, title: "L0 Policy Grandchild" });
-    const childL0JobOnly = orch.createSession({ botId: bot.id, parentSessionId: childL1.id, title: "L0 Job Child" });
+    const childL0ReadOnly = orch.createSession({
+      botId: bot.id,
+      parentSessionId: childL1.id,
+      title: "ReadOnly Mode Child",
+      permissionMode: "read_only",
+    });
 
     // Turn on childL0NonOwner runs at L0 (e.g. non-owner IM message)
     const l0Turn = orch.submitTurn({
@@ -4667,37 +4677,37 @@ describe("@nous/core-engine", () => {
       event: { type: "done", finalText: "Read-only reply" },
     });
 
-    // Job-only L0 (child_report eventKind without user_msg)
+    // Read-only session running child_report stays excluded while in read_only mode
     const l0JobTurn = orch.submitTurn({
       callerId: "hub",
       requestId: "r2p02-l0-2",
-      sessionId: childL0JobOnly.id,
+      sessionId: childL0ReadOnly.id,
       userPrompt: "[CHILD_REPORT] read-only",
       permissionLevel: "L0",
       eventKind: "child_report",
     });
     orch.ingestTurnEvent({
-      sessionId: childL0JobOnly.id,
+      sessionId: childL0ReadOnly.id,
       runId: l0JobTurn.runId,
       generation: l0JobTurn.generation,
       event: { type: "done", finalText: "Done" },
     });
 
-    // 1. Root subtree bind MUST include root & childL1, and EXCLUDE all 3 L0 descendants!
+    // 1. Root subtree bind MUST include root & childL1, and EXCLUDE all 3 L0/read_only descendants!
     const rootRes = orch.bindSessionToWorkstream(root.id, ws.id, { includeSubtree: true });
     expect(rootRes.updatedSessionIds.sort()).toEqual([root.id, childL1.id].sort());
     expect(orch.getSession(root.id)?.workstreamId).toBe(ws.id);
     expect(orch.getSession(childL1.id)?.workstreamId).toBe(ws.id);
     expect(orch.getSession(childL0NonOwner.id)?.workstreamId).toBeNull();
     expect(orch.getSession(childL0Bot.id)?.workstreamId).toBeNull();
-    expect(orch.getSession(childL0JobOnly.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childL0ReadOnly.id)?.workstreamId).toBeNull();
 
-    // 2. Non-root subtree bind on childL1 ALSO excludes L0 descendants
+    // 2. Non-root subtree bind on childL1 ALSO excludes L0/read_only descendants
     const ws2 = orch.createWorkstream({ title: "Second Sensitive Workstream" });
     const subRes = orch.bindSessionToWorkstream(childL1.id, ws2.id, { includeSubtree: true });
     expect(subRes.updatedSessionIds).toEqual([childL1.id]);
     expect(orch.getSession(childL0Bot.id)?.workstreamId).toBeNull();
-    expect(orch.getSession(childL0JobOnly.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childL0ReadOnly.id)?.workstreamId).toBeNull();
 
     // 3. Explicit target session itself IS allowed even when L0, while its own L0 descendants remain excluded
     const grandL0 = orch.createSession({ botId: botL0.id, parentSessionId: childL0NonOwner.id, title: "Nested L0" });

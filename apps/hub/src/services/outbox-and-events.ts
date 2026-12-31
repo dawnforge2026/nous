@@ -486,6 +486,9 @@ export function createChannelGatewayHost(deps: {
         if (sess && sess.status !== "closed" && (!routedBot || sess.botId === routedBot.id)) {
           const hasNonOwnerTraffic =
             Boolean(existing.meta.hasNonOwnerTraffic) || !envelope.sender.isOwner;
+          if (!envelope.sender.isOwner) {
+            ctx.orchestrator.lockSessionNonOwnerReadonly(sess.id);
+          }
           if (
             (envelope.channelMeta && Object.keys(envelope.channelMeta).length > 0) ||
             (!envelope.sender.isOwner && !existing.meta.hasNonOwnerTraffic)
@@ -516,6 +519,13 @@ export function createChannelGatewayHost(deps: {
       const session = ctx.orchestrator.createSession({
         botId: bot.id,
         entityKey: `${channelId}:${bindingKey}`,
+        ...(!envelope.sender.isOwner
+          ? {
+              source: `channel:${channelId}:guest`,
+              permissionMode: "read_only" as const,
+              ownerLockedReadonly: true,
+            }
+          : {}),
       });
       ctx.orchestrator.upsertChannelBinding(channelId, bindingKey, session.id, {
         conversationKey,

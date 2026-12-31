@@ -1013,40 +1013,6 @@ export function registerBotRoutes(app: Hono, ctx: HubContext): void {
         bot.homeDir?.trim() ??
         undefined;
 
-      // 2b. Node-level `readOnlyRoots` hard deny (evaluated BEFORE bypass & grants, matching NodeAgent runtime)
-      if (targetNode?.readOnlyRoots && targetNode.readOnlyRoots.length > 0) {
-        const roVerdict = evaluateSimReadOnlyRoots({
-          toolName,
-          inputObj,
-          commandText,
-          filePath: parsed.filePath,
-          readOnlyRoots: targetNode.readOnlyRoots,
-          simCwd,
-          platform: targetNode.platform,
-        });
-        if (roVerdict.blocked) {
-          matchedRules.push({
-            layer: "read_only_root",
-            ruleId: "read_only_root",
-            action: "deny",
-            detail: redactSecrets(roVerdict.detail),
-          });
-          return c.json({
-            ok: true,
-            botId: bot.id,
-            botName: bot.name,
-            toolName,
-            verdict: "deny" as const,
-            effectiveLevel: simulatedLevel,
-            winningLayer: "read_only_root" as const,
-            reason: redactSecrets(
-              `Blocked by Node "${targetNode.id}" readOnlyRoots ("${roVerdict.matchedRoot}"): ${roVerdict.detail}`,
-            ),
-            matchedRules,
-          });
-        }
-      }
-
       // 3. Declarative L2 Invariant guardrails (`INVARIANTS.md` global + bot) — evaluated BEFORE bypass & grants!
       let invariantGuards: InvariantGuardRule[] = [];
       try {

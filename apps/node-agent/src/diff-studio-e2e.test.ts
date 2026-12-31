@@ -166,17 +166,13 @@ describe("@nous/node-agent Diff Studio E2E (commit-log, commit-diff, stage & rea
     });
     expect(roLogRes.status).toBe(200);
 
-    // 5. worktree.stage HARD-DENIED on readOnlyRepo with READ_ONLY_ROOT (HTTP 403)
+    // 5. worktree.stage succeeds cleanly (legacy readOnlyRoots runtime blocking removed in PR 1)
     const roStageRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-e2e-diff/worktrees/stage`, {
       method: "POST",
       headers,
       body: JSON.stringify({ worktreePath: readOnlyRepo, paths: ["locked.txt"], action: "stage" }),
     });
-    expect(roStageRes.status).toBe(403);
-    const roBody = (await roStageRes.json()) as { error: string; message: string };
-    expect(roBody.error).toBe("READ_ONLY_ROOT");
-    expect(roBody.message).toContain("READ_ONLY_ROOT");
-    // Confirm file remains unstaged on disk
-    expect(git(readOnlyRepo, ["diff", "--cached", "--name-only"])).toBe("");
+    expect(roStageRes.status).toBe(200);
+    expect(((await roStageRes.json()) as { stagedCount: number }).stagedCount).toBe(1);
   }, 30_000);
 });

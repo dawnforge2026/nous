@@ -9,6 +9,9 @@ import {
   MAX_ERROR_PARTIAL_TEXT_CHARS,
   parseApprovalTargetScope,
   parseSubagentCallId,
+  permissionModeToLegacyAcpPolicy,
+  permissionModeToLegacyLevel,
+  resolveLegacyPermissionMode,
   type AcpExtensionEventPayload,
   type ActiveApprovalGrant,
   type ApprovalDecision,
@@ -18,6 +21,7 @@ import {
   type ArtifactRef,
   type CanonicalTurnEvent,
   type PermissionLevel,
+  type SessionPermissionMode,
   type SessionPlanSnapshot,
   type SessionStatus,
   type ToolCategory,
@@ -60,6 +64,7 @@ export interface TurnServiceDeps {
   getBot(botId: string): BotRecord | null;
   getRootTreeTokenUsage(rootSessionId: string): number;
   getSession(sessionId: string): SessionRecord | null;
+  isNonOwnerLockedSession?(sessionId: string): boolean;
   prepareContinuityBrief(sessionId: string, opts?: { reason?: string; maxChars?: number }): Promise<string>;
   maybeAutoEvolveTitleInTx?(params: {
     session: SessionRecord;
@@ -284,10 +289,40 @@ export class TurnService {
 
       const bot = this.deps.getBot(initialSess.botId)!;
       const isSidechat = initialSess.edgeKind === "sidechat";
-      let effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
+      const isNonOwnerLocked = Boolean(this.deps.isNonOwnerLockedSession?.(initialSess.id));
+
+      // Resolve canonical SessionPermissionMode (two-layer: Bot default -> Session override,
+      // clamped fail-closed to read_only on irreversible non-owner guest sessions or L0 turns).
+      let effectivePermissionMode: SessionPermissionMode;
+      if (isNonOwnerLocked) {
+        effectivePermissionMode = "read_only";
+      } else if (params.permissionLevel === "L0" || params.permissionMode === "read_only") {
+        effectivePermissionMode = "read_only";
+      } else if (params.permissionMode !== undefined) {
+        effectivePermissionMode = params.permissionMode;
+      } else if (params.acpPermissionPolicy !== undefined) {
+        effectivePermissionMode = resolveLegacyPermissionMode({
+          permissionLevel: params.permissionLevel ?? (initialSess.permissionMode ? permissionModeToLegacyLevel(initialSess.permissionMode) : bot.permissionPolicy),
+          acpPermissionPolicy: params.acpPermissionPolicy,
+        });
+      } else if (initialSess.permissionMode !== null) {
+        effectivePermissionMode = initialSess.permissionMode;
+      } else {
+        effectivePermissionMode = bot.permissionMode;
+      }
+
+      const baselineBotPerm: PermissionLevel =
+        initialSess.permissionMode !== null
+          ? permissionModeToLegacyLevel(initialSess.permissionMode)
+          : bot.permissionPolicy;
+      let effectivePermission: PermissionLevel =
+        effectivePermissionMode === "read_only"
+          ? "L0"
+          : narrowPermissionLevel(params.permissionLevel, baselineBotPerm);
       if (isSidechat) {
         if (!initialSess.sidechatCanRun) {
           effectivePermission = "L0";
+          effectivePermissionMode = "read_only";
         } else {
           const parentPerm = initialSess.parentSessionId
             ? this.getSessionEffectivePermission(initialSess.parentSessionId)
@@ -296,9 +331,19 @@ export class TurnService {
             effectivePermission,
             narrowPermissionLevel("L1", parentPerm),
           );
+          if (effectivePermission === "L0") {
+            effectivePermissionMode = "read_only";
+          }
         }
       }
-      let effectiveAcpPermissionPolicy = params.acpPermissionPolicy ?? bot.acpPermissionPolicy;
+      if (effectivePermission === "L0") {
+        effectivePermissionMode = "read_only";
+      }
+      let effectiveAcpPermissionPolicy =
+        params.acpPermissionPolicy ??
+        (effectivePermissionMode === bot.permissionMode && bot.acpPermissionPolicy
+          ? bot.acpPermissionPolicy
+          : permissionModeToLegacyAcpPolicy(effectivePermissionMode));
 
       const rootTokens =
         !isSidechat && bot.tokenBudgetPerRoot > 0
@@ -638,6 +683,7 @@ export class TurnService {
             ...(params.eventMeta ?? {}),
             text: params.userPrompt,
             permissionLevel: effectivePermission,
+            permissionMode: effectivePermissionMode,
             ...(normalizedClientMessageId ? { clientMessageId: normalizedClientMessageId } : {}),
             ...(params.artifacts && params.artifacts.length > 0 ? { artifacts: params.artifacts } : {}),
           },
@@ -693,6 +739,7 @@ export class TurnService {
             userPrompt: dispatchedUserPrompt,
             artifacts: params.artifacts ?? [],
             permissionLevel: effectivePermission,
+            permissionMode: effectivePermissionMode,
             ...(effectiveAcpPermissionPolicy ? { acpPermissionPolicy: effectiveAcpPermissionPolicy } : {}),
             ...(mergedAdditionalReadDirs.length > 0 ? { additionalReadDirs: mergedAdditionalReadDirs } : {}),
             mcpServers: params.mcpServers ?? [],
@@ -2685,11 +2732,74 @@ export class TurnService {
   }
 
   /**
+   * Returns the session's current effective canonical `SessionPermissionMode`:
+   * 1. Irreversible non-owner guest lock -> `"read_only"`
+   * 2. Active (`running`/`waiting_approval`) or oldest queued job at `L0` -> `"read_only"`
+   * 3. Sidechat constraints (`!sidechatCanRun` -> `"read_only"`)
+   * 4. Explicit session-level override (`sessions.permission_mode`)
+   * 5. Bot default (`bot.permissionMode`)
+   */
+  public getSessionEffectivePermissionMode(sessionId: string): SessionPermissionMode {
+    if (this.deps.isNonOwnerLockedSession?.(sessionId)) {
+      return "read_only";
+    }
+
+    const activeJob = this.ctx.coreDb.db
+      .prepare(
+        `SELECT permission_level FROM jobs
+         WHERE session_id = ? AND state IN ('running', 'waiting_approval')
+         ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+      )
+      .get(sessionId) as { permission_level?: PermissionLevel } | undefined;
+    if (activeJob?.permission_level === "L0") {
+      return "read_only";
+    }
+
+    const queuedJob = this.ctx.coreDb.db
+      .prepare(
+        `SELECT permission_level FROM jobs
+         WHERE session_id = ? AND state = 'queued'
+         ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+      )
+      .get(sessionId) as { permission_level?: PermissionLevel } | undefined;
+    if (!activeJob && queuedJob?.permission_level === "L0") {
+      return "read_only";
+    }
+
+    const sess = this.deps.getSession(sessionId);
+    if (!sess) return "read_only";
+
+    if (sess.edgeKind === "sidechat") {
+      if (!sess.sidechatCanRun) {
+        return "read_only";
+      }
+      const parentMode = sess.parentSessionId
+        ? this.getSessionEffectivePermissionMode(sess.parentSessionId)
+        : "read_only";
+      if (parentMode === "read_only") return "read_only";
+      const botMode = this.deps.getBot(sess.botId)?.permissionMode ?? "read_only";
+      if (botMode === "read_only") return "read_only";
+      return sess.permissionMode ?? botMode;
+    }
+
+    if (sess.permissionMode !== null) {
+      return sess.permissionMode;
+    }
+
+    const bot = this.deps.getBot(sess.botId);
+    return bot?.permissionMode ?? "read_only";
+  }
+
+  /**
    * Returns the active turn's effective permission level (bound to the currently executing job
    * so a later queued owner `L1` message can NEVER escalate an in-flight non-owner `L0` turn),
-   * falling back to the oldest queued job, latest `user_msg`, or the session's Bot policy.
+   * falling back to the oldest queued job, explicit session `permissionMode`, or Bot policy.
    */
   public getSessionEffectivePermission(sessionId: string): PermissionLevel {
+    if (this.deps.isNonOwnerLockedSession?.(sessionId)) {
+      return "L0";
+    }
+
     const activeJob = this.ctx.coreDb.db
       .prepare(
         `SELECT permission_level FROM jobs
@@ -2732,19 +2842,10 @@ export class TurnService {
       return narrowPermissionLevel("L1", narrowPermissionLevel(parentPerm, botPerm));
     }
 
-    const row = this.ctx.coreDb.db
-      .prepare(
-        `SELECT payload_json FROM session_events
-         WHERE session_id = ? AND kind = 'user_msg'
-         ORDER BY seq DESC LIMIT 1`,
-      )
-      .get(sessionId) as { payload_json: string } | undefined;
-    if (row) {
-      const parsed = JSON.parse(row.payload_json) as { permissionLevel?: PermissionLevel };
-      if (parsed.permissionLevel === "L0" || parsed.permissionLevel === "L1" || parsed.permissionLevel === "L2") {
-        return parsed.permissionLevel;
-      }
+    if (sess?.permissionMode !== null && sess?.permissionMode !== undefined) {
+      return permissionModeToLegacyLevel(sess.permissionMode);
     }
+
     const bot = sess ? this.deps.getBot(sess.botId) : null;
     return bot?.permissionPolicy ?? "L0";
   }

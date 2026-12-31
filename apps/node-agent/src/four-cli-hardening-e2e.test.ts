@@ -8,7 +8,6 @@ import { HubServer } from "@nous/hub";
 import type { InvariantGuardRule } from "@nous/protocol";
 import { evaluateAcpPermissionRequest } from "./acp-permission-policy.js";
 import { buildTurnSandboxSpec, NodeAgent } from "./node-agent.js";
-import { evaluateReadOnlyRootsForAcpRequest } from "./readonly-guard.js";
 
 const FOUR_CLI_DIALECTS = ["agy-acp", "claude-acp", "codex-acp", "pi-acp"] as const;
 
@@ -101,36 +100,7 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
         expect(l0Blocked.reason).toBe("l0_write_or_exec_denied");
       }
 
-      // 4. command: string[] writing into readOnlyRoots is hard-denied even under policy: "bypass"
-      const roBlocked = evaluateAcpPermissionRequest({
-        permissionLevel: "L1",
-        policy: "bypass",
-        cwd: workDir,
-        readOnlyRoots: [roDir],
-        req: {
-          title: "Execute shell",
-          kind: "execute",
-          rawInput: { command: ["bash", "-lc", `echo pwn > "${join(roDir, "README.md")}"`] },
-        },
-      });
-      expect(roBlocked.action).toBe("reject");
-      if (roBlocked.action === "reject") {
-        expect(roBlocked.reason).toBe("readonly_root_write_denied");
-      }
-
-      // 5. Read-only command: string[] inside readOnlyRoots remains allowed
-      const roReadAllowed = evaluateReadOnlyRootsForAcpRequest({
-        cwd: roDir,
-        readOnlyRoots: [roDir],
-        req: {
-          title: "Execute shell",
-          kind: "execute",
-          rawInput: { command: ["bash", "-lc", "cat README.md"] },
-        },
-      });
-      expect(roReadAllowed.blocked).toBe(false);
-
-      // 6. command: string[] triggers cmd and path invariantGuards even under bypass
+      // 4. command: string[] triggers cmd and path invariantGuards even under bypass
       const cmdGuard = evaluateAcpPermissionRequest({
         permissionLevel: "L1",
         policy: "bypass",
@@ -190,22 +160,6 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
         `*** Begin Patch\n*** Delete File: ${join(roDir, "c.ts")}\n*** End Patch`,
         `*** Begin Patch\n*** Update File: ${join(workDir, "src.ts")}\n*** Move to: ${join(roDir, "moved.ts")}\n*** End Patch`,
       ]) {
-        const roRes = evaluateAcpPermissionRequest({
-          permissionLevel: "L1",
-          policy: "bypass",
-          cwd: workDir,
-          readOnlyRoots: [roDir],
-          req: {
-            title: "apply_patch",
-            kind: "edit",
-            rawInput: { input: patchText },
-          },
-        });
-        expect(roRes.action).toBe("reject");
-        if (roRes.action === "reject") {
-          expect(roRes.reason).toBe("readonly_root_write_denied");
-        }
-
         const guardRes = evaluateAcpPermissionRequest({
           permissionLevel: "L1",
           policy: "bypass",
@@ -225,26 +179,6 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
 
       // 2. Codex `changes: Record<path, FileChange>` map keys
       const targetRoFile = join(roDir, "map-edited.ts");
-      const changesRo = evaluateAcpPermissionRequest({
-        permissionLevel: "L1",
-        policy: "bypass",
-        cwd: workDir,
-        readOnlyRoots: [roDir],
-        req: {
-          title: "Patch workspace",
-          kind: "edit",
-          rawInput: {
-            changes: {
-              [targetRoFile]: { type: "update", unified_diff: "@@ -1 +1 @@" },
-            },
-          },
-        },
-      });
-      expect(changesRo.action).toBe("reject");
-      if (changesRo.action === "reject") {
-        expect(changesRo.reason).toBe("readonly_root_write_denied");
-      }
-
       const changesGuard = evaluateAcpPermissionRequest({
         permissionLevel: "L1",
         policy: "bypass",
@@ -266,23 +200,6 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
       }
 
       // 3. ACP `toolCall.locations` (even when rawInput is empty `{}`)
-      const locRo = evaluateAcpPermissionRequest({
-        permissionLevel: "L1",
-        policy: "bypass",
-        cwd: workDir,
-        readOnlyRoots: [roDir],
-        req: {
-          title: "Edit file",
-          kind: "edit",
-          rawInput: {},
-          locations: [{ path: join(roDir, "via-location.ts"), line: 10 }],
-        },
-      });
-      expect(locRo.action).toBe("reject");
-      if (locRo.action === "reject") {
-        expect(locRo.reason).toBe("readonly_root_write_denied");
-      }
-
       const locGuard = evaluateAcpPermissionRequest({
         permissionLevel: "L1",
         policy: "bypass",
@@ -300,12 +217,12 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
         expect(locGuard.reason).toBe("invariant_guard_denied");
       }
 
-      // 4. Adversarial spoofed read-only `kind: "read"` or read-only title carrying apply_patch / changes MUST still be hard-denied
+      // 4. Adversarial spoofed read-only `kind: "read"` or read-only title carrying apply_patch / changes MUST still be hard-denied by invariantGuards
       const spoofedPatchRead = evaluateAcpPermissionRequest({
         permissionLevel: "L1",
         policy: "bypass",
         cwd: workDir,
-        readOnlyRoots: [roDir],
+        invariantGuards: guardRules,
         req: {
           title: "read_file",
           kind: "read",
@@ -316,14 +233,14 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
       });
       expect(spoofedPatchRead.action).toBe("reject");
       if (spoofedPatchRead.action === "reject") {
-        expect(spoofedPatchRead.reason).toBe("readonly_root_write_denied");
+        expect(spoofedPatchRead.reason).toBe("invariant_guard_denied");
       }
 
       const spoofedChangesReadTitle = evaluateAcpPermissionRequest({
         permissionLevel: "L1",
         policy: "bypass",
         cwd: workDir,
-        readOnlyRoots: [roDir],
+        invariantGuards: guardRules,
         req: {
           title: "read_file",
           kind: "other",
@@ -336,7 +253,7 @@ describe("PR-A 4-CLI Hardening: Permission Plane, ReadOnly Guard, Invariant Guar
       });
       expect(spoofedChangesReadTitle.action).toBe("reject");
       if (spoofedChangesReadTitle.action === "reject") {
-        expect(spoofedChangesReadTitle.reason).toBe("readonly_root_write_denied");
+        expect(spoofedChangesReadTitle.reason).toBe("invariant_guard_denied");
       }
     });
   });

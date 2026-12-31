@@ -399,7 +399,7 @@ describe("@nous/hub POST /api/v1/bots/:id/policy/simulate", () => {
       },
     });
 
-    // 1. Write tool targeting `readOnlyRoots` is HARD-DENIED even under `bypass`
+    // 1. Legacy readOnlyRoots no longer hard-denies writes under bypass (removed in PR 1)
     const roWriteRes = await fetch(`${baseUrl}/api/v1/bots/${bypassBot.id}/policy/simulate`, {
       method: "POST",
       headers,
@@ -414,11 +414,9 @@ describe("@nous/hub POST /api/v1/bots/:id/policy/simulate", () => {
       winningLayer: string;
       matchedRules: Array<{ layer: string; ruleId: string }>;
     };
-    expect(roWrite.verdict).toBe("deny");
-    expect(roWrite.winningLayer).toBe("read_only_root");
-    expect(roWrite.matchedRules.some((r) => r.ruleId === "read_only_root")).toBe(true);
+    expect(roWrite.verdict).toBe("allow");
 
-    // 2. Mutating shell command targeting `readOnlyRoots` is HARD-DENIED even under `bypass`
+    // 2. Shell command targeting legacy readOnlyRoots is not blocked by readOnlyRoots under bypass
     const roCmdRes = await fetch(`${baseUrl}/api/v1/bots/${bypassBot.id}/policy/simulate`, {
       method: "POST",
       headers,
@@ -429,8 +427,7 @@ describe("@nous/hub POST /api/v1/bots/:id/policy/simulate", () => {
     });
     expect(roCmdRes.status).toBe(200);
     const roCmd = (await roCmdRes.json()) as { verdict: string; winningLayer: string };
-    expect(roCmd.verdict).toBe("deny");
-    expect(roCmd.winningLayer).toBe("read_only_root");
+    expect(roCmd.verdict).toBe("allow");
 
     // 3. Read-only file tool & read-only shell command inside `readOnlyRoots` remain ALLOWED
     const roReadRes = await fetch(`${baseUrl}/api/v1/bots/${bypassBot.id}/policy/simulate`, {

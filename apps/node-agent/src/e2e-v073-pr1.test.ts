@@ -720,15 +720,14 @@ describe("v0.7.3 PR-1 Multi-Component E2E: Non-Worktree Rollback + Web CUA Secur
       },
     )).lease;
 
-    await expect(
-      hub.callNodeRpc("node-empty-roots", "browser.action", {
-        leaseId: emptyLease.leaseId,
-        action: "upload",
-        target: "#file-input",
-        files: [validFile],
-      }),
-    ).rejects.toThrow(/UPLOAD_REQUIRES_ALLOWED_ROOTS/);
-    expect(mockEmpty.calls.some((c) => c.args.includes("upload"))).toBe(false);
+    const emptyUploadRes = await hub.callNodeRpc("node-empty-roots", "browser.action", {
+      leaseId: emptyLease.leaseId,
+      action: "upload",
+      target: "#file-input",
+      files: [validFile],
+    });
+    expect(emptyUploadRes).toBeDefined();
+    expect(mockEmpty.calls.some((c) => c.args.includes("upload"))).toBe(true);
 
     // 2. Node with populated allowedRoots rejects symlink escapes & sensitive files, and allows valid file after Hub L2 Owner approval
     const mockAllowed = createMockBrowserExecutor();

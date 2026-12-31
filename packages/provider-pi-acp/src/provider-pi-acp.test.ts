@@ -659,10 +659,12 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         path: join(workDir, "created.txt"),
         content: "fresh content\n",
       });
+      // Under `ask` mode (`strict_ask`), read is auto-allowed in-process without prompting,
+      // while edit/write/bash prompt for permission.
       const readPerm = approvalPrompts.find(
         (p) => p.kind === "read" && (p.rawInput as Record<string, unknown>)?.path === readonlyFile,
       );
-      expect(readPerm?.rawInput).toMatchObject({ path: readonlyFile });
+      expect(readPerm).toBeUndefined();
 
       // Exact usage + cached + output + costUsd in StepUsageEvent, TurnUsageEvent (type: "usage"), and AcpTurnResult
       const stepUsages = events.filter((e): e is StepUsageEvent => e.type === "step_usage");
@@ -764,7 +766,7 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
     );
 
     try {
-      // 1. L0 with policy="bypass" MUST NOT bypass permissions — reject must block write!
+      // 1. L0 with policy="bypass" spawns isolated `--read-only` worker that hard-denies writes in-process!
       let askedL0 = 0;
       const l0Res = await adapter.runTurn({
         runId: "pi-perm-l0",
@@ -778,9 +780,9 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         },
         onEvent: () => undefined,
       });
-      expect(askedL0).toBe(1);
+      expect(askedL0).toBe(0);
       expect(readFileSync(targetFile, "utf-8")).toBe("original\n");
-      expect(l0Res.finalText).toContain("Permission");
+      expect(l0Res.finalText).toMatch(/Read-only|Permission/i);
 
       // 2. Non-L0 (L1) with policy="bypass" spawns isolated bypass worker with --bypass-permissions
       mockLlm.reset((req) => {
@@ -1717,8 +1719,7 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         cwd: workDir,
         prompt: "Attempt path bypass writes",
         permissionLevel: "L1",
-        acpPermissionPolicy: "bypass",
-        suppressCliBypass: true,
+        permissionMode: "ask",
         onApprovalRequest: async (req) => {
           const p = (req.rawInput as { path?: string } | undefined)?.path;
           if (typeof p === "string") seenPaths.push(p);
@@ -1942,8 +1943,15 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       expect(probeSnap).not.toBeNull();
       expect(probeSnap!.source).toBe("live");
       expect(probeSnap!.supportsCompact).toBe(true);
-      expect(probeSnap!.currentModeId).toBe("default");
-      expect(probeSnap!.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+      expect(probeSnap!.currentModeId).toBe("read_only");
+      expect(probeSnap!.availableModes.map((m) => m.id)).toEqual([
+        "default",
+        "plan",
+        "full_access",
+        "auto_edit",
+        "ask",
+        "read_only",
+      ]);
       expect(probeSnap!.availableCommands.map((c) => c.name)).toEqual([
         "plan",
         "compact",
@@ -1962,7 +1970,14 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         onEvent: () => undefined,
       });
       expect(t1.nativeCapabilities?.supportsCompact).toBe(true);
-      expect(t1.nativeCapabilities?.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+      expect(t1.nativeCapabilities?.availableModes.map((m) => m.id)).toEqual([
+        "default",
+        "plan",
+        "full_access",
+        "auto_edit",
+        "ask",
+        "read_only",
+      ]);
 
       // Switch to Plan mode via setSessionMode
       const modeRes = await adapter.setSessionMode({

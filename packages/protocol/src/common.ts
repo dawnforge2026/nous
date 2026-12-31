@@ -2,6 +2,7 @@ import { z } from "zod";
 import { DesktopCuaCapabilitiesSchema } from "./desktop-cua.js";
 import { McpToolGroupSchema } from "./knowledge.js";
 import { MobileCuaCapabilitiesSchema } from "./mobile-cua.js";
+import { SessionPermissionModeSchema } from "./policy.js";
 
 export const PlatformSchema = z.enum(["linux", "darwin", "win32"]);
 export type Platform = z.infer<typeof PlatformSchema>;
@@ -262,6 +263,7 @@ export const SessionUpdateInputSchema = z.object({
   baseRef: z.string().trim().min(1).max(200).nullable().optional(),
   canRun: z.boolean().optional(),
   closed: z.boolean().optional(),
+  permissionMode: SessionPermissionModeSchema.nullable().optional(),
   tags: z.array(z.string().max(64)).max(64).optional(),
 });
 export type SessionUpdateInput = z.infer<typeof SessionUpdateInputSchema>;
@@ -925,6 +927,8 @@ export const SessionRecordSchema = z.object({
   effectiveToolGroups: z.array(McpToolGroupSchema).nullable().optional(),
   currentModeId: z.string().nullable().optional(),
   extraConfigOptions: z.record(z.string(), z.string()).optional(),
+  permissionMode: SessionPermissionModeSchema.nullable().optional(),
+  ownerLockedReadonly: z.boolean().optional(),
   archived: z.boolean(),
   pinned: z.boolean(),
   tags: z.array(z.string()).default([]),

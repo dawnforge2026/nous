@@ -17,7 +17,7 @@ import {
   SettingsManager,
   VERSION as PI_SDK_VERSION,
 } from "@earendil-works/pi-coding-agent";
-import type { PiMcpExposure } from "@nous/protocol";
+import type { PiMcpExposure, SessionPermissionMode } from "@nous/protocol";
 import { discoverPiModelsFromDir } from "@nous/provider-acp";
 import { convertAcpMcpServerToPiConfig } from "./mcp-bridge.js";
 import {
@@ -85,18 +85,48 @@ function scrubForwardedBase64FromText(
   return out;
 }
 
-export type PiSessionModeId = "default" | "plan";
+export type PiSessionModeId =
+  | "default"
+  | "plan"
+  | "full_access"
+  | "auto_edit"
+  | "ask"
+  | "read_only";
+
+const PI_PERMISSION_MODES = new Set<string>(["full_access", "auto_edit", "ask", "read_only"]);
+const PI_READ_ONLY_TOOLS = new Set<string>(["read", "grep", "find", "ls"]);
+const PI_EDIT_TOOLS = new Set<string>(["edit", "write"]);
 
 export const PI_ACP_AVAILABLE_MODES: readonly acp.SessionMode[] = [
   {
     id: "default",
     name: "Default",
-    description: "Standard interactive mode with full tool access",
+    description: "Standard interactive mode (disables plan mode)",
   },
   {
     id: "plan",
     name: "Plan",
-    description: "Read-only planning and design mode before making edits",
+    description: "Read-only planning and design mode before making edits (orthogonal to permission mode)",
+  },
+  {
+    id: "full_access",
+    name: "Full Access",
+    description: "Auto-allow all read, edit, and shell tools",
+  },
+  {
+    id: "auto_edit",
+    name: "Auto Edit",
+    description: "Auto-allow file reads and edits; ask before executing shell commands",
+  },
+  {
+    id: "ask",
+    name: "Ask",
+    description: "Auto-allow reads; ask before edits and shell execution",
+  },
+  {
+    id: "read_only",
+    name: "Read-Only",
+    description: "Hard-deny all file mutations and shell execution in-process",
   },
 ];
 
@@ -175,9 +205,14 @@ export interface PiAcpServerOptions {
   directMcpTools?: string[];
   /**
    * When true, bypasses local ACP `session/request_permission` interception.
-   * NEVER enabled by default — strictly reserved for Nous isolated non-L0 `bypass` worker pools.
+   * NEVER enabled by default — strictly reserved for Nous isolated non-L0 `full_access` worker pools.
    */
   bypassPermissions?: boolean;
+  /**
+   * When true, locks the Pi process into standalone read-only mode (decoupled from `plan`),
+   * hard-denying all write/mutating/shell tools in-process and rejecting any mode escalation.
+   */
+  readOnly?: boolean;
   /** Optional MCP connection readiness timeout in ms (defaults to 15000ms). */
   mcpConnectTimeoutMs?: number;
   /** Optional per-tool timeout in seconds for provenance-verified Hub MCP servers (defaults to 1800s). */
@@ -188,6 +223,9 @@ interface ManagedPiSession {
   sessionId: string;
   cwd: string;
   currentModeId: PiSessionModeId;
+  permissionMode: SessionPermissionMode;
+  permissionModeExplicit: boolean;
+  planMode: boolean;
   session: AgentSession;
   sessionManager: SessionManager;
   modelRuntime: ModelRuntime;
@@ -652,7 +690,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
   const sessionDir = resolve(options.sessionDir ?? join(agentDir, "sessions"));
   const mcpExposure: PiMcpExposure = options.mcpExposure ?? "deferred";
   const directMcpTools = options.directMcpTools ?? [];
-  const bypassPermissions = options.bypassPermissions === true;
+  const readOnly = options.readOnly === true;
+  const bypassPermissions = !readOnly && options.bypassPermissions === true;
   const mcpConnectTimeoutMs =
     typeof options.mcpConnectTimeoutMs === "number" &&
     Number.isFinite(options.mcpConnectTimeoutMs) &&
@@ -808,6 +847,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     initialModel?: PiModel;
     initialThinkingLevel?: PiThinkingLevel;
     initialModeId?: PiSessionModeId;
+    initialPlanMode?: boolean;
+    initialPermissionMode?: SessionPermissionMode;
   }): Promise<ManagedPiSession> {
     const cwd = resolve(params.cwd);
     const modelRuntime = await ModelRuntime.create({
@@ -856,8 +897,24 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           }
         }
 
-        // Enforce Plan mode read-only planning ceiling (even when bypassPermissions is enabled)
-        if (managed.currentModeId === "plan") {
+        // Enforce standalone --read-only / read_only permission mode (decoupled from orthogonal `plan`)
+        if (readOnly || managed.permissionMode === "read_only") {
+          const lowerTool = event.toolName.toLowerCase();
+          if (
+            !PI_READ_ONLY_TOOLS.has(lowerTool) &&
+            !isHubControlledMcpTool(event.toolName, managed.verifiedHubMcpServerNames) &&
+            !isInternalDiscoveryTool(event.toolName)
+          ) {
+            return {
+              block: true,
+              reason: `Read-only mode blocks mutating/execution tool "${event.toolName}".`,
+            };
+          }
+          return undefined;
+        }
+
+        // Enforce orthogonal Plan mode read-only planning ceiling (even when bypassPermissions / full_access is enabled)
+        if (managed.planMode || managed.currentModeId === "plan") {
           const lowerTool = event.toolName.toLowerCase();
           if (lowerTool === "edit" || lowerTool === "write") {
             return {
@@ -897,9 +954,6 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           }
         }
 
-        if (bypassPermissions) {
-          return undefined;
-        }
         if (isHubControlledMcpTool(event.toolName, managed.verifiedHubMcpServerNames)) {
           // Provenance-verified Hub ControlledToolGateway already enforces L0/L1/L2 & owner approval cards.
           return undefined;
@@ -908,6 +962,21 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           // `tool_search` and `codemode` itself are sandboxed; every real tool invoked inside
           // `codemode` re-enters this `tool_call` hook with `parentToolCallId` set.
           return undefined;
+        }
+
+        if (bypassPermissions || (managed.permissionModeExplicit && managed.permissionMode === "full_access")) {
+          return undefined;
+        }
+
+        const lowerToolName = event.toolName.toLowerCase();
+        if (managed.permissionModeExplicit && managed.permissionMode === "auto_edit") {
+          if (PI_READ_ONLY_TOOLS.has(lowerToolName) || PI_EDIT_TOOLS.has(lowerToolName)) {
+            return undefined;
+          }
+        } else if (managed.permissionModeExplicit && managed.permissionMode === "ask") {
+          if (PI_READ_ONLY_TOOLS.has(lowerToolName)) {
+            return undefined;
+          }
         }
 
         const client = managed.activeClient;
@@ -1110,10 +1179,34 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       mode: "rpc",
     });
 
+    const initialPermissionMode: SessionPermissionMode = readOnly
+      ? "read_only"
+      : params.initialPermissionMode
+        ? params.initialPermissionMode
+        : bypassPermissions
+          ? "full_access"
+          : params.initialModeId && PI_PERMISSION_MODES.has(params.initialModeId)
+            ? (params.initialModeId as SessionPermissionMode)
+            : "ask";
+    const initialPermissionModeExplicit =
+      readOnly ||
+      bypassPermissions ||
+      Boolean(params.initialPermissionMode) ||
+      Boolean(params.initialModeId && PI_PERMISSION_MODES.has(params.initialModeId));
+    const initialPlanMode = params.initialPlanMode ?? params.initialModeId === "plan";
+    const initialModeId: PiSessionModeId = initialPlanMode
+      ? "plan"
+      : readOnly
+        ? "read_only"
+        : (params.initialModeId ?? (bypassPermissions ? "full_access" : "default"));
+
     const managed: ManagedPiSession = {
       sessionId: params.sessionManager.getSessionId(),
       cwd,
-      currentModeId: params.initialModeId ?? "default",
+      currentModeId: initialModeId,
+      permissionMode: initialPermissionMode,
+      permissionModeExplicit: initialPermissionModeExplicit,
+      planMode: initialPlanMode,
       session,
       sessionManager: params.sessionManager,
       modelRuntime,
@@ -1411,7 +1504,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           ...(activeSource?.session.thinkingLevel
             ? { initialThinkingLevel: activeSource.session.thinkingLevel }
             : {}),
-          initialModeId: activeSource?.currentModeId ?? "default",
+          initialModeId: activeSource?.planMode ? "plan" : (activeSource?.currentModeId ?? "default"),
+          initialPlanMode: activeSource?.planMode ?? (activeSource?.currentModeId === "plan"),
+          ...(activeSource?.permissionMode ? { initialPermissionMode: activeSource.permissionMode } : {}),
         });
 
         scheduleAvailableCommandsUpdate(ctx.client, managed.sessionId);
@@ -1428,13 +1523,33 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         throw acp.RequestError.resourceNotFound(ctx.params.sessionId);
       }
       const rawModeId = String(ctx.params.modeId ?? "").trim().toLowerCase();
-      if (rawModeId !== "default" && rawModeId !== "plan") {
+      if (
+        rawModeId !== "default" &&
+        rawModeId !== "plan" &&
+        !PI_PERMISSION_MODES.has(rawModeId)
+      ) {
         throw acp.RequestError.invalidParams(
           { modeId: ctx.params.modeId },
-          `Unsupported Pi session mode "${ctx.params.modeId}" (expected "default" or "plan")`,
+          `Unsupported Pi session mode "${ctx.params.modeId}" (expected "default", "plan", "full_access", "auto_edit", "ask", or "read_only")`,
         );
       }
-      managed.currentModeId = rawModeId;
+      if (readOnly && rawModeId !== "read_only" && rawModeId !== "plan" && rawModeId !== "default") {
+        throw acp.RequestError.invalidParams(
+          { modeId: ctx.params.modeId },
+          `Pi process started with --read-only cannot escalate to "${ctx.params.modeId}"`,
+        );
+      }
+      if (rawModeId === "plan") {
+        managed.planMode = true;
+        managed.currentModeId = "plan";
+      } else if (rawModeId === "default") {
+        managed.planMode = false;
+        managed.currentModeId = readOnly ? "read_only" : "default";
+      } else {
+        managed.permissionMode = rawModeId as SessionPermissionMode;
+        managed.permissionModeExplicit = true;
+        managed.currentModeId = managed.planMode ? "plan" : (rawModeId as PiSessionModeId);
+      }
       await ctx.client
         .notify(acp.methods.client.session.update, {
           sessionId: managed.sessionId,

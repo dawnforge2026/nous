@@ -1,4 +1,5 @@
 import { posix, win32 } from "node:path";
+import { findBlockedSensitivePath } from "@nous/git-workspace";
 import {
   DEFAULT_PROTECTED_BRANCH_PATTERNS,
   formatApprovalGrantScopeHint,
@@ -14,14 +15,523 @@ import {
   type InvariantGuardRule,
   type MatchedInvariantGuard,
   type PermissionLevel,
+  type SessionPermissionMode,
 } from "@nous/protocol";
 import { resolveCanonicalPath, type AllowedRootsCheckOptions } from "./allowed-roots.js";
-import {
-  collectAcpCandidateFilePaths,
-  evaluateReadOnlyRootsForAcpRequest,
-  extractMutatingShellPathCandidates,
-  hasApplyPatchOrChangesInput,
-} from "./readonly-guard.js";
+
+function hasApplyPatchOrChangesInput(rawInput: unknown): boolean {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return false;
+  const obj = rawInput as Record<string, unknown>;
+  if (typeof obj.patch === "string" && obj.patch.trim().length > 0) return true;
+  if (typeof obj.diff === "string" && obj.diff.trim().length > 0) return true;
+  if (Array.isArray(obj.changes) && obj.changes.length > 0) return true;
+  if (obj.changes && typeof obj.changes === "object" && Object.keys(obj.changes as object).length > 0) {
+    return true;
+  }
+  return false;
+}
+
+function collectAcpCandidateFilePaths(
+  rawInput: unknown,
+  locations?: ReadonlyArray<{ path: string; line?: number | null }>,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (val: unknown) => {
+    if (typeof val !== "string") return;
+    const trimmed = val.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  for (const loc of locations ?? []) {
+    push(loc?.path);
+  }
+  if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    const obj = rawInput as Record<string, unknown>;
+    for (const key of [
+      "path",
+      "filePath",
+      "file_path",
+      "targetPath",
+      "target_path",
+      "destination",
+      "dest",
+      "target",
+      "filename",
+      "file",
+      "TargetFile",
+    ]) {
+      push(obj[key]);
+    }
+    if (Array.isArray(obj.paths)) {
+      for (const p of obj.paths) push(p);
+    }
+    if (Array.isArray(obj.files)) {
+      for (const f of obj.files) push(f);
+    }
+    if (obj.changes && typeof obj.changes === "object" && !Array.isArray(obj.changes)) {
+      for (const k of Object.keys(obj.changes as Record<string, unknown>)) {
+        push(k);
+      }
+    }
+    for (const patchKey of ["patch", "input", "diff"]) {
+      const val = obj[patchKey];
+      if (typeof val === "string" && val.includes("*** ")) {
+        const re = /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+)$/gm;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(val)) !== null) {
+          push(m[1]);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const READ_ONLY_SHELL_VERBS = new Set([
+  "cat",
+  "ls",
+  "stat",
+  "wc",
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "head",
+  "tail",
+  "echo",
+  "printf",
+  "pwd",
+  "which",
+  "test",
+  "[",
+  "true",
+  "false",
+  "cut",
+  "sort",
+  "uniq",
+  "tr",
+  "less",
+  "more",
+  "file",
+  "dirname",
+  "basename",
+  "realpath",
+  "readlink",
+]);
+
+const READ_ONLY_GIT_SUBCMDS = new Set([
+  "status",
+  "log",
+  "show",
+  "rev-parse",
+  "describe",
+  "ls-files",
+  "ls-tree",
+  "blame",
+  "shortlog",
+  "cat-file",
+  "rev-list",
+  "merge-base",
+]);
+
+function splitTopLevelShellSegments(cmd: string): Array<{ text: string; fromPipe: boolean }> {
+  const out: Array<{ text: string; fromPipe: boolean }> = [];
+  let cur = "";
+  let curFromPipe = false;
+  let quote: "'" | '"' | null = null;
+  let parenDepth = 0;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      cur += ch + cmd[i + 1]!;
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth--;
+      cur += ch;
+      continue;
+    }
+    if (parenDepth === 0) {
+      const two = cmd.slice(i, i + 2);
+      if (two === "&&" || two === "||") {
+        if (cur.trim()) out.push({ text: cur.trim(), fromPipe: curFromPipe });
+        cur = "";
+        curFromPipe = false;
+        i++;
+        continue;
+      }
+      if (ch === ";" || ch === "\n") {
+        if (cur.trim()) out.push({ text: cur.trim(), fromPipe: curFromPipe });
+        cur = "";
+        curFromPipe = false;
+        continue;
+      }
+      if (ch === "|") {
+        if (cur.trim()) out.push({ text: cur.trim(), fromPipe: curFromPipe });
+        cur = "";
+        curFromPipe = true;
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push({ text: cur.trim(), fromPipe: curFromPipe });
+  return out;
+}
+
+function extractCommandSubstitutions(seg: string): string[] {
+  const subs: string[] = [];
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < seg.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = quote === ch ? null : ch;
+      continue;
+    }
+    if (ch === "$" && seg[i + 1] === "(") {
+      let depth = 1;
+      let j = i + 2;
+      let subQ: "'" | '"' | null = null;
+      while (j < seg.length && depth > 0) {
+        const c = seg[j]!;
+        if (subQ === "'") {
+          if (c === "'") subQ = null;
+        } else if (c === "\\" && j + 1 < seg.length) {
+          j++;
+        } else if (c === "'" || c === '"') {
+          subQ = subQ === c ? null : c;
+        } else if (!subQ) {
+          if (c === "(") depth++;
+          else if (c === ")") depth--;
+        }
+        j++;
+      }
+      if (depth === 0) {
+        subs.push(seg.slice(i + 2, j - 1));
+        i = j - 1;
+      }
+    }
+  }
+  return subs;
+}
+
+function isReadOnlyGitArgs(words: readonly string[], startIdx: number): boolean {
+  let i = startIdx + 1;
+  while (i < words.length) {
+    const w = words[i]!;
+    if (w === "-C" || w === "-c" || w === "--git-dir" || w === "--work-tree") {
+      i += 2;
+      continue;
+    }
+    if (w.startsWith("-")) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  const sub = words[i]?.toLowerCase();
+  if (!sub) return true;
+  const rest = words.slice(i + 1);
+  if (READ_ONLY_GIT_SUBCMDS.has(sub)) return true;
+  if (sub === "diff") {
+    return !rest.some((a) => a === "--output" || a.startsWith("--output="));
+  }
+  if (sub === "branch") {
+    if (rest.some((a) => /^-[dDmMcC]$/.test(a) || a === "--delete" || a === "--move" || a === "--copy")) {
+      return false;
+    }
+    const pos = rest.filter((a) => !a.startsWith("-"));
+    return pos.length === 0 || rest.some((a) => a === "-l" || a === "--list" || a === "-a" || a === "-r");
+  }
+  if (sub === "tag") {
+    if (rest.some((a) => a === "-d" || a === "--delete" || a === "-a" || a === "-s" || a === "-f")) {
+      return false;
+    }
+    const hasQueryFlag = rest.some(
+      (a) =>
+        a === "-l" ||
+        a === "--list" ||
+        a.startsWith("--sort") ||
+        a === "--merged" ||
+        a === "--no-merged" ||
+        a === "--points-at" ||
+        a === "--contains",
+    );
+    const pos = rest.filter((a) => !a.startsWith("-"));
+    return hasQueryFlag || pos.length === 0;
+  }
+  return false;
+}
+
+function isReadOnlySegmentCommand(words: readonly string[], startIdx: number): boolean {
+  if (startIdx >= words.length) return true;
+  const verb = words[startIdx]!.replace(/^.*[/\\]/, "").toLowerCase().replace(/\.exe$/, "");
+  const rest = words.slice(startIdx + 1);
+  if (READ_ONLY_SHELL_VERBS.has(verb)) return true;
+  if (verb === "sed") {
+    if (
+      rest.some(
+        (a) =>
+          a === "-i" ||
+          a.startsWith("-i") ||
+          a === "--in-place" ||
+          a.startsWith("--in-place=") ||
+          /(?:^|[;/\s])w\s*\S/.test(a) ||
+          /(?:^|[;\s])e(?:$|[\s;])/.test(a),
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (verb === "awk") {
+    return !rest.some((a) => a === "-i" || a === "inplace" || a.includes(">"));
+  }
+  if (verb === "find") {
+    return !rest.some(
+      (a) => a === "-delete" || a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir" || a === "-fprint",
+    );
+  }
+  if (verb === "git") {
+    return isReadOnlyGitArgs(words, startIdx);
+  }
+  if (verb === "xargs") {
+    let j = startIdx + 1;
+    while (j < words.length && words[j]!.startsWith("-")) {
+      const f = words[j]!;
+      j++;
+      if (f === "-I" || f === "-n" || f === "-P" || f === "-d" || f === "-L") j++;
+    }
+    return j >= words.length || isReadOnlySegmentCommand(words, j);
+  }
+  return false;
+}
+
+function resolveMaybeRelativePath(raw: string, cwd?: string): string {
+  const clean = raw.replace(/^['"]|['"]$/g, "").trim();
+  if (!clean) return "";
+  if (!cwd) return clean;
+  if (clean.startsWith("/") || /^[a-zA-Z]:[/\\]/.test(clean) || clean.startsWith("\\\\")) {
+    return clean;
+  }
+  return posix.normalize(`${cwd.replaceAll("\\", "/").replace(/\/+$/, "")}/${clean.replaceAll("\\", "/")}`);
+}
+
+function extractMutatingShellPathCandidates(command: string, initialCwd?: string): string[] {
+  const out: string[] = [];
+  const push = (p: string) => {
+    const clean = p.replace(/^['"]|['"]$/g, "").trim();
+    if (!clean || clean === "/dev/null") return;
+    out.push(clean);
+  };
+
+  const scan = (cmd: string, startCwd?: string): void => {
+    let curCwd = startCwd;
+    let prevPipePaths: string[] = [];
+    for (const segObj of splitTopLevelShellSegments(cmd)) {
+      const trimmed = segObj.text.trim();
+      if (!trimmed) continue;
+      if (!segObj.fromPipe) {
+        prevPipePaths = [];
+      }
+
+      // Subshell: `( ... )` or `! ( ... )`
+      const subMatch = /^(?:!\s*)?\(([\s\S]*)\)$/.exec(trimmed);
+      if (subMatch) {
+        scan(subMatch[1]!, curCwd);
+        prevPipePaths = [];
+        continue;
+      }
+
+      // Unwrap inline shell invocations (`bash -lc "..."`, `sh -c "..."`, `pwsh -Command "..."`)
+      const inlineSpan = extractInlineShellScriptSpan(trimmed);
+      if (inlineSpan) {
+        scan(inlineSpan.script, curCwd);
+        prevPipePaths = [];
+        continue;
+      }
+
+      // Inspect command substitutions `$(...)`
+      const subs = extractCommandSubstitutions(trimmed);
+      for (const s of subs) {
+        scan(s, curCwd);
+      }
+
+      // Extract output redirection targets (`>` / `>>`)
+      const redirRe = /(?:^|\s)(?:\d+)?>>?\s*(?!&)([^\s;&|]+)/g;
+      let sawRedir = false;
+      let rm: RegExpExecArray | null;
+      while ((rm = redirRe.exec(trimmed)) !== null) {
+        sawRedir = true;
+        const target = rm[1]!;
+        push(resolveMaybeRelativePath(target, curCwd));
+      }
+      if (sawRedir && subs.length > 0) {
+        for (const s of subs) {
+          for (const w of tokenizeShellWordsWithOffsets(s).map((t) => t.word)) {
+            const clean = w.replace(/^['"]|['"]$/g, "").trim();
+            if (clean && !clean.startsWith("-") && (clean.includes("/") || clean.includes("\\"))) {
+              push(resolveMaybeRelativePath(clean, curCwd));
+            }
+          }
+        }
+      }
+
+      const cmdPart = trimmed.replace(/(?:^|\s)(?:\d+)?>>?\s*(?!&)[^\s;&|]+/g, "").trim();
+      if (!cmdPart) continue;
+
+      const words = tokenizeShellWordsWithOffsets(cmdPart).map((t) => t.word);
+      const startIdx = skipLeadingWrapperTokens(words, { unwrapPrivilege: true });
+      if (startIdx >= words.length) continue;
+
+      const verb = words[startIdx]!.replace(/^.*[/\\]/, "").toLowerCase().replace(/\.exe$/, "");
+      if (verb === "cd") {
+        const dest = words[startIdx + 1];
+        if (dest && !dest.startsWith("-")) {
+          curCwd = resolveMaybeRelativePath(dest, curCwd);
+        }
+        prevPipePaths = [];
+        continue;
+      }
+
+      // Collect path-like tokens in this segment (for downstream pipe consumers & embedded script paths)
+      const segPaths: string[] = [];
+      for (const w of words.slice(startIdx + 1)) {
+        const clean = w.replace(/^['"]|['"]$/g, "").trim();
+        if (!clean) continue;
+        if (clean.startsWith("-")) {
+          const eq = clean.indexOf("=");
+          if (eq > 0) {
+            const rhs = clean.slice(eq + 1);
+            if (rhs.includes("/") || rhs.includes("\\")) {
+              segPaths.push(resolveMaybeRelativePath(rhs, curCwd));
+            }
+          }
+          continue;
+        }
+        if (clean.includes("/") || clean.includes("\\")) {
+          segPaths.push(resolveMaybeRelativePath(clean, curCwd));
+          // Also extract embedded absolute paths & slash-delimited suffixes
+          // (e.g. `w/repo/protected/out`, `s/a/b/w/repo/protected/out`, `open('/repo/protected/a.txt')`)
+          for (let idx = clean.indexOf("/"); idx >= 0; idx = clean.indexOf("/", idx + 1)) {
+            const m = /^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*/.exec(clean.slice(idx));
+            if (m && m[0] !== clean) {
+              segPaths.push(m[0]);
+            }
+          }
+        }
+      }
+
+      // `cp src... dst` only mutates its destination argument
+      if (verb === "cp") {
+        const positional = words.slice(startIdx + 1).filter((w) => !w.startsWith("-"));
+        const dst = positional[positional.length - 1];
+        if (dst) push(resolveMaybeRelativePath(dst, curCwd));
+        prevPipePaths = segPaths;
+        continue;
+      }
+
+      if (isReadOnlySegmentCommand(words, startIdx)) {
+        prevPipePaths = segPaths;
+        continue;
+      }
+
+      // Mutating command: emit explicit path-like tokens (including piped upstream paths & $(...) args)
+      let pushedAnyPath = false;
+      for (const p of segPaths) {
+        push(p);
+        pushedAnyPath = true;
+      }
+      if (segObj.fromPipe && prevPipePaths.length > 0) {
+        for (const p of prevPipePaths) {
+          push(p);
+          pushedAnyPath = true;
+        }
+      }
+      for (const s of subs) {
+        for (const w of tokenizeShellWordsWithOffsets(s).map((t) => t.word)) {
+          const clean = w.replace(/^['"]|['"]$/g, "").trim();
+          if (clean && !clean.startsWith("-") && (clean.includes("/") || clean.includes("\\"))) {
+            push(resolveMaybeRelativePath(clean, curCwd));
+            pushedAnyPath = true;
+          }
+        }
+      }
+      if (!pushedAnyPath && curCwd) {
+        push(curCwd);
+      }
+      prevPipePaths = [];
+    }
+  };
+
+  scan(command, initialCwd);
+  return out;
+}
+
+const FILE_EDIT_KINDS = new Set(["edit", "delete", "move"]);
+const FILE_EDIT_TITLE_RE =
+  /^(?:edit|write|patch|create|modify|update|delete|remove|rename|move|apply_patch|write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|notebook_edit|str_replace)/i;
+const PROTECTED_PROMPT_TITLE_RE =
+  /\b(?:protected|sensitive|internal\s+log|outside\s+workspace|system\s+file|read[- ]only\s+system|credential|keychain)\b/i;
+
+function isFileEditAcpTool(req: AcpPermissionPromptInput, fullCommand: string | undefined): boolean {
+  if (fullCommand) return false;
+  const kind = req.kind?.trim().toLowerCase();
+  if (kind === "execute") return false;
+  if (kind && FILE_EDIT_KINDS.has(kind)) return true;
+  if (hasApplyPatchOrChangesInput(req.rawInput)) return true;
+  const title = req.title.trim();
+  if (title && FILE_EDIT_TITLE_RE.test(title) && !/\b(?:bash|shell|exec|execute|run\s+command|powershell|cmd)\b/i.test(title)) {
+    return true;
+  }
+  return false;
+}
+
+function isExplicitProtectedHarnessPrompt(
+  req: AcpPermissionPromptInput,
+  profileRootDir?: string,
+): string | null {
+  const candidatePaths = collectAcpCandidateFilePaths(req.rawInput, req.locations);
+  for (const p of candidatePaths) {
+    const blocked = findBlockedSensitivePath(p, { profileRootDir });
+    if (blocked) return blocked;
+  }
+  if (PROTECTED_PROMPT_TITLE_RE.test(req.title)) {
+    return "protected_harness_prompt";
+  }
+  return null;
+}
 
 export interface AcpPermissionPromptInput {
   title: string;
@@ -32,12 +542,14 @@ export interface AcpPermissionPromptInput {
 
 export interface AcpPermissionEvaluationInput {
   permissionLevel: PermissionLevel;
+  /** Canonical harness-aligned session permission mode (`full_access` | `auto_edit` | `ask` | `read_only`). */
+  permissionMode?: SessionPermissionMode;
   policy: AcpPermissionPolicy;
   req: AcpPermissionPromptInput;
-  /** Optional turn working directory for `readOnlyRoots` relative-path enforcement. */
+  /** Optional turn working directory for invariant guard relative-path matching. */
   cwd?: string;
-  /** Optional profile-level read-only directories (writes/edits/mutating shell commands hard-denied). */
-  readOnlyRoots?: readonly string[];
+  /** Optional node profile root directory for protected-path detection under `full_access`. */
+  profileRootDir?: string;
   customL2Patterns?: string[];
   /** Optional merged Node + Bot fine-grained approval rules (`safeCleanRoots`, `protectedBranchPatterns`, `ruleOverrides`). */
   approvalRules?: ApprovalRulesConfig;
@@ -3346,10 +3858,11 @@ export function evaluateAcpPermissionRequest(
 ): AcpPermissionVerdict {
   const {
     permissionLevel,
+    permissionMode,
     policy,
     req,
     cwd,
-    readOnlyRoots,
+    profileRootDir,
     customL2Patterns,
     approvalRules,
     invariantGuards,
@@ -3365,8 +3878,8 @@ export function evaluateAcpPermissionRequest(
     return { action: "allow", decision: "allow_once", reason: "hub_mcp_exempt" };
   }
 
-  // 2a. Hard L0 read-only ceiling (non-owner IM / L0 bots)
-  if (permissionLevel === "L0") {
+  // 2a. Hard L0 / `read_only` ceiling (non-owner IM / L0 bots / temporary read_only turns)
+  if (permissionLevel === "L0" || permissionMode === "read_only") {
     if (isReadOnlyAcpTool(req)) {
       return { action: "allow", decision: "allow_once", reason: "l0_readonly_allowed" };
     }
@@ -3378,27 +3891,7 @@ export function evaluateAcpPermissionRequest(
     };
   }
 
-  // 2b. Profile-level `readOnlyRoots` Hard Deny (cannot be bypassed by `bypass` or L2 approval)
-  if (readOnlyRoots && readOnlyRoots.length > 0) {
-    const roVerdict = evaluateReadOnlyRootsForAcpRequest({
-      req,
-      cwd,
-      readOnlyRoots,
-      pathOpts,
-    });
-    if (roVerdict.blocked) {
-      return {
-        action: "reject",
-        decision: "reject",
-        reason: "readonly_root_write_denied",
-        ...(commandPreview ? { commandPreview } : {}),
-        ...(roVerdict.targetPath ? { matchedPath: roVerdict.targetPath } : {}),
-        ...(roVerdict.detail ? { detail: roVerdict.detail } : {}),
-      };
-    }
-  }
-
-  // 2c. Declarative L2 Invariant hard guardrails — evaluated BEFORE `bypass`, `auto_l1`, and Soft L2 grant bypass!
+  // 2b. Declarative L2 Invariant hard guardrails — evaluated BEFORE mode/bypass!
   if (invariantGuards && invariantGuards.length > 0) {
     const guardHit = evaluateInvariantGuardsForAcpRequest(
       invariantGuards,
@@ -3442,11 +3935,6 @@ export function evaluateAcpPermissionRequest(
     }
   }
 
-  // 3. Explicit bypass mode (still subject to L0, readOnlyRoots & Invariant Guards above)
-  if (policy === "bypass") {
-    return { action: "allow", decision: "allow_once", reason: "policy_bypass" };
-  }
-
   const safeCleanRoots = approvalRules?.safeCleanRoots ?? [];
   const protectedBranchPatterns =
     approvalRules?.protectedBranchPatterns && approvalRules.protectedBranchPatterns.length > 0
@@ -3455,6 +3943,133 @@ export function evaluateAcpPermissionRequest(
   const { sanitized: sanitizedOverrides } = inspectApprovalRuleOverrides(
     approvalRules?.ruleOverrides,
   );
+
+  // 3. Canonical `SessionPermissionMode` evaluation when explicitly provided
+  if (permissionMode === "full_access") {
+    // If a harness still emits a rare built-in `session/request_permission` under `full_access`
+    // (e.g. protected internal log/credential path), forward to Owner approval card rather than
+    // silently returning `reject_once`.
+    const protectedHit = isExplicitProtectedHarnessPrompt(req, profileRootDir);
+    if (protectedHit) {
+      return {
+        action: "ask_l2",
+        ...(commandPreview ? { commandPreview } : {}),
+        reason: "harness_protected_prompt",
+        matchedRule: `protected_prompt:${protectedHit}`,
+        riskTier: "soft_l2",
+        denyAllowSession: false,
+        grantScopeHint: `rule:protected_prompt:${protectedHit}`,
+      };
+    }
+    return { action: "allow", decision: "allow_once", reason: "mode_full_access" };
+  }
+
+  if (permissionMode === "auto_edit") {
+    if (isReadOnlyAcpTool(req) || isFileEditAcpTool(req, fullCommand)) {
+      return { action: "allow", decision: "allow_once", reason: "mode_auto_edit_allowed" };
+    }
+    const l2Match = findHighRiskL2Match(fullCommand, req.title, customL2Patterns, {
+      safeCleanRoots,
+      protectedBranchPatterns,
+      ruleOverrides: sanitizedOverrides,
+      currentBranch,
+      pathOpts,
+    });
+    if (l2Match) {
+      if (
+        !l2Match.denyAllowSession &&
+        isSoftGrantActive?.(
+          l2Match.matchedRule,
+          parseApprovalTargetScope(l2Match.matchedRule, l2Match.grantScopeHint),
+        )
+      ) {
+        return { action: "allow", decision: "allow_once", reason: "soft_l2_grant_active" };
+      }
+      return {
+        action: "ask_l2",
+        commandPreview,
+        reason: "mode_auto_edit_shell_ask",
+        matchedRule: l2Match.matchedRule,
+        ...(l2Match.matchedSnippet ? { matchedSnippet: l2Match.matchedSnippet } : {}),
+        riskTier: l2Match.riskTier,
+        denyAllowSession: l2Match.denyAllowSession,
+        grantScopeHint: l2Match.grantScopeHint,
+      };
+    }
+    const firstNonEmptyLine = (fullCommand ?? req.title)
+      .split(/\r?\n/)
+      .find((l) => l.trim().length > 0);
+    const matchedSnippet = firstNonEmptyLine ? formatMatchedSnippet(firstNonEmptyLine) : undefined;
+    if (isSoftGrantActive?.("mode_auto_edit_shell", "*")) {
+      return { action: "allow", decision: "allow_once", reason: "mode_auto_edit_shell_granted" };
+    }
+    return {
+      action: "ask_l2",
+      commandPreview,
+      reason: "mode_auto_edit_shell_ask",
+      matchedRule: "mode_auto_edit_shell",
+      ...(matchedSnippet ? { matchedSnippet } : {}),
+      riskTier: "soft_l2",
+      denyAllowSession: false,
+      grantScopeHint: "rule:mode_auto_edit_shell",
+    };
+  }
+
+  if (permissionMode === "ask") {
+    if (isReadOnlyAcpTool(req)) {
+      return { action: "allow", decision: "allow_once", reason: "mode_ask_readonly_allowed" };
+    }
+    const l2Match = findHighRiskL2Match(fullCommand, req.title, customL2Patterns, {
+      safeCleanRoots,
+      protectedBranchPatterns,
+      ruleOverrides: sanitizedOverrides,
+      currentBranch,
+      pathOpts,
+    });
+    if (l2Match) {
+      if (
+        !l2Match.denyAllowSession &&
+        isSoftGrantActive?.(
+          l2Match.matchedRule,
+          parseApprovalTargetScope(l2Match.matchedRule, l2Match.grantScopeHint),
+        )
+      ) {
+        return { action: "allow", decision: "allow_once", reason: "soft_l2_grant_active" };
+      }
+      return {
+        action: "ask_l2",
+        commandPreview,
+        reason: "mode_ask",
+        matchedRule: l2Match.matchedRule,
+        ...(l2Match.matchedSnippet ? { matchedSnippet: l2Match.matchedSnippet } : {}),
+        riskTier: l2Match.riskTier,
+        denyAllowSession: l2Match.denyAllowSession,
+        grantScopeHint: l2Match.grantScopeHint,
+      };
+    }
+    const firstNonEmptyLine = (fullCommand ?? req.title)
+      .split(/\r?\n/)
+      .find((l) => l.trim().length > 0);
+    const matchedSnippet = firstNonEmptyLine ? formatMatchedSnippet(firstNonEmptyLine) : undefined;
+    if (isSoftGrantActive?.("mode_ask", "*")) {
+      return { action: "allow", decision: "allow_once", reason: "mode_ask_granted" };
+    }
+    return {
+      action: "ask_l2",
+      commandPreview,
+      reason: "mode_ask",
+      matchedRule: "mode_ask",
+      ...(matchedSnippet ? { matchedSnippet } : {}),
+      riskTier: "soft_l2",
+      denyAllowSession: false,
+      grantScopeHint: "rule:mode_ask",
+    };
+  }
+
+  // 4. Legacy policy fallback when `permissionMode` is omitted (kept until PR 3 cleanup)
+  if (policy === "bypass") {
+    return { action: "allow", decision: "allow_once", reason: "policy_bypass" };
+  }
 
   // 4. Explicit strict_ask mode -> escalate everything non-exempt; preserve Hard L2 tier if matched
   if (policy === "strict_ask") {

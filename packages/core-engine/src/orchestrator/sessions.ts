@@ -3,12 +3,14 @@ import {
   deriveSidechatTitle,
   normalizeSessionTags,
   SessionContextModeSchema,
+  SessionPermissionModeSchema,
   type EffortLevel,
   type McpToolGroup,
   type PermissionLevel,
   type ProjectRecord,
   type SessionContextMode,
   type SessionEdgeKind,
+  type SessionPermissionMode,
   type SidechatSummary,
   type WorkstreamRecord,
   type WorktreeRecord,
@@ -36,6 +38,7 @@ export interface SessionServiceDeps {
   getBot(botId: string): BotRecord | null;
   getProject(id: string): ProjectRecord | null;
   getSessionEffectivePermission(sessionId: string): PermissionLevel;
+  getSessionEffectivePermissionMode(sessionId: string): SessionPermissionMode;
   getWorkstream(id: string): WorkstreamRecord | null;
   getWorktree(id: string): WorktreeRecord | null;
   listChannelBindingsBySession(sessionId: string): ChannelBindingRecord[];
@@ -74,6 +77,8 @@ export class SessionService {
     effort?: EffortLevel;
     contextWindowTokens?: number;
     continuityBrief?: string;
+    permissionMode?: SessionPermissionMode | null;
+    ownerLockedReadonly?: boolean;
   }): SessionRecord {
     const bot = this.deps.getBot(params.botId);
     if (!bot) throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${params.botId}`);
@@ -161,6 +166,18 @@ export class SessionService {
           );
 
     const effectiveToolGroups = this.deps.computeEffectiveToolGroups(bot);
+    const parentLocked = params.parentSessionId
+      ? this.isNonOwnerLockedSession(params.parentSessionId)
+      : false;
+    const sourceLooksNonOwner =
+      typeof cleanSource === "string" &&
+      /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(cleanSource);
+    const ownerLockedReadonly = Boolean(params.ownerLockedReadonly) || parentLocked || sourceLooksNonOwner;
+    const resolvedPermissionMode: SessionPermissionMode | null = ownerLockedReadonly
+      ? "read_only"
+      : params.permissionMode !== undefined && params.permissionMode !== null
+        ? SessionPermissionModeSchema.parse(params.permissionMode)
+        : null;
 
     this.ctx.coreDb.db
       .prepare(
@@ -169,8 +186,8 @@ export class SessionService {
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name, race_id, race_lane_id,
           provider, model, effort, context_window_tokens, peak_context_tokens,
-          continuity_brief, effective_tool_groups_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          continuity_brief, effective_tool_groups_json, permission_mode, owner_locked_readonly, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -200,6 +217,8 @@ export class SessionService {
         0,
         params.continuityBrief ?? null,
         JSON.stringify(effectiveToolGroups),
+        resolvedPermissionMode,
+        ownerLockedReadonly ? 1 : 0,
         now,
         now,
       );
@@ -414,11 +433,45 @@ export class SessionService {
       baseRef?: string | null;
       currentModeId?: string | null;
       extraConfigOptions?: Record<string, string> | null;
+      permissionMode?: SessionPermissionMode | null;
+      ownerLockedReadonly?: boolean;
       tags?: string[];
     },
   ): SessionRecord | null {
     const existing = this.getSession(sessionId);
     if (!existing) return null;
+    const currentlyNonOwnerLocked = existing.ownerLockedReadonly || this.isNonOwnerLockedSession(sessionId);
+    const nextOwnerLockedReadonly = currentlyNonOwnerLocked || Boolean(patch.ownerLockedReadonly);
+    let nextPermissionMode: SessionPermissionMode | null = existing.permissionMode;
+    if (patch.permissionMode !== undefined) {
+      if (patch.permissionMode !== null) {
+        const parsedMode = SessionPermissionModeSchema.safeParse(patch.permissionMode);
+        if (!parsedMode.success) {
+          throw new GuardrailError(
+            "INVALID_PERMISSION_MODE",
+            `Invalid permissionMode: ${String(patch.permissionMode)}`,
+          );
+        }
+        if (nextOwnerLockedReadonly && parsedMode.data !== "read_only") {
+          throw new GuardrailError(
+            "FORBIDDEN_PERMISSION_ESCALATION",
+            `Session "${sessionId}" is irreversibly locked to read_only for non-owner guest traffic and cannot switch to "${parsedMode.data}"`,
+          );
+        }
+        nextPermissionMode = parsedMode.data;
+      } else {
+        if (nextOwnerLockedReadonly) {
+          throw new GuardrailError(
+            "FORBIDDEN_PERMISSION_ESCALATION",
+            `Session "${sessionId}" is irreversibly locked to read_only for non-owner guest traffic`,
+          );
+        }
+        nextPermissionMode = null;
+      }
+    }
+    if (nextOwnerLockedReadonly) {
+      nextPermissionMode = "read_only";
+    }
     const nextTitle =
       patch.title === undefined ? existing.title : patch.title === null ? null : patch.title.trim() || null;
     const nextArchived = patch.archived === undefined ? existing.archived : Boolean(patch.archived);
@@ -599,7 +652,7 @@ export class SessionService {
           `UPDATE sessions
            SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?,
                project_id = ?, worktree_id = ?, worktree_path = ?, branch_name = ?,
-               current_mode_id = ?, extra_config_options_json = ?, tags_json = ?, updated_at = ?
+               current_mode_id = ?, extra_config_options_json = ?, permission_mode = ?, owner_locked_readonly = ?, tags_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -615,6 +668,8 @@ export class SessionService {
           nextBranchName,
           nextCurrentModeId,
           nextExtraConfigOptionsJson,
+          nextPermissionMode,
+          nextOwnerLockedReadonly ? 1 : 0,
           nextTagsJson,
           now,
           sessionId,
@@ -677,6 +732,13 @@ export class SessionService {
 
   public updateSessionTitle(sessionId: string, title: string | null): SessionRecord | null {
     return this.updateSession(sessionId, { title });
+  }
+
+  public lockSessionNonOwnerReadonly(sessionId: string): SessionRecord | null {
+    return this.updateSession(sessionId, {
+      ownerLockedReadonly: true,
+      permissionMode: "read_only",
+    });
   }
 
   public clearSessionPlan(
@@ -876,15 +938,19 @@ export class SessionService {
   }
 
   /**
-   * Unified platform-agnostic check for read-only L0 or non-owner/guest sessions.
-   * Reused by both `bindSessionToWorkstream(includeSubtree: true)` and Hub MCP guards.
+   * Irreversible physical guest lock predicate: returns `true` ONLY when a session (or any
+   * segment in its rollover chain) is permanently locked for non-owner guest traffic via
+   * `sessions.owner_locked_readonly === 1`, non-owner source metadata, or `channel_bindings`
+   * `hasNonOwnerTraffic`.
+   *
+   * Intentionally NEVER inspects historical `jobs.permission_level = 'L0'` rows so an Owner
+   * temporarily switching a session to `read_only` for one turn can cleanly switch back to
+   * `full_access` without permanent 403 lockout.
    */
-  public isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
-    if (this.deps.getSessionEffectivePermission(sessionId) === "L0") {
-      return true;
-    }
+  public isNonOwnerLockedSession(sessionId: string): boolean {
     const sess = this.getSession(sessionId);
     if (!sess) return false;
+    if (sess.ownerLockedReadonly) return true;
 
     // Collect the rollover chain (self + rolledOverTo successors + rollover predecessors) so
     // channel_bindings migrated on rollover never strip non-owner security flags from S1 or S2.
@@ -909,20 +975,11 @@ export class SessionService {
       cursor = this.getSession(cursor.parentSessionId);
     }
 
-    const placeholders = chainSessionIds.map(() => "?").join(", ");
-    const anyL0Job = this.ctx.coreDb.db
-      .prepare(
-        `SELECT 1 FROM jobs
-         WHERE session_id IN (${placeholders}) AND permission_level = 'L0'
-         LIMIT 1`,
-      )
-      .get(...chainSessionIds);
-    if (anyL0Job) {
-      return true;
-    }
-
     for (const cid of chainSessionIds) {
       const s = cid === sess.id ? sess : this.getSession(cid);
+      if (s?.ownerLockedReadonly) {
+        return true;
+      }
       if (
         s &&
         typeof s.source === "string" &&
@@ -936,6 +993,22 @@ export class SessionService {
       }
     }
     return false;
+  }
+
+  /**
+   * Reversible read-only check: returns `true` when the session's current effective permission
+   * mode is `"read_only"` (either via Bot default, explicit session override, or active L0 turn).
+   */
+  public isCurrentlyReadOnly(sessionId: string): boolean {
+    return this.deps.getSessionEffectivePermissionMode(sessionId) === "read_only";
+  }
+
+  /**
+   * Combined read-only/non-owner execution guard (`isNonOwnerLockedSession || isCurrentlyReadOnly`).
+   * Used by active turn & MCP tool execution guards.
+   */
+  public isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
+    return this.isNonOwnerLockedSession(sessionId) || this.isCurrentlyReadOnly(sessionId);
   }
 
   public collectDescendantSessionIds(seedIds: string[]): string[] {

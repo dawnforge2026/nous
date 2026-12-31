@@ -73,7 +73,7 @@ export const OutboundResponseSchema = z.object({
 });
 export type OutboundResponse = z.infer<typeof OutboundResponseSchema>;
 
-export const ChannelNonOwnerModeSchema = z.enum(["read_only_l0", "ignore"]);
+export const ChannelNonOwnerModeSchema = z.enum(["read_only", "read_only_l0", "ignore"]);
 export type ChannelNonOwnerMode = z.infer<typeof ChannelNonOwnerModeSchema>;
 
 /**

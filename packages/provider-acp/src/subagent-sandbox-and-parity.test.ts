@@ -74,7 +74,7 @@ describe("Subagent sandbox mounting, ToolCallUpdate.content extraction, FIFO cor
     const spawnArgs = resolveEffectiveSpawnArgs(
       withDirs,
       "L1",
-      "auto_l1",
+      "strict_ask",
       [missingDir, dirB],
       { ignoreMissingReadDirs: true },
     );

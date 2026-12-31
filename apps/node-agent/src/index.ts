@@ -5,7 +5,6 @@ export * from "./browser-upload-guard.js";
 export * from "./http-proxy.js";
 export * from "./identity.js";
 export * from "./node-agent.js";
-export * from "./readonly-guard.js";
 export * from "./thinking-timer.js";
 export {
   gcOrphanWorktrees,

@@ -410,11 +410,11 @@ describe("PR #15 Multi-Component NodeAgent + Hub + Feishu E2E Hardening", () => 
       hub.orchestrator.listSessionEvents(sess.id, { tail: 50 }).some((e) => e.kind === "approval_req"),
     ).toBe(false);
 
-    // 4. P0-2: Spoofed shell command containing `nous_bot_delegate` + `rm -rf` MUST NOT be exempt -> triggers L2 approval!
+    // 4. P0-2: Spoofed shell command containing `nous_bot_delegate` + `rm -rf` MUST NOT be exempt -> triggers L2 approval under `auto_edit`!
     await fetch(`${info.baseUrl}/api/v1/sessions/${sess.id}/turns`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ userPrompt: "[PERM_SHELL_SPOOF]", cwd: dir }),
+      body: JSON.stringify({ userPrompt: "[PERM_SHELL_SPOOF]", cwd: dir, permissionMode: "auto_edit" }),
     });
     const spoofApproval = await waitFor(() =>
       hub.orchestrator

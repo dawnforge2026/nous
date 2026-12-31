@@ -6,13 +6,97 @@ export type PermissionLevel = z.infer<typeof PermissionLevelSchema>;
 export const AcpPermissionPolicySchema = z.enum(["auto_l1", "strict_ask", "bypass"]);
 export type AcpPermissionPolicy = z.infer<typeof AcpPermissionPolicySchema>;
 
-export const ApprovalDecisionSchema = z.enum([
+/**
+ * Canonical harness-aligned session permission mode (two-layer: Bot default -> Session override).
+ * - `full_access`: Owner default; delegates full access directly to the harness native bypass mode.
+ * - `auto_edit`: Auto-allows file reads & edits; asks on shell execution.
+ * - `ask`: Auto-allows read-only inspection; asks on edits & shell execution.
+ * - `read_only`: Strict read-only mode (also enforced irreversibly on non-owner IM guest sessions).
+ */
+export const SessionPermissionModeSchema = z.enum([
+  "full_access",
+  "auto_edit",
+  "ask",
+  "read_only",
+]);
+export type SessionPermissionMode = z.infer<typeof SessionPermissionModeSchema>;
+
+export const DEFAULT_OWNER_PERMISSION_MODE: SessionPermissionMode = "full_access";
+
+export interface LegacyPermissionModeInput {
+  permissionMode?: SessionPermissionMode | string | null;
+  permissionPolicy?: PermissionLevel | string | null;
+  permissionLevel?: PermissionLevel | string | null;
+  acpPermissionPolicy?: AcpPermissionPolicy | string | null;
+}
+
+/**
+ * Backward-compatible derivation of canonical `SessionPermissionMode` from legacy
+ * `permissionPolicy` / `permissionLevel` (`L0`/`L1`/`L2`) + `acpPermissionPolicy`
+ * (`auto_l1`/`strict_ask`/`bypass`):
+ * - `L0` -> `"read_only"` (strict fail-closed)
+ * - Explicit valid `permissionMode` -> preserved (unless clamped by `L0` above)
+ * - `(L1|L2) + strict_ask` -> `"ask"`
+ * - `(L1|L2) + (auto_l1|bypass|null|undefined)` -> `"full_access"`
+ */
+export function resolveLegacyPermissionMode(
+  input: LegacyPermissionModeInput = {},
+): SessionPermissionMode {
+  const legacyLevel = input.permissionLevel ?? input.permissionPolicy;
+  if (legacyLevel === "L0") {
+    return "read_only";
+  }
+  if (input.permissionMode !== undefined && input.permissionMode !== null) {
+    const parsed = SessionPermissionModeSchema.safeParse(input.permissionMode);
+    if (parsed.success) {
+      return parsed.data;
+    }
+  }
+  if (input.acpPermissionPolicy === "strict_ask") {
+    return "ask";
+  }
+  return DEFAULT_OWNER_PERMISSION_MODE;
+}
+
+/**
+ * Projects canonical `SessionPermissionMode` onto legacy `PermissionLevel` (`L0`/`L1`)
+ * for zero-downtime downgrade safety (`read_only -> "L0"`, all others `-> "L1"`).
+ */
+export function permissionModeToLegacyLevel(mode: SessionPermissionMode): PermissionLevel {
+  return mode === "read_only" ? "L0" : "L1";
+}
+
+/**
+ * Projects canonical `SessionPermissionMode` onto legacy `AcpPermissionPolicy`
+ * for rolling upgrade compatibility.
+ */
+export function permissionModeToLegacyAcpPolicy(mode: SessionPermissionMode): AcpPermissionPolicy {
+  switch (mode) {
+    case "full_access":
+      return "bypass";
+    case "auto_edit":
+      return "auto_l1";
+    case "ask":
+    case "read_only":
+      return "strict_ask";
+  }
+}
+
+const CanonicalApprovalDecisionSchema = z.enum([
   "allow_once",
   "allow_session",
-  "allow_tree",
   "reject",
 ]);
-export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
+export type CanonicalApprovalDecision = z.infer<typeof CanonicalApprovalDecisionSchema>;
+
+/**
+ * Canonical approval decision schema. Deserializes legacy `"allow_tree"` to `"allow_session"`.
+ */
+export const ApprovalDecisionSchema = z.preprocess(
+  (val) => (val === "allow_tree" ? "allow_session" : val),
+  CanonicalApprovalDecisionSchema,
+);
+export type ApprovalDecision = CanonicalApprovalDecision | "allow_tree";
 
 export const ApprovalRiskTierSchema = z.enum(["hard_l2", "soft_l2"]);
 export type ApprovalRiskTier = z.infer<typeof ApprovalRiskTierSchema>;
@@ -351,7 +435,7 @@ export type ApprovalResolution = z.infer<typeof ApprovalResolutionSchema>;
 
 export const PolicyConfigSchema = z.object({
   defaultLevel: PermissionLevelSchema.default("L1"),
-  nonOwnerMode: z.enum(["ignore", "read_only_l0"]).default("ignore"),
+  nonOwnerMode: z.enum(["ignore", "read_only", "read_only_l0"]).default("ignore"),
   maxDelegationDepth: z.number().int().min(0).max(10).default(3),
   tokenBudgetPerRoot: z.number().int().nonnegative().default(10_000_000),
   allowedDomains: z.array(z.string()).default([]),

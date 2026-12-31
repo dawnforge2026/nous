@@ -66,6 +66,9 @@ import {
   ApprovalRulesConfigSchema,
   InvariantGuardRuleSchema,
   PermissionLevelSchema,
+  resolveLegacyPermissionMode,
+  SessionPermissionModeSchema,
+  type SessionPermissionMode,
 } from "./policy.js";
 import {
   SessionForkRpcParamsSchema,
@@ -204,7 +207,9 @@ export const RunTurnParamsSchema = z.object({
   userPrompt: z.string(),
   artifacts: z.array(ArtifactRefSchema).default([]),
   permissionLevel: PermissionLevelSchema.default("L1"),
-  /** Optional per-Bot/per-turn ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
+  /** Canonical harness-aligned session permission mode (`full_access` | `auto_edit` | `ask` | `read_only`). Derived from legacy `permissionLevel` + `acpPermissionPolicy` when omitted. */
+  permissionMode: SessionPermissionModeSchema.optional(),
+  /** Optional per-Bot/per-turn legacy ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
   /** Optional Bot-level fine-grained approval rules merged with Node-level approval rules. */
   approvalRules: ApprovalRulesConfigSchema.optional(),
@@ -224,6 +229,22 @@ export const RunTurnParamsSchema = z.object({
 });
 export type RunTurnParams = z.infer<typeof RunTurnParamsSchema>;
 
+/**
+ * Resolves the effective `SessionPermissionMode` for a `RunTurnParams` / `SessionForkRpcParams` payload,
+ * smoothly deriving it from legacy `permissionLevel` + `acpPermissionPolicy` when `permissionMode` is omitted.
+ */
+export function resolveRpcPermissionMode(params: {
+  permissionMode?: SessionPermissionMode | null;
+  permissionLevel?: "L0" | "L1" | "L2" | null;
+  acpPermissionPolicy?: "auto_l1" | "strict_ask" | "bypass" | null;
+}): SessionPermissionMode {
+  return resolveLegacyPermissionMode({
+    permissionMode: params.permissionMode,
+    permissionLevel: params.permissionLevel,
+    acpPermissionPolicy: params.acpPermissionPolicy,
+  });
+}
+
 export const SessionNativeMetaPushSchema = z.object({
   nodeId: z.string().min(1).optional(),
   sessionId: z.string().min(1).optional(),
@@ -238,6 +259,7 @@ export const SessionSetModeParamsSchema = z.object({
   nativeSessionRef: z.string().min(1),
   modeId: z.string().min(1),
   permissionLevel: PermissionLevelSchema.default("L1"),
+  permissionMode: SessionPermissionModeSchema.optional(),
 });
 export type SessionSetModeParams = z.infer<typeof SessionSetModeParamsSchema>;
 
@@ -257,6 +279,7 @@ export const SessionSetConfigOptionParamsSchema = z.object({
   configId: z.string().min(1),
   value: z.string(),
   permissionLevel: PermissionLevelSchema.optional(),
+  permissionMode: SessionPermissionModeSchema.optional(),
 });
 export type SessionSetConfigOptionParams = z.infer<typeof SessionSetConfigOptionParamsSchema>;
 

@@ -1015,6 +1015,7 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
         body: JSON.stringify({
           userPrompt: permDirective(command),
           cwd: workspaceDir,
+          permissionMode: "auto_edit",
           useSandbox: false,
         }),
       });
@@ -1083,6 +1084,7 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
       body: JSON.stringify({
         userPrompt: permDirective(multiLineScript),
         cwd: workspaceDir,
+        permissionMode: "auto_edit",
         useSandbox: false,
       }),
     });

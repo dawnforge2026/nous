@@ -102,58 +102,9 @@ function resolvePreviewAllowedRoots(
     return { allowed: matched, bestRootLength };
   }
 
-  // Fail-closed when node.allowedRoots is empty: allow only registered projects, worktrees,
-  // active session worktrees/cwds, or registered bot homeDirs belonging to this node.
-  // Never promote a filesystem root (`/`, `C:\`, UNC share root) into knownRoots.
-  const knownRoots: string[] = [];
-  const pushSafeKnownRoot = (rawRoot: string | null | undefined) => {
-    const trimmed = rawRoot?.trim();
-    if (!trimmed) return;
-    if (!isPathPlatformCompatible(node.platform, trimmed)) return;
-    if (!isAbsoluteForPlatform(node.platform, trimmed)) return;
-    if (isFilesystemRootPath(node.platform, trimmed)) return;
-    knownRoots.push(trimmed);
-  };
-  for (const project of ctx.orchestrator.listProjects()) {
-    if (project.nodeId === node.id) {
-      pushSafeKnownRoot(project.repoPath);
-    }
-  }
-  for (const wt of ctx.orchestrator.listWorktrees()) {
-    if (wt.nodeId === node.id && wt.status !== "cleaned") {
-      pushSafeKnownRoot(wt.worktreePath);
-    }
-  }
-  for (const sess of ctx.orchestrator.listSessions()) {
-    if (sess.nodeId !== node.id || sess.archived || sess.status === "closed") continue;
-    pushSafeKnownRoot(sess.worktreePath);
-    pushSafeKnownRoot(ctx.sessionLastCwd.get(sess.id));
-  }
-  for (const bot of ctx.orchestrator.listBots()) {
-    if (bot.defaultNodeId === node.id) {
-      pushSafeKnownRoot(bot.homeDir);
-    }
-  }
-
-  const matchedRoots: string[] = [];
-  const seen = new Set<string>();
-  let bestRootLength = 0;
-  for (const root of knownRoots) {
-    if (!isUnderRemoteRoot(node.platform, candidatePath, [root])) continue;
-    const norm = normalizeRemotePath(node.platform, root);
-    const key = node.platform === "win32" ? norm.toLowerCase() : norm;
-    if (norm && !seen.has(key)) {
-      seen.add(key);
-      matchedRoots.push(norm);
-      if (norm.length > bestRootLength) {
-        bestRootLength = norm.length;
-      }
-    }
-  }
-  if (matchedRoots.length === 0) {
-    return { allowed: false, bestRootLength: 0 };
-  }
-  return { allowed: true, baseRoots: matchedRoots, bestRootLength };
+  // Unified semantics: empty node.allowedRoots (`[]`) means unrestricted full filesystem access
+  // (sensitive path denylist & `isSensitiveRepoFile` remain strictly enforced on the Node).
+  return { allowed: true, bestRootLength: 0 };
 }
 
 type AuthorizedPathResult = {

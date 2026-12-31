@@ -1,5 +1,6 @@
 import {
   closeSync,
+  existsSync,
   lstatSync,
   openSync,
   readdirSync,
@@ -7,7 +8,8 @@ import {
   realpathSync,
   type Stats,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, posix, relative, resolve, win32 } from "node:path";
 
 const DEFAULT_MAX_DIR_ENTRIES = 500;
 const DEFAULT_MAX_FILE_BYTES = 256 * 1024; // 256 KiB
@@ -126,9 +128,12 @@ const SENSITIVE_EXACT_BASENAMES = new Set([
 ]);
 
 const BROWSER_PROFILE_DB_BASENAMES = new Set([
-  // Chrome / Chromium profile credential & history databases
+  // Chrome / Chromium / Firefox / Safari profile credential & cookie databases
   "cookies",
   "cookies-journal",
+  "cookies.sqlite",
+  "cookies.sqlite-wal",
+  "cookies.sqlite-shm",
   "login data",
   "login data-journal",
   "local state",
@@ -136,6 +141,11 @@ const BROWSER_PROFILE_DB_BASENAMES = new Set([
   "web data-journal",
   "history",
   "history-journal",
+  "key4.db",
+  "key3.db",
+  "cert9.db",
+  "logins.json",
+  "cookies.binarycookies",
 ]);
 
 const BROWSER_PROFILE_DIR_INDICATORS = new Set([
@@ -209,6 +219,7 @@ const FORBIDDEN_CREDENTIAL_FILENAMES = new Set([
 const NOUS_FORBIDDEN_SUBDIRS = new Set([
   "secrets",
   "keys",
+  "data",
   "browser-profiles",
 ]);
 
@@ -231,28 +242,147 @@ function hasBrowserProfileDirIndicator(dirSegments: string[]): boolean {
   );
 }
 
-/**
- * Checks whether a path targets a protected credential directory/file or a sensitive sub-path
- * inside a `.nous*` profile directory (while allowing non-secret documents such as knowledge,
- * memory, skills, bots, artifacts, and logs inside `.nous*`).
- *
- * Returns a short human-readable matched rule token when blocked, or `null` when allowed.
- */
-export function findBlockedSensitivePath(filePath: string): string | null {
+const PROFILE_ROOT_FORBIDDEN_SUBDIRS = ["secrets", "keys", "data", "browser-profiles"] as const;
+
+export interface FindBlockedSensitivePathOptions {
+  /** Node profile root directory (checked via canonical realpath regardless of literal `.nous*` naming). */
+  profileRootDir?: string;
+  /** Optional home directory override for deterministic testing. */
+  homeDir?: string;
+  /** Optional platform override for cross-OS unit testing. */
+  platform?: NodeJS.Platform;
+}
+
+function isWindowsStylePath(p: string, platform: NodeJS.Platform): boolean {
+  return platform === "win32" || /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith("\\\\");
+}
+
+function resolveCanonicalPathBestEffort(rawPath: string, platform: NodeJS.Platform): string {
+  const useWin = isWindowsStylePath(rawPath, platform);
+  const pathMod = useWin ? win32 : posix;
+  const abs = pathMod.resolve(rawPath);
+  const tail: string[] = [];
+  let cursor = abs;
+
+  while (true) {
+    if (existsSync(cursor)) {
+      let realCursor = cursor;
+      try {
+        realCursor = realpathSync(cursor);
+      } catch {
+        realCursor = cursor;
+      }
+      return tail.length > 0 ? pathMod.join(realCursor, ...tail) : realCursor;
+    }
+    const parent = pathMod.dirname(cursor);
+    if (parent === cursor) {
+      return tail.length > 0 ? pathMod.join(cursor, ...tail) : cursor;
+    }
+    tail.unshift(pathMod.basename(cursor));
+    cursor = parent;
+  }
+}
+
+function isPathEqualOrInsideDir(
+  candidate: string,
+  dir: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const useWin = isWindowsStylePath(candidate, platform) || isWindowsStylePath(dir, platform);
+  const pathMod = useWin ? win32 : posix;
+  const cmpDir = useWin ? dir.toLowerCase() : dir;
+  const cmpTarget = useWin ? candidate.toLowerCase() : candidate;
+  const rel = pathMod.relative(cmpDir, cmpTarget);
+  return (
+    rel === "" ||
+    (rel !== ".." &&
+      !rel.startsWith(`..${pathMod.sep}`) &&
+      !rel.startsWith("../") &&
+      !rel.startsWith("..\\") &&
+      !pathMod.isAbsolute(rel) &&
+      !/^[a-zA-Z]:/.test(rel))
+  );
+}
+
+function checkLinuxVirtualFs(rawPath: string): string | null {
+  if (!rawPath.startsWith("/")) return null;
+  const norm = posix.normalize(rawPath);
+  if (norm === "/proc" || norm.startsWith("/proc/")) return "/proc";
+  if (norm === "/sys" || norm.startsWith("/sys/")) return "/sys";
+  if (norm === "/dev" || norm.startsWith("/dev/")) return "/dev";
+  return null;
+}
+
+function checkSingleSensitivePath(
+  filePath: string,
+  opts: FindBlockedSensitivePathOptions | undefined,
+): string | null {
+  const platform = opts?.platform ?? process.platform;
+
+  // 1. Linux virtual filesystems (/proc/, /sys/, /dev/)
+  const virtualFs = checkLinuxVirtualFs(filePath);
+  if (virtualFs) {
+    return virtualFs;
+  }
+
+  // 2. Realpath-resolved node profileRootDir/{secrets,keys,data,browser-profiles,profile.json}
+  //    (independent of literal `.nous*` path segment naming)
+  if (opts?.profileRootDir && opts.profileRootDir.trim().length > 0) {
+    const useWin = isWindowsStylePath(opts.profileRootDir, platform) || isWindowsStylePath(filePath, platform);
+    const pathMod = useWin ? win32 : posix;
+    const canonicalProfileRoot = resolveCanonicalPathBestEffort(opts.profileRootDir.trim(), platform);
+    const canonicalTarget = resolveCanonicalPathBestEffort(filePath, platform);
+    for (const sub of PROFILE_ROOT_FORBIDDEN_SUBDIRS) {
+      if (isPathEqualOrInsideDir(canonicalTarget, pathMod.join(canonicalProfileRoot, sub), platform)) {
+        return `profileRootDir/${sub}`;
+      }
+    }
+    const profileJsonTarget = pathMod.join(canonicalProfileRoot, "profile.json");
+    const cmpTarget = useWin ? canonicalTarget.toLowerCase() : canonicalTarget;
+    const cmpProfileJson = useWin ? profileJsonTarget.toLowerCase() : profileJsonTarget;
+    if (cmpTarget === cmpProfileJson) {
+      return "profileRootDir/profile.json";
+    }
+  }
+
   const segments = filePath.split(/[\\/]+/).filter(Boolean);
   const lowerSegments = segments.map((s) => s.toLowerCase());
   if (lowerSegments.length === 0) return null;
 
+  // 3. Protected credential directories & third-party credential stores
   for (let i = 0; i < lowerSegments.length; i++) {
     const seg = lowerSegments[i]!;
     if (FORBIDDEN_CREDENTIAL_DIR_SEGMENTS.has(seg)) {
       return seg;
     }
-    if (seg === ".claude" && lowerSegments[i + 1] === ".credentials.json") {
-      return ".claude/.credentials.json";
+    // ~/.claude/ (entire directory)
+    if (seg === ".claude") {
+      return ".claude";
     }
+    // ~/.codex/auth.json
     if (seg === ".codex" && lowerSegments[i + 1] === "auth.json") {
       return ".codex/auth.json";
+    }
+    // ~/.gemini/oauth_creds.json
+    if (seg === ".gemini" && lowerSegments[i + 1] === "oauth_creds.json") {
+      return ".gemini/oauth_creds.json";
+    }
+    // ~/.config/gh/hosts.yml, ~/.config/gcloud/, ~/.config/opencode/
+    if (seg === ".config") {
+      const next = lowerSegments[i + 1];
+      if (next === "gcloud") {
+        return ".config/gcloud";
+      }
+      if (next === "opencode") {
+        return ".config/opencode";
+      }
+      if (next === "gh" && lowerSegments[i + 2] === "hosts.yml") {
+        return ".config/gh/hosts.yml";
+      }
+    }
+    // macOS Keychains directory
+    if (seg === "library" && lowerSegments[i + 1] === "keychains") {
+      return "Library/Keychains";
     }
   }
 
@@ -260,8 +390,27 @@ export function findBlockedSensitivePath(filePath: string): string | null {
   if (FORBIDDEN_CREDENTIAL_FILENAMES.has(fileName)) {
     return fileName;
   }
+  if (fileName.endsWith(".keychain") || fileName.endsWith(".keychain-db")) {
+    return fileName;
+  }
+  // ~/.claude.json at home directory root
+  if (fileName === ".claude.json") {
+    const rawHome = opts?.homeDir ?? homedir();
+    const canonicalHome = resolveCanonicalPathBestEffort(rawHome, platform);
+    const canonicalTarget = resolveCanonicalPathBestEffort(filePath, platform);
+    if (isPathEqualOrInsideDir(canonicalTarget, canonicalHome, platform)) {
+      return ".claude.json";
+    }
+  }
+  // Browser cookie / credential DBs inside browser profile directories
+  if (
+    BROWSER_PROFILE_DB_BASENAMES.has(fileName) &&
+    hasBrowserProfileDirIndicator(lowerSegments.slice(0, -1))
+  ) {
+    return `browser-db/${fileName}`;
+  }
 
-  // Granular protection for paths inside `.nous*` directories
+  // 4. Granular protection for paths inside `.nous*` directories
   const nousIdx = lowerSegments.slice(0, -1).findIndex((seg) => seg.startsWith(".nous"));
   if (nousIdx !== -1) {
     const nousSeg = lowerSegments[nousIdx]!;
@@ -289,6 +438,30 @@ export function findBlockedSensitivePath(filePath: string): string | null {
     }
   }
 
+  return null;
+}
+
+/**
+ * Checks whether a path targets a protected credential directory/file, Linux virtual filesystem
+ * (`/proc/`, `/sys/`, `/dev/`), third-party CLI credential store, browser Cookie/Keychain DB,
+ * realpath-resolved `profileRootDir/{secrets,keys,data,browser-profiles,profile.json}`, or a
+ * sensitive sub-path inside a `.nous*` profile directory (while allowing non-secret documents
+ * such as knowledge, memory, skills, bots, artifacts, and logs inside `.nous*`).
+ *
+ * Returns a short human-readable matched rule token when blocked, or `null` when allowed.
+ */
+export function findBlockedSensitivePath(
+  filePath: string,
+  opts?: FindBlockedSensitivePathOptions,
+): string | null {
+  const direct = checkSingleSensitivePath(filePath, opts);
+  if (direct) return direct;
+  // Also inspect canonical realpath when target or ancestor exists (blocks symlink escapes into /proc, ~/.claude, etc.)
+  const platform = opts?.platform ?? process.platform;
+  const canonical = resolveCanonicalPathBestEffort(filePath, platform);
+  if (canonical !== filePath) {
+    return checkSingleSensitivePath(canonical, opts);
+  }
   return null;
 }
 

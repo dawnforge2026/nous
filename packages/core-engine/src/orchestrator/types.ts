@@ -33,6 +33,7 @@ import type {
   SessionDerivedState,
   SessionEdgeKind,
   SessionForkStrategy,
+  SessionPermissionMode,
   SessionPlanSnapshot,
   SessionStatus,
   SubagentSummaryRecord,
@@ -165,6 +166,7 @@ export interface SubmitTurnParams {
   cronJobId?: string;
   artifacts?: unknown[];
   permissionLevel?: PermissionLevel;
+  permissionMode?: SessionPermissionMode;
   acpPermissionPolicy?: AcpPermissionPolicy;
   mcpServers?: McpServerConfig[];
   additionalReadDirs?: string[];
@@ -344,6 +346,7 @@ export interface BotRecord {
   defaultModel: string;
   defaultEffort: EffortLevel;
   permissionPolicy: PermissionLevel;
+  permissionMode: SessionPermissionMode;
   acpPermissionPolicy?: AcpPermissionPolicy;
   approvalRules?: ApprovalRulesConfig;
   maxDelegationDepth: number;
@@ -410,6 +413,8 @@ export interface SessionRecord {
   effectiveToolGroups: McpToolGroup[] | null;
   currentModeId: string | null;
   extraConfigOptions: Record<string, string>;
+  permissionMode: SessionPermissionMode | null;
+  ownerLockedReadonly: boolean;
   archived: boolean;
   pinned: boolean;
   tags: string[];

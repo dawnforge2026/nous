@@ -232,9 +232,6 @@ export function classifyBrowserRpcError(
     if (/\bBROWSER_SCRIPT_ERROR\b/.test(msg)) {
       return { status: 422, body: { error: "BROWSER_SCRIPT_ERROR", message: safeMsg } };
     }
-    if (/\bUPLOAD_REQUIRES_ALLOWED_ROOTS\b/.test(msg)) {
-      return { status: 403, body: { error: "UPLOAD_REQUIRES_ALLOWED_ROOTS", message: safeMsg } };
-    }
     if (/\bUPLOAD_SENSITIVE_PATH\b/.test(msg)) {
       return { status: 403, body: { error: "UPLOAD_SENSITIVE_PATH", message: safeMsg } };
     }
