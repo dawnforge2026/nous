@@ -50,6 +50,7 @@ import {
   hubFetch,
   inferClientUploadMimeType,
   isAbortError,
+  resolveSidechatEffectivePermissionMode,
   SESSION_PERMISSION_INHERIT_META,
   SESSION_PERMISSION_MODE_META,
   SESSION_PERMISSION_MODE_RANK,
@@ -2071,13 +2072,10 @@ function InspectorSidechatPaneInner({
         return;
       }
       setTogglingCanRun(true);
-      const nextEffective =
-        nextMode === null
-          ? parentEffectivePermissionMode
-          : SESSION_PERMISSION_MODE_RANK[nextMode] <=
-              SESSION_PERMISSION_MODE_RANK[parentEffectivePermissionMode]
-            ? nextMode
-            : parentEffectivePermissionMode;
+      const nextEffective = resolveSidechatEffectivePermissionMode(
+        nextMode,
+        parentEffectivePermissionMode,
+      );
       setSidechats((prev) =>
         prev.map((s) =>
           s.id === activeSidechat.id
@@ -2743,16 +2741,15 @@ function InspectorSidechatPaneInner({
     [activeSidechatEffortState.choices],
   );
   const currentPermissionMode: SessionPermissionMode | null = activeSidechat
-    ? (activeSidechat.permissionMode ?? null)
+    ? activeSidechat.permissionMode !== undefined
+      ? activeSidechat.permissionMode
+      : activeSidechat.effectivePermissionMode &&
+          activeSidechat.effectivePermissionMode !== parentEffectivePermissionMode
+        ? activeSidechat.effectivePermissionMode
+        : null
     : draftPermissionMode;
-  const currentEffectivePermissionMode: SessionPermissionMode = activeSidechat?.effectivePermissionMode
-    ? activeSidechat.effectivePermissionMode
-    : currentPermissionMode === null
-      ? parentEffectivePermissionMode
-      : SESSION_PERMISSION_MODE_RANK[currentPermissionMode] <=
-          SESSION_PERMISSION_MODE_RANK[parentEffectivePermissionMode]
-        ? currentPermissionMode
-        : parentEffectivePermissionMode;
+  const currentEffectivePermissionMode: SessionPermissionMode =
+    resolveSidechatEffectivePermissionMode(currentPermissionMode, parentEffectivePermissionMode);
   const currentCanRun = currentEffectivePermissionMode !== "read_only";
   const currentSharesParentWorkspace = activeSidechat
     ? (activeSidechat.sharesParentWorkspace ?? true)

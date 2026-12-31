@@ -292,6 +292,22 @@ export function resolveSessionEffectivePermissionMode(
   return resolveBotPermissionMode(bot);
 }
 
+/**
+ * Resolves a SideChat's live effective permission mode monotonically against its parent
+ * session's current effective permission mode (`null` = Follow Parent; explicit modes are
+ * always clamped to `parentEffectiveMode`).
+ */
+export function resolveSidechatEffectivePermissionMode(
+  permissionMode: SessionPermissionMode | null | undefined,
+  parentEffectiveMode: SessionPermissionMode,
+): SessionPermissionMode {
+  if (!permissionMode) return parentEffectiveMode;
+  return SESSION_PERMISSION_MODE_RANK[permissionMode] <=
+    SESSION_PERMISSION_MODE_RANK[parentEffectiveMode]
+    ? permissionMode
+    : parentEffectiveMode;
+}
+
 export function formatPermissionModeBadge(mode: SessionPermissionMode): {
   mode: SessionPermissionMode;
   shortLabel: string;

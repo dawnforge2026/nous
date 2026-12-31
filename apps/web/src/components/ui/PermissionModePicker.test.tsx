@@ -5,6 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+  resolveSidechatEffectivePermissionMode,
   SESSION_PERMISSION_INHERIT_META,
   SESSION_PERMISSION_MODE_META,
   SESSION_PERMISSION_MODES,
@@ -291,5 +292,20 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
 
     expect(botPermSrc).toContain("SESSION_PERMISSION_MODE_META[mode].label");
     expect(botPermSrc).not.toContain("Auto Edit · 自动编辑文件，执行命令时确认");
+  });
+
+  it("recomputes SideChat effective permission mode dynamically when parent mode changes (no stale cached Follow Parent)", () => {
+    // Follow Parent (null) always tracks live parent effective mode
+    expect(resolveSidechatEffectivePermissionMode(null, "full_access")).toBe("full_access");
+    expect(resolveSidechatEffectivePermissionMode(null, "auto_edit")).toBe("auto_edit");
+    expect(resolveSidechatEffectivePermissionMode(null, "ask")).toBe("ask");
+    expect(resolveSidechatEffectivePermissionMode(null, "read_only")).toBe("read_only");
+
+    // Explicit SideChat mode is monotonically clamped when parent mode is lowered
+    expect(resolveSidechatEffectivePermissionMode("full_access", "auto_edit")).toBe("auto_edit");
+    expect(resolveSidechatEffectivePermissionMode("full_access", "read_only")).toBe("read_only");
+    expect(resolveSidechatEffectivePermissionMode("ask", "full_access")).toBe("ask");
+    expect(resolveSidechatEffectivePermissionMode("ask", "auto_edit")).toBe("ask");
+    expect(resolveSidechatEffectivePermissionMode("ask", "read_only")).toBe("read_only");
   });
 });

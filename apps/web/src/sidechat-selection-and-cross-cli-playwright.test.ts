@@ -780,8 +780,18 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     );
     expect((await mainPermTrigger.textContent()) ?? "").toContain("Auto Edit");
 
-    // Verify SideChat dropdown disables full_access when parent is auto_edit
+    // Verify SideChat trigger pill immediately tracks Follow Parent -> Auto Edit (no stale Full Access)
+    // and dropdown disables full_access when parent is auto_edit
     const scPermTriggerCapCheck = page.getByTestId("sidechat-permission-trigger");
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="sidechat-permission-trigger"]')
+          ?.getAttribute("data-effective-permission-mode") === "auto_edit",
+      undefined,
+      { timeout: 5_000 },
+    );
+    expect((await scPermTriggerCapCheck.textContent()) ?? "").toContain("Auto Edit");
     await scPermTriggerCapCheck.click();
     await page.getByTestId("sidechat-permission-menu").waitFor({ state: "visible" });
     expect(
