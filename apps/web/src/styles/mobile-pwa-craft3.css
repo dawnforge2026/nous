@@ -389,7 +389,6 @@ body,
 
   .nous-composer-send-btn,
   .nous-composer-stop-btn,
-  .nous-composer-split-send-main,
   #send-turn-btn,
   [data-testid="composer-stop-btn"] {
     min-width: 44px !important;
@@ -398,20 +397,10 @@ body,
   }
 
   .nous-composer-send-btn--circle,
-  .nous-composer-stop-btn--icon {
+  .nous-composer-stop-btn--icon,
+  .nous-composer-stop-btn--circle {
     width: 44px !important;
-  }
-
-  .nous-composer-split-send {
-    height: 44px !important;
-  }
-
-  .nous-composer-split-send-chevron,
-  [data-testid="composer-busy-mode-trigger"] {
-    min-width: 44px !important;
-    min-height: 44px !important;
-    width: 44px !important;
-    height: 44px !important;
+    border-radius: 999px !important;
   }
 
   .nous-composer-pill {

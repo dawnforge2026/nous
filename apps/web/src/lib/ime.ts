@@ -159,6 +159,89 @@ export function formatSendShortcutLabels(
   };
 }
 
+export type BusyComposerAction = "none" | "queue" | "steer";
+
+/**
+ * Resolves Enter-key action while a turn is running:
+ * - Default send key triggers `busySendMode` (`"queue"` by default).
+ * - Alternate shortcut (`Cmd/Ctrl+Enter` or `Alt+Enter` under Enter-send; `Alt+Enter` or
+ *   `Cmd/Ctrl+Shift+Enter` under Mod+Enter-send) triggers the opposite action.
+ * - Always respects IME composition & post-compositionend ghost-Enter guard.
+ */
+export function resolveBusyComposerEnterAction(
+  e: SendShortcutKeyEventLike,
+  params: {
+    sendShortcut: ComposerSendShortcut;
+    busySendMode: "queue" | "steer";
+    imeState?: ImeCompositionState;
+    guardMs?: number;
+  },
+): BusyComposerAction {
+  const { sendShortcut, busySendMode, imeState, guardMs = IME_POST_COMPOSITION_ENTER_GUARD_MS } = params;
+  if (isImeComposingKeyEvent(e, imeState, guardMs)) return "none";
+  if (e.key !== "Enter") return "none";
+
+  const alternateMode: "queue" | "steer" = busySendMode === "queue" ? "steer" : "queue";
+  const hasMod = Boolean(e.metaKey || e.ctrlKey);
+  const hasAlt = Boolean(e.altKey);
+  const hasShift = Boolean(e.shiftKey);
+
+  if (sendShortcut === "enter") {
+    if ((hasMod || hasAlt) && !hasShift) return alternateMode;
+    if (!hasShift && !hasMod && !hasAlt) return busySendMode;
+    return "none";
+  }
+
+  // sendShortcut === "mod_enter"
+  if ((hasAlt && !hasMod && !hasShift) || (hasMod && hasShift && !hasAlt)) {
+    return alternateMode;
+  }
+  if (hasMod && !hasAlt && !hasShift) {
+    return busySendMode;
+  }
+  return "none";
+}
+
+export function formatBusyComposerHints(params: {
+  sendShortcut: ComposerSendShortcut;
+  busySendMode: "queue" | "steer";
+  supportsNativeSteer: boolean;
+  isMac?: boolean;
+  isMobile?: boolean;
+}): {
+  placeholder: string;
+  sendTitle: string;
+  sendAriaLabel: string;
+  stopTitle: string;
+} {
+  const { sendShortcut, busySendMode, supportsNativeSteer, isMac, isMobile = false } = params;
+  const mac = isMac ?? isMacOS();
+  const mod = mac ? "⌘" : "Ctrl+";
+  const steerWord = supportsNativeSteer ? "立即插话" : "打断纠偏";
+  const defaultActionLabel = busySendMode === "queue" ? "排队" : steerWord;
+  const altActionLabel = busySendMode === "queue" ? steerWord : "排队";
+
+  if (isMobile) {
+    return {
+      placeholder:
+        busySendMode === "queue" ? "运行中 · 输入加入待发队列…" : `运行中 · 输入${steerWord}…`,
+      sendTitle: busySendMode === "queue" ? "加入待发队列" : steerWord,
+      sendAriaLabel: busySendMode === "queue" ? "加入待发队列" : steerWord,
+      stopTitle: "停止生成",
+    };
+  }
+
+  const defaultKey = sendShortcut === "enter" ? "Enter" : `${mod}Enter`;
+  const altKey = sendShortcut === "enter" ? `${mod}Enter` : "Alt+Enter";
+  const placeholder = `${defaultKey} ${defaultActionLabel} · ${altKey} ${altActionLabel} · Esc 停止`;
+  return {
+    placeholder,
+    sendTitle: `${defaultActionLabel} (${defaultKey}) · ${altKey} ${altActionLabel} · Esc 停止`,
+    sendAriaLabel: busySendMode === "queue" ? "加入待发队列" : steerWord,
+    stopTitle: "停止生成 (Esc)",
+  };
+}
+
 /**
  * Guard window (ms) after `compositionend` during which a trailing `Enter` keydown
  * is treated as an IME candidate-confirmation ghost Enter.

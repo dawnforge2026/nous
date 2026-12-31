@@ -26,7 +26,7 @@ import {
 import { useConversationActions } from "./conversation/useConversationActions.js";
 import { useConversationStream } from "./conversation/useConversationStream.js";
 import { normalizeProviderKey, useSessionNativeCapabilities } from "./conversation/useSessionNativeCapabilities.js";
-import { useSessionQueue } from "./conversation/useSessionQueue.js";
+import { useQueuedTurnComposerRecall, useSessionQueue } from "./conversation/useSessionQueue.js";
 
 export * from "../lib/rollback-ux.js";
 export {
@@ -281,6 +281,8 @@ function ConversationStageInner({
     handleOpenFile, sessionLinkContext, onOpenBrowserTakeover, handleSaveMessageAsTemplate, handleQuickCapture,
   ]);
 
+  const queueRecall = useQueuedTurnComposerRecall({ items: sessionQueue.queue.items, popItem: sessionQueue.handlePopQueuedTurn, getCurrentPrompt: () => actions.prompt, applyPrompt: actions.setPromptProgrammatically, focusInput: () => window.requestAnimationFrame(() => actions.textareaRef.current?.focus()) });
+
   return (
     <div
       style={{
@@ -431,7 +433,7 @@ function ConversationStageInner({
         <QueuedTurnsTray
           queue={sessionQueue.queue} isRunning={stream.isRunning}
           busyItemId={sessionQueue.busyItemId} resuming={sessionQueue.resuming} clearing={sessionQueue.clearing}
-          onEditItem={sessionQueue.handleEditQueuedTurn} onMoveItem={sessionQueue.handleMoveQueuedTurn}
+          onEditItem={sessionQueue.handleEditQueuedTurn} onPullToComposer={queueRecall.pullToComposer}
           onDeleteItem={sessionQueue.handleDeleteQueuedTurn} onClearQueue={sessionQueue.handleClearQueue}
           onResumeQueue={sessionQueue.handleResumeQueue} onPromoteToSteer={sessionQueue.handlePromoteToSteer}
         />
@@ -469,7 +471,8 @@ function ConversationStageInner({
           onTriggerCompact={nativeCaps.handleTriggerCompact} onSendImmediateCommand={actions.handleSendImmediateCommand}
           onOpenRenameTitle={handleOpenRenameTitle} modelMenuOpenNonce={actions.modelMenuOpenNonce}
           isSecondaryPane={isSecondaryPane} isFocusedPane={isFocusedPane} isMobileViewport={isMobileViewport}
-          busySendMode={sessionQueue.busySendMode} onChangeBusySendMode={sessionQueue.setBusySendMode}
+          busySendMode={sessionQueue.busySendMode} hasQueuedTurns={sessionQueue.queue.items.length > 0}
+          onRecallLastQueuedTurn={queueRecall.recallLastQueued}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />
       )}

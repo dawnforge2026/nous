@@ -445,16 +445,58 @@ describe("Fix 4: Main & Sidechat Composer Button Craft & Unification", () => {
         pasteShortcutLabel: "Cmd+V",
         sendShortcut: "enter",
         busySendMode: "queue",
-        onChangeBusySendMode: () => undefined,
         onCancel: async () => undefined,
         onSendOrSteer: async () => undefined,
       }),
     );
 
-    expect(runningMainHtml).toContain("nous-composer-stop-btn--icon");
-    expect(runningMainHtml).toContain('aria-label="停止生成"');
-    expect(runningMainHtml).not.toContain(">停止<");
-    expect(runningMainHtml).toContain(">排队发送<");
+    expect(runningMainHtml).toContain("nous-composer-send-btn--circle");
+    expect(runningMainHtml).toContain('id="send-turn-btn"');
+    expect(runningMainHtml).not.toContain('data-testid="composer-stop-btn"');
+    expect(runningMainHtml).not.toContain(">排队发送<");
+    expect(runningMainHtml).not.toContain('data-testid="composer-busy-send-split"');
+
+    const runningEmptyMainHtml = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        session: makeSession({ status: "running" }),
+        isRunning: true,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: createRef<HTMLTextAreaElement>(),
+        fileInputRef: createRef<HTMLInputElement>(),
+        attachments: [],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: [],
+        showSlashHints: false,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: { primary: [{ id: "gpt-5.4", label: "GPT-5.4" }], others: [] },
+        customModelInput: "",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "Cmd+V",
+        sendShortcut: "enter",
+        busySendMode: "queue",
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
+    );
+
+    expect(runningEmptyMainHtml).toContain("nous-composer-stop-btn--circle");
+    expect(runningEmptyMainHtml).toContain('aria-label="停止生成"');
+    expect(runningEmptyMainHtml).not.toContain(">停止<");
+    expect(runningEmptyMainHtml).not.toContain('id="send-turn-btn"');
 
     const sidechatHtml = renderToStaticMarkup(
       createElement(InspectorSidechatPane, {

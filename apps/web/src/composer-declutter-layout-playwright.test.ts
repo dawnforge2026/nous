@@ -460,7 +460,9 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
     await promptInput.fill("Start long running job");
     await page.locator("#send-turn-btn").click();
     await page.getByTestId("composer-stop-btn").waitFor({ state: "visible", timeout: 10_000 });
-    await page.getByTestId("composer-busy-send-split").waitFor({ state: "visible", timeout: 5_000 });
+    expect(await page.getByTestId("composer-busy-send-split").count()).toBe(0);
+    expect(await page.getByTestId("composer-busy-mode-trigger").count()).toBe(0);
+    expect(await page.locator("#send-turn-btn").count()).toBe(0);
 
     // Helper measuring all visible composer toolbar controls + internal model pill geometry
     const measureComposerGeometry = async () =>
@@ -475,7 +477,6 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
           '[data-testid="composer-voice-btn"]',
           '[data-testid="composer-stop-btn"]',
           "#send-turn-btn",
-          '[data-testid="composer-busy-mode-trigger"]',
         ];
         const controls = controlSelectors
           .map((sel) => {
@@ -500,12 +501,8 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
         for (let i = 0; i < sorted.length - 1; i++) {
           const a = sorted[i]!;
           const b = sorted[i + 1]!;
-          // Allow the 1px fused border overlap between split-send main & chevron halves
-          const isFusedSplit =
-            a.sel === "#send-turn-btn" && b.sel === '[data-testid="composer-busy-mode-trigger"]';
-          const tolerance = isFusedSplit ? 1.5 : 0.5;
           const overlapPx = a.right - b.left;
-          if (overlapPx > tolerance) {
+          if (overlapPx > 0.5) {
             overlaps.push({ a: a.sel, b: b.sel, overlapPx });
           }
         }
@@ -545,7 +542,9 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
 
         const voiceEl = toolbar.querySelector<HTMLElement>('[data-testid="composer-voice-btn"]')!;
         const permEl = toolbar.querySelector<HTMLElement>('[data-testid="composer-permission-trigger"]')!;
-        const stopEl = toolbar.querySelector<HTMLElement>('[data-testid="composer-stop-btn"]')!;
+        const primaryEl =
+          toolbar.querySelector<HTMLElement>('[data-testid="composer-stop-btn"]') ??
+          toolbar.querySelector<HTMLElement>("#send-turn-btn")!;
         const voiceInActions = Boolean(
           toolbar.querySelector('.nous-composer-actions [data-testid="composer-voice-btn"]'),
         );
@@ -561,7 +560,7 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
           pillBleeds,
           voiceInActions,
           voiceRightOfPerm: voiceEl.getBoundingClientRect().left > permEl.getBoundingClientRect().right,
-          voiceLeftOfStop: voiceEl.getBoundingClientRect().right <= stopEl.getBoundingClientRect().left + 0.5,
+          voiceLeftOfStop: voiceEl.getBoundingClientRect().right <= primaryEl.getBoundingClientRect().left + 0.5,
           toolbarText: toolbar.textContent ?? "",
         };
       });
@@ -588,33 +587,50 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
         expect(geo.effortVisible).toBe(true);
         expect(geo.visibleSepCount).toBe(1);
       }
-      // Split action button never repeats "排队发送"
-      expect(geo.toolbarText.match(/排队发送/g)?.length).toBe(1);
+      // Single round icon button never prints redundant text labels
+      expect(geo.toolbarText).not.toContain("排队发送");
     }
 
     // Return to desktop width for interactive checks
     await page.setViewportSize({ width: 1280, height: 860 });
     await page.waitForTimeout(80);
 
-    // 3. Split busy-mode action button: submit in queue mode, then switch to steer via chevron
+    // 3. Simplified busy-send UX: typing flips round Stop -> round icon-only Send; Enter queues;
+    //    Up-arrow recalls queued item; Ctrl/Cmd+Enter steers now; Esc stops running turn.
     expect(await page.getByTestId("composer-busy-mode-toggle").count()).toBe(0);
-    const busyModeTrigger = page.getByTestId("composer-busy-mode-trigger");
-    expect(await busyModeTrigger.getAttribute("aria-haspopup")).toBe("menu");
+    expect(await page.getByTestId("composer-busy-mode-trigger").count()).toBe(0);
 
     await promptInput.fill("Queued follow-up task");
+    await page.locator("#send-turn-btn").waitFor({ state: "visible", timeout: 5_000 });
+    expect(await page.getByTestId("composer-stop-btn").count()).toBe(0);
+    expect((await page.locator("#send-turn-btn").textContent())?.trim()).toBe("");
     await page.locator("#send-turn-btn").click();
     await page.getByTestId("queued-turns-tray").waitFor({ state: "visible", timeout: 8_000 });
     expect((await page.getByTestId("queued-turns-tray").textContent()) ?? "").toContain("Queued follow-up task");
+    // Input cleared -> round button immediately flips back to Stop
+    await page.getByTestId("composer-stop-btn").waitFor({ state: "visible", timeout: 5_000 });
 
-    await busyModeTrigger.click();
-    await page.getByTestId("composer-busy-mode-menu").waitFor({ state: "visible", timeout: 5_000 });
-    await page.getByTestId("composer-busy-mode-steer").click();
-    expect(await page.locator("#send-turn-btn").getAttribute("data-busy-mode")).toBe("steer");
-    expect(await page.locator("#send-turn-btn").getAttribute("data-supports-steer")).toBe("false");
-    expect((await page.locator("#send-turn-btn").textContent())?.trim()).toBe("立即打断并纠偏");
+    // Empty-composer ArrowUp pulls the queued item back into the textarea
+    await promptInput.click();
+    await promptInput.press("ArrowUp");
+    await expect.poll(() => promptInput.inputValue(), { timeout: 5_000 }).toBe("Queued follow-up task");
+    await page.getByTestId("queued-turns-tray").waitFor({ state: "hidden", timeout: 5_000 });
 
+    // Re-queue 3 items to verify compact count badge (>2) + remove button
+    await promptInput.press("Enter");
+    await page.getByTestId("queued-turns-tray").waitFor({ state: "visible", timeout: 5_000 });
+    await promptInput.fill("Second queued task");
+    await promptInput.press("Enter");
+    await promptInput.fill("Third queued task");
+    await promptInput.press("Enter");
+    await page.getByTestId("queued-turns-count-badge").waitFor({ state: "visible", timeout: 5_000 });
+    expect((await page.getByTestId("queued-turns-count-badge").textContent()) ?? "").toContain("3");
+    await page.locator('[data-testid^="queued-turn-delete-"]').last().click();
+    await page.getByTestId("queued-turns-count-badge").waitFor({ state: "hidden", timeout: 5_000 });
+
+    // Alternate shortcut (Ctrl+Enter) triggers immediate steer while running
     await promptInput.fill("Live steer instruction");
-    await page.locator("#send-turn-btn").click();
+    await promptInput.press("Control+Enter");
     await expect
       .poll(() => receivedSteers.some((s) => s.includes("interrupt:Live steer instruction")), {
         timeout: 8_000,
@@ -622,8 +638,9 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
       .toBe(true);
     await page.getByTestId("turn-steer-pill").first().waitFor({ state: "visible", timeout: 5_000 });
 
-    // Stop the active turn cleanly
-    await page.getByTestId("composer-stop-btn").click();
+    // Pressing Escape in empty composer stops the active turn cleanly
+    await promptInput.click();
+    await promptInput.press("Escape");
     await page.getByTestId("composer-stop-btn").waitFor({ state: "hidden", timeout: 8_000 });
 
     // 4. Direct 1-click `+` file chooser (NO intermediate dropdown menu) + typing `/` opens unified picker directly

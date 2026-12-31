@@ -24,7 +24,6 @@ import {
   Film,
   FolderKanban,
   ImageOff,
-  ListPlus,
   Loader2,
   Mic,
   MicOff,
@@ -71,9 +70,11 @@ import {
 } from "./useSessionNativeCapabilities.js";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
 import {
+  formatBusyComposerHints,
   formatSendShortcutLabels,
   loadComposerSendShortcut,
   normalizeComposerSendShortcut,
+  resolveBusyComposerEnterAction,
   shouldTriggerComposerSend,
   useImeCompositionGuard,
   type ComposerSendShortcut,
@@ -597,9 +598,12 @@ export interface ConversationComposerProps {
   onTriggerCompact?: () => void | Promise<void>;
   onSendImmediateCommand?: (rawCommand: string) => void | Promise<void>;
   onOpenRenameTitle?: () => void;
-  /** Active mode while `isRunning` is true: `"queue"` stages follow-up turns vs `"steer"` interrupts live. */
+  /** Active default mode while `isRunning` is true (configured in Settings): `"queue"` vs `"steer"`. */
   busySendMode?: "queue" | "steer";
-  onChangeBusySendMode?: (mode: "queue" | "steer") => void;
+  /** True when the session has at least one queued follow-up turn (enables Up-arrow recall when input empty). */
+  hasQueuedTurns?: boolean;
+  /** Recalls the latest queued turn back into the composer input on ArrowUp when input is empty. */
+  onRecallLastQueuedTurn?: () => void;
   /** Incrementing nonce to programmatically open the model/effort selector (e.g. direct-typed `/model` or `/effort`). */
   modelMenuOpenNonce?: number;
   /** True when rendered in a secondary Split View pane so DOM IDs remain globally unique. */
@@ -609,7 +613,7 @@ export interface ConversationComposerProps {
   /** True on mobile/touch viewports to suppress desktop-only keyboard shortcut hints. */
   isMobileViewport?: boolean;
   onCancel: () => Promise<void>;
-  onSendOrSteer: (opts?: { forceSteer?: boolean }) => Promise<void>;
+  onSendOrSteer: (opts?: { forceSteer?: boolean; forceQueue?: boolean }) => Promise<void>;
 }
 
 /**
@@ -687,8 +691,9 @@ export function ConversationComposer({
   onTriggerCompact,
   onSendImmediateCommand,
   onOpenRenameTitle,
-  busySendMode,
-  onChangeBusySendMode,
+  busySendMode = "queue",
+  hasQueuedTurns = false,
+  onRecallLastQueuedTurn,
   modelMenuOpenNonce = 0,
   isSecondaryPane = false,
   isFocusedPane = true,
@@ -696,20 +701,11 @@ export function ConversationComposer({
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
-  const effectiveBusySendMode: "queue" | "steer" =
-    busySendMode ?? (onChangeBusySendMode ? "queue" : "steer");
+  const effectiveBusySendMode: "queue" | "steer" = busySendMode;
   const supportsNativeSteer = useMemo(
     () => resolveProviderSupportsSteer(session.provider, nativeCapabilities),
     [session.provider, nativeCapabilities],
   );
-  const busySteerButtonLabel = supportsNativeSteer ? "插话纠偏" : "立即打断并纠偏";
-  const busyQueueMenuTitle = supportsNativeSteer ? "排队发送" : "排队（本轮结束后执行）";
-  const busyQueueMenuDesc = supportsNativeSteer
-    ? "不打断当前推理，本轮完成后自动按序发送"
-    : "安全默认，不打断当前构建/写入工具，本轮结束后自动执行";
-  const busySteerMenuDesc = supportsNativeSteer
-    ? "立即注入当前运行轮次，调整执行方向"
-    : "中止当前步骤并立即纠偏，同时保留当前会话上下文";
   const composerIme = useImeCompositionGuard();
   const customModelIme = useImeCompositionGuard();
   const [localSendShortcut, setLocalSendShortcut] = useState<ComposerSendShortcut>(() =>
@@ -2268,21 +2264,27 @@ export function ConversationComposer({
                 }
               }
 
-              // Empty-composer ArrowUp quick-edits the latest user turn (Slack / Discord muscle memory)
+              // Empty-composer ArrowUp recalls the last queued follow-up turn first (Codex CLI muscle memory),
+              // otherwise quick-edits the latest settled user turn when idle.
               const currentValue = textareaRef.current?.value ?? prompt;
               if (
                 e.key === "ArrowUp" &&
                 !currentValue &&
                 !isViewingOlderSegment &&
-                !isRunning &&
                 !rollbackEdit &&
                 !showSlashHints &&
-                !showMentionMenu &&
-                onQuickEditLastTurn
+                !showMentionMenu
               ) {
-                e.preventDefault();
-                onQuickEditLastTurn();
-                return;
+                if (hasQueuedTurns && onRecallLastQueuedTurn) {
+                  e.preventDefault();
+                  onRecallLastQueuedTurn();
+                  return;
+                }
+                if (!isRunning && onQuickEditLastTurn) {
+                  e.preventDefault();
+                  onQuickEditLastTurn();
+                  return;
+                }
               }
 
               if (e.key === "Escape" && rollbackEdit && !showSlashHints && !showMentionMenu) {
@@ -2349,20 +2351,33 @@ export function ConversationComposer({
                 }
               }
 
-              // Alt+Enter triggers immediate live steer while a turn is running (bypassing queue mode)
+              // Escape stops the running turn when no popover/menu/rollback overlay is open
               if (
-                e.altKey &&
-                e.key === "Enter" &&
-                !e.metaKey &&
-                !e.ctrlKey &&
-                !e.shiftKey &&
+                e.key === "Escape" &&
                 isRunning &&
-                !isRollbackEdit &&
                 !isViewingOlderSegment &&
-                canSendCurrentPrompt
+                !rollbackEdit &&
+                !showMentionMenu &&
+                !showUnifiedSlashPicker
               ) {
                 e.preventDefault();
-                void onSendOrSteer({ forceSteer: true });
+                void onCancel();
+                return;
+              }
+
+              if (isRunning && !isRollbackEdit && !isViewingOlderSegment) {
+                const busyAction = resolveBusyComposerEnterAction(e, {
+                  sendShortcut: activeSendShortcut,
+                  busySendMode: effectiveBusySendMode,
+                });
+                if (busyAction !== "none") {
+                  e.preventDefault();
+                  if (canSendCurrentPrompt) {
+                    void onSendOrSteer(
+                      busyAction === "steer" ? { forceSteer: true } : { forceQueue: true },
+                    );
+                  }
+                }
                 return;
               }
 
@@ -2387,21 +2402,15 @@ export function ConversationComposer({
                       ? `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件或重新发送...`
                       : `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件、粘贴截图或拖拽文件（${shortcutLabels.hintText}，Esc 取消）...`
                     : session.status === "awaiting_approval"
-                      ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
+                      ? "等待高危操作审批中 · 可在上方审批、按 Esc 停止或输入指令..."
                       : isRunning
-                        ? effectiveBusySendMode === "queue"
-                          ? suppressDesktopShortcutHints
-                            ? "运行中 · 输入加入待发队列…"
-                            : supportsNativeSteer
-                              ? `运行中 · ${shortcutLabels.sendComboLabel} 排队，Alt+Enter 立即插话…`
-                              : `运行中 · ${shortcutLabels.sendComboLabel} 排队（本轮结束后执行），Alt+Enter 立即打断并纠偏…`
-                          : suppressDesktopShortcutHints
-                            ? supportsNativeSteer
-                              ? "运行中 · 输入即时插话纠偏…"
-                              : "运行中 · 输入立即打断并纠偏…"
-                            : supportsNativeSteer
-                              ? `运行中 · ${shortcutLabels.sendComboLabel} 或 Alt+Enter 中途插话纠偏…`
-                              : `运行中 · ${shortcutLabels.sendComboLabel} 或 Alt+Enter 立即打断并纠偏（保留上下文）…`
+                        ? formatBusyComposerHints({
+                            sendShortcut: activeSendShortcut,
+                            busySendMode: effectiveBusySendMode,
+                            supportsNativeSteer,
+                            isMac,
+                            isMobile: suppressDesktopShortcutHints,
+                          }).placeholder
                         : suppressDesktopShortcutHints
                           ? "输入指令，或输入 / 唤起原生指令与模板..."
                           : `输入指令、/ 唤起原生指令或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
@@ -3153,124 +3162,28 @@ export function ConversationComposer({
                 {voice.isListening ? <Mic size={13.5} /> : voice.isSupported ? <Mic size={13.5} /> : <MicOff size={13} />}
               </button>
 
-              {isRunning && (
+              {/* Single round primary action button: Idle -> Send, Running + Empty -> Stop, Running + Text -> Send */}
+              {isRunning && !isRollbackEdit && !canSendCurrentPrompt ? (
                 <button
                   type="button"
                   data-testid="composer-stop-btn"
-                  className="ui-btn ui-btn-danger ui-btn-sm nous-touch-target nous-composer-stop-btn nous-composer-stop-btn--icon"
+                  data-busy-mode={effectiveBusySendMode}
+                  data-supports-steer={supportsNativeSteer ? "true" : "false"}
+                  className="ui-btn ui-btn-danger ui-btn-sm nous-touch-target nous-composer-stop-btn nous-composer-stop-btn--circle"
                   onClick={() => void onCancel()}
-                  title="原子中止当前会话及子任务"
+                  title={
+                    formatBusyComposerHints({
+                      sendShortcut: activeSendShortcut,
+                      busySendMode: effectiveBusySendMode,
+                      supportsNativeSteer,
+                      isMac,
+                      isMobile: suppressDesktopShortcutHints,
+                    }).stopTitle
+                  }
                   aria-label="停止生成"
                 >
                   <Square size={11} fill="currentColor" strokeWidth={2} />
                 </button>
-              )}
-
-              {isRunning && !isRollbackEdit && onChangeBusySendMode ? (
-                <div
-                  className="nous-composer-split-send"
-                  data-testid="composer-busy-send-split"
-                  data-mode={effectiveBusySendMode}
-                  data-supports-steer={supportsNativeSteer ? "true" : "false"}
-                  data-can-send={!isSendDisabled ? "true" : "false"}
-                  role="group"
-                  aria-label="运行中发送操作"
-                >
-                  <button
-                    id={isSecondaryPane ? `send-turn-btn-${session.id}` : "send-turn-btn"}
-                    data-composer-session-id={session.id}
-                    type="button"
-                    data-send-shortcut={activeSendShortcut}
-                    data-busy-mode={effectiveBusySendMode}
-                    data-supports-steer={supportsNativeSteer ? "true" : "false"}
-                    className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-split-send-main"
-                    disabled={isSendDisabled}
-                    onClick={() => void onSendOrSteer()}
-                    title={
-                      effectiveBusySendMode === "queue"
-                        ? `${busyQueueMenuTitle} (${shortcutLabels.sendComboLabel}) · ${busyQueueMenuDesc}`
-                        : `${busySteerButtonLabel} (${shortcutLabels.sendComboLabel}) · ${busySteerMenuDesc}`
-                    }
-                    style={{ whiteSpace: "nowrap" }}
-                  >
-                    {effectiveBusySendMode === "queue" ? (
-                      <ListPlus size={13.5} />
-                    ) : (
-                      <Zap size={13} />
-                    )}
-                    <span>{effectiveBusySendMode === "queue" ? "排队发送" : busySteerButtonLabel}</span>
-                  </button>
-
-                  <DropdownMenu.Root>
-                    <DropdownMenu.Trigger asChild>
-                      <button
-                        type="button"
-                        data-testid="composer-busy-mode-trigger"
-                        data-mode={effectiveBusySendMode}
-                        className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-split-send-chevron"
-                        disabled={isViewingOlderSegment}
-                        aria-haspopup="menu"
-                        aria-label={`切换运行中发送模式（当前：${effectiveBusySendMode === "queue" ? busyQueueMenuTitle : busySteerButtonLabel}）`}
-                        title={`切换发送模式：${busyQueueMenuTitle} / ${busySteerButtonLabel}`}
-                      >
-                        <ChevronDown size={12.5} />
-                      </button>
-                    </DropdownMenu.Trigger>
-                    <DropdownMenu.Portal>
-                      <DropdownMenu.Content
-                        className="radix-menu nous-busy-mode-menu"
-                        data-testid="composer-busy-mode-menu"
-                        side="top"
-                        align="end"
-                        sideOffset={6}
-                      >
-                        <div style={{ padding: "4px 8px 2px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
-                          运行中发送模式
-                        </div>
-                        <DropdownMenu.Item
-                          data-testid="composer-busy-mode-queue"
-                          data-active={effectiveBusySendMode === "queue" ? "true" : "false"}
-                          className="radix-menu-item"
-                          style={{ alignItems: "flex-start", gap: 8 }}
-                          onSelect={() => onChangeBusySendMode("queue")}
-                        >
-                          <ListPlus size={13} style={{ marginTop: 2, flexShrink: 0, color: "var(--accent-primary)" }} />
-                          <span style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
-                            <span style={{ fontWeight: effectiveBusySendMode === "queue" ? 600 : 500, fontSize: 12 }}>
-                              {busyQueueMenuTitle}
-                            </span>
-                            <span style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "normal", lineHeight: 1.35 }}>
-                              {busyQueueMenuDesc}
-                            </span>
-                          </span>
-                          {effectiveBusySendMode === "queue" && (
-                            <Check size={12} color="var(--accent-primary)" style={{ marginTop: 2, flexShrink: 0 }} />
-                          )}
-                        </DropdownMenu.Item>
-                        <DropdownMenu.Item
-                          data-testid="composer-busy-mode-steer"
-                          data-active={effectiveBusySendMode === "steer" ? "true" : "false"}
-                          className="radix-menu-item"
-                          style={{ alignItems: "flex-start", gap: 8 }}
-                          onSelect={() => onChangeBusySendMode("steer")}
-                        >
-                          <Zap size={13} style={{ marginTop: 2, flexShrink: 0, color: "var(--status-warn)" }} />
-                          <span style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
-                            <span style={{ fontWeight: effectiveBusySendMode === "steer" ? 600 : 500, fontSize: 12 }}>
-                              {busySteerButtonLabel}
-                            </span>
-                            <span style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "normal", lineHeight: 1.35 }}>
-                              {busySteerMenuDesc}
-                            </span>
-                          </span>
-                          {effectiveBusySendMode === "steer" && (
-                            <Check size={12} color="var(--accent-primary)" style={{ marginTop: 2, flexShrink: 0 }} />
-                          )}
-                        </DropdownMenu.Item>
-                      </DropdownMenu.Content>
-                    </DropdownMenu.Portal>
-                  </DropdownMenu.Root>
-                </div>
               ) : (
                 <button
                   id={isSecondaryPane ? `send-turn-btn-${session.id}` : "send-turn-btn"}
@@ -3280,9 +3193,9 @@ export function ConversationComposer({
                   data-busy-mode={isRunning ? effectiveBusySendMode : "idle"}
                   data-supports-steer={supportsNativeSteer ? "true" : "false"}
                   className={
-                    !isRollbackEdit && !isRunning
-                      ? "ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn nous-composer-send-btn--circle"
-                      : "ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"
+                    isRollbackEdit
+                      ? "ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"
+                      : "ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn nous-composer-send-btn--circle"
                   }
                   disabled={isSendDisabled}
                   onClick={() => void onSendOrSteer()}
@@ -3290,18 +3203,26 @@ export function ConversationComposer({
                     isRollbackEdit
                       ? "回退并重发"
                       : isRunning
-                        ? effectiveBusySendMode === "queue"
-                          ? busyQueueMenuTitle
-                          : busySteerButtonLabel
+                        ? formatBusyComposerHints({
+                            sendShortcut: activeSendShortcut,
+                            busySendMode: effectiveBusySendMode,
+                            supportsNativeSteer,
+                            isMac,
+                            isMobile: suppressDesktopShortcutHints,
+                          }).sendAriaLabel
                         : "发送"
                   }
                   title={
                     isRollbackEdit
                       ? `回退并重发 (${shortcutLabels.sendComboLabel})`
                       : isRunning
-                        ? effectiveBusySendMode === "queue"
-                          ? `${busyQueueMenuTitle} (${shortcutLabels.sendComboLabel}) · ${busyQueueMenuDesc}`
-                          : `${busySteerButtonLabel} (${shortcutLabels.sendComboLabel}) · ${busySteerMenuDesc}`
+                        ? formatBusyComposerHints({
+                            sendShortcut: activeSendShortcut,
+                            busySendMode: effectiveBusySendMode,
+                            supportsNativeSteer,
+                            isMac,
+                            isMobile: suppressDesktopShortcutHints,
+                          }).sendTitle
                         : `发送 (${shortcutLabels.sendComboLabel} · ${shortcutLabels.newlineComboLabel} 换行)`
                   }
                   style={{ whiteSpace: "nowrap" }}
@@ -3310,15 +3231,6 @@ export function ConversationComposer({
                     <>
                       <RotateCcw size={13} />
                       <span>回退并重发</span>
-                    </>
-                  ) : isRunning ? (
-                    <>
-                      {effectiveBusySendMode === "queue" ? (
-                        <ListPlus size={13.5} />
-                      ) : (
-                        <Zap size={13} />
-                      )}
-                      <span>{effectiveBusySendMode === "queue" ? "排队发送" : busySteerButtonLabel}</span>
                     </>
                   ) : sending ? (
                     <Loader2 size={13.5} className="nous-spin" />

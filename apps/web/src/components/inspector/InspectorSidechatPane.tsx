@@ -73,7 +73,9 @@ import {
 } from "../../lib/chat-stream.js";
 import { resolveScrollBottomPillState } from "../../lib/conversation-session-cache.js";
 import {
+  formatBusyComposerHints,
   formatSendShortcutLabels,
+  resolveBusyComposerEnterAction,
   shouldTriggerComposerSend,
   useComposerSendShortcut,
   useImeCompositionGuard,
@@ -120,9 +122,12 @@ import {
   normalizeProviderKey,
   reconcileEffortForProvider,
   resolveComposerEffortContext,
+  resolveProviderSupportsSteer,
   useProviderModelCatalog,
   useSessionNativeCapabilitiesSnapshot,
 } from "../conversation/useSessionNativeCapabilities.js";
+import { QueuedTurnsTray } from "../conversation/QueuedTurnsTray.js";
+import { useQueuedTurnComposerRecall, useSessionQueue } from "../conversation/useSessionQueue.js";
 import {
   PROGRAMMATIC_SCROLL_GUARD_MS,
   resolveScrollLockStateOnScroll,
@@ -1867,65 +1872,77 @@ function InspectorSidechatPaneInner({
     ],
   );
 
-  // Live Steer while a SideChat turn is actively streaming (`Alt+Enter` or Steer button)
-  const handleSteerSidechat = useCallback(async () => {
-    if (!activeSidechat || !parentSessionId || sending) return;
-    const rawQ = inputText.trim();
-    if (!rawQ && attachmentsRef.current.length === 0) return;
+  // Live Steer while a SideChat turn is actively streaming
+  const handleSteerSidechat = useCallback(
+    async (strategyOverride?: "auto" | "interrupt") => {
+      if (!activeSidechat || !parentSessionId || sending) return;
+      const rawQ = inputText.trim();
+      if (!rawQ && attachmentsRef.current.length === 0) return;
 
-    setSending(true);
-    let artifactRefs: UploadedArtifactRef[] = [];
-    let snapshotAttachments: PendingAttachment[] = [];
-    if (attachmentsRef.current.length > 0) {
-      const collected = await collectReadySidechatArtifacts();
-      if (!collected.ok) {
-        setSending(false);
-        return;
-      }
-      artifactRefs = collected.artifactRefs;
-      snapshotAttachments = collected.snapshot;
-    }
-    const textToSteer = rawQ || "请查看附加的文件/截图。";
-    const snapshotText = inputText;
-    setInputText("");
-    setCaretPos(0);
-    clearSidechatTabDraft(parentSessionId, activeSidechat.id);
-    clearSidechatAttachments({ revokeUrls: false });
-
-    try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeSidechat.id)}/steer`, {
-        method: "POST",
-        body: JSON.stringify({
-          text: textToSteer,
-          ...(artifactRefs.length > 0 ? { artifacts: artifactRefs } : {}),
-        }),
-      });
-      for (const att of snapshotAttachments) {
-        if (att.previewUrl) {
-          activeBlobUrlsRef.current.delete(att.previewUrl);
-          revokeAttachmentPreviewUrl(att.previewUrl);
+      setSending(true);
+      let artifactRefs: UploadedArtifactRef[] = [];
+      let snapshotAttachments: PendingAttachment[] = [];
+      if (attachmentsRef.current.length > 0) {
+        const collected = await collectReadySidechatArtifacts();
+        if (!collected.ok) {
+          setSending(false);
+          return;
         }
+        artifactRefs = collected.artifactRefs;
+        snapshotAttachments = collected.snapshot;
       }
-      toast.success("已发送旁聊实时纠偏指令");
-      void loadEventsForSidechat(activeSidechat.id);
-    } catch (err) {
-      setInputText(snapshotText);
-      setSidechatTabDraft(parentSessionId, activeSidechat.id, snapshotText);
-      if (snapshotAttachments.length > 0) setAttachments(snapshotAttachments);
-      toast.error(err instanceof Error ? err.message : "旁聊实时纠偏失败");
-    } finally {
-      setSending(false);
-    }
-  }, [
-    activeSidechat,
-    clearSidechatAttachments,
-    collectReadySidechatArtifacts,
-    hubUrl,
-    inputText,
-    loadEventsForSidechat,
-    parentSessionId,
-    sending,
-  ]);
+      const textToSteer = rawQ || "请查看附加的文件/截图。";
+      const snapshotText = inputText;
+      setInputText("");
+      setCaretPos(0);
+      clearSidechatTabDraft(parentSessionId, activeSidechat.id);
+      clearSidechatAttachments({ revokeUrls: false });
+
+      try {
+        const res = await hubFetch<{ ok?: boolean; mode?: string }>(
+          hubUrl,
+          `/api/v1/sessions/${encodeURIComponent(activeSidechat.id)}/steer`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              text: textToSteer,
+              ...(strategyOverride ? { strategy: strategyOverride } : {}),
+              ...(artifactRefs.length > 0 ? { artifacts: artifactRefs } : {}),
+            }),
+          },
+        );
+        for (const att of snapshotAttachments) {
+          if (att.previewUrl) {
+            activeBlobUrlsRef.current.delete(att.previewUrl);
+            revokeAttachmentPreviewUrl(att.previewUrl);
+          }
+        }
+        toast.success(
+          res?.mode === "cancel_redirect"
+            ? "已打断旁聊当前步骤并立即纠偏"
+            : "已发送旁聊实时纠偏指令",
+        );
+        void loadEventsForSidechat(activeSidechat.id);
+      } catch (err) {
+        setInputText(snapshotText);
+        setSidechatTabDraft(parentSessionId, activeSidechat.id, snapshotText);
+        if (snapshotAttachments.length > 0) setAttachments(snapshotAttachments);
+        toast.error(err instanceof Error ? err.message : "旁聊实时纠偏失败");
+      } finally {
+        setSending(false);
+      }
+    },
+    [
+      activeSidechat,
+      clearSidechatAttachments,
+      collectReadySidechatArtifacts,
+      hubUrl,
+      inputText,
+      loadEventsForSidechat,
+      parentSessionId,
+      sending,
+    ],
+  );
 
   const processOpenSidechatDetail = useCallback(
     (detail: OpenSidechatEventDetail) => {
@@ -2529,6 +2546,137 @@ function InspectorSidechatPaneInner({
     [activeMentionRange, updateInputTextWithDraft],
   );
 
+  const currentProvider = activeSidechat?.provider ?? draftProvider;
+  const currentModel = activeSidechat?.model ?? draftModel;
+  const currentEffort = activeSidechat?.effort ?? draftEffort;
+
+  // Live native capabilities for the active SideChat session (or parent session while in draft mode,
+  // provider-matched inside resolveComposerEffortContext so cross-provider drafts stay isolated)
+  const sidechatNativeCaps = useSessionNativeCapabilitiesSnapshot({
+    hubUrl,
+    sessionId: activeSidechat?.id ?? session?.id ?? null,
+    nodeId: activeSidechat?.nodeId ?? session?.nodeId ?? node?.id ?? null,
+    provider: currentProvider,
+    model: currentModel,
+    active,
+    reconnectTick,
+  });
+  const sidechatSupportsNativeSteer = useMemo(
+    () => resolveProviderSupportsSteer(currentProvider, sidechatNativeCaps),
+    [currentProvider, sidechatNativeCaps],
+  );
+  const handleRefreshActiveSidechatEvents = useCallback(() => {
+    if (activeSidechat?.id) void loadEventsForSidechat(activeSidechat.id);
+  }, [activeSidechat?.id, loadEventsForSidechat]);
+  const sidechatQueue = useSessionQueue({
+    hubUrl,
+    sessionId: activeSidechat?.id ?? "",
+    effectiveCwd: session?.worktreePath ?? undefined,
+    supportsSteer: sidechatSupportsNativeSteer,
+    active: Boolean(active && activeSidechat?.id),
+    reconnectTick,
+    onRefresh: handleRefreshActiveSidechatEvents,
+  });
+  const sidechatQueueRecall = useQueuedTurnComposerRecall({
+    items: sidechatQueue.queue.items,
+    popItem: sidechatQueue.handlePopQueuedTurn,
+    getCurrentPrompt: () => inputText,
+    applyPrompt: (next) => updateInputTextWithDraft(next, next.length),
+    focusInput: focusComposerSoon,
+  });
+
+  const handleEnqueueSidechat = useCallback(async () => {
+    if (!activeSidechat || !parentSessionId || sending) return;
+    const rawQ = inputText.trim();
+    if (!rawQ && attachmentsRef.current.length === 0) return;
+
+    setSending(true);
+    let artifactRefs: UploadedArtifactRef[] = [];
+    let snapshotAttachments: PendingAttachment[] = [];
+    if (attachmentsRef.current.length > 0) {
+      const collected = await collectReadySidechatArtifacts();
+      if (!collected.ok) {
+        setSending(false);
+        return;
+      }
+      artifactRefs = collected.artifactRefs;
+      snapshotAttachments = collected.snapshot;
+    }
+    const textToQueue = rawQ || "请查看附加的文件/截图。";
+    const snapshotText = inputText;
+    try {
+      const queuedRes = await sidechatQueue.handleEnqueueTurn(
+        textToQueue,
+        artifactRefs.length > 0 ? artifactRefs : undefined,
+      );
+      setInputText("");
+      setCaretPos(0);
+      clearSidechatTabDraft(parentSessionId, activeSidechat.id);
+      clearSidechatAttachments({ revokeUrls: true });
+      toast.success(
+        queuedRes.dispatched
+          ? "前轮刚结束，已自动发出旁聊指令"
+          : "已加入旁聊待发队列（本轮完成后自动执行）",
+      );
+    } catch (err) {
+      setInputText(snapshotText);
+      if (snapshotAttachments.length > 0) setAttachments(snapshotAttachments);
+      toast.error(err instanceof Error ? err.message : "旁聊加入队列失败");
+    } finally {
+      setSending(false);
+    }
+  }, [
+    activeSidechat,
+    clearSidechatAttachments,
+    collectReadySidechatArtifacts,
+    inputText,
+    parentSessionId,
+    sending,
+    sidechatQueue,
+  ]);
+
+  const handleSubmitSidechatComposer = useCallback(
+    async (opts?: { forceSteer?: boolean; forceQueue?: boolean }) => {
+      if (sending) return;
+      if (isActiveSidechatStreaming && activeSidechat) {
+        const shouldQueue =
+          !opts?.forceSteer &&
+          (Boolean(opts?.forceQueue) || sidechatQueue.busySendMode === "queue");
+        if (shouldQueue) {
+          await handleEnqueueSidechat();
+        } else {
+          await handleSteerSidechat(sidechatSupportsNativeSteer ? "auto" : "interrupt");
+        }
+        return;
+      }
+      await sendQuestion();
+    },
+    [
+      activeSidechat,
+      handleEnqueueSidechat,
+      handleSteerSidechat,
+      isActiveSidechatStreaming,
+      sendQuestion,
+      sending,
+      sidechatQueue.busySendMode,
+      sidechatSupportsNativeSteer,
+    ],
+  );
+
+  const sidechatBusyHints = useMemo(
+    () =>
+      formatBusyComposerHints({
+        sendShortcut,
+        busySendMode: sidechatQueue.busySendMode,
+        supportsNativeSteer: sidechatSupportsNativeSteer,
+      }),
+    [sendShortcut, sidechatQueue.busySendMode, sidechatSupportsNativeSteer],
+  );
+
+  const sidechatHasDraftContent = Boolean(
+    inputText.trim() || citations.length > 0 || attachments.length > 0,
+  );
+
   const handleComposerKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (imeGuard.isImeEnterOrComposing(e)) return;
@@ -2581,29 +2729,39 @@ function InspectorSidechatPaneInner({
         }
       }
 
-      // Alt+Enter triggers live Steer while SideChat is streaming
-      if (
-        e.altKey &&
-        e.key === "Enter" &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.shiftKey &&
-        isActiveSidechatStreaming &&
-        !sending
-      ) {
+      // Empty-composer ArrowUp recalls the last queued SideChat turn back into input
+      if (e.key === "ArrowUp" && !inputText && sidechatQueue.queue.items.length > 0) {
         e.preventDefault();
-        void handleSteerSidechat();
+        sidechatQueueRecall.recallLastQueued();
+        return;
+      }
+
+      // Escape stops the active SideChat generation when no menu is open
+      if (e.key === "Escape" && isActiveSidechatStreaming) {
+        e.preventDefault();
+        void handleStopGeneration();
+        return;
+      }
+
+      if (isActiveSidechatStreaming) {
+        const busyAction = resolveBusyComposerEnterAction(e, {
+          sendShortcut,
+          busySendMode: sidechatQueue.busySendMode,
+        });
+        if (busyAction !== "none") {
+          e.preventDefault();
+          if (sidechatHasDraftContent) {
+            void handleSubmitSidechatComposer(
+              busyAction === "steer" ? { forceSteer: true } : { forceQueue: true },
+            );
+          }
+        }
         return;
       }
 
       if (shouldTriggerComposerSend(e, sendShortcut)) {
         e.preventDefault();
-        if (sending) return;
-        if (isActiveSidechatStreaming) {
-          void handleSteerSidechat();
-        } else {
-          void sendQuestion();
-        }
+        void handleSubmitSidechatComposer();
       }
     },
     [
@@ -2611,17 +2769,20 @@ function InspectorSidechatPaneInner({
       activeSlashRange,
       handleSelectSidechatMention,
       handleSelectSidechatSlashEntry,
-      handleSteerSidechat,
+      handleStopGeneration,
+      handleSubmitSidechatComposer,
       imeGuard,
       inputText,
       isActiveSidechatStreaming,
       matchedMentionItems,
       mentionActiveIdx,
-      sendQuestion,
       sendShortcut,
-      sending,
       showMentionMenu,
       showSlashPicker,
+      sidechatHasDraftContent,
+      sidechatQueue.busySendMode,
+      sidechatQueue.queue.items.length,
+      sidechatQueueRecall,
       slashActiveIdx,
       slashPickerEntries,
     ],
@@ -2636,22 +2797,6 @@ function InspectorSidechatPaneInner({
     }
     return providerCatalog;
   }, [node?.id, providerCatalog, session?.nodeId]);
-
-  const currentProvider = activeSidechat?.provider ?? draftProvider;
-  const currentModel = activeSidechat?.model ?? draftModel;
-  const currentEffort = activeSidechat?.effort ?? draftEffort;
-
-  // Live native capabilities for the active SideChat session (or parent session while in draft mode,
-  // provider-matched inside resolveComposerEffortContext so cross-provider drafts stay isolated)
-  const sidechatNativeCaps = useSessionNativeCapabilitiesSnapshot({
-    hubUrl,
-    sessionId: activeSidechat?.id ?? session?.id ?? null,
-    nodeId: activeSidechat?.nodeId ?? session?.nodeId ?? node?.id ?? null,
-    provider: currentProvider,
-    model: currentModel,
-    active,
-    reconnectTick,
-  });
 
   useEffect(() => {
     if (modelPopoverOpen) {
@@ -3354,6 +3499,20 @@ function InspectorSidechatPaneInner({
 
       {/* 5. Floating Glass Composer Dock (aligned 1:1 with main ConversationComposer parity) */}
       <div className="sidechat-composer-dock" style={{ position: "relative" }}>
+        <QueuedTurnsTray
+          variant="sidechat"
+          queue={sidechatQueue.queue}
+          isRunning={isActiveSidechatStreaming}
+          busyItemId={sidechatQueue.busyItemId}
+          resuming={sidechatQueue.resuming}
+          clearing={sidechatQueue.clearing}
+          onEditItem={sidechatQueue.handleEditQueuedTurn}
+          onPullToComposer={sidechatQueueRecall.pullToComposer}
+          onDeleteItem={sidechatQueue.handleDeleteQueuedTurn}
+          onClearQueue={sidechatQueue.handleClearQueue}
+          onResumeQueue={sidechatQueue.handleResumeQueue}
+          onPromoteToSteer={sidechatQueue.handlePromoteToSteer}
+        />
         {/* Prompt Template Picker (triggered by typing `/`) */}
         <div ref={slashPickerHostRef}>
           <PromptTemplatePicker
@@ -3697,7 +3856,7 @@ function InspectorSidechatPaneInner({
             }}
             placeholder={
               isActiveSidechatStreaming
-                ? "旁聊生成中 · 输入内容按 Alt+Enter 可实时插话纠偏…"
+                ? sidechatBusyHints.placeholder
                 : `在旁聊中提问、粘贴截图或输入 / 模板…（${sendShortcutLabels.hintText}）`
             }
             value={inputText}
@@ -4003,41 +4162,35 @@ function InspectorSidechatPaneInner({
                 {voice.isListening ? <Mic size={13} color="var(--accent-primary)" /> : voice.isSupported ? <Mic size={13} /> : <MicOff size={12.5} />}
               </button>
 
-              {isActiveSidechatStreaming ? (
-                <>
-                  {(inputText.trim().length > 0 || attachments.length > 0) && (
-                    <button
-                      type="button"
-                      data-testid="sidechat-steer-btn"
-                      className="sidechat-send-btn"
-                      disabled={sending}
-                      title="实时插话纠偏 (Alt+Enter)"
-                      onClick={() => void handleSteerSidechat()}
-                    >
-                      <Zap size={11.5} />
-                      <span>纠偏</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="sidechat-stop-btn"
-                    className="sidechat-stop-btn sidechat-stop-btn--icon"
-                    aria-label="停止生成"
-                    title="停止生成"
-                    onClick={() => void handleStopGeneration()}
-                  >
-                    <Square size={10.5} fill="currentColor" strokeWidth={2} />
-                  </button>
-                </>
+              {/* Single round primary action button: Idle -> Send, Running + Empty -> Stop, Running + Text -> Send */}
+              {isActiveSidechatStreaming && !sidechatHasDraftContent ? (
+                <button
+                  type="button"
+                  data-testid="sidechat-stop-btn"
+                  data-busy-mode={sidechatQueue.busySendMode}
+                  data-supports-steer={sidechatSupportsNativeSteer ? "true" : "false"}
+                  className="sidechat-stop-btn sidechat-stop-btn--circle"
+                  aria-label="停止生成"
+                  title={sidechatBusyHints.stopTitle}
+                  onClick={() => void handleStopGeneration()}
+                >
+                  <Square size={10.5} fill="currentColor" strokeWidth={2} />
+                </button>
               ) : (
                 <button
                   type="button"
                   data-testid="sidechat-send-btn"
+                  data-busy-mode={isActiveSidechatStreaming ? sidechatQueue.busySendMode : "idle"}
+                  data-supports-steer={sidechatSupportsNativeSteer ? "true" : "false"}
                   className="sidechat-send-btn sidechat-send-btn--circle"
-                  aria-label="发送"
-                  title={`发送 (${sendShortcutLabels.sendComboLabel} · ${sendShortcutLabels.newlineComboLabel} 换行)`}
-                  disabled={sending || (!inputText.trim() && citations.length === 0 && attachments.length === 0)}
-                  onClick={() => void sendQuestion()}
+                  aria-label={isActiveSidechatStreaming ? sidechatBusyHints.sendAriaLabel : "发送"}
+                  title={
+                    isActiveSidechatStreaming
+                      ? sidechatBusyHints.sendTitle
+                      : `发送 (${sendShortcutLabels.sendComboLabel} · ${sendShortcutLabels.newlineComboLabel} 换行)`
+                  }
+                  disabled={sending || !sidechatHasDraftContent}
+                  onClick={() => void handleSubmitSidechatComposer()}
                 >
                   {sending ? <Loader2 size={13.5} className="nous-spin" /> : <ArrowUp size={15} strokeWidth={2.25} />}
                 </button>

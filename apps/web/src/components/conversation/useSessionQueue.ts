@@ -13,8 +13,11 @@ import {
   type UploadedArtifactRef,
 } from "../../lib/api.js";
 
+export type QueuedTurnItem = SessionQueueState["items"][number];
+
 export const SESSION_QUEUE_UPDATED_EVENT = "nous:session-queue-updated";
 export const COMPOSER_BUSY_MODE_STORAGE_KEY = "nous:composer-busy-mode";
+export const COMPOSER_BUSY_MODE_CHANGED_EVENT = "nous:composer-busy-mode-changed";
 
 export type ComposerBusySendMode = "queue" | "steer";
 
@@ -47,6 +50,49 @@ export function saveComposerBusySendMode(mode: ComposerBusySendMode): void {
   } catch {
     // ignore storage quota / private mode failures
   }
+  window.dispatchEvent(
+    new CustomEvent<{ mode: ComposerBusySendMode }>(COMPOSER_BUSY_MODE_CHANGED_EVENT, {
+      detail: { mode },
+    }),
+  );
+}
+
+/**
+ * Live-synced hook subscribing to the user's Settings preference for default busy-send behavior
+ * (`"queue"` default vs `"steer"`), shared across Main Composer, SideChat, and SettingsView.
+ */
+export function useComposerBusySendMode(): [ComposerBusySendMode, (mode: ComposerBusySendMode) => void] {
+  const [mode, setModeState] = useState<ComposerBusySendMode>(() => loadComposerBusySendMode());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onChanged = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ mode?: unknown }>).detail;
+      if (detail?.mode === "steer" || detail?.mode === "queue") {
+        setModeState(detail.mode);
+      } else {
+        setModeState(loadComposerBusySendMode());
+      }
+    };
+    const onStorage = (evt: StorageEvent) => {
+      if (!evt.key || evt.key === COMPOSER_BUSY_MODE_STORAGE_KEY) {
+        setModeState(loadComposerBusySendMode());
+      }
+    };
+    window.addEventListener(COMPOSER_BUSY_MODE_CHANGED_EVENT, onChanged);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(COMPOSER_BUSY_MODE_CHANGED_EVENT, onChanged);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  const setMode = useCallback((next: ComposerBusySendMode) => {
+    setModeState(next);
+    saveComposerBusySendMode(next);
+  }, []);
+
+  return [mode, setMode];
 }
 
 function emptyQueue(sessionId: string): SessionQueueState {
@@ -58,6 +104,7 @@ export interface UseSessionQueueParams {
   sessionId: string;
   effectiveCwd?: string;
   supportsSteer?: boolean;
+  active?: boolean;
   reconnectTick?: number;
   onRefresh?: () => void;
 }
@@ -67,28 +114,22 @@ export function useSessionQueue({
   sessionId,
   effectiveCwd,
   supportsSteer = false,
+  active = true,
   reconnectTick = 0,
   onRefresh,
 }: UseSessionQueueParams) {
   const [queue, setQueue] = useState<SessionQueueState>(() => emptyQueue(sessionId));
-  const [busySendMode, setBusySendModeState] = useState<ComposerBusySendMode>(() =>
-    loadComposerBusySendMode(),
-  );
+  const [busySendMode, setBusySendMode] = useComposerBusySendMode();
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [resuming, setResuming] = useState(false);
   const [clearing, setClearing] = useState(false);
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
 
-  const setBusySendMode = useCallback((mode: ComposerBusySendMode) => {
-    setBusySendModeState(mode);
-    saveComposerBusySendMode(mode);
-  }, []);
-
   // Hydrate queue state from Hub whenever active session or WS reconnect changes
   useEffect(() => {
     setQueue(emptyQueue(sessionId));
-    if (!hubUrl || !sessionId) return;
+    if (!active || !hubUrl || !sessionId) return;
     const ctrl = new AbortController();
     void fetchSessionQueue(hubUrl, sessionId, ctrl.signal)
       .then((res) => {
@@ -102,11 +143,11 @@ export function useSessionQueue({
         }
       });
     return () => ctrl.abort();
-  }, [hubUrl, sessionId, reconnectTick]);
+  }, [active, hubUrl, sessionId, reconnectTick]);
 
   // Live WebSocket updates via lightweight CustomEvent
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !active) return;
     const onQueueUpdated = (evt: Event) => {
       const detail = (evt as CustomEvent<SessionQueueUpdatedEventDetail>).detail;
       if (!detail?.queue || detail.sessionId !== sessionIdRef.current) return;
@@ -114,7 +155,7 @@ export function useSessionQueue({
     };
     window.addEventListener(SESSION_QUEUE_UPDATED_EVENT, onQueueUpdated);
     return () => window.removeEventListener(SESSION_QUEUE_UPDATED_EVENT, onQueueUpdated);
-  }, []);
+  }, [active]);
 
   const handleEnqueueTurn = useCallback(
     async (userPrompt: string, artifacts?: UploadedArtifactRef[]) => {
@@ -185,6 +226,26 @@ export function useSessionQueue({
         }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "移除排队指令失败");
+      } finally {
+        setBusyItemId(null);
+      }
+    },
+    [hubUrl],
+  );
+
+  const handlePopQueuedTurn = useCallback(
+    async (item: QueuedTurnItem): Promise<boolean> => {
+      const targetSid = sessionIdRef.current;
+      setBusyItemId(item.id);
+      try {
+        const res = await deleteQueuedTurn(hubUrl, targetSid, item.id);
+        if (sessionIdRef.current === targetSid && res.queue) {
+          setQueue(res.queue);
+        }
+        return true;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "拉回排队指令失败");
+        return false;
       } finally {
         setBusyItemId(null);
       }
@@ -275,8 +336,36 @@ export function useSessionQueue({
     handleEditQueuedTurn,
     handleMoveQueuedTurn,
     handleDeleteQueuedTurn,
+    handlePopQueuedTurn,
     handleClearQueue,
     handleResumeQueue,
     handlePromoteToSteer,
   };
+}
+
+/**
+ * Pulls a queued turn back into a composer input (via chip Edit click or empty-input ArrowUp recall).
+ */
+export function useQueuedTurnComposerRecall(params: {
+  items: readonly QueuedTurnItem[];
+  popItem: (item: QueuedTurnItem) => Promise<boolean>;
+  getCurrentPrompt: () => string;
+  applyPrompt: (next: string) => void;
+  focusInput: () => void;
+}) {
+  const { items, popItem, getCurrentPrompt, applyPrompt, focusInput } = params;
+  const pullToComposer = useCallback(
+    async (item: QueuedTurnItem) => {
+      if (!(await popItem(item))) return;
+      const existing = getCurrentPrompt().trim();
+      applyPrompt(existing ? `${item.userPrompt}\n${existing}` : item.userPrompt);
+      focusInput();
+    },
+    [applyPrompt, focusInput, getCurrentPrompt, popItem],
+  );
+  const recallLastQueued = useCallback(() => {
+    const last = items[items.length - 1];
+    if (last) void pullToComposer(last);
+  }, [items, pullToComposer]);
+  return { pullToComposer, recallLastQueued };
 }

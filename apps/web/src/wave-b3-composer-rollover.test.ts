@@ -677,7 +677,8 @@ describe("Wave B3: Composer Rollback-Edit Mode, Send Shortcut Preference & Phase
       ),
     );
     expect(runningModHtml).toContain("Ctrl+Enter");
-    expect(runningModHtml).toContain("立即打断并纠偏");
+    expect(runningModHtml).toContain("打断纠偏");
+    expect(runningModHtml).toContain("Esc 停止");
 
     const runningNativeModHtml = renderToStaticMarkup(
       createElement(
@@ -691,7 +692,8 @@ describe("Wave B3: Composer Rollback-Edit Mode, Send Shortcut Preference & Phase
       ),
     );
     expect(runningNativeModHtml).toContain("Ctrl+Enter");
-    expect(runningNativeModHtml).toContain("中途插话纠偏");
+    expect(runningNativeModHtml).toContain("立即插话");
+    expect(runningNativeModHtml).toContain("Esc 停止");
   });
 
   // =========================================================================

@@ -23,6 +23,10 @@ import {
   type ComposerSendShortcut,
 } from "../lib/ime.js";
 import {
+  useComposerBusySendMode,
+  type ComposerBusySendMode,
+} from "../components/conversation/useSessionQueue.js";
+import {
   classifyHubNetwork,
   copyTextToClipboard,
   isMacOS,
@@ -169,6 +173,7 @@ export function SettingsView({
   const [sendShortcut, setSendShortcut] = useState<ComposerSendShortcut>(() =>
     loadComposerSendShortcut(),
   );
+  const [busySendMode, setBusySendMode] = useComposerBusySendMode();
   const [uiDensity, setUiDensity] = useState<UiDensityPreference>(() => loadUiDensity());
   const [uiZoomFactor, setUiZoomFactor] = useState<number>(() => loadUiZoomFactor());
   const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
@@ -540,6 +545,7 @@ export function SettingsView({
               themePreference={themePreference}
               resolvedTheme={resolvedTheme}
               sendShortcut={sendShortcut}
+              busySendMode={busySendMode}
               shortcutLabels={shortcutLabels}
               uiDensity={uiDensity}
               uiZoomFactor={uiZoomFactor}
@@ -553,6 +559,14 @@ export function SettingsView({
               nodes={nodes}
               onChangeThemePreference={onChangeThemePreference}
               onChangeSendShortcut={handleChangeSendShortcut}
+              onChangeBusySendMode={(next: ComposerBusySendMode) => {
+                setBusySendMode(next);
+                toast.success(
+                  next === "queue"
+                    ? "运行中默认发送已设为：加入待发队列"
+                    : "运行中默认发送已设为：立即插话",
+                );
+              }}
               onChangeUiDensity={handleChangeUiDensity}
               onChangeUiZoom={handleChangeUiZoom}
               onToggleAutostart={hubData.handleToggleAutostart}
