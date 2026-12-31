@@ -53,6 +53,7 @@ import {
   type MobileCuaStreamServerMessage,
 } from "../../lib/mobile-cua-api.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
+import { copyTextToClipboard } from "../../lib/platform.js";
 
 export interface MobileAuditEntry {
   id: string;
@@ -875,6 +876,64 @@ export function MobileCuaDeck({
                       {dev.foregroundApp && (
                         <div className="mono" style={{ fontSize: 10.5, color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {dev.foregroundApp}
+                        </div>
+                      )}
+                      {dev.kind === "real" && (
+                        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 4 }}>
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            className="ui-btn ui-btn-subtle ui-btn-xs"
+                            data-testid={`mobile-protect-device-btn-${dev.deviceId}`}
+                            style={{ fontSize: 10.5, padding: "2px 7px", gap: 4 }}
+                            title="复制该真机的 protectedDevices 保护配置（所有读写操作均需 Owner 单次确认）"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const snippet = JSON.stringify(
+                                {
+                                  deviceId: dev.deviceId,
+                                  label: dev.name,
+                                  action: "confirm",
+                                },
+                                null,
+                                2,
+                              );
+                              void copyTextToClipboard(snippet).then((ok) => {
+                                if (ok) {
+                                  toast.success(
+                                    `已复制「${dev.name}」的 protectedDevices 保护配置，可粘贴至 profile.json 的 node.mobileCua.protectedDevices`,
+                                  );
+                                } else {
+                                  toast.error("复制保护配置失败");
+                                }
+                              });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const snippet = JSON.stringify(
+                                  {
+                                    deviceId: dev.deviceId,
+                                    label: dev.name,
+                                    action: "confirm",
+                                  },
+                                  null,
+                                  2,
+                                );
+                                void copyTextToClipboard(snippet).then((ok) => {
+                                  if (ok) {
+                                    toast.success(
+                                      `已复制「${dev.name}」的 protectedDevices 保护配置，可粘贴至 profile.json 的 node.mobileCua.protectedDevices`,
+                                    );
+                                  }
+                                });
+                              }
+                            }}
+                          >
+                            <ShieldCheck size={11} />
+                            <span>保护个人设备</span>
+                          </span>
                         </div>
                       )}
                     </button>

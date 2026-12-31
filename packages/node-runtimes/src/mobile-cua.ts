@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   inferMobileDeviceTransport,
-  matchesMobileCuaDeviceRule,
   MobileCuaActionParamsSchema,
   MobileCuaActionResultSchema,
   MobileCuaCapabilitiesParamsSchema,
@@ -307,97 +306,14 @@ export interface MobileCuaPolicyEvaluation {
   deviceProtected?: boolean;
 }
 
-function defaultApprovalRuleIdForOp(operation: MobileCuaOperation): string {
-  return operation === "write" ? "mobile_device_write" : "mobile_device_read";
-}
-
-function mapRuleDecision(
-  rawDecision: MobileCuaRuleDecision,
-  opts: {
-    operation: MobileCuaOperation;
-    sensitiveCategory: MobileCuaSensitiveCategory;
-    rule: MobileCuaDynamicDeviceRule;
-    matchedAppRule?: MobileCuaAppRule;
-  },
-): MobileCuaPolicyEvaluation {
-  const isSensitive = opts.sensitiveCategory !== "none";
-  if (rawDecision === "deny") {
-    return {
-      allowed: false,
-      reason: "DEVICE_NOT_ALLOWLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-      sensitiveCategory: opts.sensitiveCategory,
-      matchedDynamicRule: opts.rule,
-      matchedAppRule: opts.matchedAppRule,
-      matchedRuleId: opts.rule.id,
-    };
-  }
-
-  // Sensitive foreground apps (`banking | messaging | system_settings`) ALWAYS override
-  // `allow_l1` / `require_l2_soft` into Hard L2 (`mobile_sensitive_app`).
-  if (isSensitive) {
-    return {
-      allowed: true,
-      policyDecision: "require_l2",
-      denyAllowSession: true,
-      sensitiveCategory: opts.sensitiveCategory,
-      matchedDynamicRule: opts.rule,
-      matchedAppRule: opts.matchedAppRule,
-      matchedRuleId: opts.rule.id,
-      approvalRuleId: "mobile_sensitive_app",
-    };
-  }
-
-  if (rawDecision === "allow_l1") {
-    return {
-      allowed: true,
-      policyDecision: "allow_l1",
-      denyAllowSession: false,
-      sensitiveCategory: opts.sensitiveCategory,
-      matchedDynamicRule: opts.rule,
-      matchedAppRule: opts.matchedAppRule,
-      matchedRuleId: opts.rule.id,
-    };
-  }
-
-  if (rawDecision === "require_l2_soft") {
-    return {
-      allowed: true,
-      policyDecision: "require_l2",
-      denyAllowSession: false,
-      sensitiveCategory: opts.sensitiveCategory,
-      matchedDynamicRule: opts.rule,
-      matchedAppRule: opts.matchedAppRule,
-      matchedRuleId: opts.rule.id,
-      approvalRuleId: defaultApprovalRuleIdForOp(opts.operation),
-      grantTtlMs: opts.rule.sessionGrantTtlMs,
-    };
-  }
-
-  // require_l2_hard
-  return {
-    allowed: true,
-    policyDecision: "require_l2",
-    denyAllowSession: true,
-    sensitiveCategory: opts.sensitiveCategory,
-    matchedDynamicRule: opts.rule,
-    matchedAppRule: opts.matchedAppRule,
-    matchedRuleId: opts.rule.id,
-    approvalRuleId: defaultApprovalRuleIdForOp(opts.operation),
-  };
-}
-
 /**
- * Pure fail-closed Mobile CUA policy evaluator enforcing:
- * 1. Opt-in `enabled` gate (`MOBILE_CUA_DISABLED`)
- * 2. `denylistDevices` (`DEVICE_DENYLISTED`) and device state (`DEVICE_OFFLINE`, `DEVICE_UNAUTHORIZED`)
- * 3. Immutable password manager / authenticator hard-denylist + `denylistApps` (`APP_DENYLISTED`)
- * 4. Immutable `protectedDevices` tier strictly BEFORE `allowlistDevices` & `deviceRules` (`DEVICE_PROTECTED` or Hard L2 `mobile_protected_device`, `allowReadL1: false`)
- * 5. Fail-closed `allowRealDevices: false` guard (`REAL_DEVICE_NOT_ALLOWED`)
- * 6. Exact `allowlistDevices`, then dynamic `deviceRules` (CIDR/portRange/pattern/transport + rule-scoped `allowlistApps` + Soft/Hard L2 TTL)
- * 7. Sensitive foreground apps (`banking | messaging | system_settings`) ALWAYS escalate into Hard L2 (`mobile_sensitive_app`)
- * 8. Unlisted devices (including unknown `usb`/`wireless` real phones) stay Hard L2 by default
+ * Pure 4-step fail-closed Default-Allow Mobile CUA policy evaluator:
+ * 1. `!enabled` / `denylistDevices` / `offline` / `unauthorized` -> deny.
+ * 2. Hardcoded un-overridable denylist (password managers + 2FA authenticators) + user `denylistApps` -> `APP_DENYLISTED`;
+ *    `banking` -> `policy.bankingAppAction` (`deny` or non-cacheable single-use `confirm`).
+ *    (`system_settings` and `messaging` are NOT blocked by default; personal phones are protected whole-device via `protectedDevices`.)
+ * 3. Exact `protectedDevices` match -> `deny` (`DEVICE_PROTECTED`) or non-cacheable single-use `confirm` (every read/screenshot/write requires explicit owner confirmation).
+ * 4. Default-Allow -> all simulators, emulators, TCP/Wi-Fi cloud devices, and unprotected USB test devices execute directly without extra approval.
  */
 export function evaluateMobileCuaPolicy(
   policy: MobileCuaPolicy,
@@ -405,11 +321,12 @@ export function evaluateMobileCuaPolicy(
     device: MobileCuaDeviceInfo;
     appId?: string;
   },
-  operation: MobileCuaOperation,
+  _operation: MobileCuaOperation,
 ): MobileCuaPolicyEvaluation {
   const effectiveApp = target.appId ?? target.device.foregroundApp;
   const sensitiveCategory = classifyMobileSensitiveApp(effectiveApp);
 
+  // Step 1: Global kill-switch, explicit device denylist, and offline/unauthorized device state
   if (!policy.enabled) {
     return {
       allowed: false,
@@ -450,12 +367,14 @@ export function evaluateMobileCuaPolicy(
     };
   }
 
-  // Immutable hard-denylist & policy denylistApps ALWAYS win before allowlists or L2!
+  // Step 2: Immutable password manager / 2FA authenticator hard-denylist, user denylistApps, and bankingAppAction
   const appsToCheck = [target.device.foregroundApp, target.appId].filter(
     (a): a is string => typeof a === "string" && a.trim().length > 0,
   );
+  let bankingMatched = false;
   for (const app of appsToCheck) {
     const normApp = normalizeMobileCuaAppId(app);
+    const appCategory = classifyMobileSensitiveApp(normApp);
     if (
       isHardDenylistedMobileApp(normApp) ||
       policy.denylistApps.some((d) => normalizeMobileCuaAppId(d) === normApp)
@@ -465,12 +384,35 @@ export function evaluateMobileCuaPolicy(
         reason: "APP_DENYLISTED",
         policyDecision: "deny",
         denyAllowSession: true,
-        sensitiveCategory: classifyMobileSensitiveApp(normApp),
+        sensitiveCategory: appCategory,
       };
+    }
+    if (appCategory === "banking") {
+      bankingMatched = true;
     }
   }
 
-  // Immutable `protectedDevices` tier evaluated strictly BEFORE `allowlistDevices` and `deviceRules`!
+  if (bankingMatched) {
+    if (policy.bankingAppAction === "confirm") {
+      return {
+        allowed: true,
+        policyDecision: "require_l2",
+        denyAllowSession: true,
+        sensitiveCategory: "banking",
+        matchedRuleId: "mobile_sensitive_app",
+        approvalRuleId: "mobile_sensitive_app",
+      };
+    }
+    return {
+      allowed: false,
+      reason: "APP_DENYLISTED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      sensitiveCategory: "banking",
+    };
+  }
+
+  // Step 3: Exact `protectedDevices` match -> `deny` (`DEVICE_PROTECTED`) or single-use `confirm`
   const matchedProtectedDevice = (policy.protectedDevices ?? []).find(
     (p) => normalizeMobileCuaDeviceId(p.deviceId) === normDeviceId,
   );
@@ -488,18 +430,6 @@ export function evaluateMobileCuaPolicy(
         deviceProtected: true,
       };
     }
-    if (target.device.kind === "real" && !policy.allowRealDevices) {
-      return {
-        allowed: false,
-        reason: "REAL_DEVICE_NOT_ALLOWED",
-        policyDecision: "deny",
-        denyAllowSession: true,
-        sensitiveCategory,
-        matchedProtectedDevice,
-        deviceProtected: true,
-      };
-    }
-    // `action: "require_l2"` with `allowReadL1: false`: Hard L2 on every read, screenshot, and write!
     return {
       allowed: true,
       policyDecision: "require_l2",
@@ -512,248 +442,11 @@ export function evaluateMobileCuaPolicy(
     };
   }
 
-  // Fail-closed real-device guard: personal phones carrying credentials/2FA are blocked unless opted in!
-  if (target.device.kind === "real" && !policy.allowRealDevices) {
-    return {
-      allowed: false,
-      reason: "REAL_DEVICE_NOT_ALLOWED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-      sensitiveCategory,
-    };
-  }
-
-  const matchedDeviceRule = policy.allowlistDevices.find(
-    (r) => normalizeMobileCuaDeviceId(r.deviceId) === normDeviceId,
-  );
-  const normEffectiveApp = normalizeMobileCuaAppId(effectiveApp ?? "");
-  const matchedPolicyAppRule =
-    normEffectiveApp.length > 0
-      ? policy.allowlistApps.find((r) => normalizeMobileCuaAppId(r.appId) === normEffectiveApp)
-      : undefined;
-
-  // 1. Exact `allowlistDevices` match
-  if (matchedDeviceRule) {
-    if (policy.allowlistApps.length > 0 && normEffectiveApp.length > 0 && !matchedPolicyAppRule) {
-      if (policy.mode === "allowlist_with_l2") {
-        return {
-          allowed: true,
-          policyDecision: "require_l2",
-          denyAllowSession: true,
-          sensitiveCategory,
-          matchedDeviceRule,
-          approvalRuleId:
-            sensitiveCategory !== "none"
-              ? "mobile_sensitive_app"
-              : defaultApprovalRuleIdForOp(operation),
-        };
-      }
-      return {
-        allowed: false,
-        reason: "APP_NOT_ALLOWLISTED",
-        policyDecision: "deny",
-        denyAllowSession: true,
-        sensitiveCategory,
-        matchedDeviceRule,
-      };
-    }
-
-    const isSensitive = sensitiveCategory !== "none";
-    const appRequiresWriteApproval =
-      operation === "write" &&
-      matchedPolicyAppRule !== undefined &&
-      matchedPolicyAppRule.allowWrite !== true;
-    const deviceAllowsOp = operation !== "write" || matchedDeviceRule.allowWrite === true;
-
-    if (!deviceAllowsOp || appRequiresWriteApproval) {
-      if (policy.mode === "allowlist_with_l2") {
-        return {
-          allowed: true,
-          policyDecision: "require_l2",
-          denyAllowSession: isSensitive || target.device.kind === "real",
-          sensitiveCategory,
-          matchedDeviceRule,
-          matchedAppRule: matchedPolicyAppRule,
-          approvalRuleId: isSensitive
-            ? "mobile_sensitive_app"
-            : defaultApprovalRuleIdForOp(operation),
-        };
-      }
-      return {
-        allowed: false,
-        reason: appRequiresWriteApproval ? "APP_NOT_ALLOWLISTED" : "DEVICE_NOT_ALLOWLISTED",
-        policyDecision: "deny",
-        denyAllowSession: true,
-        sensitiveCategory,
-        matchedDeviceRule,
-        matchedAppRule: matchedPolicyAppRule,
-      };
-    }
-
-    if (isSensitive) {
-      if (policy.mode === "allowlist_with_l2") {
-        return {
-          allowed: true,
-          policyDecision: "require_l2",
-          denyAllowSession: true,
-          sensitiveCategory,
-          matchedDeviceRule,
-          matchedAppRule: matchedPolicyAppRule,
-          approvalRuleId: "mobile_sensitive_app",
-        };
-      }
-      // Even in allowlist_only, sensitive apps require explicit allowlistApps match or escalate to Hard L2
-      if (!matchedPolicyAppRule) {
-        return {
-          allowed: false,
-          reason: "APP_NOT_ALLOWLISTED",
-          policyDecision: "deny",
-          denyAllowSession: true,
-          sensitiveCategory,
-          matchedDeviceRule,
-        };
-      }
-      return {
-        allowed: true,
-        policyDecision: "require_l2",
-        denyAllowSession: true,
-        sensitiveCategory,
-        matchedDeviceRule,
-        matchedAppRule: matchedPolicyAppRule,
-        approvalRuleId: "mobile_sensitive_app",
-      };
-    }
-
-    return {
-      allowed: true,
-      policyDecision: "allow_l1",
-      denyAllowSession: false,
-      sensitiveCategory,
-      matchedDeviceRule,
-      matchedAppRule: matchedPolicyAppRule,
-    };
-  }
-
-  // 2. Dynamic `deviceRules` match (first matching rule wins)
-  const matchedDynamicRule = (policy.deviceRules ?? []).find((rule) =>
-    matchesMobileCuaDeviceRule(target.device, rule.match),
-  );
-  if (matchedDynamicRule) {
-    const effectiveAppList =
-      matchedDynamicRule.allowlistApps && matchedDynamicRule.allowlistApps.length > 0
-        ? matchedDynamicRule.allowlistApps
-        : policy.allowlistApps;
-    const matchedAppRule =
-      normEffectiveApp.length > 0
-        ? effectiveAppList.find((r) => normalizeMobileCuaAppId(r.appId) === normEffectiveApp)
-        : undefined;
-
-    if (effectiveAppList.length > 0 && normEffectiveApp.length > 0 && !matchedAppRule) {
-      if (policy.mode === "allowlist_with_l2") {
-        return {
-          allowed: true,
-          policyDecision: "require_l2",
-          denyAllowSession: true,
-          sensitiveCategory,
-          matchedDynamicRule,
-          matchedRuleId: matchedDynamicRule.id,
-          approvalRuleId:
-            sensitiveCategory !== "none"
-              ? "mobile_sensitive_app"
-              : defaultApprovalRuleIdForOp(operation),
-        };
-      }
-      return {
-        allowed: false,
-        reason: "APP_NOT_ALLOWLISTED",
-        policyDecision: "deny",
-        denyAllowSession: true,
-        sensitiveCategory,
-        matchedDynamicRule,
-        matchedRuleId: matchedDynamicRule.id,
-      };
-    }
-
-    const appRequiresWriteApproval =
-      operation === "write" && matchedAppRule !== undefined && matchedAppRule.allowWrite !== true;
-    if (appRequiresWriteApproval) {
-      if (policy.mode === "allowlist_with_l2") {
-        return {
-          allowed: true,
-          policyDecision: "require_l2",
-          denyAllowSession: true,
-          sensitiveCategory,
-          matchedDynamicRule,
-          matchedAppRule,
-          matchedRuleId: matchedDynamicRule.id,
-          approvalRuleId:
-            sensitiveCategory !== "none" ? "mobile_sensitive_app" : "mobile_device_write",
-        };
-      }
-      return {
-        allowed: false,
-        reason: "APP_NOT_ALLOWLISTED",
-        policyDecision: "deny",
-        denyAllowSession: true,
-        sensitiveCategory,
-        matchedDynamicRule,
-        matchedAppRule,
-        matchedRuleId: matchedDynamicRule.id,
-      };
-    }
-
-    const rawDecision =
-      operation === "write" ? matchedDynamicRule.writeDecision : matchedDynamicRule.readDecision;
-    return mapRuleDecision(rawDecision, {
-      operation,
-      sensitiveCategory,
-      rule: matchedDynamicRule,
-      matchedAppRule,
-    });
-  }
-
-  // 3. Global app allowlist check for unlisted devices
-  if (policy.allowlistApps.length > 0 && normEffectiveApp.length > 0 && !matchedPolicyAppRule) {
-    if (policy.mode === "allowlist_with_l2" && policy.allowUnlistedDevices) {
-      return {
-        allowed: true,
-        policyDecision: "require_l2",
-        denyAllowSession: true,
-        sensitiveCategory,
-        approvalRuleId:
-          sensitiveCategory !== "none"
-            ? "mobile_sensitive_app"
-            : defaultApprovalRuleIdForOp(operation),
-      };
-    }
-    return {
-      allowed: false,
-      reason: "APP_NOT_ALLOWLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-      sensitiveCategory,
-    };
-  }
-
-  // 4. Unlisted device (unknown USB/wireless real phones & unlisted emulators stay Hard L2 by default)
-  if (policy.mode === "allowlist_with_l2" && policy.allowUnlistedDevices) {
-    return {
-      allowed: true,
-      policyDecision: "require_l2",
-      denyAllowSession: true,
-      sensitiveCategory,
-      approvalRuleId:
-        sensitiveCategory !== "none"
-          ? "mobile_sensitive_app"
-          : defaultApprovalRuleIdForOp(operation),
-    };
-  }
-
+  // Step 4: Default-Allow for all simulators, emulators, TCP/Wi-Fi cloud devices, and unprotected USB test devices
   return {
-    allowed: false,
-    reason: "DEVICE_NOT_ALLOWLISTED",
-    policyDecision: "deny",
-    denyAllowSession: true,
+    allowed: true,
+    policyDecision: "allow_l1",
+    denyAllowSession: false,
     sensitiveCategory,
   };
 }
@@ -2649,10 +2342,11 @@ export class MobileCuaBridge {
     operation: MobileCuaOperation,
     appId?: string,
     policyAssumedTier?: MobileCuaPolicyAssumedTier,
+    confirmedByOwner?: boolean,
   ): MobileCuaPolicyEvaluation {
     const evalRes = evaluateMobileCuaPolicy(this.policy, { device, appId }, operation);
     if (!evalRes.allowed) {
-      const code = evalRes.reason ?? "DEVICE_NOT_ALLOWLISTED";
+      const code = evalRes.reason ?? "DEVICE_DENYLISTED";
       if (DEVICE_CACHE_INVALIDATING_ERRORS.has(code)) {
         this.deviceCache.delete(normalizeMobileCuaDeviceId(device.deviceId));
       }
@@ -2662,36 +2356,24 @@ export class MobileCuaBridge {
         { deviceId: device.deviceId, ...(appId ? { appId } : {}) },
       );
     }
-    // Fail-closed live escalation guard when Hub dispatched via cached allow_l1 or Soft L2 fast-path
-    if (
-      policyAssumedTier === "allow_l1" &&
-      evalRes.policyDecision === "require_l2"
-    ) {
+    // Single-use confirmation gate for `protectedDevices(confirm)` and `bankingAppAction: "confirm"`.
+    // Never cacheable: Node rejects with structured `CONFIRMATION_REQUIRED` (-32118) unless
+    // this exact RPC carries `confirmedByOwner: true` (or legacy `policyAssumedTier: "hard_l2"`).
+    const isConfirmed = confirmedByOwner === true || policyAssumedTier === "hard_l2";
+    if (evalRes.policyDecision === "require_l2" && !isConfirmed) {
       throw new MobileCuaError(
-        "POLICY_ESCALATION_REQUIRED",
-        `Mobile CUA ${operation} on device "${device.deviceId}" escalated to L2 (${evalRes.approvalRuleId ?? "policy_change"})`,
+        "CONFIRMATION_REQUIRED",
+        `Mobile CUA ${operation} on device "${device.deviceId}" requires single-use owner confirmation (${evalRes.approvalRuleId ?? "confirmation_required"})`,
         {
           deviceId: device.deviceId,
+          platform: device.platform,
+          kind: device.kind,
+          operation,
           ...(device.foregroundApp ? { foregroundApp: device.foregroundApp } : {}),
+          ...(appId ? { appId } : {}),
           sensitiveCategory: evalRes.sensitiveCategory,
           ...(evalRes.approvalRuleId ? { approvalRuleId: evalRes.approvalRuleId } : {}),
-          denyAllowSession: evalRes.denyAllowSession,
-        },
-      );
-    }
-    if (
-      policyAssumedTier === "soft_l2" &&
-      evalRes.policyDecision === "require_l2" &&
-      evalRes.denyAllowSession === true
-    ) {
-      throw new MobileCuaError(
-        "POLICY_ESCALATION_REQUIRED",
-        `Mobile CUA ${operation} on device "${device.deviceId}" escalated to Hard L2 (${evalRes.approvalRuleId ?? "sensitive_app"})`,
-        {
-          deviceId: device.deviceId,
-          ...(device.foregroundApp ? { foregroundApp: device.foregroundApp } : {}),
-          sensitiveCategory: evalRes.sensitiveCategory,
-          ...(evalRes.approvalRuleId ? { approvalRuleId: evalRes.approvalRuleId } : {}),
+          ...(evalRes.deviceProtected ? { deviceProtected: true } : {}),
           denyAllowSession: true,
         },
       );
@@ -2850,7 +2532,13 @@ export class MobileCuaBridge {
     opts?: { signal?: AbortSignal; device?: MobileCuaDeviceInfo; onDriverCall?: () => void },
   ): Promise<MobileCuaSnapshotResult> {
     const device = opts?.device ?? (await this.resolveDevice(params.deviceId, { signal: opts?.signal }));
-    this.assertOperationAllowed(device, "read", undefined, params.policyAssumedTier);
+    this.assertOperationAllowed(
+      device,
+      "read",
+      undefined,
+      params.policyAssumedTier,
+      params.confirmedByOwner,
+    );
 
     const cacheKey = buildSnapshotCacheKey(device.deviceId, params);
     const canUseCache =
@@ -2874,6 +2562,7 @@ export class MobileCuaBridge {
               "read",
               undefined,
               params.policyAssumedTier,
+              params.confirmedByOwner,
             );
           }
           return cached.result;
@@ -2897,6 +2586,7 @@ export class MobileCuaBridge {
         "read",
         undefined,
         params.policyAssumedTier,
+        params.confirmedByOwner,
       );
     }
     // Keep cached device screenSize & foregroundApp fresh (e.g. HarmonyOS layout 1080x2406 overriding 720x1604)
@@ -3019,7 +2709,13 @@ export class MobileCuaBridge {
     opts?: { signal?: AbortSignal; device?: MobileCuaDeviceInfo; onDriverCall?: () => void },
   ): Promise<MobileCuaScreenshotResult> {
     const device = opts?.device ?? (await this.resolveDevice(params.deviceId, { signal: opts?.signal }));
-    this.assertOperationAllowed(device, "screenshot", undefined, params.policyAssumedTier);
+    this.assertOperationAllowed(
+      device,
+      "screenshot",
+      undefined,
+      params.policyAssumedTier,
+      params.confirmedByOwner,
+    );
 
     opts?.onDriverCall?.();
     let captured: MobileCuaBackendScreenshotPayload;
@@ -3042,6 +2738,7 @@ export class MobileCuaBridge {
         "screenshot",
         undefined,
         params.policyAssumedTier,
+        params.confirmedByOwner,
       );
     }
     let finalData = captured.data;
@@ -3254,7 +2951,13 @@ export class MobileCuaBridge {
         force: isAppSwitchingOp,
       });
     }
-    this.assertOperationAllowed(device, "write", params.appId, params.policyAssumedTier);
+    this.assertOperationAllowed(
+      device,
+      "write",
+      params.appId,
+      params.policyAssumedTier,
+      params.confirmedByOwner,
+    );
 
     let x: number | undefined;
     let y: number | undefined;
@@ -3356,7 +3059,13 @@ export class MobileCuaBridge {
       if (!params.appId) {
         throw new MobileCuaError("UNSUPPORTED_ACTION", `${params.action} requires \`appId\``);
       }
-      this.assertOperationAllowed(device, "write", params.appId, params.policyAssumedTier);
+      this.assertOperationAllowed(
+        device,
+        "write",
+        params.appId,
+        params.policyAssumedTier,
+        params.confirmedByOwner,
+      );
     } else if (params.action === "open_url") {
       if (!params.url) {
         throw new MobileCuaError("UNSUPPORTED_ACTION", "open_url requires `url`");
@@ -3421,6 +3130,7 @@ export class MobileCuaBridge {
           MobileCuaSnapshotParamsSchema.parse({
             deviceId: device.deviceId,
             delta: params.finalObserve === "delta_snapshot",
+            ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
             ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
           }),
           { signal: opts?.signal, device: actionDevice, onDriverCall: opts?.onDriverCall },
@@ -3441,6 +3151,8 @@ export class MobileCuaBridge {
         MobileCuaScreenshotParamsSchema.parse({
           deviceId: device.deviceId,
           ...(params.inlineImage !== undefined ? { inlineImage: params.inlineImage } : {}),
+          ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
+          ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
         }),
         { signal: opts?.signal, device: actionDevice, onDriverCall: opts?.onDriverCall },
       );
@@ -3498,7 +3210,13 @@ export class MobileCuaBridge {
 
     return this.withDeviceLock(params.deviceId, async () => {
       const device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
-      this.assertOperationAllowed(device, "write", undefined, params.policyAssumedTier);
+      this.assertOperationAllowed(
+        device,
+        "write",
+        undefined,
+        params.policyAssumedTier,
+        params.confirmedByOwner,
+      );
 
       const typedSecrets: string[] = [];
       const keyframes: MobileCuaScriptKeyframe[] = [];
@@ -3548,6 +3266,7 @@ export class MobileCuaBridge {
               ? { baseSnapshotId: lastSnapshotId }
               : {}),
           ...(obj.filter !== undefined ? { filter: obj.filter } : {}),
+          ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
           ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
         });
         const snap = await this.snapshotUnlocked(snapParams, {
@@ -3657,6 +3376,7 @@ export class MobileCuaBridge {
           ...actionParams,
           deviceId: device.deviceId,
           finalObserve: "none",
+          ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
           ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
         });
         const actRes = await this.actionUnlocked(parsedAct, {
@@ -3684,6 +3404,7 @@ export class MobileCuaBridge {
               "write",
               undefined,
               params.policyAssumedTier,
+              params.confirmedByOwner,
             );
             lastForegroundApp = fg;
           }
@@ -4318,6 +4039,7 @@ export class MobileCuaBridge {
                     ? { maxWidth: params.screenshotMaxWidth }
                     : {}),
                 inlineImage: true,
+                ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
                 ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
               });
               const shot = await this.screenshotUnlocked(shotParams, {
@@ -4383,6 +4105,7 @@ export class MobileCuaBridge {
                 maxDepth: params.snapshotMaxDepth ?? 12,
                 interactiveOnly: params.snapshotInteractiveOnly ?? true,
                 delta: params.finalObserve === "delta_snapshot",
+                ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
                 ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
               }),
               {
@@ -4415,6 +4138,7 @@ export class MobileCuaBridge {
                 ? { maxWidth: params.screenshotMaxWidth }
                 : {}),
               ...(params.inlineImage !== undefined ? { inlineImage: params.inlineImage } : {}),
+              ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
               ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
             }),
             {
@@ -4471,6 +4195,7 @@ export class MobileCuaBridge {
                     ? { maxWidth: params.screenshotMaxWidth }
                     : {}),
                   inlineImage: params.inlineImage ?? true,
+                  ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
                   ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
                 }),
                 {
@@ -4490,6 +4215,7 @@ export class MobileCuaBridge {
                   maxDepth: params.snapshotMaxDepth ?? 12,
                   interactiveOnly: params.snapshotInteractiveOnly ?? true,
                   delta: false,
+                  ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
                   ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
                 }),
                 {
@@ -4596,7 +4322,13 @@ export class MobileCuaBridge {
     const params = MobileCuaFlowRunParamsSchema.parse(rawParams);
     return this.withDeviceLock(params.deviceId, async () => {
       const device = await this.resolveDevice(params.deviceId, { signal: opts?.signal });
-      this.assertOperationAllowed(device, "write", undefined, params.policyAssumedTier);
+      this.assertOperationAllowed(
+        device,
+        "write",
+        undefined,
+        params.policyAssumedTier,
+        params.confirmedByOwner,
+      );
       this.invalidateSnapshotCache(device.deviceId);
 
       let driverCalls = 0;
@@ -4630,6 +4362,7 @@ export class MobileCuaBridge {
                 {
                   ...snapParams,
                   refresh: true,
+                  ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
                   ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
                 },
                 {
@@ -4647,6 +4380,7 @@ export class MobileCuaBridge {
               const shot = await this.screenshotUnlocked(
                 {
                   ...shotParams,
+                  ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
                   ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
                 },
                 {
@@ -4664,6 +4398,7 @@ export class MobileCuaBridge {
               const res = await this.actionUnlocked(
                 {
                   ...actParams,
+                  ...(params.confirmedByOwner ? { confirmedByOwner: true } : {}),
                   ...(params.policyAssumedTier ? { policyAssumedTier: params.policyAssumedTier } : {}),
                 },
                 {
@@ -4692,6 +4427,7 @@ export class MobileCuaBridge {
                   "write",
                   undefined,
                   params.policyAssumedTier,
+                  params.confirmedByOwner,
                 );
               }
               return fg;
@@ -4883,11 +4619,13 @@ export class MobileCuaBridge {
 
         // Fail-closed foreground password-manager / authenticator & policy cutoff before every frame!
         const evalRes = evaluateMobileCuaPolicy(this.policy, { device }, "screenshot");
-        if (!evalRes.allowed) {
+        if (!evalRes.allowed || evalRes.policyDecision === "require_l2") {
           const closeReason =
             evalRes.reason === "APP_DENYLISTED"
               ? "app_denylisted"
-              : (evalRes.reason ?? "policy_denied").toLowerCase();
+              : evalRes.policyDecision === "require_l2"
+                ? "confirmation_required"
+                : (evalRes.reason ?? "policy_denied").toLowerCase();
           this.terminateStream(stream, closeReason, true);
           return;
         }

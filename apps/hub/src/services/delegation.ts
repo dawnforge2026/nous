@@ -33,6 +33,12 @@ export class DelegationService implements DelegationServiceFacade {
     task: DelegatedTaskInput,
     batchNewWorktreeKeys?: Set<string>,
   ): void {
+    if (callerSess.edgeKind === "sidechat") {
+      throw new GuardrailError(
+        "SIDECHAT_DELEGATION_NOT_SUPPORTED",
+        "SIDECHAT_DELEGATION_NOT_SUPPORTED: Hidden SideChat sessions cannot spawn delegated sub-sessions. Please delegate from the main parent session or fork this SideChat into an independent session first.",
+      );
+    }
     const targetBotRef = String(task.targetBot ?? "").trim();
     const prompt = String(task.prompt ?? "").trim();
     if (!targetBotRef || !prompt) {

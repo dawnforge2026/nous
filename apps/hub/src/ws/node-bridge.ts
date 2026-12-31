@@ -104,6 +104,8 @@ export interface ConnectedNode {
   ws: WebSocket;
   remoteAddress?: string;
   isSecureTransport: boolean;
+  isPrivateLanTransport: boolean;
+  warnedPlaintextLanCua: boolean;
   draining: boolean;
   activeRuns: Map<string, TrackedActiveRun>;
   controlQueue: string[];
@@ -286,6 +288,7 @@ export interface NodeWsBridgeOptions {
   trustedKeys: Map<string, string>;
   allowAutoEnroll: boolean;
   requireNodeEnrollToken: boolean;
+  allowPublicInsecureCuaTransport?: boolean;
   allowInsecureDesktopCuaTransport: boolean;
   allowInsecureMobileCuaTransport: boolean;
   nodePingIntervalMs: number;
@@ -621,17 +624,31 @@ export class NodeWsBridge implements NodeTransportBridge {
     return true;
   }
 
+  private warnPlaintextPrivateLanCuaOnce(conn: ConnectedNode, domain: "Desktop" | "Mobile"): void {
+    if (conn.warnedPlaintextLanCua) return;
+    conn.warnedPlaintextLanCua = true;
+    console.warn(
+      `[nous hub] WARNING: ${domain} CUA RPC over plaintext private-LAN ws:// to node "${conn.nodeId}" (remote=${conn.remoteAddress ?? "unknown"}). Ed25519 authenticates the handshake only; frames are plaintext over ws://. Recommend Tailscale/WireGuard or wss:// on untrusted Wi-Fi.`,
+    );
+  }
+
   public assertDesktopCuaTransportAllowed(nodeId: string): void {
     const conn = this.nodes.get(nodeId);
     if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
       throw new NodeNotConnectedError(nodeId);
     }
-    if (!conn.isSecureTransport && !this.opts.allowInsecureDesktopCuaTransport) {
-      throw new DesktopCuaHubError(
-        "INSECURE_TRANSPORT_BLOCKED",
-        `Refusing Desktop CUA RPC on non-loopback cleartext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS or explicitly enable allowInsecureDesktopCuaTransport (profile hub.allowInsecureDesktopCuaTransport, --allow-insecure-desktop-cua-transport, or NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT=1)`,
-      );
+    if (conn.isSecureTransport) return;
+    if (conn.isPrivateLanTransport) {
+      this.warnPlaintextPrivateLanCuaOnce(conn, "Desktop");
+      return;
     }
+    if (this.opts.allowPublicInsecureCuaTransport || this.opts.allowInsecureDesktopCuaTransport) {
+      return;
+    }
+    throw new DesktopCuaHubError(
+      "INSECURE_TRANSPORT_BLOCKED",
+      `Refusing Desktop CUA RPC on public plaintext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS, loopback, or direct private-LAN / Tailscale, or explicitly enable hub.allowPublicInsecureCuaTransport (or NOUS_ALLOW_PUBLIC_INSECURE_CUA_TRANSPORT=1)`,
+    );
   }
 
   public async callDesktopCuaRpc<T = unknown>(
@@ -651,12 +668,18 @@ export class NodeWsBridge implements NodeTransportBridge {
     if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
       throw new NodeNotConnectedError(nodeId);
     }
-    if (!conn.isSecureTransport && !this.opts.allowInsecureMobileCuaTransport) {
-      throw new MobileCuaHubError(
-        "INSECURE_TRANSPORT_BLOCKED",
-        `Refusing Mobile CUA RPC on non-loopback cleartext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS or explicitly enable allowInsecureMobileCuaTransport (profile hub.allowInsecureMobileCuaTransport or NOUS_ALLOW_INSECURE_MOBILE_CUA_TRANSPORT=1)`,
-      );
+    if (conn.isSecureTransport) return;
+    if (conn.isPrivateLanTransport) {
+      this.warnPlaintextPrivateLanCuaOnce(conn, "Mobile");
+      return;
     }
+    if (this.opts.allowPublicInsecureCuaTransport || this.opts.allowInsecureMobileCuaTransport) {
+      return;
+    }
+    throw new MobileCuaHubError(
+      "INSECURE_TRANSPORT_BLOCKED",
+      `Refusing Mobile CUA RPC on public plaintext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS, loopback, or direct private-LAN / Tailscale, or explicitly enable hub.allowPublicInsecureCuaTransport (or NOUS_ALLOW_PUBLIC_INSECURE_CUA_TRANSPORT=1)`,
+    );
   }
 
   public async callMobileCuaRpc<T = unknown>(
@@ -1137,6 +1160,8 @@ export class NodeWsBridge implements NodeTransportBridge {
             ws,
             ...(transportInfo.remoteAddress ? { remoteAddress: transportInfo.remoteAddress } : {}),
             isSecureTransport: transportInfo.isSecureTransport,
+            isPrivateLanTransport: Boolean(transportInfo.isPrivateLanTransport),
+            warnedPlaintextLanCua: false,
             draining: true,
             activeRuns: new Map(),
             controlQueue: [],
@@ -1285,6 +1310,8 @@ export class NodeWsBridge implements NodeTransportBridge {
           ws,
           ...(transportInfo.remoteAddress ? { remoteAddress: transportInfo.remoteAddress } : {}),
           isSecureTransport: transportInfo.isSecureTransport,
+          isPrivateLanTransport: Boolean(transportInfo.isPrivateLanTransport),
+          warnedPlaintextLanCua: false,
           draining: false,
           activeRuns: new Map(),
           controlQueue: [],

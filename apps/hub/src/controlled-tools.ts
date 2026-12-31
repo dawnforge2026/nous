@@ -305,27 +305,33 @@ export class ControlledToolGateway {
   }
 
   /**
-   * Returns the cache-safe, session-frozen, deterministically ASCII-sorted MCP tool list
-   * for `sessionId` (intersecting frozen `effectiveToolGroups` with `L0` read-only filtering).
+   * Returns the cache-safe, deterministically ASCII-sorted MCP tool list for `sessionId`:
+   * - All 10 standard MCP groups are ALWAYS exposed for Owner sessions (even if the Owner
+   *   temporarily toggles `read_only`, keeping LLM Prompt Prefix KV Cache 100% stable!).
+   * - Write tools (`L1`/`L2`) are filtered out ONLY for permanently-locked non-owner guest
+   *   sessions (`isNonOwnerLockedSession`).
+   * - Opt-in privileged groups (`lifecycle`) require `bot.allowLifecycleTools === true`
+   *   (or backward-compat `bot.toolGroups?.includes("lifecycle")`).
+   * - Ignores legacy frozen `sessions.effective_tool_groups_json` for the 10 standard groups.
    */
   public listToolsForSession(sessionId: string): ControlledToolSpec[] {
     const sess = this.orchestrator.getSession(sessionId);
     if (!sess) return [];
-    const isReadOnlyL0 = this.orchestrator.getSessionEffectivePermission(sessionId) === "L0";
-    const allowedGroups: ReadonlySet<McpToolGroup> | null =
-      sess.effectiveToolGroups !== null ? new Set(sess.effectiveToolGroups) : null;
+    const isNonOwnerLocked = this.orchestrator.isNonOwnerLockedSession(sessionId);
+    const bot = this.orchestrator.getBot(sess.botId);
+    const allowLifecycle = Boolean(
+      bot?.allowLifecycleTools === true ||
+        bot?.toolGroups?.includes("lifecycle") ||
+        sess.effectiveToolGroups?.includes("lifecycle"),
+    );
 
     const visible: ControlledToolSpec[] = [];
     for (const { spec } of this.tools.values()) {
       const toolGroup: McpToolGroup = spec.group ?? "core";
-      if (isOptInMcpToolGroup(toolGroup)) {
-        if (allowedGroups === null || !allowedGroups.has(toolGroup)) {
-          continue;
-        }
-      } else if (allowedGroups !== null && !allowedGroups.has(toolGroup)) {
+      if (isOptInMcpToolGroup(toolGroup) && !allowLifecycle) {
         continue;
       }
-      if (isReadOnlyL0 && PERM_RANK[spec.level] > 0) {
+      if (isNonOwnerLocked && PERM_RANK[spec.level] > 0) {
         continue;
       }
       visible.push(spec);
@@ -417,18 +423,22 @@ export class ControlledToolGateway {
       };
     }
 
-    // Double defense: reject calls to tools outside the session's frozen effectiveToolGroups
-    // (opt-in groups like `lifecycle` are NEVER enabled for legacy null sessions either!)
+    // Opt-in privileged groups (`lifecycle`) require explicit `allowLifecycleTools` opt-in;
+    // all 10 standard MCP groups are enabled by default regardless of legacy frozen `effective_tool_groups_json`.
     const toolGroup: McpToolGroup = registered.spec.group ?? "core";
-    if (
-      isOptInMcpToolGroup(toolGroup)
-        ? sess.effectiveToolGroups === null || !sess.effectiveToolGroups.includes(toolGroup)
-        : sess.effectiveToolGroups !== null && !sess.effectiveToolGroups.includes(toolGroup)
-    ) {
-      return {
-        ok: false,
-        error: `TOOL_NOT_ENABLED_FOR_SESSION: Tool "${toolName}" (group "${toolGroup}") is not enabled for session "${sessionId}"`,
-      };
+    if (isOptInMcpToolGroup(toolGroup)) {
+      const bot = this.orchestrator.getBot(sess.botId);
+      const allowLifecycle = Boolean(
+        bot?.allowLifecycleTools === true ||
+          bot?.toolGroups?.includes("lifecycle") ||
+          sess.effectiveToolGroups?.includes("lifecycle"),
+      );
+      if (!allowLifecycle) {
+        return {
+          ok: false,
+          error: `TOOL_NOT_ENABLED_FOR_SESSION: Tool "${toolName}" (group "${toolGroup}") is not enabled for session "${sessionId}"`,
+        };
+      }
     }
 
     let effectiveLevel: PermissionLevel = registered.spec.level;

@@ -20,8 +20,6 @@ import {
   type MobileCuaImageSize,
   type MobileCuaOperation,
   type MobileCuaPlatform,
-  type MobileCuaPolicyDecision,
-  type MobileCuaPreflightResult,
   type MobileCuaScreenSize,
 } from "@nous/protocol";
 import type { HubContext } from "./context.js";
@@ -30,31 +28,10 @@ import { NodeRpcError } from "./desktop-cua-helpers.js";
 /** Default ArtifactStore TTL for Mobile CUA screenshots (15 minutes). */
 export const MOBILE_CUA_SCREENSHOT_ARTIFACT_TTL_MS = 900_000;
 
-/** Default sliding TTL for Hub-side Mobile CUA preflight cache (30 seconds). */
-export const MOBILE_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS = 30_000;
-
-/** Maximum bounded entries retained in `MobileCuaPreflightCache`. */
-export const MOBILE_CUA_PREFLIGHT_CACHE_MAX_ENTRIES = 512;
-
 /** Defense-in-depth cap on decoded Mobile CUA screenshot payload size (4 MiB). */
 export const MOBILE_CUA_MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 
-/** Mobile CUA RPC errors that must immediately invalidate Hub preflight cache entries. */
-export const MOBILE_CUA_CACHE_INVALIDATING_ERRORS: ReadonlySet<MobileCuaErrorCode> = new Set([
-  "DEVICE_NOT_FOUND",
-  "DEVICE_OFFLINE",
-  "DEVICE_UNAUTHORIZED",
-  "DEVICE_DENYLISTED",
-  "DEVICE_NOT_ALLOWLISTED",
-  "DEVICE_PROTECTED",
-  "POLICY_ESCALATION_REQUIRED",
-  "REAL_DEVICE_NOT_ALLOWED",
-  "APP_DENYLISTED",
-  "APP_NOT_ALLOWLISTED",
-  "MOBILE_CUA_DISABLED",
-]);
-
-/** Exhaustive HTTP status code mapping for all 19 MobileCuaErrorCode values. */
+/** Exhaustive HTTP status code mapping for all MobileCuaErrorCode values. */
 export const MOBILE_CUA_ERROR_HTTP_STATUS: Readonly<
   Record<MobileCuaErrorCode, 400 | 403 | 404 | 408 | 409 | 503>
 > = {
@@ -62,6 +39,7 @@ export const MOBILE_CUA_ERROR_HTTP_STATUS: Readonly<
   DEVICE_DENYLISTED: 403,
   DEVICE_NOT_ALLOWLISTED: 403,
   DEVICE_PROTECTED: 403,
+  CONFIRMATION_REQUIRED: 403,
   POLICY_ESCALATION_REQUIRED: 403,
   REAL_DEVICE_NOT_ALLOWED: 403,
   APP_DENYLISTED: 403,
@@ -79,11 +57,15 @@ export const MOBILE_CUA_ERROR_HTTP_STATUS: Readonly<
   DRIVER_UNAVAILABLE: 503,
 };
 
-const JSONRPC_CODE_TO_MOBILE_CUA_ERROR = new Map<number, MobileCuaErrorCode>(
-  (Object.entries(MOBILE_CUA_JSONRPC_ERROR_CODES) as Array<[MobileCuaErrorCode, number]>).map(
-    ([code, rpcCode]) => [rpcCode, code],
-  ),
-);
+const JSONRPC_CODE_TO_MOBILE_CUA_ERROR = new Map<number, MobileCuaErrorCode>();
+for (const [code, rpcCode] of Object.entries(MOBILE_CUA_JSONRPC_ERROR_CODES) as Array<
+  [MobileCuaErrorCode, number]
+>) {
+  // Prefer canonical CONFIRMATION_REQUIRED over legacy POLICY_ESCALATION_REQUIRED for -32118
+  if (!JSONRPC_CODE_TO_MOBILE_CUA_ERROR.has(rpcCode)) {
+    JSONRPC_CODE_TO_MOBILE_CUA_ERROR.set(rpcCode, code);
+  }
+}
 
 export interface MobileCuaMaterializedScreenshot {
   nodeId: string;
@@ -754,7 +736,7 @@ export interface FleetMobileDevicesResult {
 
 /**
  * Parallel fleet-wide Mobile CUA device discovery across online nodes supporting the requested
- * platform. Updates `ctx.mobileCuaPreflightCache.routeTable` and attaches `nodeId`, `nodeName`,
+ * platform. Updates `ctx.mobileDeviceRouteTable` and attaches `nodeId`, `nodeName`,
  * and `policySummary` to every discovered device.
  */
 export async function discoverFleetMobileDevices(
@@ -795,7 +777,7 @@ export async function discoverFleetMobileDevices(
           { timeoutMs: 15_000 },
         );
         const parsed = MobileCuaDevicesResultSchema.parse(raw);
-        ctx.mobileCuaPreflightCache.routeTable.recordNodeDevices(nodeId, parsed.devices, {
+        ctx.mobileDeviceRouteTable.recordNodeDevices(nodeId, parsed.devices, {
           nodeName,
           platformFilter: params.platform,
         });
@@ -824,7 +806,7 @@ export async function discoverFleetMobileDevices(
         const code = extractMobileCuaErrorCode(err);
         // Ignore nodes where mobileCua is simply disabled
         if (code === "MOBILE_CUA_DISABLED") {
-          ctx.mobileCuaPreflightCache.routeTable.invalidateNode(nodeId);
+          ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
           return;
         }
         nodeErrors.push({
@@ -846,248 +828,4 @@ export async function discoverFleetMobileDevices(
     nodesScanned: candidateNodes.map((n) => n.nodeId),
     ...(nodeErrors.length > 0 ? { nodeErrors } : {}),
   };
-}
-
-interface MobileCuaPreflightCacheEntry {
-  nodeId: string;
-  deviceId: string;
-  policyRevision: string;
-  connectionGen: number;
-  cachedForOp: MobileCuaOperation;
-  isSoftL2LeaseFastPath: boolean;
-  result: MobileCuaPreflightResult;
-  expiresAt: number;
-}
-
-const OP_RANK: Record<MobileCuaOperation, number> = {
-  read: 1,
-  screenshot: 1,
-  write: 2,
-};
-
-function projectCachedDecisionForOperation(
-  entry: MobileCuaPreflightCacheEntry,
-  operation: MobileCuaOperation,
-): MobileCuaPreflightResult | undefined {
-  const res = entry.result;
-  // When Node returned full per-operation decisions, project directly for any of read/screenshot/write
-  const projectedDecision: MobileCuaPolicyDecision | undefined =
-    operation === "read"
-      ? res.readDecision
-      : operation === "screenshot"
-        ? res.screenshotDecision
-        : res.writeDecision;
-  if (projectedDecision !== undefined) {
-    if (projectedDecision === "deny") return undefined;
-    const projectedDenySession =
-      operation === "write"
-        ? (res.writeDenyAllowSession ?? res.denyAllowSession)
-        : (res.readDenyAllowSession ?? res.denyAllowSession);
-    if (projectedDecision === "require_l2" && projectedDenySession) {
-      return undefined;
-    }
-    if (projectedDecision === "require_l2" && !entry.isSoftL2LeaseFastPath) {
-      return undefined;
-    }
-    return {
-      ...res,
-      policyDecision: projectedDecision,
-      denyAllowSession: projectedDenySession,
-      ...(projectedDecision === "require_l2"
-        ? {
-            approvalRuleId:
-              res.approvalRuleId ??
-              (operation === "write" ? "mobile_device_write" : "mobile_device_read"),
-          }
-        : {}),
-    };
-  }
-
-  // Legacy mock node fallback (no per-operation decision fields):
-  // A cached `write` allow covers `read`/`screenshot`/`write`; a `read`/`screenshot` allow covers `read`/`screenshot`.
-  if (OP_RANK[entry.cachedForOp] < OP_RANK[operation]) {
-    return undefined;
-  }
-  return res;
-}
-
-/**
- * Sliding-TTL (default 30s), strictly fail-closed Hub-side cache for device-scoped
- * `mobile.preflight` decisions keyed by `nodeId + policyRevision + deviceId` (sharing one
- * entry across `read`/`screenshot`/`write` without redundant 3-OS rescans).
- *
- * - Caches non-sensitive `allow_l1` decisions AND lease-aware Soft L2 fast-path entries
- *   (`hasActiveSoftL2Grant: true`, `!denyAllowSession`, `sensitiveCategory === "none"`).
- * - NEVER caches Hard L2 (`denyAllowSession: true`), `deny`, or sensitive foreground categories.
- * - Auto-invalidates on TTL expiry, `connectionGen` change, `policyRevision` change,
- *   node disconnect/reconnect, grant revocation, or `POLICY_ESCALATION_REQUIRED` / device errors.
- */
-export class MobileCuaPreflightCache {
-  private readonly entries = new Map<string, MobileCuaPreflightCacheEntry>();
-  private readonly latestRevisionByNode = new Map<string, string>();
-  private readonly ttlMs: number;
-  private readonly maxEntries: number;
-  public readonly routeTable = new MobileDeviceRouteTable();
-
-  constructor(opts: { ttlMs?: number; maxEntries?: number } = {}) {
-    this.ttlMs = Math.max(100, opts.ttlMs ?? MOBILE_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS);
-    this.maxEntries = Math.max(1, opts.maxEntries ?? MOBILE_CUA_PREFLIGHT_CACHE_MAX_ENTRIES);
-  }
-
-  private buildKey(nodeId: string, policyRevision: string, deviceId: string): string {
-    return `${nodeId}::${policyRevision}::${deviceId.trim().toLowerCase()}`;
-  }
-
-  public get(
-    nodeId: string,
-    connectionGen: number,
-    deviceId: string,
-    operation: MobileCuaOperation,
-    now = Date.now(),
-    opts?: { policyRevision?: string; hasActiveSoftL2Grant?: boolean },
-  ): MobileCuaPreflightResult | undefined {
-    const rev = opts?.policyRevision ?? this.latestRevisionByNode.get(nodeId) ?? "default";
-    const key = this.buildKey(nodeId, rev, deviceId);
-    const entry = this.entries.get(key);
-    if (!entry) return undefined;
-    if (entry.expiresAt <= now || entry.connectionGen !== connectionGen) {
-      this.entries.delete(key);
-      return undefined;
-    }
-    const projected = projectCachedDecisionForOperation(entry, operation);
-    if (!projected) return undefined;
-    if (projected.policyDecision === "require_l2" && opts?.hasActiveSoftL2Grant !== true) {
-      // Soft L2 grant was revoked or expired -> instant invalidation!
-      this.entries.delete(key);
-      return undefined;
-    }
-    // Sliding TTL refresh on valid cache hit
-    entry.expiresAt = now + this.ttlMs;
-    return projected;
-  }
-
-  public set(
-    nodeId: string,
-    connectionGen: number,
-    deviceId: string,
-    operation: MobileCuaOperation,
-    result: MobileCuaPreflightResult,
-    now = Date.now(),
-    opts?: { hasActiveSoftL2Grant?: boolean },
-  ): boolean {
-    const sensitiveCat =
-      result.sensitiveCategory ?? result.device?.foregroundSensitiveCategory ?? "none";
-    const isAllowL1 =
-      result.allowed === true &&
-      result.policyDecision === "allow_l1" &&
-      sensitiveCat === "none" &&
-      result.denyAllowSession !== true;
-    const isSoftL2LeaseFastPath =
-      result.allowed === true &&
-      result.policyDecision === "require_l2" &&
-      result.denyAllowSession !== true &&
-      sensitiveCat === "none" &&
-      opts?.hasActiveSoftL2Grant === true;
-
-    if (!isAllowL1 && !isSoftL2LeaseFastPath) {
-      return false;
-    }
-
-    const rev = result.policyRevision?.trim() || "default";
-    const prevRev = this.latestRevisionByNode.get(nodeId);
-    if (prevRev && prevRev !== rev) {
-      this.invalidateNodePreflightOnly(nodeId);
-    }
-    this.latestRevisionByNode.set(nodeId, rev);
-
-    const normDev = deviceId.trim().toLowerCase();
-    const key = this.buildKey(nodeId, rev, normDev);
-    const existing = this.entries.get(key);
-    const mergedOp =
-      existing && OP_RANK[existing.cachedForOp] > OP_RANK[operation]
-        ? existing.cachedForOp
-        : operation;
-
-    if (this.entries.has(key)) {
-      this.entries.delete(key);
-    } else if (this.entries.size >= this.maxEntries) {
-      for (const [k, item] of this.entries.entries()) {
-        if (item.expiresAt <= now) {
-          this.entries.delete(k);
-        }
-      }
-      while (this.entries.size >= this.maxEntries) {
-        const oldestKey = this.entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        this.entries.delete(oldestKey);
-      }
-    }
-
-    this.entries.set(key, {
-      nodeId,
-      deviceId: normDev,
-      policyRevision: rev,
-      connectionGen,
-      cachedForOp: mergedOp,
-      isSoftL2LeaseFastPath: isSoftL2LeaseFastPath || Boolean(existing?.isSoftL2LeaseFastPath),
-      result,
-      expiresAt: now + this.ttlMs,
-    });
-    return true;
-  }
-
-  public invalidateDevice(nodeId: string, deviceId: string): number {
-    const norm = deviceId.trim().toLowerCase();
-    let removed = 0;
-    for (const [key, entry] of this.entries.entries()) {
-      if (entry.nodeId === nodeId && entry.deviceId === norm) {
-        this.entries.delete(key);
-        removed += 1;
-      }
-    }
-    return removed;
-  }
-
-  private invalidateNodePreflightOnly(nodeId: string): number {
-    let removed = 0;
-    for (const [key, entry] of this.entries.entries()) {
-      if (entry.nodeId === nodeId) {
-        this.entries.delete(key);
-        removed += 1;
-      }
-    }
-    return removed;
-  }
-
-  public invalidateNode(nodeId: string): number {
-    this.latestRevisionByNode.delete(nodeId);
-    this.routeTable.invalidateNode(nodeId);
-    return this.invalidateNodePreflightOnly(nodeId);
-  }
-
-  public invalidateOnError(err: unknown, nodeId: string, deviceId?: string): boolean {
-    const code = extractMobileCuaErrorCode(err);
-    if (!code || !MOBILE_CUA_CACHE_INVALIDATING_ERRORS.has(code)) {
-      return false;
-    }
-    if (code === "MOBILE_CUA_DISABLED" || !deviceId) {
-      this.invalidateNode(nodeId);
-    } else {
-      this.invalidateDevice(nodeId, deviceId);
-      if (code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") {
-        this.routeTable.invalidateDevice(nodeId, deviceId);
-      }
-    }
-    return true;
-  }
-
-  public clear(): void {
-    this.entries.clear();
-    this.latestRevisionByNode.clear();
-    this.routeTable.clear();
-  }
-
-  public size(): number {
-    return this.entries.size;
-  }
 }

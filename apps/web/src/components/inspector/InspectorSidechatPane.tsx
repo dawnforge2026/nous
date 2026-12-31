@@ -23,6 +23,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  GitFork,
   History,
   Loader2,
   MessagesSquare,
@@ -46,14 +47,18 @@ import {
   deleteSidechat,
   fetchSessionEvents,
   fetchSidechats,
+  forkSession,
   hubFetch,
   inferClientUploadMimeType,
   isAbortError,
+  SESSION_PERMISSION_MODE_RANK,
   updateSidechat,
   uploadArtifact,
+  type ApprovalDecision,
   type BotSummary,
   type DurableEventRecord,
   type NodeSummary,
+  type SessionPermissionMode,
   type SessionSummary,
   type SidechatSummary,
   type UploadArtifactProgress,
@@ -152,6 +157,8 @@ import {
   insertVoiceTextAtCursor,
   useVoiceDictation,
 } from "../conversation/useVoiceDictation.js";
+import { DecisionCard } from "../DecisionCard.js";
+import { StructuredApprovalCard } from "../conversation/StructuredApprovalCard.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import {
   buildQuickCapturePrefillFromChatMessage,
@@ -314,11 +321,19 @@ export function clearAllSidechatTabDrafts(): void {
 export interface SidechatTurnItemProps {
   turn: ConversationTurn;
   hubUrl?: string;
+  sessionId?: string;
   theme: "light" | "dark";
   canRun?: boolean;
   parentIsReadOnly?: boolean;
   isStreaming?: boolean;
   busyAction?: boolean;
+  busyDecisionId?: string | null;
+  onResolveApproval?: (approvalId: string, decision: ApprovalDecision) => void;
+  onAnswerDecision?: (
+    decisionId: string,
+    payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean },
+  ) => void;
+  onDismissDecision?: (decisionId: string) => void;
   onEnableCanRun?: () => void;
   onEnableCanRunAndRetry?: (promptText: string) => void;
   onBringBackSingle?: (assistantText: string) => void;
@@ -330,11 +345,16 @@ export interface SidechatTurnItemProps {
 export function SidechatTurnItem({
   turn,
   hubUrl,
+  sessionId,
   theme,
   canRun = false,
   parentIsReadOnly = false,
   isStreaming = false,
   busyAction = false,
+  busyDecisionId = null,
+  onResolveApproval,
+  onAnswerDecision,
+  onDismissDecision,
   onEnableCanRun,
   onEnableCanRunAndRetry,
   onBringBackSingle,
@@ -381,6 +401,8 @@ export function SidechatTurnItem({
 
   const hasAssistantSection = Boolean(
     turn.tools.length > 0 ||
+      (turn.approvals?.length ?? 0) > 0 ||
+      (turn.decisions?.length ?? 0) > 0 ||
       (turn.subagents?.length ?? 0) > 0 ||
       (turn.failovers?.length ?? 0) > 0 ||
       (turn.acpExtensions?.length ?? 0) > 0 ||
@@ -443,6 +465,64 @@ export function SidechatTurnItem({
             theme={theme}
             summaryTestId={`sidechat-tool-pill-${turn.turnIndex}`}
           />
+
+          {/* Inline SideChat Approval Cards */}
+          {turn.approvals && turn.approvals.length > 0 && (
+            <div
+              data-testid={`sidechat-turn-approvals-${turn.turnIndex}`}
+              style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}
+            >
+              {turn.approvals.map((appr) => (
+                <StructuredApprovalCard
+                  key={appr.approvalId}
+                  approval={appr}
+                  isCancelled={Boolean(
+                    appr.cancelled ||
+                      appr.resolvedDecision === "cancelled" ||
+                      turn.cancelled,
+                  )}
+                  onResolve={(id, decision) => {
+                    onResolveApproval?.(id, decision);
+                  }}
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Inline SideChat Decision Cards */}
+          {turn.decisions && turn.decisions.length > 0 && (
+            <div
+              data-testid={`sidechat-turn-decisions-${turn.turnIndex}`}
+              style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 6 }}
+            >
+              {turn.decisions.map((dec) => (
+                <DecisionCard
+                  key={dec.decisionId}
+                  theme={theme}
+                  busy={busyDecisionId === dec.decisionId}
+                  decision={{
+                    id: dec.decisionId,
+                    sessionId: sessionId ?? "",
+                    title: dec.title,
+                    contextMd: dec.contextMd,
+                    question: dec.question,
+                    options: dec.options,
+                    multiSelect: dec.multiSelect,
+                    allowCustomText: dec.allowCustomText,
+                    status: dec.status,
+                    selectedOptionIds: dec.selectedOptionIds,
+                    selectedLabels: dec.selectedLabels,
+                    customText: dec.customText,
+                    answeredBy: dec.answeredBy,
+                    createdAt: dec.createdAt,
+                    answeredAt: dec.answeredAt,
+                  }}
+                  onAnswer={(id, payload) => onAnswerDecision?.(id, payload)}
+                  onDismiss={(id) => onDismissDecision?.(id)}
+                />
+              ))}
+            </div>
+          )}
 
           {/* Non-empty reply with policy rejections: unified inline warning shared with main stage */}
           {hasSettledFinalText && policyRejections.length > 0 && (
@@ -619,9 +699,9 @@ function InspectorSidechatPaneInner({
   onRefresh,
 }: InspectorSidechatPaneProps) {
   const parentSessionId = session?.id ?? null;
-  const parentIsReadOnly = useMemo(() => {
+  const parentIsNonOwnerLocked = useMemo(() => {
     if (!session) return true;
-    if (bot?.permissionPolicy === "L0") return true;
+    if (session.ownerLockedReadonly) return true;
     if (
       typeof session.source === "string" &&
       /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(session.source)
@@ -629,7 +709,16 @@ function InspectorSidechatPaneInner({
       return true;
     }
     return false;
-  }, [bot?.permissionPolicy, session]);
+  }, [session]);
+  const parentEffectivePermissionMode = useMemo<SessionPermissionMode>(() => {
+    if (!session || parentIsNonOwnerLocked) return "read_only";
+    if (session.permissionMode) return session.permissionMode;
+    if (bot?.permissionMode) return bot.permissionMode;
+    if (bot?.permissionPolicy === "L0") return "read_only";
+    if (bot?.acpPermissionPolicy === "strict_ask") return "ask";
+    return "full_access";
+  }, [bot?.acpPermissionPolicy, bot?.permissionMode, bot?.permissionPolicy, parentIsNonOwnerLocked, session]);
+  const parentIsReadOnly = parentEffectivePermissionMode === "read_only";
 
   const savedSidechatState = getInspectorPaneState(parentSessionId);
   const [sidechats, setSidechats] = useState<SidechatSummary[]>([]);
@@ -701,7 +790,10 @@ function InspectorSidechatPaneInner({
   const [citations, setCitations] = useState<SidechatCitation[]>([]);
   const [citesExpanded, setCitesExpanded] = useState(false);
   const [citesHovered, setCitesHovered] = useState(false);
-  const [draftCanRun, setDraftCanRun] = useState(false);
+  // Default new SideChat to `null` (= dynamically inherit parent session's effectivePermissionMode)
+  const [draftPermissionMode, setDraftPermissionMode] = useState<SessionPermissionMode | null>(null);
+  const [busyDecisionId, setBusyDecisionId] = useState<string | null>(null);
+  const [forkingWorktree, setForkingWorktree] = useState(false);
   const [draftProvider, setDraftProvider] = useState<string>(session?.provider ?? bot?.defaultProvider ?? "");
   const [draftModel, setDraftModel] = useState<string>(session?.model ?? bot?.defaultModel ?? "");
   const [draftEffort, setDraftEffort] = useState<string>(session?.effort ?? bot?.defaultEffort ?? "medium");
@@ -1076,7 +1168,7 @@ function InspectorSidechatPaneInner({
     if (prevParentSessionIdRef.current !== parentSessionId) {
       prevParentSessionIdRef.current = parentSessionId;
       const saved = getInspectorPaneState(parentSessionId);
-      setDraftCanRun(false);
+      setDraftPermissionMode(null);
       setCitations([]);
       setCitesExpanded(false);
       setOptimisticUserText(null);
@@ -1696,7 +1788,7 @@ function InspectorSidechatPaneInner({
             ...(draftProvider ? { provider: draftProvider } : {}),
             ...(draftModel ? { model: draftModel } : {}),
             ...(draftEffort ? { effort: draftEffort } : {}),
-            canRun: parentIsReadOnly ? false : draftCanRun,
+            permissionMode: parentIsReadOnly ? "read_only" : draftPermissionMode,
           });
           targetSidechat = created.sidechat;
           setSidechats((prev) => [created.sidechat, ...prev.filter((s) => s.id !== created.sidechat.id)]);
@@ -1765,7 +1857,7 @@ function InspectorSidechatPaneInner({
       citesExpanded,
       clearSidechatAttachments,
       collectReadySidechatArtifacts,
-      draftCanRun,
+      draftPermissionMode,
       draftEffort,
       draftModel,
       draftProvider,
@@ -1848,7 +1940,10 @@ function InspectorSidechatPaneInner({
       if (!markOpenSidechatConsumed(detail._eventId)) {
         return;
       }
-      if (detail.newTab) {
+      if (detail.sidechatId) {
+        setActiveTabId(detail.sidechatId);
+        setShowDraftTab(false);
+      } else if (detail.newTab) {
         setShowDraftTab(true);
         setActiveTabId(DRAFT_TAB_ID);
       }
@@ -1965,29 +2060,55 @@ function InspectorSidechatPaneInner({
     [hubUrl, loadSidechats],
   );
 
-  const handleSetCanRun = useCallback(
-    async (nextVal: boolean) => {
-      if ((parentIsReadOnly && nextVal) || togglingCanRun) return;
-      const prevVal = activeSidechat ? activeSidechat.canRun : draftCanRun;
-      if (nextVal === prevVal) return;
+  const handleSetPermissionMode = useCallback(
+    async (nextMode: SessionPermissionMode | null) => {
+      if (parentIsNonOwnerLocked || togglingCanRun) return;
+      if (
+        nextMode !== null &&
+        SESSION_PERMISSION_MODE_RANK[nextMode] >
+          SESSION_PERMISSION_MODE_RANK[parentEffectivePermissionMode]
+      ) {
+        return;
+      }
+      const prevMode = activeSidechat ? (activeSidechat.permissionMode ?? null) : draftPermissionMode;
+      if (nextMode === prevMode) return;
       if (!activeSidechat) {
-        setDraftCanRun(nextVal);
+        setDraftPermissionMode(nextMode);
         return;
       }
       setTogglingCanRun(true);
+      const nextEffective =
+        nextMode === null
+          ? parentEffectivePermissionMode
+          : SESSION_PERMISSION_MODE_RANK[nextMode] <=
+              SESSION_PERMISSION_MODE_RANK[parentEffectivePermissionMode]
+            ? nextMode
+            : parentEffectivePermissionMode;
       setSidechats((prev) =>
-        prev.map((s) => (s.id === activeSidechat.id ? { ...s, canRun: nextVal } : s)),
+        prev.map((s) =>
+          s.id === activeSidechat.id
+            ? {
+                ...s,
+                permissionMode: nextMode,
+                effectivePermissionMode: nextEffective,
+                canRun: nextEffective !== "read_only",
+              }
+            : s,
+        ),
       );
       try {
-        const res = await updateSidechat(hubUrl, activeSidechat.id, { canRun: nextVal });
+        const res = await updateSidechat(hubUrl, activeSidechat.id, { permissionMode: nextMode });
         setSidechats((prev) =>
           prev.map((s) => (s.id === activeSidechat.id ? res.sidechat : s)),
         );
-        toast.success(
-          nextVal
-            ? "已切换为 L1 自动模式（受主会话权限上限约束）"
-            : "已切换为 L0 只读模式",
-        );
+        const modeLabels: Record<string, string> = {
+          inherit: "跟随主会话",
+          full_access: "完全访问 (Full Access)",
+          auto_edit: "自动编辑 (Auto Edit)",
+          ask: "每次询问 (Ask)",
+          read_only: "只读 (Read Only)",
+        };
+        toast.success(`旁聊权限已切换为：${modeLabels[nextMode ?? "inherit"] ?? nextMode}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "更新权限失败");
         void loadSidechats();
@@ -1995,8 +2116,104 @@ function InspectorSidechatPaneInner({
         setTogglingCanRun(false);
       }
     },
-    [activeSidechat, draftCanRun, hubUrl, loadSidechats, parentIsReadOnly, togglingCanRun],
+    [
+      activeSidechat,
+      draftPermissionMode,
+      hubUrl,
+      loadSidechats,
+      parentEffectivePermissionMode,
+      parentIsNonOwnerLocked,
+      togglingCanRun,
+    ],
   );
+
+  const handleResolveSidechatApproval = useCallback(
+    async (approvalId: string, decision: ApprovalDecision) => {
+      if (!activeSidechat) return;
+      try {
+        await hubFetch(hubUrl, `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId: activeSidechat.id,
+            decision,
+            resolvedBy: "owner",
+          }),
+        });
+        toast.success(decision === "reject" ? "已拒绝该操作" : "已批准该操作");
+        await loadEventsForSidechat(activeSidechat.id);
+        void loadSidechats();
+        onRefresh?.();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "处理审批失败");
+      }
+    },
+    [activeSidechat, hubUrl, loadEventsForSidechat, loadSidechats, onRefresh],
+  );
+
+  const handleAnswerSidechatDecision = useCallback(
+    async (
+      decisionId: string,
+      payload: { selectedOptionIds?: string[]; customText?: string; skipGrantBundle?: boolean },
+    ) => {
+      if (!activeSidechat) return;
+      setBusyDecisionId(decisionId);
+      try {
+        await hubFetch(hubUrl, `/api/v1/decisions/${encodeURIComponent(decisionId)}/answer`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        toast.success("已提交决策回答");
+        await loadEventsForSidechat(activeSidechat.id);
+        void loadSidechats();
+        onRefresh?.();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "提交决策失败");
+      } finally {
+        setBusyDecisionId(null);
+      }
+    },
+    [activeSidechat, hubUrl, loadEventsForSidechat, loadSidechats, onRefresh],
+  );
+
+  const handleDismissSidechatDecision = useCallback(
+    async (decisionId: string) => {
+      if (!activeSidechat) return;
+      setBusyDecisionId(decisionId);
+      try {
+        await hubFetch(hubUrl, `/api/v1/decisions/${encodeURIComponent(decisionId)}/dismiss`, {
+          method: "POST",
+          body: JSON.stringify({ dismissedBy: "owner" }),
+        });
+        toast.success("已忽略该决策请求");
+        await loadEventsForSidechat(activeSidechat.id);
+        void loadSidechats();
+        onRefresh?.();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "忽略决策失败");
+      } finally {
+        setBusyDecisionId(null);
+      }
+    },
+    [activeSidechat, hubUrl, loadEventsForSidechat, loadSidechats, onRefresh],
+  );
+
+  const handleForkIsolatedWorktree = useCallback(async () => {
+    const targetId = activeSidechat?.id ?? parentSessionId;
+    if (!targetId || forkingWorktree) return;
+    setForkingWorktree(true);
+    try {
+      const forked = await forkSession(hubUrl, targetId, {
+        cloneWorktree: true,
+        includeUncommitted: true,
+      });
+      toast.success(`已分叉至独立工作树会话：${forked.session.title || forked.session.id}`);
+      onRefresh?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "分叉独立工作树失败");
+    } finally {
+      setForkingWorktree(false);
+    }
+  }, [activeSidechat?.id, forkingWorktree, hubUrl, onRefresh, parentSessionId]);
 
   const handleSwitchSidechatModel = useCallback(
     async (
@@ -2071,9 +2288,9 @@ function InspectorSidechatPaneInner({
 
   const handleEnableCanRunAndRetry = useCallback(
     async (promptText?: string) => {
-      if (parentIsReadOnly || togglingCanRun || sending || isActiveSidechatStreaming) return;
+      if (parentIsNonOwnerLocked || parentIsReadOnly || togglingCanRun || sending || isActiveSidechatStreaming) return;
       if (!activeSidechat) {
-        setDraftCanRun(true);
+        setDraftPermissionMode(null);
         if (promptText) {
           void sendQuestion(promptText);
         }
@@ -2083,16 +2300,25 @@ function InspectorSidechatPaneInner({
       try {
         if (!activeSidechat.canRun) {
           setSidechats((prev) =>
-            prev.map((s) => (s.id === activeSidechat.id ? { ...s, canRun: true } : s)),
+            prev.map((s) =>
+              s.id === activeSidechat.id
+                ? {
+                    ...s,
+                    permissionMode: null,
+                    effectivePermissionMode: parentEffectivePermissionMode,
+                    canRun: true,
+                  }
+                : s,
+            ),
           );
-          const res = await updateSidechat(hubUrl, activeSidechat.id, { canRun: true });
+          const res = await updateSidechat(hubUrl, activeSidechat.id, { permissionMode: null });
           setSidechats((prev) =>
             prev.map((s) => (s.id === activeSidechat.id ? res.sidechat : s)),
           );
-          toast.success("已切换为 L1 自动模式（受主会话权限上限约束）");
+          toast.success("已切换为跟随主会话权限");
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "开启 L1 自动模式失败");
+        toast.error(err instanceof Error ? err.message : "切换旁聊权限失败");
         void loadSidechats();
         return;
       } finally {
@@ -2107,6 +2333,8 @@ function InspectorSidechatPaneInner({
       hubUrl,
       isActiveSidechatStreaming,
       loadSidechats,
+      parentEffectivePermissionMode,
+      parentIsNonOwnerLocked,
       parentIsReadOnly,
       sendQuestion,
       sending,
@@ -2600,7 +2828,30 @@ function InspectorSidechatPaneInner({
       })),
     [activeSidechatEffortState.choices],
   );
-  const currentCanRun = activeSidechat ? activeSidechat.canRun : draftCanRun;
+  const currentPermissionMode: SessionPermissionMode | null = activeSidechat
+    ? (activeSidechat.permissionMode ?? null)
+    : draftPermissionMode;
+  const currentEffectivePermissionMode: SessionPermissionMode = activeSidechat?.effectivePermissionMode
+    ? activeSidechat.effectivePermissionMode
+    : currentPermissionMode === null
+      ? parentEffectivePermissionMode
+      : SESSION_PERMISSION_MODE_RANK[currentPermissionMode] <=
+          SESSION_PERMISSION_MODE_RANK[parentEffectivePermissionMode]
+        ? currentPermissionMode
+        : parentEffectivePermissionMode;
+  const currentCanRun = currentEffectivePermissionMode !== "read_only";
+  const currentSharesParentWorkspace = activeSidechat
+    ? (activeSidechat.sharesParentWorkspace ?? true)
+    : true;
+  const showSharedWorkspaceConcurrencyBadge = Boolean(
+    isParentStreaming && currentSharesParentWorkspace && currentEffectivePermissionMode !== "read_only",
+  );
+  const PERM_SHORT_LABELS: Record<SessionPermissionMode, string> = {
+    full_access: "Full Access",
+    auto_edit: "Auto Edit",
+    ask: "Ask",
+    read_only: "Read Only",
+  };
   const isCrossModel = Boolean(
     session && currentModel && currentModel !== session.model,
   );
@@ -2856,14 +3107,50 @@ function InspectorSidechatPaneInner({
         </div>
       )}
 
-      {/* 2. Live Context Awareness Bar (single clean execution toggle lives in composer dock) */}
+      {/* 2. Live Context Awareness Bar */}
       <div className="sidechat-context-bar" data-testid="sidechat-context-badge">
-        <div className="sidechat-context-left">
+        <div className="sidechat-context-left" style={{ flexWrap: "wrap", rowGap: 4 }}>
           <span>实时同步主会话 · 第 {session.turnCount} 轮</span>
           {isParentStreaming && (
             <span className="sidechat-live-pill">
               <span className="sidechat-pulse-dot" aria-hidden="true" />
               <span>主会话运行中</span>
+            </span>
+          )}
+          {showSharedWorkspaceConcurrencyBadge && (
+            <span
+              className="sidechat-meta-pill"
+              data-testid="sidechat-shared-workspace-badge"
+              style={{
+                borderColor: "color-mix(in srgb, var(--status-warn) 45%, transparent)",
+                background: "var(--status-warn-bg)",
+                color: "var(--text-primary)",
+                gap: 6,
+              }}
+              title="主会话正在同一工作树执行；为避免文件写冲突，可切换为只读或分叉独立工作树"
+            >
+              <span>共享工作区</span>
+              <button
+                type="button"
+                data-testid="sidechat-shared-ws-readonly-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ padding: "0 5px", height: 18, fontSize: 10.5 }}
+                disabled={togglingCanRun || parentIsNonOwnerLocked}
+                onClick={() => void handleSetPermissionMode("read_only")}
+              >
+                切只读
+              </button>
+              <button
+                type="button"
+                data-testid="sidechat-shared-ws-fork-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ padding: "0 5px", height: 18, fontSize: 10.5 }}
+                disabled={forkingWorktree}
+                onClick={() => void handleForkIsolatedWorktree()}
+              >
+                <GitFork size={10} />
+                <span>{forkingWorktree ? "分叉中…" : "独立工作树"}</span>
+              </button>
             </span>
           )}
           {isCrossModel && (
@@ -2965,11 +3252,20 @@ function InspectorSidechatPaneInner({
                 key={turn.turnIndex}
                 turn={turn}
                 hubUrl={hubUrl}
+                sessionId={activeSidechat?.id}
                 theme={theme}
                 canRun={currentCanRun}
                 parentIsReadOnly={parentIsReadOnly}
                 isStreaming={isActiveSidechatStreaming && idx === turns.length - 1}
                 busyAction={sending || togglingCanRun || isActiveSidechatStreaming}
+                busyDecisionId={busyDecisionId}
+                onResolveApproval={(approvalId, decision) =>
+                  void handleResolveSidechatApproval(approvalId, decision)
+                }
+                onAnswerDecision={(decisionId, payload) =>
+                  void handleAnswerSidechatDecision(decisionId, payload)
+                }
+                onDismissDecision={(decisionId) => void handleDismissSidechatDecision(decisionId)}
                 onEnableCanRun={() => void handleEnableCanRunAndRetry()}
                 onEnableCanRunAndRetry={(promptText) => void handleEnableCanRunAndRetry(promptText)}
                 onBringBackSingle={handleBringBackSingle}
@@ -3744,29 +4040,29 @@ function InspectorSidechatPaneInner({
               </Popover.Portal>
             </Popover.Root>
 
-              {/* Unified L0 / L1 Shield Permission Pill (1:1 with Main Composer's composer-permission-trigger) */}
+              {/* Dynamic Inheritance & Monotonic Permission Selector (Follow Parent / Full Access / Auto Edit / Ask / Read Only) */}
               <DropdownMenu.Root>
                 <DropdownMenu.Trigger asChild>
                   <button
                     type="button"
                     data-testid="sidechat-permission-trigger"
                     data-permission-level={currentCanRun ? "L1" : "L0"}
+                    data-permission-mode={currentPermissionMode ?? "inherit"}
+                    data-effective-permission-mode={currentEffectivePermissionMode}
                     data-parent-readonly={parentIsReadOnly ? "true" : "false"}
                     className="nous-composer-pill sidechat-permission-pill"
-                    disabled={togglingCanRun}
+                    disabled={togglingCanRun || parentIsNonOwnerLocked}
                     aria-label={
-                      currentCanRun
-                        ? "切换旁聊权限 (L1 自动)"
-                        : parentIsReadOnly
-                          ? "旁聊权限 (L0 只读 · 主会话为 L0 只读，不可提权)"
-                          : "切换旁聊权限 (L0 只读)"
+                      currentPermissionMode === null
+                        ? `切换旁聊权限 (跟随主会话 · ${PERM_SHORT_LABELS[currentEffectivePermissionMode]})`
+                        : `切换旁聊权限 (${PERM_SHORT_LABELS[currentEffectivePermissionMode]})`
                     }
                     title={
-                      parentIsReadOnly
-                        ? "L0 只读 · 主会话为 L0 只读，不可提权"
-                        : currentCanRun
-                          ? "L1 自动 · 允许读写与执行命令（受主会话权限上限约束）"
-                          : "L0 只读 · 仅查看代码与会话，禁止写文件与执行命令"
+                      parentIsNonOwnerLocked
+                        ? "只读 · 主会话为非 Owner 锁定只读，不可修改权限"
+                        : currentPermissionMode === null
+                          ? `跟随主会话 · 当前生效 ${PERM_SHORT_LABELS[currentEffectivePermissionMode]}`
+                          : `${PERM_SHORT_LABELS[currentEffectivePermissionMode]}（受主会话权限上限 ${PERM_SHORT_LABELS[parentEffectivePermissionMode]} 约束）`
                     }
                   >
                     <Shield
@@ -3775,11 +4071,17 @@ function InspectorSidechatPaneInner({
                       style={{ flexShrink: 0 }}
                     />
                     <span className="nous-composer-permission-label">
-                      <span>{currentCanRun ? "L1" : "L0"}</span>
-                      <span className="nous-composer-permission-desc sidechat-permission-desc">
-                        {" "}
-                        {currentCanRun ? "自动" : "只读"}
+                      <span>
+                        {currentPermissionMode === null
+                          ? "跟随"
+                          : PERM_SHORT_LABELS[currentEffectivePermissionMode]}
                       </span>
+                      {currentPermissionMode === null && (
+                        <span className="nous-composer-permission-desc sidechat-permission-desc">
+                          {" "}
+                          · {PERM_SHORT_LABELS[currentEffectivePermissionMode]}
+                        </span>
+                      )}
                     </span>
                     <ChevronDown size={12} className="nous-composer-pill-chevron" />
                   </button>
@@ -3793,32 +4095,66 @@ function InspectorSidechatPaneInner({
                     sideOffset={6}
                   >
                     <DropdownMenu.Item
-                      data-testid="sidechat-permission-option-L0"
+                      data-testid="sidechat-permission-option-inherit"
                       className="radix-menu-item"
-                      onSelect={() => void handleSetCanRun(false)}
-                    >
-                      <span>L0 只读 · 仅查看代码与会话，禁止写文件与执行命令</span>
-                      {!currentCanRun && <Check size={12} color="var(--accent-primary)" />}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      data-testid="sidechat-permission-option-L1"
-                      disabled={parentIsReadOnly}
-                      className="radix-menu-item"
-                      style={parentIsReadOnly ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
-                      onSelect={() => {
-                        if (!parentIsReadOnly) void handleSetCanRun(true);
-                      }}
+                      disabled={parentIsNonOwnerLocked}
+                      onSelect={() => void handleSetPermissionMode(null)}
                     >
                       <span>
-                        L1 自动 · 允许读写与执行命令（受主会话权限上限约束）
-                        {parentIsReadOnly && (
-                          <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: 6 }}>
-                            (主会话为 L0 只读，不可提权)
-                          </span>
-                        )}
+                        跟随主会话 (Follow Parent · {PERM_SHORT_LABELS[parentEffectivePermissionMode]})
                       </span>
-                      {currentCanRun && <Check size={12} color="var(--accent-primary)" />}
+                      {currentPermissionMode === null && (
+                        <Check size={12} color="var(--accent-primary)" />
+                      )}
                     </DropdownMenu.Item>
+                    {(
+                      [
+                        {
+                          mode: "full_access" as const,
+                          label: "Full Access · 完全访问",
+                        },
+                        {
+                          mode: "auto_edit" as const,
+                          label: "Auto Edit · 自动编辑，命令需确认",
+                        },
+                        {
+                          mode: "ask" as const,
+                          label: "Ask · 修改与命令均需确认",
+                        },
+                        {
+                          mode: "read_only" as const,
+                          label: "Read Only · 只读（禁止写文件与执行命令）",
+                        },
+                      ] as const
+                    ).map(({ mode, label }) => {
+                      const exceedsParent =
+                        SESSION_PERMISSION_MODE_RANK[mode] >
+                        SESSION_PERMISSION_MODE_RANK[parentEffectivePermissionMode];
+                      const isDisabled = parentIsNonOwnerLocked || exceedsParent;
+                      const isSelected = currentPermissionMode === mode;
+                      return (
+                        <DropdownMenu.Item
+                          key={mode}
+                          data-testid={`sidechat-permission-option-${mode}`}
+                          disabled={isDisabled}
+                          className="radix-menu-item"
+                          style={isDisabled ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
+                          onSelect={() => {
+                            if (!isDisabled) void handleSetPermissionMode(mode);
+                          }}
+                        >
+                          <span>
+                            {label}
+                            {exceedsParent && (
+                              <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: 6 }}>
+                                (超出主会话上限)
+                              </span>
+                            )}
+                          </span>
+                          {isSelected && <Check size={12} color="var(--accent-primary)" />}
+                        </DropdownMenu.Item>
+                      );
+                    })}
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>

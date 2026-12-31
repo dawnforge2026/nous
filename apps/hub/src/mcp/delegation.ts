@@ -106,6 +106,11 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
       if (!callerSess) {
         throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
       }
+      if (callerSess.edgeKind === "sidechat") {
+        throw new Error(
+          "SIDECHAT_DELEGATION_NOT_SUPPORTED: Hidden SideChat sessions cannot delegate tasks. Delegate from the main parent session or fork this SideChat into an independent session first.",
+        );
+      }
       const prepared = await ctx.services.delegation.prepareDelegatedTask(callerSess, {
         targetBot: String(args.targetBot ?? ""),
         prompt: String(args.prompt ?? ""),
@@ -250,6 +255,11 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
       const callerSess = ctx.orchestrator.getSession(toolCtx.sessionId);
       if (!callerSess) {
         throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
+      }
+      if (callerSess.edgeKind === "sidechat") {
+        throw new Error(
+          "SIDECHAT_DELEGATION_NOT_SUPPORTED: Hidden SideChat sessions cannot run batch delegations. Delegate from the main parent session or fork this SideChat into an independent session first.",
+        );
       }
       const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
       if (rawTasks.length === 0) {

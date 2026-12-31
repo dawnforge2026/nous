@@ -239,6 +239,15 @@ export interface CronRunsResponse {
   runs: CronRunHistoryItem[];
 }
 
+export type SessionPermissionMode = "full_access" | "auto_edit" | "ask" | "read_only";
+
+export const SESSION_PERMISSION_MODE_RANK: Readonly<Record<SessionPermissionMode, number>> = {
+  read_only: 0,
+  ask: 1,
+  auto_edit: 2,
+  full_access: 3,
+};
+
 export interface BotSummary {
   id: string;
   name: string;
@@ -250,6 +259,7 @@ export interface BotSummary {
   defaultModel: string;
   defaultEffort: string;
   permissionPolicy: string;
+  permissionMode?: SessionPermissionMode;
   acpPermissionPolicy?: "auto_l1" | "strict_ask" | "bypass";
   approvalRules?: ApprovalRulesConfig;
   maxDelegationDepth?: number;
@@ -259,6 +269,7 @@ export interface BotSummary {
   enabledSkills?: string[];
   skillPacks?: string[];
   toolGroups?: McpToolGroup[];
+  allowLifecycleTools?: boolean;
   mcpServers?: McpServerConfigItem[];
   fallbackProviders?: FallbackProviderTarget[];
   failoverPolicy?: FailoverPolicy;
@@ -323,6 +334,9 @@ export interface SidechatSummary {
   model: string;
   effort: string;
   canRun: boolean;
+  permissionMode?: SessionPermissionMode | null;
+  effectivePermissionMode?: SessionPermissionMode;
+  sharesParentWorkspace?: boolean;
   closed: boolean;
   status: string;
   turnCount: number;
@@ -397,6 +411,8 @@ export interface SessionSummary {
   tags?: string[];
   sidechatCanRun?: boolean;
   sidechatClosed?: boolean;
+  permissionMode?: SessionPermissionMode | null;
+  ownerLockedReadonly?: boolean;
   firstUserPreview?: string | null;
   lastMessagePreview?: string | null;
   source?: string | null;
@@ -1053,6 +1069,8 @@ export interface PendingApprovalRecord {
   botId: string;
   nodeId: string;
   sessionTitle: string | null;
+  edgeKind?: SessionEdgeKind;
+  parentSessionId?: string | null;
   toolName: string;
   summary: string;
   commandPreview?: string;
@@ -1347,6 +1365,8 @@ export interface DecisionRequestRecord {
   botId: string;
   botName?: string | null;
   sessionTitle?: string | null;
+  edgeKind?: SessionEdgeKind;
+  parentSessionId?: string | null;
   title: string;
   contextMd?: string | null;
   question: string;
@@ -4762,6 +4782,7 @@ export async function createSidechat(
     provider?: string;
     model?: string;
     effort?: string;
+    permissionMode?: SessionPermissionMode | null;
     canRun?: boolean;
   } = {},
 ): Promise<{ sidechat: SidechatSummary; session: SessionSummary }> {
@@ -4780,6 +4801,7 @@ export async function updateSidechat(
   sidechatId: string,
   patch: {
     title?: string | null;
+    permissionMode?: SessionPermissionMode | null;
     canRun?: boolean;
     closed?: boolean;
   },

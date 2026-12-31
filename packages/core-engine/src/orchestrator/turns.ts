@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   ArtifactRefSchema,
+  clampPermissionMode,
   classifyToolCategory,
   CLIENT_MESSAGE_ID_MAX_CHARS,
   deriveSidechatTitle,
@@ -21,6 +22,7 @@ import {
   type ArtifactRef,
   type CanonicalTurnEvent,
   type PermissionLevel,
+  type SessionEdgeKind,
   type SessionPermissionMode,
   type SessionPlanSnapshot,
   type SessionStatus,
@@ -320,21 +322,18 @@ export class TurnService {
           ? "L0"
           : narrowPermissionLevel(params.permissionLevel, baselineBotPerm);
       if (isSidechat) {
-        if (!initialSess.sidechatCanRun) {
-          effectivePermission = "L0";
-          effectivePermissionMode = "read_only";
-        } else {
-          const parentPerm = initialSess.parentSessionId
-            ? this.getSessionEffectivePermission(initialSess.parentSessionId)
-            : "L0";
-          effectivePermission = narrowPermissionLevel(
-            effectivePermission,
-            narrowPermissionLevel("L1", parentPerm),
-          );
-          if (effectivePermission === "L0") {
-            effectivePermissionMode = "read_only";
-          }
-        }
+        const activeParentId = initialSess.parentSessionId
+          ? this.resolveActiveParentSessionId(initialSess.parentSessionId)
+          : null;
+        const parentMode = activeParentId
+          ? this.getSessionEffectivePermissionMode(activeParentId)
+          : "read_only";
+        const requestedSidechatMode: SessionPermissionMode | null =
+          isNonOwnerLocked || params.permissionLevel === "L0" || params.permissionMode === "read_only"
+            ? "read_only"
+            : (params.permissionMode ?? initialSess.permissionMode);
+        effectivePermissionMode = clampPermissionMode(requestedSidechatMode, parentMode);
+        effectivePermission = permissionModeToLegacyLevel(effectivePermissionMode);
       }
       if (effectivePermission === "L0") {
         effectivePermissionMode = "read_only";
@@ -1551,7 +1550,31 @@ export class TurnService {
           const checkpointWorktreePath = params.worktreePath ?? locked.worktreePath ?? undefined;
           const alreadyClosed = locked.status === "closed" || locked.rolledOverTo !== null;
           const preserveClosed = locked.archived || alreadyClosed;
-          const needsCheckpoint = Boolean(checkpointWorktreePath) && !alreadyClosed;
+          let skipSidechatSharedCheckpoint = false;
+          if (locked.edgeKind === "sidechat") {
+            const activeParentId = locked.parentSessionId
+              ? this.resolveActiveParentSessionId(locked.parentSessionId)
+              : null;
+            const parent = activeParentId ? this.deps.getSession(activeParentId) : null;
+            const normSidechatPath = checkpointWorktreePath
+              ? this.normalizeComparableWorktreePath(checkpointWorktreePath)
+              : null;
+            const normParentPath = parent?.worktreePath
+              ? this.normalizeComparableWorktreePath(parent.worktreePath)
+              : null;
+            const sharesPath = Boolean(
+              normSidechatPath && normParentPath && normSidechatPath === normParentPath,
+            );
+            const sharesWorktreeId = Boolean(
+              locked.worktreeId && parent?.worktreeId && locked.worktreeId === parent.worktreeId,
+            );
+            const hasNoIndependentWorktree =
+              !locked.worktreeId && (!locked.worktreePath || sharesPath);
+            skipSidechatSharedCheckpoint =
+              sharesPath || sharesWorktreeId || hasNoIndependentWorktree;
+          }
+          const needsCheckpoint =
+            Boolean(checkpointWorktreePath) && !alreadyClosed && !skipSidechatSharedCheckpoint;
           const nextStatus: SessionStatus = needsCheckpoint
             ? "checkpointing"
             : preserveClosed
@@ -2055,7 +2078,7 @@ export class TurnService {
     const reqRows = this.ctx.coreDb.db
       .prepare(
         `SELECT a.approval_id, a.session_id, a.payload_json, a.created_at,
-                s.bot_id, s.node_id, s.title
+                s.bot_id, s.node_id, s.title, s.edge_kind, s.parent_session_id
          FROM approval_requests a
          JOIN sessions s ON s.id = a.session_id
          WHERE a.status = 'pending' AND s.status != 'closed' AND a.generation >= s.generation
@@ -2072,12 +2095,21 @@ export class TurnService {
         const p = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
         const approvalId = String(row.approval_id ?? p.approvalId ?? "");
         if (!approvalId) continue;
+        const edgeKind: SessionEdgeKind =
+          row.edge_kind === "delegation" ||
+          row.edge_kind === "rollover" ||
+          row.edge_kind === "fork" ||
+          row.edge_kind === "sidechat"
+            ? row.edge_kind
+            : "root";
         out.push({
           approvalId,
           sessionId: String(row.session_id),
           botId: String(row.bot_id),
           nodeId: String(row.node_id),
           sessionTitle: (row.title as string | null) ?? null,
+          edgeKind,
+          parentSessionId: (row.parent_session_id as string | null) ?? null,
           toolName: String(p.toolName ?? "tool"),
           summary: String(p.summary ?? ""),
           ...(typeof p.commandPreview === "string" ? { commandPreview: p.commandPreview } : {}),
@@ -2731,11 +2763,30 @@ export class TurnService {
     return published;
   }
 
+  private normalizeComparableWorktreePath(raw: string): string {
+    const normalized = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    return process.platform === "win32" || process.platform === "darwin"
+      ? normalized.toLowerCase()
+      : normalized;
+  }
+
+  private resolveActiveParentSessionId(parentSessionId: string): string {
+    let cursor = this.deps.getSession(parentSessionId);
+    const visited = new Set<string>();
+    while (cursor?.rolledOverTo && !visited.has(cursor.id) && visited.size < 64) {
+      visited.add(cursor.id);
+      const next = this.deps.getSession(cursor.rolledOverTo);
+      if (!next) break;
+      cursor = next;
+    }
+    return cursor?.id ?? parentSessionId;
+  }
+
   /**
    * Returns the session's current effective canonical `SessionPermissionMode`:
    * 1. Irreversible non-owner guest lock -> `"read_only"`
    * 2. Active (`running`/`waiting_approval`) or oldest queued job at `L0` -> `"read_only"`
-   * 3. Sidechat constraints (`!sidechatCanRun` -> `"read_only"`)
+   * 3. Sidechat dynamic inheritance + monotonic clamping (`rank(effective) <= rank(parent)`, following `rolledOverTo`)
    * 4. Explicit session-level override (`sessions.permission_mode`)
    * 5. Bot default (`bot.permissionMode`)
    */
@@ -2770,16 +2821,13 @@ export class TurnService {
     if (!sess) return "read_only";
 
     if (sess.edgeKind === "sidechat") {
-      if (!sess.sidechatCanRun) {
-        return "read_only";
-      }
-      const parentMode = sess.parentSessionId
-        ? this.getSessionEffectivePermissionMode(sess.parentSessionId)
+      const activeParentId = sess.parentSessionId
+        ? this.resolveActiveParentSessionId(sess.parentSessionId)
+        : null;
+      const parentMode = activeParentId
+        ? this.getSessionEffectivePermissionMode(activeParentId)
         : "read_only";
-      if (parentMode === "read_only") return "read_only";
-      const botMode = this.deps.getBot(sess.botId)?.permissionMode ?? "read_only";
-      if (botMode === "read_only") return "read_only";
-      return sess.permissionMode ?? botMode;
+      return clampPermissionMode(sess.permissionMode, parentMode);
     }
 
     if (sess.permissionMode !== null) {
@@ -2832,14 +2880,7 @@ export class TurnService {
 
     const sess = this.deps.getSession(sessionId);
     if (sess?.edgeKind === "sidechat") {
-      if (!sess.sidechatCanRun) {
-        return "L0";
-      }
-      const parentPerm = sess.parentSessionId
-        ? this.getSessionEffectivePermission(sess.parentSessionId)
-        : "L0";
-      const botPerm = this.deps.getBot(sess.botId)?.permissionPolicy ?? "L0";
-      return narrowPermissionLevel("L1", narrowPermissionLevel(parentPerm, botPerm));
+      return permissionModeToLegacyLevel(this.getSessionEffectivePermissionMode(sess.id));
     }
 
     if (sess?.permissionMode !== null && sess?.permissionMode !== undefined) {

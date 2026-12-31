@@ -7,6 +7,48 @@ import {
 import type { HubContext } from "../context.js";
 import { assertSafeGitRef, normalizeRemotePath } from "../utils/path-git.js";
 
+const ACTIVE_WORKTREE_SESSION_STATUSES = new Set([
+  "running",
+  "awaiting_approval",
+  "checkpointing",
+]);
+
+/**
+ * Checks whether any active session (parent, sidechat, or sibling in `running` /
+ * `awaiting_approval` / `checkpointing`) is currently bound to `worktreePath` on `nodeId`.
+ * Returns the matching active session IDs so callers can fail closed with `WORKTREE_IN_USE`.
+ */
+export function findActiveSessionsBoundToWorktree(
+  ctx: HubContext,
+  nodeId: string,
+  worktreePath: string,
+  opts?: { excludeSessionId?: string },
+): string[] {
+  const targetNode = ctx.orchestrator.getNode(nodeId);
+  const nodePlatform = targetNode?.platform ?? "linux";
+  const normTarget = normalizeRemotePath(nodePlatform, worktreePath);
+  const cmpTarget =
+    nodePlatform === "win32" || nodePlatform === "darwin"
+      ? normTarget.toLowerCase()
+      : normTarget;
+  const activeIds: string[] = [];
+  for (const s of ctx.orchestrator.listSessions({ includeSidechats: true })) {
+    if (opts?.excludeSessionId && s.id === opts.excludeSessionId) continue;
+    if (s.nodeId !== nodeId) continue;
+    if (!ACTIVE_WORKTREE_SESSION_STATUSES.has(s.status)) continue;
+    if (!s.worktreePath) continue;
+    const normSess = normalizeRemotePath(nodePlatform, s.worktreePath);
+    const cmpSess =
+      nodePlatform === "win32" || nodePlatform === "darwin"
+        ? normSess.toLowerCase()
+        : normSess;
+    if (cmpSess === cmpTarget) {
+      activeIds.push(s.id);
+    }
+  }
+  return activeIds;
+}
+
 /**
  * Registers the 3 `git` MCP tools:
  * - `nous_worktree_list`
@@ -211,6 +253,17 @@ export function registerWorktreeMcpTools(ctx: HubContext): void {
         worktreePath: args.worktreePath,
         force: args.force === true,
       });
+      const inUseSessions = findActiveSessionsBoundToWorktree(
+        ctx,
+        targetNodeId,
+        params.worktreePath,
+        sess && sess.edgeKind !== "sidechat" ? { excludeSessionId: sess.id } : undefined,
+      );
+      if (inUseSessions.length > 0) {
+        throw new Error(
+          `WORKTREE_IN_USE: Refusing to remove worktree "${params.worktreePath}" because active session(s) are currently using it: ${inUseSessions.join(", ")}`,
+        );
+      }
       const removed = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         targetNodeId,
         "worktree.remove",

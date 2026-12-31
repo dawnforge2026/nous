@@ -85,6 +85,8 @@ export const DecisionRequestRecordSchema = z.object({
   botId: z.string().min(1),
   botName: z.string().nullable().optional(),
   sessionTitle: z.string().nullable().optional(),
+  edgeKind: z.enum(["root", "delegation", "rollover", "fork", "sidechat"]).optional(),
+  parentSessionId: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
   contextMd: z.string().nullable().optional(),
   question: z.string().min(1),

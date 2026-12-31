@@ -3797,7 +3797,7 @@ describe("@nous/cli", () => {
     }
   });
 
-  it("v0.7.4 Part D: wires profile.node.desktopCua (disabled by default) and profileRootDir into NodeAgent runtime and validates dual-profile desktopCua isolation", async () => {
+  it("v0.7.4 Part D: wires profile.node.desktopCua (Default-Allow enabled by default) and profileRootDir into NodeAgent runtime and validates co-resident dual-profile desktopCua guard", async () => {
     const baseDir = join(tmpdir(), `nous-cli-v074-cua-${Date.now()}`);
     dirs.push(baseDir);
 
@@ -3807,15 +3807,16 @@ describe("@nous/cli", () => {
 
     const creds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
 
-    // 1. Default profile leaves desktopCua disabled (`DESKTOP_CUA_DISABLED`)
+    // 1. Default profile enables desktopCua (Default-Allow) and wires profileRootDir into NodeAgent
     const aioDefault = await startAllInOneRuntime({
       profile: "work",
       profilesRoot: baseDir,
       port: 0,
       lookupExecutable: () => null,
+      desktopCuaHelperPath: null,
     });
     try {
-      expect(aioDefault.agent.desktopCua.getPolicy().enabled).toBe(false);
+      expect(aioDefault.agent.desktopCua.getPolicy().enabled).toBe(true);
       expect(aioDefault.agent.desktopCua.getProfileRootDir()).toBe(work.profile.paths.rootDir);
       const nodesRes = await fetch(`${aioDefault.info.baseUrl}/api/v1/nodes`, {
         headers: { authorization: `Bearer ${creds.NOUS_API_TOKEN}` },
@@ -3829,15 +3830,14 @@ describe("@nous/cli", () => {
           };
         }>;
       };
-      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.available).toBe(false);
-      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.unavailableReason).toBe(
+      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.unavailableReason).not.toBe(
         "DESKTOP_CUA_DISABLED",
       );
     } finally {
       await aioDefault.stop();
     }
 
-    // 2. Enabling profile.node.desktopCua in profile.json wires policy + profileRootDir into NodeAgent
+    // 2. Explicit desktopCua.enabled=false disables Desktop CUA with DESKTOP_CUA_DISABLED
     const workProfilePath = join(work.profile.paths.rootDir, "profile.json");
     const homeProfilePath = join(home.profile.paths.rootDir, "profile.json");
     writeFileSync(
@@ -3847,11 +3847,50 @@ describe("@nous/cli", () => {
           ...work.profile,
           node: {
             ...work.profile.node,
+            desktopCua: { enabled: false },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    const aioDisabled = await startAllInOneRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+      lookupExecutable: () => null,
+    });
+    try {
+      expect(aioDisabled.agent.desktopCua.getPolicy().enabled).toBe(false);
+      const nodesRes = await fetch(`${aioDisabled.info.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${creds.NOUS_API_TOKEN}` },
+      });
+      expect(nodesRes.status).toBe(200);
+      const nodesJson = (await nodesRes.json()) as {
+        nodes: Array<{
+          capabilities: { desktopCua?: { available: boolean; unavailableReason?: string } };
+        }>;
+      };
+      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.available).toBe(false);
+      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.unavailableReason).toBe(
+        "DESKTOP_CUA_DISABLED",
+      );
+    } finally {
+      await aioDisabled.stop();
+    }
+
+    // 3. Re-enabling work desktopCua and co-resident dual-profile guard
+    writeFileSync(
+      workProfilePath,
+      JSON.stringify(
+        {
+          ...work.profile,
+          node: {
+            ...work.profile.node,
             desktopCua: {
               enabled: true,
-              mode: "allowlist_only",
-              allowlistApps: [{ appId: "com.example.work-simulator", allowWrite: true }],
-              allowUnlistedApps: false,
+              denylistApps: ["com.example.blocked"],
             },
           },
         },
@@ -3870,32 +3909,15 @@ describe("@nous/cli", () => {
     });
     try {
       expect(aioEnabled.agent.desktopCua.getPolicy().enabled).toBe(true);
-      expect(aioEnabled.agent.desktopCua.getPolicy().mode).toBe("allowlist_only");
-      expect(aioEnabled.agent.desktopCua.getPolicy().allowlistApps).toEqual([
-        { appId: "com.example.work-simulator", allowWrite: true },
+      expect(aioEnabled.agent.desktopCua.getPolicy().denylistApps).toEqual([
+        "com.example.blocked",
       ]);
       expect(aioEnabled.agent.desktopCua.getProfileRootDir()).toBe(work.profile.paths.rootDir);
-      const nodesRes = await fetch(`${aioEnabled.info.baseUrl}/api/v1/nodes`, {
-        headers: { authorization: `Bearer ${creds.NOUS_API_TOKEN}` },
-      });
-      expect(nodesRes.status).toBe(200);
-      const nodesJson = (await nodesRes.json()) as {
-        nodes: Array<{
-          id: string;
-          capabilities: {
-            desktopCua?: { available: boolean; unavailableReason?: string };
-          };
-        }>;
-      };
-      // Enabled policy passes the disabled gate and probes helper availability cleanly
-      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.unavailableReason).not.toBe(
-        "DESKTOP_CUA_DISABLED",
-      );
     } finally {
       await aioEnabled.stop();
     }
 
-    // 3. Dual-profile isolation rejects overlapping desktopCua allowlists and accepts strictly disjoint allowlists
+    // Dual-profile isolation rejects two co-resident enabled profiles without allowCoResidentCua: true
     writeFileSync(
       homeProfilePath,
       JSON.stringify(
@@ -3903,12 +3925,7 @@ describe("@nous/cli", () => {
           ...home.profile,
           node: {
             ...home.profile.node,
-            desktopCua: {
-              enabled: true,
-              mode: "allowlist_only",
-              allowlistApps: [{ appId: "com.example.work-simulator", allowWrite: false }],
-              allowUnlistedApps: false,
-            },
+            desktopCua: { enabled: true },
           },
         },
         null,
@@ -3916,10 +3933,11 @@ describe("@nous/cli", () => {
       ),
       "utf-8",
     );
-    const overlappingReport = validateProfilesIsolation(["work", "home"], baseDir);
-    expect(overlappingReport.isolated).toBe(false);
-    expect(overlappingReport.violations.join("\n")).toContain("overlapping node.desktopCua.allowlistApps");
+    const coResidentReport = validateProfilesIsolation(["work", "home"], baseDir);
+    expect(coResidentReport.isolated).toBe(false);
+    expect(coResidentReport.violations.join("\n")).toContain("allowCoResidentCua: true");
 
+    // Opting in with allowCoResidentCua: true passes isolation
     writeFileSync(
       homeProfilePath,
       JSON.stringify(
@@ -3927,12 +3945,7 @@ describe("@nous/cli", () => {
           ...home.profile,
           node: {
             ...home.profile.node,
-            desktopCua: {
-              enabled: true,
-              mode: "allowlist_only",
-              allowlistApps: [{ appId: "com.example.home-music", allowWrite: false }],
-              allowUnlistedApps: false,
-            },
+            desktopCua: { enabled: true, allowCoResidentCua: true },
           },
         },
         null,
@@ -3940,9 +3953,9 @@ describe("@nous/cli", () => {
       ),
       "utf-8",
     );
-    const disjointReport = validateProfilesIsolation(["work", "home"], baseDir);
-    expect(disjointReport.isolated).toBe(true);
-    expect(disjointReport.violations).toEqual([]);
+    const optInReport = validateProfilesIsolation(["work", "home"], baseDir);
+    expect(optInReport.isolated).toBe(true);
+    expect(optInReport.violations).toEqual([]);
   }, 20_000);
 
   it("v0.7.4 Part D: keeps schema computer.* RPCs, CLI_SKILLS_MANUAL, slim SKILL.md, and references/computer.md auto-discovery in parity", async () => {

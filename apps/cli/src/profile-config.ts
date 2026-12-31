@@ -296,7 +296,7 @@ export function validateProfilesIsolation(
   const profiles = profileNames.map((name) => loadProfile(name, baseDir));
   const report = assertProfilesPhysicallyIsolated(profiles);
   const violations = [...report.violations];
-  const warnings: string[] = [];
+  const warnings: string[] = [...(report.warnings ?? [])];
   const readOnlyChecks: ProfileReadOnlyValidationEntry[] = [];
 
   for (let i = 0; i < profiles.length; i++) {

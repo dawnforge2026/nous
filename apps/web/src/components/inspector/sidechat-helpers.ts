@@ -16,6 +16,7 @@ export interface SidechatCitation {
 export interface OpenSidechatEventDetail {
   _eventId?: string;
   parentSessionId?: string | null;
+  sidechatId?: string | null;
   prompt?: string;
   autoSubmit?: boolean;
   cite?: SidechatCitation;
@@ -82,7 +83,7 @@ export function dispatchOpenSidechat(detail: OpenSidechatEventDetail = {}): bool
   if (typeof window === "undefined") return false;
   const id = detail._eventId ?? `osc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const enriched: OpenSidechatEventDetail = { ...detail, _eventId: id };
-  if (detail.prompt || detail.cite || detail.newTab) {
+  if (detail.prompt || detail.cite || detail.newTab || detail.sidechatId) {
     pendingOpenSidechatQueue.push({ id, at: Date.now(), detail: enriched });
     if (pendingOpenSidechatQueue.length > 20) pendingOpenSidechatQueue.shift();
   }

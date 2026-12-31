@@ -505,12 +505,7 @@ describe("HarmonyOS / OpenHarmony HDC Driver & MobileCuaBridge Integration", () 
       harmonyHdc,
       policy: {
         enabled: true,
-        mode: "allowlist_only",
-        allowRealDevices: false,
-        allowlistDevices: [
-          { deviceId: "127.0.0.1:5555", platform: "harmony", allowWrite: true },
-          { deviceId: "REAL_HMOS_001", platform: "harmony", allowWrite: true },
-        ],
+        protectedDevices: [{ deviceId: "REAL_HMOS_001", action: "deny" }],
       },
     });
 
@@ -533,9 +528,9 @@ describe("HarmonyOS / OpenHarmony HDC Driver & MobileCuaBridge Integration", () 
         ["REAL_HMOS_001", "real", "harmony_hdc"],
       ]);
 
-      // 3. Real device guard (allowRealDevices=false) blocks real HarmonyOS phone
+      // 3. Protected device guard blocks protected HarmonyOS phone with DEVICE_PROTECTED
       await expect(bridge.snapshot({ deviceId: "REAL_HMOS_001" })).rejects.toMatchObject({
-        code: "REAL_DEVICE_NOT_ALLOWED",
+        code: "DEVICE_PROTECTED",
       });
 
       // 4. Snapshot + password redaction

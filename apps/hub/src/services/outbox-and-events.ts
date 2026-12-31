@@ -2165,13 +2165,19 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         };
       }
       if (sess.edgeKind === "sidechat" && sess.parentSessionId) {
-        const parentSnapshot = buildSidechatParentContext(this.ctx, sess.parentSessionId, {
-          canRun: sess.sidechatCanRun,
+        const sidechatSummary = this.ctx.orchestrator.toSidechatSummary(sess);
+        const activeParentId = sidechatSummary.parentSessionId || sess.parentSessionId;
+        const parentSnapshot = buildSidechatParentContext(this.ctx, activeParentId, {
+          effectivePermissionMode: sidechatSummary.effectivePermissionMode,
+          sharesParentWorkspace: sidechatSummary.sharesParentWorkspace,
+          canRun: sidechatSummary.canRun,
         });
         payload.ephemeralContext = parentSnapshot.xml;
         const sidechatRules = buildSidechatSystemInstructions({
-          canRun: sess.sidechatCanRun,
-          parentSessionId: sess.parentSessionId,
+          effectivePermissionMode: sidechatSummary.effectivePermissionMode,
+          sharesParentWorkspace: sidechatSummary.sharesParentWorkspace,
+          canRun: sidechatSummary.canRun,
+          parentSessionId: activeParentId,
           parentStatus: parentSnapshot.parentStatus,
         });
         const baseSys = typeof payload.systemPrompt === "string" ? payload.systemPrompt.trim() : "";

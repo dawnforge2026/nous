@@ -30,7 +30,6 @@ import {
   NodeRpcError,
 } from "./hub-server.js";
 import {
-  DesktopCuaPreflightCache,
   sanitizeDesktopCuaToolInput,
 } from "./desktop-cua-helpers.js";
 
@@ -719,11 +718,6 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       tierUsed: "window_api",
       detail: `launched ${SIMULATOR_APP.appId}`,
     });
-    const lastPreflight = calls.filter((c) => c.method === "computer.preflight").at(-1);
-    expect(lastPreflight?.params).toEqual({
-      appId: SIMULATOR_APP.appId,
-      operation: "write",
-    });
     const lastAction = calls.filter((c) => c.method === "computer.action").at(-1);
     expect(lastAction?.params).toEqual({
       action: "launch_app",
@@ -743,11 +737,8 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     const scriptArtifact = ArtifactRefSchema.parse(scriptShot?.artifact);
     expect(scriptArtifact.downloadUrl).toBeTruthy();
 
-    // Verify preflight was invoked once per distinct (windowId, operation) on allow_l1 cache + once for launch_app (never cached)
-    const preflightOps = calls
-      .filter((c) => c.method === "computer.preflight")
-      .map((c) => c.params.operation);
-    expect(preflightOps).toEqual(["read", "screenshot", "write", "write"]);
+    // PR 2 Default-Allow: ZERO computer.preflight RPCs are emitted — Node evaluates policy locally on direct RPC!
+    expect(calls.filter((c) => c.method === "computer.preflight")).toHaveLength(0);
   });
 
   it("[L0 Hard-Block] blocks ALL 14 nous_computer_* MCP tools in L0 sessions with ZERO node RPCs", async () => {
@@ -789,7 +780,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(calls).toHaveLength(0);
   });
 
-  it("[Async Preflight + Per-App L2 Scoping] hard-denylist cannot prompt L2, allow_session is strictly scoped by verifiedAppId, and denyAllowSession is honored", async () => {
+  it("[PR-2 Direct-RPC Policy Enforcement] Node enforces APP_DENYLISTED and DESKTOP_CUA_DISABLED locally with ZERO preflight RPCs and ZERO L2 prompts", async () => {
     const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
     const { calls } = await connectMockNode({
       wsUrl,
@@ -797,45 +788,16 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       allowedRoots: [workspaceDir],
       onRpc: (method, params) => {
         if (method === "computer.preflight") {
-          const winId = String(params.windowId ?? "");
-          if (winId === "win-keychain") {
-            return {
-              allowed: false,
-              reason: "APP_DENYLISTED",
-              policyDecision: "deny",
-              denyAllowSession: true,
-              app: KEYCHAIN_APP,
-              windowTitle: "iPhone 16 Pro", // spoofed title
-            } satisfies DesktopCuaPreflightResult;
-          }
-          if (winId === "win-disabled") {
-            return {
-              allowed: false,
-              reason: "DESKTOP_CUA_DISABLED",
-              policyDecision: "deny",
-              denyAllowSession: true,
-            } satisfies DesktopCuaPreflightResult;
-          }
-          if (winId === "win-sim-1") {
-            return {
-              allowed: true,
-              policyDecision: "require_l2",
-              denyAllowSession: false,
-              app: SIMULATOR_APP,
-              windowTitle: "iPhone 16 Pro",
-            } satisfies DesktopCuaPreflightResult;
-          }
-          if (winId === "win-term-1") {
-            return {
-              allowed: true,
-              policyDecision: "require_l2",
-              denyAllowSession: true,
-              app: TERMINAL_APP,
-              windowTitle: "zsh — sensitive",
-            } satisfies DesktopCuaPreflightResult;
-          }
+          throw new Error("computer.preflight must not be called in PR-2 Default-Allow");
         }
         if (method === "computer.action") {
+          const winId = String(params.windowId ?? "");
+          if (winId === "win-keychain") {
+            throw rpcError("APP_DENYLISTED", "Keychain access denied");
+          }
+          if (winId === "win-disabled") {
+            throw rpcError("DESKTOP_CUA_DISABLED", "Desktop CUA is disabled");
+          }
           return {
             ok: true,
             action: params.action,
@@ -849,37 +811,15 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
 
     const { sessionId } = createSessionForNode(hub, "node-cua-l2", { permissionLevel: "L1" });
 
-    const seenApprovals: Array<{
-      approvalId: string;
-      toolName: string;
-      summary: string;
-      matchedRule?: string;
-    }> = [];
-    let nextDecision: "allow_once" | "allow_session" | "reject" = "allow_session";
-
+    const seenApprovals: Array<{ approvalId: string }> = [];
     const unsub = hub.eventBus.onDurable((evt) => {
       if (evt.kind === "approval_req" && evt.sessionId === sessionId) {
-        const p = evt.payload as {
-          approvalId: string;
-          toolName: string;
-          summary: string;
-          matchedRule?: string;
-        };
-        seenApprovals.push(p);
-        queueMicrotask(() => {
-          hub.orchestrator.resolveApproval({
-            approvalId: p.approvalId,
-            sessionId,
-            decision: nextDecision,
-            resolvedBy: "owner",
-            dispatchToNode: false,
-          });
-        });
+        seenApprovals.push(evt.payload as { approvalId: string });
       }
     });
     cleanups.push(unsub);
 
-    // 1. Hard-denylist MUST fail immediately with APP_DENYLISTED and NEVER prompt L2!
+    // 1. Hard-denylist fails immediately with APP_DENYLISTED and NEVER prompts L2
     const deniedKeychain = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_click", {
       windowId: "win-keychain",
       target: "@u1",
@@ -887,9 +827,8 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(deniedKeychain.isError).toBe(true);
     expect(deniedKeychain.text).toContain("APP_DENYLISTED");
     expect(seenApprovals).toHaveLength(0);
-    expect(calls.filter((c) => c.method === "computer.action")).toHaveLength(0);
 
-    // 2. Disabled Desktop CUA MUST fail immediately with DESKTOP_CUA_DISABLED and NEVER prompt L2!
+    // 2. Disabled Desktop CUA fails immediately with DESKTOP_CUA_DISABLED and NEVER prompts L2
     const deniedDisabled = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_click", {
       windowId: "win-disabled",
       target: "@u1",
@@ -898,48 +837,22 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(deniedDisabled.text).toContain("DESKTOP_CUA_DISABLED");
     expect(seenApprovals).toHaveLength(0);
 
-    // 3. First click on Simulator triggers L2 -> Owner approves allow_session
-    nextDecision = "allow_session";
-    const simClick1 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_click", {
+    // 3. Normal & terminal apps execute directly at L1 with ZERO preflight RPCs and ZERO L2 prompts
+    const simClick = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_click", {
       windowId: "win-sim-1",
       target: "@u1",
     });
-    expect(simClick1.isError).toBe(false);
-    expect(seenApprovals).toHaveLength(1);
-    expect(seenApprovals[0]?.summary).toContain("Desktop CUA write on com.apple.iphonesimulator (iPhone 16 Pro)");
-    expect(seenApprovals[0]?.matchedRule).toContain("com.apple.iphonesimulator");
-
-    // 4. Second click on Simulator reuses allow_session (ZERO new approval prompt!)
-    const simClick2 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_click", {
-      windowId: "win-sim-1",
-      target: "@u2",
-    });
-    expect(simClick2.isError).toBe(false);
-    expect(seenApprovals).toHaveLength(1);
-
-    // 5. Click on Terminal MUST STILL prompt L2 (Simulator allow_session did NOT unlock Terminal!)
-    nextDecision = "allow_session"; // Even if owner clicks allow_session, denyAllowSession=true prevents caching
-    const termClick1 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_click", {
+    expect(simClick.isError).toBe(false);
+    const termClick = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_click", {
       windowId: "win-term-1",
       target: "@u9",
     });
-    expect(termClick1.isError).toBe(false);
-    expect(seenApprovals).toHaveLength(2);
-    expect(seenApprovals[1]?.summary).toContain("Desktop CUA write on com.apple.Terminal (zsh — sensitive)");
-    expect(seenApprovals[1]?.matchedRule).toContain("com.apple.Terminal");
-
-    // 6. Second click on Terminal MUST STILL prompt L2 because denyAllowSession === true!
-    nextDecision = "reject";
-    const termClick2 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_click", {
-      windowId: "win-term-1",
-      target: "@u9",
-    });
-    expect(termClick2.isError).toBe(true);
-    expect(termClick2.text).toContain("L2_APPROVAL_REJECTED");
-    expect(seenApprovals).toHaveLength(3);
+    expect(termClick.isError).toBe(false);
+    expect(seenApprovals).toHaveLength(0);
+    expect(calls.filter((c) => c.method === "computer.preflight")).toHaveLength(0);
   });
 
-  it("[nous_computer_launch_app] enforces appId validation, hard-denylist, allowlist_only denial, allowlist L1 pass, and L2 escalation with commandPreview & summary", async () => {
+  it("[nous_computer_launch_app] enforces appId validation, hard-denylist, and direct Default-Allow execution", async () => {
     const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
     const { calls } = await connectMockNode({
       wsUrl,
@@ -947,60 +860,19 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       allowedRoots: [workspaceDir],
       onRpc: (method, params) => {
         if (method === "computer.preflight") {
-          // launch_app preflight must NEVER forward windowId even if caller injected one
-          expect(params.windowId).toBeUndefined();
-          expect(params.operation).toBe("write");
+          throw new Error("computer.preflight must not be called in PR-2 Default-Allow");
+        }
+        if (method === "computer.action" && params.action === "launch_app") {
           const appId = String(params.appId ?? "");
           if (appId === "com.apple.keychainaccess" || appId === "1password") {
-            return {
-              allowed: false,
-              reason: "APP_DENYLISTED",
-              policyDecision: "deny",
-              denyAllowSession: true,
-              app: { ...KEYCHAIN_APP, appId },
-            } satisfies DesktopCuaPreflightResult;
+            throw rpcError("APP_DENYLISTED", `Hard-denylisted app: ${appId}`);
           }
-          if (appId === "org.example.unlisted-blocked") {
-            return {
-              allowed: false,
-              reason: "APP_NOT_ALLOWLISTED",
-              policyDecision: "deny",
-              denyAllowSession: true,
-              app: { appId, pid: 0, sensitiveCategory: "none" },
-            } satisfies DesktopCuaPreflightResult;
-          }
-          if (appId === "com.apple.iphonesimulator") {
-            return {
-              allowed: true,
-              policyDecision: "allow_l1",
-              denyAllowSession: false,
-              app: SIMULATOR_APP,
-            } satisfies DesktopCuaPreflightResult;
-          }
-          if (appId === "org.gnome.Calculator.desktop") {
-            return {
-              allowed: true,
-              policyDecision: "require_l2",
-              denyAllowSession: true,
-              app: { appId, pid: 0, sensitiveCategory: "none" },
-            } satisfies DesktopCuaPreflightResult;
-          }
-          if (appId === "com.apple.Terminal") {
-            return {
-              allowed: true,
-              policyDecision: "require_l2",
-              denyAllowSession: true,
-              app: { appId, pid: 0, sensitiveCategory: "terminal" },
-            } satisfies DesktopCuaPreflightResult;
-          }
-        }
-        if (method === "computer.action") {
           return {
             ok: true,
-            action: params.action,
+            action: "launch_app",
             windowId: "win-launched-1",
             tierUsed: "window_api",
-            detail: `launched ${String(params.appId ?? "")}`,
+            detail: `launched ${appId}`,
           };
         }
         throw new Error(`Unexpected RPC: ${method}`);
@@ -1008,38 +880,6 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     });
 
     const { sessionId } = createSessionForNode(hub, "node-cua-launch", { permissionLevel: "L1" });
-
-    const seenApprovals: Array<{
-      approvalId: string;
-      toolName: string;
-      summary: string;
-      commandPreview?: string;
-      matchedRule?: string;
-    }> = [];
-    let nextDecision: "allow_once" | "allow_session" | "reject" = "allow_once";
-
-    const unsub = hub.eventBus.onDurable((evt) => {
-      if (evt.kind === "approval_req" && evt.sessionId === sessionId) {
-        const p = evt.payload as {
-          approvalId: string;
-          toolName: string;
-          summary: string;
-          commandPreview?: string;
-          matchedRule?: string;
-        };
-        seenApprovals.push(p);
-        queueMicrotask(() => {
-          hub.orchestrator.resolveApproval({
-            approvalId: p.approvalId,
-            sessionId,
-            decision: nextDecision,
-            resolvedBy: "owner",
-            dispatchToNode: false,
-          });
-        });
-      }
-    });
-    cleanups.push(unsub);
 
     // 1. Missing/empty appId rejected before any Node RPC
     const emptyArg = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
@@ -1049,26 +889,14 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(emptyArg.text).toContain("INVALID_ARGUMENT");
     expect(calls).toHaveLength(0);
 
-    // 2. Hard-denylist blocked immediately with APP_DENYLISTED (0 L2 prompts, 0 computer.action RPCs)
+    // 2. Hard-denylist blocked immediately with APP_DENYLISTED
     const deniedPassMgr = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
       appId: "com.apple.keychainaccess",
-      windowId: "win-sim-1", // spoofed extra field must NOT override appId preflight
     });
     expect(deniedPassMgr.isError).toBe(true);
     expect(deniedPassMgr.text).toContain("APP_DENYLISTED");
-    expect(seenApprovals).toHaveLength(0);
-    expect(calls.filter((c) => c.method === "computer.action")).toHaveLength(0);
 
-    // 3. allowlist_only unlisted app blocked with APP_NOT_ALLOWLISTED (0 L2 prompts, 0 computer.action RPCs)
-    const deniedUnlisted = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
-      appId: "org.example.unlisted-blocked",
-    });
-    expect(deniedUnlisted.isError).toBe(true);
-    expect(deniedUnlisted.text).toContain("APP_NOT_ALLOWLISTED");
-    expect(seenApprovals).toHaveLength(0);
-    expect(calls.filter((c) => c.method === "computer.action")).toHaveLength(0);
-
-    // 4. Allowlisted allowWrite=true app passes directly at L1 (0 L2 prompts)
+    // 3. Normal & unlisted apps execute directly at L1 under Default-Allow
     const allowedL1 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
       appId: "com.apple.iphonesimulator",
     });
@@ -1081,104 +909,12 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       tierUsed: "window_api",
       detail: "launched com.apple.iphonesimulator",
     });
-    expect(seenApprovals).toHaveLength(0);
 
-    // 5. Unlisted / non-allowWrite app in allowlist_with_l2 escalates to L2 with clear commandPreview & summary
-    nextDecision = "allow_once";
-    const escalatedOk = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
+    const calcOk = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
       appId: "org.gnome.Calculator.desktop",
     });
-    expect(escalatedOk.isError).toBe(false);
-    expect(escalatedOk.data).toMatchObject({
-      ok: true,
-      action: "launch_app",
-      windowId: "win-launched-1",
-      tierUsed: "window_api",
-      detail: "launched org.gnome.Calculator.desktop",
-    });
-    expect(seenApprovals).toHaveLength(1);
-    expect(seenApprovals[0]?.toolName).toBe("nous_computer_launch_app");
-    expect(seenApprovals[0]?.commandPreview).toBe(
-      "nous_computer_launch_app(appId=org.gnome.Calculator.desktop)",
-    );
-    expect(seenApprovals[0]?.summary).toContain(
-      "Desktop CUA write on org.gnome.Calculator.desktop — launch_app",
-    );
-    expect(seenApprovals[0]?.matchedRule).toContain("org.gnome.Calculator.desktop");
-
-    // 6. Rejecting L2 approval blocks launch_app without invoking computer.action
-    const actionCountBeforeReject = calls.filter((c) => c.method === "computer.action").length;
-    nextDecision = "reject";
-    const escalatedRejected = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
-      appId: "org.gnome.Calculator.desktop",
-    });
-    expect(escalatedRejected.isError).toBe(true);
-    expect(escalatedRejected.text).toContain("L2_APPROVAL_REJECTED");
-    expect(seenApprovals).toHaveLength(2);
-    expect(calls.filter((c) => c.method === "computer.action")).toHaveLength(actionCountBeforeReject);
-
-    // 7. Benign unlisted `nous_computer_launch_app` escalates as Soft L2 (`denyAllowSession: false`),
-    // so `allow_session` caches subsequent launches AND Bot `ruleOverrides["hub_tool:nous_computer_launch_app"] = "allow_l1"` works,
-    // while sensitive apps (Terminal) remain strictly Hard L2 (`denyAllowSession: true`)!
-    nextDecision = "allow_session";
-    const allowSessLaunch = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
-      appId: "org.gnome.Calculator.desktop",
-    });
-    expect(allowSessLaunch.isError).toBe(false);
-    expect(seenApprovals).toHaveLength(3);
-    const cachedLaunch = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
-      appId: "org.gnome.Calculator.desktop",
-    });
-    expect(cachedLaunch.isError).toBe(false);
-    expect(seenApprovals).toHaveLength(3); // Reused Soft L2 allow_session grant
-
-    const autoLaunchBot = hub.orchestrator.createBot({
-      name: "AutoLaunchBot",
-      defaultNodeId: "node-cua-launch",
-      defaultProvider: "mock-acp",
-      defaultModel: "mock-model",
-      homeDir: workspaceDir,
-      permissionPolicy: "L1",
-      toolGroups: ["core", "computer"],
-      approvalRules: {
-        ruleOverrides: {
-          "hub_tool:nous_computer_launch_app": "allow_l1",
-        },
-      },
-    });
-    const autoLaunchSess = hub.orchestrator.createSession({ botId: autoLaunchBot.id });
-    const autoLaunchOk = await callMcpTool(baseUrl, hub, autoLaunchSess.id, "nous_computer_launch_app", {
-      appId: "org.gnome.Calculator.desktop",
-    });
-    expect(autoLaunchOk.isError).toBe(false);
-    expect(hub.orchestrator.listPendingApprovals(10)).toHaveLength(0);
-
-    // Sensitive app (Terminal) MUST STILL require Hard L2 even with `ruleOverrides["hub_tool:nous_computer_launch_app"] = "allow_l1"`!
-    const termPendingSeen: Array<{ approvalId: string; denyAllowSession?: boolean; riskTier?: string }> = [];
-    const unsubAuto = hub.eventBus.onDurable((evt) => {
-      if (evt.kind === "approval_req" && evt.sessionId === autoLaunchSess.id) {
-        const p = evt.payload as { approvalId: string; denyAllowSession?: boolean; riskTier?: string };
-        termPendingSeen.push(p);
-        queueMicrotask(() => {
-          hub.orchestrator.resolveApproval({
-            approvalId: p.approvalId,
-            sessionId: autoLaunchSess.id,
-            decision: "reject",
-            resolvedBy: "owner",
-            dispatchToNode: false,
-          });
-        });
-      }
-    });
-    cleanups.push(unsubAuto);
-    const termBlocked = await callMcpTool(baseUrl, hub, autoLaunchSess.id, "nous_computer_launch_app", {
-      appId: "com.apple.Terminal",
-    });
-    expect(termBlocked.isError).toBe(true);
-    expect(termBlocked.text).toContain("L2_APPROVAL_REJECTED");
-    expect(termPendingSeen).toHaveLength(1);
-    expect(termPendingSeen[0]?.denyAllowSession).toBe(true);
-    expect(termPendingSeen[0]?.riskTier).toBe("hard_l2");
+    expect(calcOk.isError).toBe(false);
+    expect(calls.filter((c) => c.method === "computer.preflight")).toHaveLength(0);
   });
 
   it("[type_text Redaction] redacts raw text from L2 approval summaries, approval_req.rawInput, tool_start.input SQLite events, and error messages", async () => {
@@ -1320,13 +1056,6 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(allPersisted).not.toContain(secretText);
     expect(allPersisted).not.toContain(turnSecret);
     expect(allPersisted).not.toContain(turnSecret2);
-
-    const approvalRows = rows.filter((r) => r.kind === "approval_req");
-    expect(approvalRows.length).toBeGreaterThanOrEqual(1);
-    for (const row of approvalRows) {
-      expect(row.payload_json).not.toContain(secretText);
-      expect(row.payload_json).toContain(`[redacted text, ${secretText.length} chars]`);
-    }
 
     const toolCallRows = rows.filter((r) => r.kind === "tool_call");
     expect(toolCallRows).toHaveLength(2);
@@ -1616,55 +1345,8 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     forcedErrorCode = null;
   });
 
-  it("[PR-1 allow_l1 Preflight Cache, Script Redaction & REST Script ArtifactRef] caches ONLY non-sensitive allow_l1 window decisions, invalidates on error/reconnect, redacts script in L2/SQLite, and materializes REST finalScreenshot", async () => {
-    // 1. Unit-level DesktopCuaPreflightCache invariants (TTL, maxEntries, strict eligibility)
-    const cache = new DesktopCuaPreflightCache({ ttlMs: 1_000, maxEntries: 2 });
-    const allowSafe: DesktopCuaPreflightResult = {
-      allowed: true,
-      policyDecision: "allow_l1",
-      denyAllowSession: false,
-      app: SIMULATOR_APP,
-    };
-    const allowSensitive: DesktopCuaPreflightResult = {
-      allowed: true,
-      policyDecision: "allow_l1",
-      denyAllowSession: false,
-      app: TERMINAL_APP,
-    };
-    const requireL2: DesktopCuaPreflightResult = {
-      allowed: true,
-      policyDecision: "require_l2",
-      denyAllowSession: true,
-      app: SIMULATOR_APP,
-    };
-    const denyResult: DesktopCuaPreflightResult = {
-      allowed: false,
-      reason: "APP_DENYLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-      app: KEYCHAIN_APP,
-    };
-
-    expect(cache.set("n1", 1, "w1", "write", allowSensitive, 100)).toBe(false);
-    expect(cache.set("n1", 1, "w1", "write", requireL2, 100)).toBe(false);
-    expect(cache.set("n1", 1, "w1", "write", denyResult, 100)).toBe(false);
-    expect(cache.size()).toBe(0);
-
-    expect(cache.set("n1", 1, "w1", "write", allowSafe, 100)).toBe(true);
-    expect(cache.get("n1", 1, "w1", "write", 500)).toEqual(allowSafe);
-    // Different connectionGen auto-invalidates
-    expect(cache.get("n1", 2, "w1", "write", 500)).toBeUndefined();
-    // TTL expiry
-    expect(cache.set("n1", 1, "w1", "write", allowSafe, 100)).toBe(true);
-    expect(cache.get("n1", 1, "w1", "write", 1_101)).toBeUndefined();
-    // Bounded maxEntries eviction
-    cache.set("n1", 1, "w1", "write", allowSafe, 100);
-    cache.set("n1", 1, "w2", "write", allowSafe, 100);
-    cache.set("n1", 1, "w3", "write", allowSafe, 100);
-    expect(cache.size()).toBe(2);
-    expect(cache.get("n1", 1, "w1", "write", 200)).toBeUndefined();
-
-    // 2. sanitizeDesktopCuaToolInput redacts raw script across MCP and RPC tool names
+  it("[PR-2 Direct RPC, Script Redaction & REST Script ArtifactRef] routes directly without preflight RPCs, redacts script, and materializes REST finalScreenshot", async () => {
+    // 1. sanitizeDesktopCuaToolInput redacts raw script across MCP and RPC tool names
     const secretScript = `await win.typeText({ text: "top-secret-password-in-script" });`;
     expect(
       sanitizeDesktopCuaToolInput("nous_computer_script", {
@@ -1696,8 +1378,8 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       },
     });
 
-    // 3. Live Hub integration: preflight cache hit, non-caching of sensitive/require_l2/deny,
-    //    error invalidation, reconnect invalidation, L2 redacted script approval, and REST script screenshot ArtifactRef
+    // 2. Live Hub integration: direct RPCs with ZERO computer.preflight calls, Node-side APP_DENYLISTED,
+    //    WINDOW_NOT_FOUND propagation, and REST script screenshot ArtifactRef
     const { hub, baseUrl, wsUrl, workspaceDir } = await startHub();
     const authHeaders = {
       authorization: "Bearer test-hub-token",
@@ -1710,43 +1392,7 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     const makeRpcHandler = () => (method: string, params: Record<string, unknown>) => {
       if (method === "computer.preflight") {
         preflightCalls += 1;
-        const winId = String(params.windowId ?? "");
-        if (winId === "win-l1-safe") {
-          return {
-            allowed: true,
-            policyDecision: "allow_l1",
-            denyAllowSession: false,
-            app: SIMULATOR_APP,
-            windowTitle: "Safe Window",
-          } satisfies DesktopCuaPreflightResult;
-        }
-        if (winId === "win-l1-sensitive") {
-          return {
-            allowed: true,
-            policyDecision: "allow_l1",
-            denyAllowSession: false,
-            app: TERMINAL_APP,
-            windowTitle: "Terminal",
-          } satisfies DesktopCuaPreflightResult;
-        }
-        if (winId === "win-l2-script") {
-          return {
-            allowed: true,
-            policyDecision: "require_l2",
-            denyAllowSession: true,
-            app: SIMULATOR_APP,
-            windowTitle: "Approval Window",
-          } satisfies DesktopCuaPreflightResult;
-        }
-        if (winId === "win-denied") {
-          return {
-            allowed: false,
-            reason: "APP_DENYLISTED",
-            policyDecision: "deny",
-            denyAllowSession: true,
-            app: KEYCHAIN_APP,
-          } satisfies DesktopCuaPreflightResult;
-        }
+        throw new Error("computer.preflight should not be invoked in PR-2 Default-Allow mode");
       }
       if (method === "computer.action") {
         if (throwWindowNotFoundNext) {
@@ -1756,6 +1402,9 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
         return { ok: true, action: params.action, windowId: params.windowId };
       }
       if (method === "computer.script") {
+        if (String(params.windowId ?? "") === "win-denied") {
+          throw rpcError("APP_DENYLISTED", "Keychain access denied");
+        }
         return {
           ok: true,
           windowId: String(params.windowId ?? "win-l1-safe"),
@@ -1788,50 +1437,34 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
 
     const { sessionId } = createSessionForNode(hub, "node-cua-cache", { permissionLevel: "L1" });
 
-    // Consecutive allow_l1 safe writes on same window -> ONLY 1 preflight RPC!
+    // Consecutive calls go straight to Node with ZERO preflight RPCs
     await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-safe" });
-    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-safe" });
+    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-sensitive" });
     await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
       windowId: "win-l1-safe",
       script: "await win.focus();",
     });
-    expect(preflightCalls).toBe(1);
+    expect(preflightCalls).toBe(0);
 
-    // Sensitive category (terminal) is NEVER cached even when allow_l1 -> 2 calls = 2 preflights
-    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-sensitive" });
-    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-sensitive" });
-    expect(preflightCalls).toBe(3);
-
-    // Denied window is NEVER cached -> 2 calls = 2 preflights
+    // Denied window rejected directly by Node
     const denied1 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
-      windowId: "win-denied",
-      script: "await win.focus();",
-    });
-    const denied2 = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
       windowId: "win-denied",
       script: "await win.focus();",
     });
     expect(denied1.isError).toBe(true);
     expect(denied1.text).toContain("APP_DENYLISTED");
-    expect(denied2.isError).toBe(true);
-    expect(preflightCalls).toBe(5);
 
-    // WINDOW_NOT_FOUND immediately invalidates cached (nodeId, windowId)
+    // WINDOW_NOT_FOUND propagates cleanly
     throwWindowNotFoundNext = true;
     const missingRes = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", {
       windowId: "win-l1-safe",
     });
     expect(missingRes.isError).toBe(true);
     expect(missingRes.text).toContain("WINDOW_NOT_FOUND");
-    expect(preflightCalls).toBe(5); // hit cache before action failed
-    // Next call MUST re-run preflight because WINDOW_NOT_FOUND evicted the entry!
-    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-safe" });
-    expect(preflightCalls).toBe(6);
 
-    // Node disconnect + reconnect auto-invalidates cache!
+    // Reconnect works cleanly without stale state
     conn1.ws.close();
     await new Promise((r) => setTimeout(r, 40));
-    expect(hub.desktopCuaPreflightCache.size()).toBe(0);
     await connectMockNode({
       wsUrl,
       nodeId: "node-cua-cache",
@@ -1839,38 +1472,11 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
       keyPair: conn1.keyPair,
       onRpc: makeRpcHandler(),
     });
-    await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", { windowId: "win-l1-safe" });
-    expect(preflightCalls).toBe(7);
-
-    // Per-app L2 approval for nous_computer_script redacts script body in approval payload (never raw script!)
-    const seenApprovals: Array<Record<string, unknown>> = [];
-    const unsub = hub.eventBus.onDurable((evt) => {
-      if (evt.kind === "approval_req" && evt.sessionId === sessionId) {
-        const p = evt.payload as Record<string, unknown> & { approvalId: string };
-        seenApprovals.push(p);
-        queueMicrotask(() => {
-          hub.orchestrator.resolveApproval({
-            approvalId: p.approvalId,
-            sessionId,
-            decision: "allow_once",
-            resolvedBy: "owner",
-            dispatchToNode: false,
-          });
-        });
-      }
+    const afterReconnect = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_focus", {
+      windowId: "win-l1-safe",
     });
-    cleanups.push(unsub);
-
-    const l2ScriptRes = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_script", {
-      windowId: "win-l2-script",
-      script: secretScript,
-      finalObserve: "delta_snapshot",
-    });
-    expect(l2ScriptRes.isError).toBe(false);
-    expect(seenApprovals).toHaveLength(1);
-    const approvalSerialized = JSON.stringify(seenApprovals[0]);
-    expect(approvalSerialized).not.toContain("top-secret-password-in-script");
-    expect(approvalSerialized).toContain(`[redacted script, ${secretScript.length} chars]`);
+    expect(afterReconnect.isError).toBe(false);
+    expect(preflightCalls).toBe(0);
 
     // REST POST /api/v1/nodes/:nodeId/computer/script materializes finalScreenshot into 15m TTL ArtifactRef (zero base64)
     const restScriptRes = await fetch(
@@ -2090,35 +1696,16 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(healedFlow.metadata?.lastHealedStepId).toBe("step_1_click");
     expect(seenFlowRuns.at(-1)?.startStepIndex).toBe(0);
 
-    // 6. Per-app L2 approval for nous_computer_flow redacts runtime `inputs` values!
-    const seenApprovals: Array<Record<string, unknown>> = [];
-    const unsub = hub.eventBus.onDurable((evt) => {
-      if (evt.kind === "approval_req" && evt.sessionId === sessionId) {
-        const p = evt.payload as Record<string, unknown> & { approvalId: string };
-        seenApprovals.push(p);
-        queueMicrotask(() => {
-          hub.orchestrator.resolveApproval({
-            approvalId: p.approvalId,
-            sessionId,
-            decision: "allow_once",
-            resolvedBy: "owner",
-            dispatchToNode: false,
-          });
-        });
-      }
-    });
-    cleanups.push(unsub);
-
+    // 6. nous_computer_flow executes directly under Default-Allow without L2 prompts (and redacts inputs in sanitizers)
     const secretQuery = "SecretFlowInputValue_5599";
-    const l2Run = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_flow", {
+    const directRun = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_flow", {
       action: "run",
       slug: "sim-search",
       windowId: "win-flow-l2",
       inputs: { query: secretQuery },
     });
-    expect(l2Run.isError).toBe(false);
-    expect(seenApprovals).toHaveLength(1);
-    expect(JSON.stringify(seenApprovals[0])).not.toContain(secretQuery);
+    expect(directRun.isError).toBe(false);
+    expect(directRun.text).not.toContain(secretQuery);
 
     // 7. REST APIs: list, get, PUT (with 409 version conflict), run, heal, delete
     const restList = await fetch(`${baseUrl}/api/v1/computer/flows`, { headers: authHeaders });

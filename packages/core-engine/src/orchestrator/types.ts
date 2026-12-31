@@ -218,6 +218,8 @@ export interface PendingApprovalSummary {
   botId: string;
   nodeId: string;
   sessionTitle: string | null;
+  edgeKind?: SessionEdgeKind;
+  parentSessionId?: string | null;
   toolName: string;
   summary: string;
   commandPreview?: string;
@@ -358,6 +360,7 @@ export interface BotRecord {
   skillPacks: string[];
   mcpServers: McpServerConfig[];
   toolGroups?: McpToolGroup[];
+  allowLifecycleTools?: boolean;
   fallbackProviders?: FallbackProviderTarget[];
   failoverPolicy?: FailoverPolicy;
   updatedAt: number;

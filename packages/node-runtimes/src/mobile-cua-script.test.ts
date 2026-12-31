@@ -470,6 +470,7 @@ describe("Mobile CUA Sandboxed Code-Mode Script Runner & Bridge Security", () =>
           { appId: "com.example.demo", allowWrite: true },
           { appId: "com.example.shop", allowWrite: true },
         ],
+        denylistApps: ["com.blocked.evil"],
       },
     });
 
@@ -508,20 +509,20 @@ describe("Mobile CUA Sandboxed Code-Mode Script Runner & Bridge Security", () =>
       }),
     ).rejects.toMatchObject({ code: "APP_DENYLISTED" });
 
-    // Non-allowlisted app blocked fail-closed even inside try/catch!
+    // User-denylisted app blocked fail-closed even inside try/catch!
     await expect(
       bridge.script({
         deviceId: "emulator-5554",
         script: `
           try {
-            await dev.launchApp("com.unlisted.evil");
+            await dev.launchApp("com.blocked.evil");
           } catch {
             return "swallowed";
           }
         `,
         finalObserve: "none",
       }),
-    ).rejects.toMatchObject({ code: "APP_NOT_ALLOWLISTED" });
+    ).rejects.toMatchObject({ code: "APP_DENYLISTED" });
 
     // Unsafe URL scheme (file:/javascript:) rejected!
     const badUrlRes = await bridge.script({

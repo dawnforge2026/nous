@@ -867,10 +867,18 @@ describe("Workflow Engine v2: polymorphic stages, typed outputs, shared worktree
     expect(l1Tools).toEqual([...l1Tools].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
 
     const l0Tools = hub.tools.listToolsForSession(l0Sess.id).map((t) => t.name);
-    expect(l0Tools).toContain("nous_recipe_list");
-    expect(l0Tools).toContain("nous_recipe_status");
-    expect(l0Tools).not.toContain("nous_recipe_run");
-    expect(l0Tools).not.toContain("nous_recipe_cancel");
+    expect(l0Tools).toEqual(l1Tools); // Cache-safe constant Owner toolset across permission modes
+    const guestLockedL0 = hub.orchestrator.createSession({
+      botId: l0Bot.id,
+      nodeId: "node-local",
+      title: "Guest Locked L0",
+      ownerLockedReadonly: true,
+    });
+    const guestTools = hub.tools.listToolsForSession(guestLockedL0.id).map((t) => t.name);
+    expect(guestTools).toContain("nous_recipe_list");
+    expect(guestTools).toContain("nous_recipe_status");
+    expect(guestTools).not.toContain("nous_recipe_run");
+    expect(guestTools).not.toContain("nous_recipe_cancel");
 
     // 2. Save a simple 1-stage bot recipe
     await hub.knowledge.saveRecipe({

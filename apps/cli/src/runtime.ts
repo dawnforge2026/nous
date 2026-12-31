@@ -27,6 +27,7 @@ export interface StartHubRuntimeOptions {
   port?: number;
   publicBaseUrl?: string;
   defaultUseSandbox?: boolean;
+  allowPublicInsecureCuaTransport?: boolean;
   allowInsecureDesktopCuaTransport?: boolean;
   allowInsecureMobileCuaTransport?: boolean;
   dbPath?: string;
@@ -56,6 +57,9 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     credentials.NOUS_HMAC_SECRET ??
     (profileCfg ? ensureProfileHmacSecret(profileCfg.paths.credentialsFile) : undefined);
   const envSandbox = parseOptionalBooleanEnv(process.env.NOUS_DEFAULT_USE_SANDBOX);
+  const envAllowPublicInsecureCua = parseOptionalBooleanEnv(
+    process.env.NOUS_ALLOW_PUBLIC_INSECURE_CUA_TRANSPORT,
+  );
   const envAllowInsecureCua = parseOptionalBooleanEnv(
     process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT,
   );
@@ -64,12 +68,6 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     envAllowInsecureCua ??
     profileCfg?.hub.allowInsecureDesktopCuaTransport ??
     false;
-
-  if (allowInsecureDesktopCuaTransport) {
-    console.warn(
-      "[nous hub] WARNING: allowInsecureDesktopCuaTransport is enabled; Desktop CUA (computer.*) RPCs are allowed over non-loopback cleartext ws:// links. Use only on a trusted private LAN or terminate TLS via wss://.",
-    );
-  }
 
   const envAllowInsecureMobileCua = parseOptionalBooleanEnv(
     process.env.NOUS_ALLOW_INSECURE_MOBILE_CUA_TRANSPORT,
@@ -80,9 +78,29 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     profileCfg?.hub.allowInsecureMobileCuaTransport ??
     false;
 
+  const allowPublicInsecureCuaTransport =
+    opts.allowPublicInsecureCuaTransport ??
+    envAllowPublicInsecureCua ??
+    profileCfg?.hub.allowPublicInsecureCuaTransport ??
+    (allowInsecureDesktopCuaTransport || allowInsecureMobileCuaTransport);
+
+  if (allowInsecureDesktopCuaTransport) {
+    console.warn(
+      "[nous hub] WARNING: allowInsecureDesktopCuaTransport is enabled; Desktop CUA (computer.*) RPCs are allowed over public cleartext ws:// links. Use only on a trusted private LAN or terminate TLS via wss://.",
+    );
+  }
   if (allowInsecureMobileCuaTransport) {
     console.warn(
-      "[nous hub] WARNING: allowInsecureMobileCuaTransport is enabled; Mobile CUA (mobile.*) RPCs are allowed over non-loopback cleartext ws:// links. Use only on a trusted private LAN or terminate TLS via wss://.",
+      "[nous hub] WARNING: allowInsecureMobileCuaTransport is enabled; Mobile CUA (mobile.*) RPCs are allowed over public cleartext ws:// links. Use only on a trusted private LAN or terminate TLS via wss://.",
+    );
+  }
+  if (
+    allowPublicInsecureCuaTransport &&
+    !allowInsecureDesktopCuaTransport &&
+    !allowInsecureMobileCuaTransport
+  ) {
+    console.warn(
+      "[nous hub] WARNING: allowPublicInsecureCuaTransport is enabled; CUA RPCs are allowed over public cleartext ws:// links. Terminate TLS via wss:// or use Tailscale/WireGuard.",
     );
   }
 
@@ -92,6 +110,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     publicBaseUrl: opts.publicBaseUrl ?? profileCfg?.hub.publicBaseUrl,
     defaultUseSandbox:
       opts.defaultUseSandbox ?? (envSandbox !== undefined ? undefined : profileCfg?.hub.defaultUseSandbox),
+    allowPublicInsecureCuaTransport,
     allowInsecureDesktopCuaTransport,
     allowInsecureMobileCuaTransport,
     dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),

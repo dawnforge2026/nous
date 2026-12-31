@@ -42,6 +42,8 @@ import {
   type BrowserTakeoverRouteParams,
 } from "../../lib/browser-takeover-ux.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
+import { OPEN_INSPECTOR_TAB_EVENT } from "../../hooks/useAppShellEvents.js";
+import { dispatchOpenSidechat } from "../inspector/sidechat-helpers.js";
 import { DecisionCard } from "../DecisionCard.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import {
@@ -460,8 +462,13 @@ export function NeedsYouTriageEngine({
         const card = cards[idx];
         const sid = card && "sessionId" in card ? card.sessionId : undefined;
         if (sid) {
-          onCloseDrawer?.();
-          onOpenSession(sid);
+          const sidechatMeta =
+            card?.kind === "approval"
+              ? { edgeKind: card.approval.edgeKind, parentSessionId: card.approval.parentSessionId }
+              : card?.kind === "decision"
+                ? { edgeKind: card.decision.edgeKind, parentSessionId: card.decision.parentSessionId }
+                : undefined;
+          openSessionClean(sid, sidechatMeta);
         }
       } else if (intent.type === "approve_once") {
         void actions.handleResolveApproval(
@@ -504,8 +511,28 @@ export function NeedsYouTriageEngine({
 
   const focusedCardKey = focusedCardIdx >= 0 ? (triageCards[focusedCardIdx]?.key ?? null) : null;
   const tabs = buildVisibleNeedsYouFilterTabs(filterCounts);
-  const openSessionClean = (sid: string) => {
+  const openSessionClean = (
+    sid: string,
+    sidechatMeta?: { edgeKind?: string | null; parentSessionId?: string | null },
+  ) => {
     onCloseDrawer?.();
+    if (sidechatMeta?.edgeKind === "sidechat" && sidechatMeta.parentSessionId) {
+      const parentId = sidechatMeta.parentSessionId;
+      onOpenSession(parentId);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent(OPEN_INSPECTOR_TAB_EVENT, {
+            detail: { tab: "sidechat", sessionId: parentId },
+          }),
+        );
+      }
+      dispatchOpenSidechat({
+        parentSessionId: parentId,
+        sidechatId: sid,
+        focusComposer: false,
+      });
+      return;
+    }
     onOpenSession(sid);
   };
 
@@ -687,7 +714,12 @@ export function NeedsYouTriageEngine({
                         createdAt: item.createdAt,
                         answeredAt: item.answeredAt,
                       }}
-                      onOpenSession={openSessionClean}
+                      onOpenSession={(sid) =>
+                        openSessionClean(sid, {
+                          edgeKind: item.edgeKind,
+                          parentSessionId: item.parentSessionId,
+                        })
+                      }
                       onAnswer={(id, payload) => void actions.handleAnswerDecision(id, payload)}
                       onDismiss={(id) => void actions.handleDismissDecision(id)}
                     />
@@ -785,6 +817,11 @@ export function NeedsYouTriageEngine({
                             <Bot size={10} />
                             <span>{botLabel}</span>
                           </span>
+                          {item.edgeKind === "sidechat" && (
+                            <span className="ui-badge ui-badge-accent" data-testid="needs-you-sidechat-badge">
+                              旁聊
+                            </span>
+                          )}
                           {item.sessionTitle && (
                             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {item.sessionTitle}
@@ -794,9 +831,14 @@ export function NeedsYouTriageEngine({
                         <button
                           type="button"
                           className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() => openSessionClean(item.sessionId)}
+                          onClick={() =>
+                            openSessionClean(item.sessionId, {
+                              edgeKind: item.edgeKind,
+                              parentSessionId: item.parentSessionId,
+                            })
+                          }
                         >
-                          <span>进入会话</span>
+                          <span>{item.edgeKind === "sidechat" && item.parentSessionId ? "打开旁聊" : "进入会话"}</span>
                           <ArrowUpRight size={11} />
                         </button>
                       </div>
@@ -844,6 +886,11 @@ export function NeedsYouTriageEngine({
                           {risk.isHardL2 ? "高危必审" : "常规审批"}
                         </span>
                         <span className="ui-badge">{botLabel}</span>
+                        {item.edgeKind === "sidechat" && (
+                          <span className="ui-badge ui-badge-accent" data-testid="needs-you-sidechat-badge">
+                            旁聊
+                          </span>
+                        )}
                         {item.matchedRule && (
                           <span
                             className="ui-badge ui-badge-danger mono"
@@ -865,9 +912,14 @@ export function NeedsYouTriageEngine({
                       <button
                         type="button"
                         className="ui-btn ui-btn-ghost ui-btn-xs"
-                        onClick={() => openSessionClean(item.sessionId)}
+                        onClick={() =>
+                          openSessionClean(item.sessionId, {
+                            edgeKind: item.edgeKind,
+                            parentSessionId: item.parentSessionId,
+                          })
+                        }
                       >
-                        <span>进入会话</span>
+                        <span>{item.edgeKind === "sidechat" && item.parentSessionId ? "打开旁聊" : "进入会话"}</span>
                         <ArrowUpRight size={12} />
                       </button>
                     </div>

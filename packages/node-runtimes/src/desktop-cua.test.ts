@@ -25,7 +25,6 @@ import {
   evaluateDesktopCuaPolicy,
   extractMacOsAppBundlePath,
   HARD_DENYLIST_APP_IDS,
-  isDefaultSafeNousSelfApp,
   isHardDenylistedApp,
   isProcessAlive,
   probeDesktopCuaCapabilities,
@@ -551,7 +550,7 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     expect(classifySensitiveDesktopApp({ appId: "com.example.editor", pid: 1 })).toBe("none");
   });
 
-  it("evaluates local defense-in-depth policy with teamId verification, allowWrite, allowlist_only, and allowlist_with_l2", () => {
+  it("evaluates 3-step Default-Allow policy with un-overridable OS-verified hard denylist and user denylistApps", () => {
     const editorApp: DesktopCuaVerifiedAppIdentity = {
       appId: "com.example.editor",
       pid: 4210,
@@ -575,9 +574,22 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
       bundleId: "com.apple.keychainaccess",
     };
 
-    // 1. Disabled by default
-    const disabledPolicy = DesktopCuaPolicySchema.parse({});
-    expect(disabledPolicy.enabled).toBe(false);
+    // 1. Enabled by default (Default-Allow) and allows normal/terminal/unlisted apps at L1
+    const defaultPolicy = DesktopCuaPolicySchema.parse({});
+    expect(defaultPolicy.enabled).toBe(true);
+    expect(defaultPolicy.defaultFocusPolicy).toBe("allow_focus");
+    for (const app of [editorApp, terminalApp, unlistedApp]) {
+      for (const op of ["read", "screenshot", "write"] as const) {
+        expect(evaluateDesktopCuaPolicy(defaultPolicy, app, op)).toMatchObject({
+          allowed: true,
+          policyDecision: "allow_l1",
+          denyAllowSession: false,
+        });
+      }
+    }
+
+    // 2. Explicit enabled: false denies all apps with DESKTOP_CUA_DISABLED
+    const disabledPolicy = DesktopCuaPolicySchema.parse({ enabled: false });
     expect(evaluateDesktopCuaPolicy(disabledPolicy, editorApp, "read")).toMatchObject({
       allowed: false,
       reason: "DESKTOP_CUA_DISABLED",
@@ -585,128 +597,70 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
       denyAllowSession: true,
     });
 
-    // 2. Hard-denylist CANNOT be overridden even if explicitly allowlisted with allowWrite=true
-    const permissivePolicy = DesktopCuaPolicySchema.parse({
+    // 3. Hard-denylist CANNOT be overridden even if legacy allowlistApps tries to allow it
+    const legacyPolicy = DesktopCuaPolicySchema.parse({
       enabled: true,
-      mode: "allowlist_with_l2",
-      allowUnlistedApps: true,
+      mode: "allowlist_only",
+      allowUnlistedApps: false,
       allowlistApps: [
         { appId: "com.apple.keychainaccess", allowWrite: true },
         { appId: "com.example.editor", allowWrite: false, teamId: "TEAM123456" },
-        { appId: "com.apple.Terminal", allowWrite: false },
       ],
     });
-    expect(evaluateDesktopCuaPolicy(permissivePolicy, keychainApp, "read")).toMatchObject({
-      allowed: false,
-      reason: "APP_DENYLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-    });
-    expect(evaluateDesktopCuaPolicy(permissivePolicy, keychainApp, "write")).toMatchObject({
-      allowed: false,
-      reason: "APP_DENYLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-    });
-
-    // 3. Verified allowlist match with teamId: read/screenshot allow_l1, write respects allowWrite & sensitiveCategory
-    expect(evaluateDesktopCuaPolicy(permissivePolicy, editorApp, "read")).toMatchObject({
-      allowed: true,
-      policyDecision: "allow_l1",
-      denyAllowSession: false,
-    });
-    expect(evaluateDesktopCuaPolicy(permissivePolicy, editorApp, "screenshot")).toMatchObject({
-      allowed: true,
-      policyDecision: "allow_l1",
-      denyAllowSession: false,
-    });
-    expect(evaluateDesktopCuaPolicy(permissivePolicy, editorApp, "write")).toMatchObject({
-      allowed: true,
-      policyDecision: "require_l2",
-      denyAllowSession: false,
-    });
-    // Sensitive category (terminal) with allowWrite=false forces denyAllowSession: true on write
-    expect(evaluateDesktopCuaPolicy(permissivePolicy, terminalApp, "write")).toMatchObject({
-      allowed: true,
-      policyDecision: "require_l2",
-      denyAllowSession: true,
-      sensitiveCategory: "terminal",
-    });
-
-    // 4. allowWrite=true permits write at allow_l1
-    const writeAllowedPolicy = DesktopCuaPolicySchema.parse({
-      enabled: true,
-      mode: "allowlist_only",
-      allowlistApps: [{ appId: "com.example.editor", allowWrite: true, teamId: "TEAM123456" }],
-    });
-    expect(evaluateDesktopCuaPolicy(writeAllowedPolicy, editorApp, "write")).toMatchObject({
-      allowed: true,
-      policyDecision: "allow_l1",
-      denyAllowSession: false,
-    });
-
-    // Wrong teamId or invalid codeSign fails allowlist match -> denied in allowlist_only
-    expect(
-      evaluateDesktopCuaPolicy(writeAllowedPolicy, { ...editorApp, signingTeamId: "WRONGTEAM" }, "read"),
-    ).toMatchObject({
-      allowed: false,
-      reason: "APP_NOT_ALLOWLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-    });
-    expect(
-      evaluateDesktopCuaPolicy(writeAllowedPolicy, { ...editorApp, codeSignValid: false }, "read"),
-    ).toMatchObject({
-      allowed: false,
-      reason: "APP_NOT_ALLOWLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-    });
-
-    // 5. Unlisted app in allowlist_only vs allowlist_with_l2
-    expect(evaluateDesktopCuaPolicy(writeAllowedPolicy, unlistedApp, "read")).toMatchObject({
-      allowed: false,
-      reason: "APP_NOT_ALLOWLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-    });
-    for (const op of ["read", "screenshot", "write"] as const) {
-      expect(evaluateDesktopCuaPolicy(permissivePolicy, unlistedApp, op)).toMatchObject({
-        allowed: true,
-        policyDecision: "require_l2",
+    for (const hardBlocked of [
+      keychainApp,
+      { appId: "com.apple.passwords", pid: 5101 },
+      { appId: "com.apple.securityagent", pid: 5102 },
+      { appId: "com.apple.coreauthui", pid: 5103 },
+      { appId: "CredentialUIBroker.exe", pid: 5104 },
+      { appId: "consent.exe", pid: 5105 },
+      { appId: "LogonUI.exe", pid: 5106 },
+      { appId: "polkit-gnome-authentication-agent-1", pid: 5107 },
+      { appId: "gcr-prompter", pid: 5108 },
+      { appId: "pinentry-curses", pid: 5109 },
+      { appId: "ssh-askpass", pid: 5110 },
+      { appId: "com.1password.1password", pid: 5111 },
+      { appId: "Bitwarden", pid: 5112 },
+      { appId: "KeePassXC", pid: 5113 },
+      { appId: "Dashlane", pid: 5114 },
+      { appId: "Seahorse", pid: 5115 },
+      { appId: "gnome-keyring", pid: 5116 },
+      { appId: "KWalletManager", pid: 5117 },
+    ]) {
+      expect(evaluateDesktopCuaPolicy(legacyPolicy, hardBlocked, "read")).toMatchObject({
+        allowed: false,
+        reason: "APP_DENYLISTED",
+        policyDecision: "deny",
+        denyAllowSession: true,
+      });
+      expect(evaluateDesktopCuaPolicy(legacyPolicy, hardBlocked, "write")).toMatchObject({
+        allowed: false,
+        reason: "APP_DENYLISTED",
+        policyDecision: "deny",
         denyAllowSession: true,
       });
     }
 
-    // 6. Nous Desktop Cockpit self-identifiers (`dev.nous.cockpit`, `Nous`, `Nous.app`, `Nous.exe`)
-    // work at L1 by default when Desktop CUA is enabled, while still respecting disabled & explicit denylistApps
-    const nousIdentities: DesktopCuaVerifiedAppIdentity[] = [
-      { appId: "dev.nous.cockpit", bundleId: "dev.nous.cockpit", pid: 4001 },
-      { appId: "Nous", pid: 4002 },
-      { appId: "Nous.app", executablePath: "/Applications/Nous.app/Contents/MacOS/Nous", pid: 4003 },
-      { appId: "Nous.exe", executablePath: "C:\\Users\\dev\\AppData\\Local\\Nous\\Nous.exe", pid: 4004 },
-    ];
-    for (const selfApp of nousIdentities) {
-      expect(isDefaultSafeNousSelfApp(selfApp)).toBe(true);
-      for (const op of ["read", "screenshot", "write"] as const) {
-        expect(evaluateDesktopCuaPolicy(writeAllowedPolicy, selfApp, op)).toMatchObject({
-          allowed: true,
-          policyDecision: "allow_l1",
-          denyAllowSession: false,
-        });
-      }
-      expect(evaluateDesktopCuaPolicy(disabledPolicy, selfApp, "write")).toMatchObject({
-        allowed: false,
-        reason: "DESKTOP_CUA_DISABLED",
-        policyDecision: "deny",
+    // 4. Legacy allowlist_only / allowUnlistedApps are parsed without error and ignored at runtime
+    for (const op of ["read", "screenshot", "write"] as const) {
+      expect(evaluateDesktopCuaPolicy(legacyPolicy, unlistedApp, op)).toMatchObject({
+        allowed: true,
+        policyDecision: "allow_l1",
+        denyAllowSession: false,
       });
     }
-    const deniedSelfPolicy = DesktopCuaPolicySchema.parse({
+
+    // 5. User denylistApps blocks matching apps across all operations
+    const deniedUserPolicy = DesktopCuaPolicySchema.parse({
       enabled: true,
-      mode: "allowlist_with_l2",
-      denylistApps: ["dev.nous.cockpit"],
+      denylistApps: ["com.example.editor"],
     });
-    expect(evaluateDesktopCuaPolicy(deniedSelfPolicy, nousIdentities[0]!, "write")).toMatchObject({
+    expect(evaluateDesktopCuaPolicy(deniedUserPolicy, editorApp, "read")).toMatchObject({
+      allowed: false,
+      reason: "APP_DENYLISTED",
+      policyDecision: "deny",
+    });
+    expect(evaluateDesktopCuaPolicy(deniedUserPolicy, editorApp, "write")).toMatchObject({
       allowed: false,
       reason: "APP_DENYLISTED",
       policyDecision: "deny",
@@ -858,7 +812,17 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     const helperScript = createMockHelperScript(dir);
     const tracePath = join(dir, "trace.jsonl");
 
+    const defaultBridge = new DesktopCuaBridge({
+      helperCommand: {
+        command: process.execPath,
+        args: [helperScript, "--fixture", GOLDEN_FIXTURE_PATH, "--trace", tracePath],
+      },
+    });
+    activeBridges.push(defaultBridge);
+    expect(defaultBridge.getPolicy().enabled).toBe(true);
+
     const bridge = new DesktopCuaBridge({
+      policy: { enabled: false },
       helperCommand: {
         command: process.execPath,
         args: [helperScript, "--fixture", GOLDEN_FIXTURE_PATH, "--trace", tracePath],
@@ -910,9 +874,9 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     const bridge = new DesktopCuaBridge({
       policy: {
         enabled: true,
-        mode: "allowlist_only",
         maxScreenshotWidth: 960,
         defaultFocusPolicy: "background_only",
+        denylistApps: ["com.example.unlisted"],
         allowlistApps: [
           { appId: "com.example.editor", allowWrite: true, teamId: "TEAM123456" },
           // Deliberately put hard-denylisted apps in allowlistApps to verify immutability!
@@ -964,9 +928,9 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
       });
     }
 
-    // Unlisted app blocked in allowlist_only mode
+    // User-denylisted app blocked locally before reaching helper
     await expect(bridge.snapshot({ windowId: "win_unlisted_888" })).rejects.toMatchObject({
-      code: "APP_NOT_ALLOWLISTED",
+      code: "APP_DENYLISTED",
     });
 
     // Verify ZERO snapshot/screenshot/action RPCs were forwarded to helper for any blocked window

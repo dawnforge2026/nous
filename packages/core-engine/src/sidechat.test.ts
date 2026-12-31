@@ -177,9 +177,12 @@ describe("CoreEngine Side Chat (v31 migration, unlisted semantics, permissions &
     expect(side.worktreePath).toBe(dir);
     expect(side.provider).toBe("claude-code-acp");
     expect(side.model).toBe("claude-sonnet-4-6");
-    expect(side.sidechatCanRun).toBe(false);
+    // PR 2: SideChat defaults to inheriting parent's effectivePermissionMode (permission_mode = null -> full_access / L1)
+    expect(side.permissionMode).toBeNull();
+    expect(side.sidechatCanRun).toBe(true);
     expect(side.sidechatClosed).toBe(false);
-    expect(orch.getSessionEffectivePermission(side.id)).toBe("L0");
+    expect(orch.getSessionEffectivePermission(side.id)).toBe("L1");
+    expect(orch.getSessionEffectivePermissionMode(side.id)).toBe("full_access");
 
     // Unlisted from default listSessions, listChildSessions, and listSessionsByRoot
     expect(orch.listSessions().map((s) => s.id)).not.toContain(side.id);
@@ -213,7 +216,12 @@ describe("CoreEngine Side Chat (v31 migration, unlisted semantics, permissions &
       expect((err as GuardrailError).code).toBe("FORBIDDEN_PERMISSION_ESCALATION");
     }
 
-    // Sidechat turn stays L0 when canRun=false, and caps at L1 when canRun=true
+    // Owner can explicitly downgrade SideChat to read_only (canRun: false) and clamp turns to L0
+    orch.updateSidechat(side.id, { canRun: false });
+    expect(orch.getSessionEffectivePermission(side.id)).toBe("L0");
+    expect(orch.getSessionEffectivePermissionMode(side.id)).toBe("read_only");
+
+    // Sidechat turn stays L0 when downgraded to read_only, and restores to L1 when reset to inherit (canRun=true / permissionMode=null)
     const r1 = orch.submitTurn({
       callerId: "test",
       requestId: "req_side_1",

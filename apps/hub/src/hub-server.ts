@@ -83,15 +83,15 @@ import {
   DESKTOP_CUA_ERROR_HTTP_STATUS,
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
   DesktopCuaHubError,
-  DesktopCuaPreflightCache,
   extractDesktopCuaErrorCode,
   inspectNodeUpgradeTransport,
   isLoopbackRemoteAddress,
+  isPrivateLanRemoteAddress,
   NodeRpcError,
   type DesktopCuaMaterializedScreenshot,
   type NodeTransportSecurityInfo,
 } from "./desktop-cua-helpers.js";
-import { MobileCuaPreflightCache } from "./mobile-cua-helpers.js";
+import { MobileDeviceRouteTable } from "./mobile-cua-helpers.js";
 import {
   HubHookRegistry,
   type GuardEvaluationResult,
@@ -318,6 +318,7 @@ export {
   isInQuietHours,
   isLoopbackBindHost,
   isLoopbackRemoteAddress,
+  isPrivateLanRemoteAddress,
   isUnderRemoteRoot,
   isWildcardBindHost,
   MAX_BROWSER_VIEWERS_PER_PROFILE,
@@ -457,6 +458,7 @@ export class HubServer {
   private readonly channelDefaultBots: Map<string, string>;
   private runtimeDefaultBotId?: string;
   private readonly defaultUseSandbox: boolean;
+  private readonly allowPublicInsecureCuaTransport: boolean;
   private readonly allowInsecureDesktopCuaTransport: boolean;
   private readonly allowInsecureMobileCuaTransport: boolean;
   private readonly visualGroundingConfig: VisualGroundingConfig;
@@ -489,8 +491,7 @@ export class HubServer {
   private readonly interactiveProfileLocks = new Map<string, InteractiveProfileLock>();
   private readonly pausedLeases = new Map<string, PausedBrowserLeaseEntry>();
   private readonly ephemeralRunResolvers = new Map<string, EphemeralRunResolver>();
-  public readonly desktopCuaPreflightCache = new DesktopCuaPreflightCache();
-  public readonly mobileCuaPreflightCache = new MobileCuaPreflightCache();
+  public readonly mobileDeviceRouteTable = new MobileDeviceRouteTable();
 
   private readonly uiSockets: UiSocketHub;
   private readonly rawNodeBridge: NodeTransportBridge;
@@ -536,14 +537,22 @@ export class HubServer {
       1,
       opts.interactiveProfileLockTtlMs ?? DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
     );
-    this.allowInsecureDesktopCuaTransport =
+    const legacyAllowDesktop =
       opts.allowInsecureDesktopCuaTransport ??
       parseEnvBoolean(process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT) ??
       false;
-    this.allowInsecureMobileCuaTransport =
+    const legacyAllowMobile =
       opts.allowInsecureMobileCuaTransport ??
       parseEnvBoolean(process.env.NOUS_ALLOW_INSECURE_MOBILE_CUA_TRANSPORT) ??
       false;
+    const explicitAllowPublic =
+      opts.allowPublicInsecureCuaTransport ??
+      parseEnvBoolean(process.env.NOUS_ALLOW_PUBLIC_INSECURE_CUA_TRANSPORT) ??
+      false;
+    this.allowPublicInsecureCuaTransport =
+      explicitAllowPublic || legacyAllowDesktop || legacyAllowMobile;
+    this.allowInsecureDesktopCuaTransport = explicitAllowPublic || legacyAllowDesktop;
+    this.allowInsecureMobileCuaTransport = explicitAllowPublic || legacyAllowMobile;
     this.visualGroundingConfig = resolveHubVisualGroundingConfig(opts.visualGrounding);
     this.visualGroundingDeps = {
       ...(opts.visualGroundingDeps ?? {}),
@@ -824,6 +833,7 @@ export class HubServer {
       trustedKeys,
       allowAutoEnroll,
       requireNodeEnrollToken,
+      allowPublicInsecureCuaTransport: this.allowPublicInsecureCuaTransport,
       allowInsecureDesktopCuaTransport: this.allowInsecureDesktopCuaTransport,
       allowInsecureMobileCuaTransport: this.allowInsecureMobileCuaTransport,
       nodePingIntervalMs,
@@ -863,14 +873,12 @@ export class HubServer {
         closeMobileViewersForNode: (nodeId, reason) =>
           this.mobileStream.closeMobileViewersForNode(nodeId, reason),
         onNodeConnected: (nodeId) => {
-          this.desktopCuaPreflightCache.invalidateNode(nodeId);
-          this.mobileCuaPreflightCache.invalidateNode(nodeId);
+          this.mobileDeviceRouteTable.invalidateNode(nodeId);
           services.cliQuota?.prewarmNode(nodeId);
         },
         onNodeDisconnected: (nodeId, reason) => {
           this.ptyProxy.closeForNode(nodeId, reason);
-          this.desktopCuaPreflightCache.invalidateNode(nodeId);
-          this.mobileCuaPreflightCache.invalidateNode(nodeId);
+          this.mobileDeviceRouteTable.invalidateNode(nodeId);
         },
         onPtyOutput: (nodeId, name, data) => this.ptyProxy.deliverOutput(nodeId, name, data),
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
@@ -1059,6 +1067,7 @@ export class HubServer {
         0,
         Math.trunc(opts.deltaCoalesceWindowMs ?? DEFAULT_DELTA_COALESCE_WINDOW_MS),
       ),
+      allowPublicInsecureCuaTransport: this.allowPublicInsecureCuaTransport,
       allowInsecureDesktopCuaTransport: this.allowInsecureDesktopCuaTransport,
       allowInsecureMobileCuaTransport: this.allowInsecureMobileCuaTransport,
       visualGroundingConfig: this.visualGroundingConfig,
@@ -1101,8 +1110,7 @@ export class HubServer {
       interactiveProfileLocks: this.interactiveProfileLocks,
       pausedLeases: this.pausedLeases,
       ephemeralRunResolvers: this.ephemeralRunResolvers,
-      desktopCuaPreflightCache: this.desktopCuaPreflightCache,
-      mobileCuaPreflightCache: this.mobileCuaPreflightCache,
+      mobileDeviceRouteTable: this.mobileDeviceRouteTable,
       services,
     };
 
@@ -1351,12 +1359,17 @@ export class HubServer {
     return this.defaultUseSandbox;
   }
 
-  /** Whether non-loopback cleartext ws:// Desktop CUA RPCs are explicitly permitted (`false` by default). */
+  /** Whether plaintext ws:// CUA RPCs over public non-private IPs are explicitly permitted (`false` by default). */
+  public get allowPublicInsecureCuaTransportEnabled(): boolean {
+    return this.allowPublicInsecureCuaTransport;
+  }
+
+  /** @deprecated Alias for `allowPublicInsecureCuaTransportEnabled` (Desktop CUA). */
   public get allowInsecureDesktopCuaTransportEnabled(): boolean {
     return this.allowInsecureDesktopCuaTransport;
   }
 
-  /** Whether non-loopback cleartext ws:// Mobile CUA RPCs are explicitly permitted (`false` by default). */
+  /** @deprecated Alias for `allowPublicInsecureCuaTransportEnabled` (Mobile CUA). */
   public get allowInsecureMobileCuaTransportEnabled(): boolean {
     return this.allowInsecureMobileCuaTransport;
   }

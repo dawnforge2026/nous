@@ -56,6 +56,7 @@ private struct SideChatDownsampledImage: Sendable {
 struct SideChatSheetView: View {
     @Bindable var store: MultiHubStore
     let parentSessionId: String
+    var initialSidechatId: String? = nil
     var onInsertIntoMainComposer: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -72,7 +73,9 @@ struct SideChatSheetView: View {
     @State private var polledLiveText: String = ""
     @State private var polledLiveThinking: String = ""
     @State private var draftPrompt: String = ""
-    @State private var allowToolsInNewSidechat = false
+    @State private var draftPermissionMode: String? = nil // nil == Follow Parent (inherit)
+    @State private var isUpdatingPermission = false
+    @State private var isForkingWorktree = false
 
     // Model & Effort overrides for New SideChat draft
     @State private var draftProvider: String = ""
@@ -168,6 +171,55 @@ struct SideChatSheetView: View {
         return store.snapshot.bots.first(where: { $0.id == bid })
     }
 
+    private var parentIsNonOwnerLocked: Bool {
+        parentSession?.ownerLockedReadonly == true
+    }
+
+    private var parentEffectivePermissionMode: SessionPermissionMode {
+        if parentIsNonOwnerLocked { return .readOnly }
+        return SessionPermissionMode.from(parentSession?.permissionMode, fallback: .fullAccess)
+    }
+
+    private var activeExplicitPermissionMode: String? {
+        if let sc = activeSidechat {
+            return sc.permissionMode
+        }
+        return draftPermissionMode
+    }
+
+    private var activeEffectivePermissionMode: SessionPermissionMode {
+        if let sc = activeSidechat {
+            let eff = SessionPermissionMode.from(sc.effectivePermissionMode, fallback: parentEffectivePermissionMode)
+            return eff.rank <= parentEffectivePermissionMode.rank ? eff : parentEffectivePermissionMode
+        }
+        guard let explicit = draftPermissionMode else { return parentEffectivePermissionMode }
+        let parsed = SessionPermissionMode.from(explicit, fallback: parentEffectivePermissionMode)
+        return parsed.rank <= parentEffectivePermissionMode.rank ? parsed : parentEffectivePermissionMode
+    }
+
+    private var sharesParentWorkspace: Bool {
+        activeSidechat?.sharesParentWorkspace ?? true
+    }
+
+    private var showSharedWorkspaceConcurrencyBanner: Bool {
+        parentSession?.isActiveTurn == true
+            && sharesParentWorkspace
+            && activeEffectivePermissionMode != .readOnly
+    }
+
+    private func permissionModeShortLabel(_ raw: String?) -> String {
+        guard let raw else {
+            return L10n.t("Follow Parent", "跟随主会话")
+        }
+        switch SessionPermissionMode(rawValue: raw) {
+        case .fullAccess: return L10n.t("Full Access", "完全访问")
+        case .autoEdit: return L10n.t("Auto Edit", "自动编辑")
+        case .ask: return L10n.t("Ask", "每次询问")
+        case .readOnly: return L10n.t("Read Only", "只读")
+        case nil: return raw
+        }
+    }
+
     private var effectiveNodeId: String {
         activeSidechat?.nodeId ?? parentSession?.nodeId ?? ""
     }
@@ -248,6 +300,11 @@ struct SideChatSheetView: View {
             VStack(spacing: 0) {
                 tabStrip
                 Divider().overlay(NousTheme.hairline)
+
+                if showSharedWorkspaceConcurrencyBanner {
+                    sharedWorkspaceConcurrencyBanner
+                    Divider().overlay(NousTheme.hairline)
+                }
 
                 if let err = errorMessage, !err.isEmpty {
                     errorBanner(err) { errorMessage = nil }
@@ -569,23 +626,26 @@ struct SideChatSheetView: View {
                 .padding(14)
                 .calmCard(cornerRadius: 14)
 
-                Toggle(isOn: $allowToolsInNewSidechat) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.t("Allow Read-Only Tool Checks", "允许执行只读工具检查"))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(NousTheme.inkPrimary)
-                        Text(L10n.t(
-                            "When off, replies answer purely from conversation context (faster).",
-                            "关闭时仅基于上下文快速回答；开启后可辅助检索代码。"
-                        ))
-                        .font(.caption2)
-                        .foregroundStyle(NousTheme.inkSecondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.t("Permission Mode", "旁聊权限模式"))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                            Text(L10n.t(
+                                "Defaults to inheriting parent session permissions (clamped to parent max).",
+                                "默认动态继承主会话权限，且不可高于主会话当前权限上限。"
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        Spacer()
+                        permissionModeMenu
                     }
                 }
-                .tint(NousTheme.accent)
                 .padding(14)
                 .calmCard(cornerRadius: 14)
-                .accessibilityIdentifier("sidechat-can-run-toggle")
+                .accessibilityIdentifier("sidechat-permission-mode-card")
 
                 if isLoadingList {
                     HStack(spacing: 8) {
@@ -990,7 +1050,7 @@ struct SideChatSheetView: View {
                     totalFindMatches: 0,
                     isFindMatch: false,
                     isActiveFindMatch: false,
-                    isSessionReadOnly: true,
+                    isSessionReadOnly: activeEffectivePermissionMode == .readOnly,
                     density: .compact,
                     showHeader: false,
                     sidechatInsertAction: onInsertIntoMainComposer.map { handler in
@@ -1023,6 +1083,18 @@ struct SideChatSheetView: View {
                     store: store
                 )
             }
+
+        case "approval_req":
+            sidechatApprovalRow(ev)
+
+        case "approval_res":
+            sidechatApprovalResolutionRow(ev)
+
+        case "decision_requested":
+            sidechatDecisionRow(ev)
+
+        case "decision_answered", "decision_dismissed":
+            sidechatDecisionResolutionRow(ev)
 
         case "provider_failover":
             ConversationProviderFailoverRowView(event: ev)
@@ -1109,6 +1181,8 @@ struct SideChatSheetView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("sidechat-model-picker-pill")
+
+                permissionModeMenu
 
                 if clipboardHasImage {
                     Button {
@@ -1683,7 +1757,9 @@ struct SideChatSheetView: View {
         do {
             let list = try await store.fetchSidechats(parentSessionId: parentSessionId)
             sidechats = list
-            if selectedSidechatId == nil, let latestOpen = list.first(where: { !$0.closed }) {
+            if let requested = initialSidechatId, list.contains(where: { $0.id == requested }) {
+                selectedSidechatId = requested
+            } else if selectedSidechatId == nil, let latestOpen = list.first(where: { !$0.closed }) {
                 selectedSidechatId = latestOpen.id
             }
         } catch {
@@ -1839,7 +1915,7 @@ struct SideChatSheetView: View {
                     provider: providerOverride,
                     model: modelOverride,
                     effort: effortOverride,
-                    canRun: allowToolsInNewSidechat
+                    permissionMode: draftPermissionMode
                 )
                 sidechats.insert(detail.sidechat, at: 0)
                 selectedSidechatId = detail.sidechat.id
@@ -1990,6 +2066,9 @@ struct SideChatSheetView: View {
             model: old.model,
             effort: old.effort,
             canRun: old.canRun,
+            permissionMode: old.permissionMode,
+            effectivePermissionMode: old.effectivePermissionMode,
+            sharesParentWorkspace: old.sharesParentWorkspace,
             closed: old.closed,
             status: status,
             turnCount: old.turnCount,
@@ -2013,6 +2092,9 @@ struct SideChatSheetView: View {
             model: model,
             effort: effort,
             canRun: old.canRun,
+            permissionMode: old.permissionMode,
+            effectivePermissionMode: old.effectivePermissionMode,
+            sharesParentWorkspace: old.sharesParentWorkspace,
             closed: old.closed,
             status: old.status,
             turnCount: old.turnCount,
@@ -2027,6 +2109,308 @@ struct SideChatSheetView: View {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let clipped = trimmed.count > 600 ? String(trimmed.prefix(600)) + "…" : trimmed
         return "> [Side Chat] \(clipped)\n\n"
+    }
+
+    // MARK: - Permission Mode Switcher, Shared-Workspace Banner & Inline Approval/Decision Cards
+
+    private var permissionModeMenu: some View {
+        Menu {
+            Button {
+                Task { await applyPermissionModeSelection(nil) }
+            } label: {
+                Label(
+                    L10n.t(
+                        "Follow Parent (\(permissionModeShortLabel(parentEffectivePermissionMode.rawValue)))",
+                        "跟随主会话（\(permissionModeShortLabel(parentEffectivePermissionMode.rawValue))）"
+                    ),
+                    systemImage: activeExplicitPermissionMode == nil ? "checkmark" : "arrow.turn.down.right"
+                )
+            }
+
+            Divider()
+
+            ForEach(SessionPermissionMode.allCases, id: \.self) { mode in
+                let disabled = mode.rank > parentEffectivePermissionMode.rank
+                Button {
+                    Task { await applyPermissionModeSelection(mode.rawValue) }
+                } label: {
+                    Label(
+                        permissionModeShortLabel(mode.rawValue),
+                        systemImage: activeExplicitPermissionMode == mode.rawValue ? "checkmark" : "shield"
+                    )
+                }
+                .disabled(disabled)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: activeEffectivePermissionMode == .readOnly ? "lock.fill" : "shield.lefthalf.filled")
+                    .font(.caption2.weight(.semibold))
+                Text(permissionModeShortLabel(activeExplicitPermissionMode))
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(activeEffectivePermissionMode == .readOnly ? NousTheme.inkSecondary : NousTheme.accent)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                activeEffectivePermissionMode == .readOnly ? NousTheme.surfaceElevated : NousTheme.accentSoft,
+                in: Capsule()
+            )
+        }
+        .disabled(parentIsNonOwnerLocked || isUpdatingPermission)
+        .accessibilityIdentifier("sidechat-permission-mode-picker")
+    }
+
+    private var sharedWorkspaceConcurrencyBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(NousTheme.warn)
+            Text(L10n.t(
+                "Main session active · Shared workspace",
+                "主会话运行中 · 共享同一工作区"
+            ))
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(NousTheme.inkPrimary)
+            .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                Haptics.light()
+                Task { await applyPermissionModeSelection(SessionPermissionMode.readOnly.rawValue) }
+            } label: {
+                Text(L10n.t("Read-Only", "切只读"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.surfaceElevated, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isUpdatingPermission)
+            .accessibilityIdentifier("sidechat-concurrency-readonly-button")
+
+            Button {
+                Haptics.light()
+                Task { await forkIsolatedWorktree() }
+            } label: {
+                Text(isForkingWorktree ? L10n.t("Forking…", "分叉中…") : L10n.t("Fork Worktree", "独立工作树"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.accentSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isForkingWorktree)
+            .accessibilityIdentifier("sidechat-concurrency-fork-button")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(NousTheme.warn.opacity(0.10))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sidechat-shared-workspace-banner")
+    }
+
+    private func applyPermissionModeSelection(_ nextMode: String?) async {
+        guard !parentIsNonOwnerLocked, !isUpdatingPermission else { return }
+        if let nextMode,
+           let parsed = SessionPermissionMode(rawValue: nextMode),
+           parsed.rank > parentEffectivePermissionMode.rank {
+            return
+        }
+        guard let current = activeSidechat else {
+            draftPermissionMode = nextMode
+            Haptics.selection()
+            return
+        }
+        isUpdatingPermission = true
+        defer { isUpdatingPermission = false }
+        do {
+            let res = try await store.updateSidechatPermissionMode(
+                sidechatId: current.id,
+                permissionMode: nextMode
+            )
+            if let idx = sidechats.firstIndex(where: { $0.id == current.id }) {
+                sidechats[idx] = res.sidechat
+            }
+            Haptics.success()
+        } catch {
+            errorMessage = error.localizedDescription
+            Haptics.error()
+        }
+    }
+
+    private func forkIsolatedWorktree() async {
+        guard !isForkingWorktree else { return }
+        let targetId = activeSidechat?.id ?? parentSessionId
+        isForkingWorktree = true
+        defer { isForkingWorktree = false }
+        if let _ = await store.forkSession(
+            sessionId: targetId,
+            cloneWorktree: true,
+            includeUncommitted: true
+        ) {
+            Haptics.success()
+            dismiss()
+        } else if let err = store.lastErrorMessage, !err.isEmpty {
+            errorMessage = err
+            Haptics.error()
+        }
+    }
+
+    @ViewBuilder
+    private func sidechatApprovalRow(_ ev: SessionEvent) -> some View {
+        let apprId = ev.payload["approvalId"]?.stringValue ?? ev.payload["id"]?.stringValue ?? ""
+        let pending = store.snapshot.inbox.pendingApprovals.first(where: { $0.approvalId == apprId })
+        let resolvedEvent = activeEvents.first(where: {
+            $0.kind == "approval_res"
+                && (($0.payload["approvalId"]?.stringValue ?? $0.payload["id"]?.stringValue) == apprId)
+        })
+        if let pending, resolvedEvent == nil {
+            ApprovalCardView(
+                approval: pending,
+                bot: parentBot,
+                requireFaceId: pending.isHardL2 && store.requireFaceIdForHardL2,
+                store: store,
+                onResolve: { decision in
+                    await store.resolveApproval(pending, decision: decision)
+                    if let sid = selectedSidechatId {
+                        await refreshSidechatEventsSnapshot(sidechatId: sid)
+                    }
+                }
+            )
+            .padding(12)
+            .calmCard(cornerRadius: 12)
+            .accessibilityIdentifier("sidechat-inline-approval-\(apprId)")
+        } else {
+            let toolName = ev.payload["toolName"]?.stringValue ?? "Tool"
+            let summary = ev.payload["summary"]?.stringValue ?? L10n.t("Approval requested", "请求执行审批")
+            let decision = resolvedEvent?.payload["decision"]?.stringValue
+            let isRejected = decision?.lowercased() == "reject" || decision?.lowercased() == "rejected"
+            let tint: Color = resolvedEvent == nil ? NousTheme.warn : (isRejected ? NousTheme.danger : NousTheme.ok)
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: resolvedEvent == nil ? "checkmark.shield" : (isRejected ? "xmark.shield.fill" : "checkmark.shield.fill"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.t("Approval · \(toolName)", "审批 · \(toolName)"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(tint)
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .calmCard(cornerRadius: 10, fill: tint.opacity(0.08), border: tint.opacity(0.22))
+        }
+    }
+
+    @ViewBuilder
+    private func sidechatApprovalResolutionRow(_ ev: SessionEvent) -> some View {
+        let apprId = ev.payload["approvalId"]?.stringValue ?? ev.payload["id"]?.stringValue
+        let hasMatchingReq = apprId != nil && activeEvents.contains(where: {
+            $0.kind == "approval_req"
+                && (($0.payload["approvalId"]?.stringValue ?? $0.payload["id"]?.stringValue) == apprId)
+        })
+        if !hasMatchingReq {
+            let decision = ev.payload["decision"]?.stringValue ?? "resolved"
+            let isRejected = decision.lowercased() == "reject" || decision.lowercased() == "rejected"
+            let tint: Color = isRejected ? NousTheme.danger : NousTheme.ok
+            HStack(spacing: 6) {
+                Image(systemName: isRejected ? "xmark.shield.fill" : "checkmark.shield.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(L10n.approvalDecision(decision))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                Spacer(minLength: 0)
+            }
+            .padding(9)
+            .calmCard(cornerRadius: 10, fill: tint.opacity(0.08), border: tint.opacity(0.22))
+        }
+    }
+
+    @ViewBuilder
+    private func sidechatDecisionRow(_ ev: SessionEvent) -> some View {
+        let decId = ev.payload["decisionId"]?.stringValue ?? ev.payload["id"]?.stringValue ?? ""
+        let pending = store.snapshot.inbox.pendingDecisions.first(where: { $0.id == decId })
+        let resolvedEvent = activeEvents.first(where: {
+            ($0.kind == "decision_answered" || $0.kind == "decision_dismissed")
+                && (($0.payload["decisionId"]?.stringValue ?? $0.payload["id"]?.stringValue) == decId)
+        })
+        if let pending, resolvedEvent == nil {
+            DecisionCardView(
+                decision: pending,
+                bot: parentBot,
+                store: store,
+                onSubmit: { optionIds, customText in
+                    await store.answerDecision(pending, optionIds: optionIds, customText: customText)
+                    if let sid = selectedSidechatId {
+                        await refreshSidechatEventsSnapshot(sidechatId: sid)
+                    }
+                },
+                onDismiss: {
+                    await store.dismissDecision(pending)
+                    if let sid = selectedSidechatId {
+                        await refreshSidechatEventsSnapshot(sidechatId: sid)
+                    }
+                }
+            )
+            .padding(12)
+            .calmCard(cornerRadius: 12)
+            .accessibilityIdentifier("sidechat-inline-decision-\(decId)")
+        } else {
+            let title = ev.payload["title"]?.stringValue ?? L10n.t("Decision Requested", "待你决策")
+            let question = ev.payload["question"]?.stringValue ?? ""
+            let isDismissed = resolvedEvent?.kind == "decision_dismissed"
+            let tint: Color = resolvedEvent == nil ? NousTheme.accent : (isDismissed ? NousTheme.inkSecondary : NousTheme.ok)
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: resolvedEvent == nil ? "list.bullet.rectangle.portrait.fill" : (isDismissed ? "minus.circle.fill" : "checkmark.circle.fill"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(tint)
+                    if !question.isEmpty {
+                        Text(question)
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .calmCard(cornerRadius: 10, fill: tint.opacity(0.08), border: tint.opacity(0.22))
+        }
+    }
+
+    @ViewBuilder
+    private func sidechatDecisionResolutionRow(_ ev: SessionEvent) -> some View {
+        let decId = ev.payload["decisionId"]?.stringValue ?? ev.payload["id"]?.stringValue
+        let hasMatchingReq = decId != nil && activeEvents.contains(where: {
+            $0.kind == "decision_requested"
+                && (($0.payload["decisionId"]?.stringValue ?? $0.payload["id"]?.stringValue) == decId)
+        })
+        if !hasMatchingReq {
+            let isDismissed = ev.kind == "decision_dismissed"
+            let tint: Color = isDismissed ? NousTheme.inkSecondary : NousTheme.ok
+            HStack(spacing: 6) {
+                Image(systemName: isDismissed ? "minus.circle.fill" : "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(isDismissed ? L10n.t("Decision dismissed", "已忽略决策") : L10n.t("Decision answered", "已完成决策"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                Spacer(minLength: 0)
+            }
+            .padding(9)
+            .calmCard(cornerRadius: 10, fill: tint.opacity(0.08), border: tint.opacity(0.22))
+        }
     }
 }
 

@@ -467,10 +467,18 @@ describe("Knowledge & Memory OS v2 — Phase 2 Hub Integration", () => {
     expect(corJson.card.evidence).toHaveLength(2);
 
     // 2. Live State Boards MCP + REST + security guards
+    // Owner L0 keeps constant KV-cache-safe toolset; non-owner locked L0 hides write tools
     const l0Tools = hub.tools.listToolsForSession(sessL0.id).map((t) => t.name);
     expect(l0Tools).toContain("nous_state_board_read");
-    expect(l0Tools).not.toContain("nous_state_board_upsert");
-    expect(l0Tools).not.toContain("nous_state_board_delete");
+    const guestLockedL0 = hub.orchestrator.createSession({
+      botId: sessL0.botId,
+      title: "Guest Locked L0",
+      ownerLockedReadonly: true,
+    });
+    const guestL0Tools = hub.tools.listToolsForSession(guestLockedL0.id).map((t) => t.name);
+    expect(guestL0Tools).toContain("nous_state_board_read");
+    expect(guestL0Tools).not.toContain("nous_state_board_upsert");
+    expect(guestL0Tools).not.toContain("nous_state_board_delete");
 
     // L0 direct call to upsert/delete is hard-blocked
     const l0UpsertBlocked = await callMcpTool(info.baseUrl, hub, sessL0.id, "nous_state_board_upsert", {

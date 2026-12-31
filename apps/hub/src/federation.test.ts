@@ -518,9 +518,19 @@ describe("@nous/hub Wave B4: Cross-Hub Federation REST API, Scoped Callback Wake
       true,
     );
 
-    // L0 tools/list hides nous_external_delegation_track and tools/call blocks it with FORBIDDEN_BY_L0_POLICY
+    // Owner read_only session keeps constant KV-cache-safe tools/list while tools/call blocks with FORBIDDEN_BY_L0_POLICY;
+    // permanently non-owner-locked guest session hides write tools from tools/list as well
     const l0Tools = await mcpRpc(baseUrl, hub, l0Sess.id, "tools/list");
     expect(l0Tools.result?.tools?.some((t) => t.name === "nous_external_delegation_track")).toBe(
+      true,
+    );
+    const guestLockedSess = hub.orchestrator.createSession({
+      botId: readOnlyBot.id,
+      title: "Guest Locked L0",
+      ownerLockedReadonly: true,
+    });
+    const guestTools = await mcpRpc(baseUrl, hub, guestLockedSess.id, "tools/list");
+    expect(guestTools.result?.tools?.some((t) => t.name === "nous_external_delegation_track")).toBe(
       false,
     );
 

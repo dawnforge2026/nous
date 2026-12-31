@@ -67,6 +67,7 @@ interface DoctorProfileCheckResult {
   keysDirMode: string | null;
   keysDirPermOk: boolean;
   issues: string[];
+  warnings?: string[];
   ok: boolean;
   parsedConfig?: NousProfileConfig;
 }
@@ -118,6 +119,7 @@ async function inspectProfileForDoctor(
 
   const cfgPath = profileConfigPath(profileName, profilesRoot);
   const issues: string[] = [];
+  const warnings: string[] = [];
   let parsedConfig: NousProfileConfig | undefined;
   let configValid = false;
 
@@ -165,6 +167,21 @@ async function inspectProfileForDoctor(
     }
   }
 
+  if (parsedConfig) {
+    try {
+      const wsUrl = new URL(parsedConfig.node.hubWsUrl);
+      const host = wsUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+      if (wsUrl.protocol === "ws:" && !isLoopback) {
+        warnings.push(
+          `Plaintext private-LAN WebSocket (${parsedConfig.node.hubWsUrl}): Ed25519 authenticates the handshake only and CUA frames are plaintext over ws://. Recommend Tailscale/WireGuard or wss:// on untrusted Wi-Fi.`,
+        );
+      }
+    } catch {
+      // ignore invalid URL; schema validation already reports it
+    }
+  }
+
   return {
     checked: true,
     profile: profileName,
@@ -175,6 +192,7 @@ async function inspectProfileForDoctor(
     keysDirMode,
     keysDirPermOk,
     issues,
+    ...(warnings.length > 0 ? { warnings } : {}),
     ok: configValid && credentialsPermOk && keysDirPermOk,
     parsedConfig,
   };

@@ -663,9 +663,19 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
       };
     },
     {
-      resolveLevel: (args) => {
+      resolveLevel: (args, toolCtx) => {
         const action = typeof args.action === "string" ? args.action.trim() : "";
         if (action === "upload") {
+          const effectiveMode = ctx.orchestrator.getSessionEffectivePermissionMode(
+            toolCtx.sessionId,
+          );
+          // In `full_access`, allow browser upload directly without an extra approval prompt
+          // (Node-side `browser-upload-guard.ts` hardened credential/path denylist remains strictly enforced).
+          // In `read_only`, ControlledToolGateway's L0 ceiling blocks base L1/L2 calls.
+          // In `auto_edit` / `ask`, prompt owner confirmation (L2).
+          if (effectiveMode === "full_access") {
+            return "L1";
+          }
           const filesList = Array.isArray(args.files)
             ? args.files.map((f) => String(f)).filter(Boolean)
             : [];

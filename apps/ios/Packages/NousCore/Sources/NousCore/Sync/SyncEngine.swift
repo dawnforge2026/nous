@@ -574,17 +574,26 @@ public actor SyncEngine {
     public func forkSession(
         sessionId: String,
         atTurn: Int? = nil,
-        title: String? = nil
+        title: String? = nil,
+        cloneWorktree: Bool? = nil,
+        includeUncommitted: Bool? = nil
     ) async throws -> SessionForkResponse {
         struct Body: Encodable {
             let atTurn: Int?
             let title: String?
+            let cloneWorktree: Bool?
+            let includeUncommitted: Bool?
         }
         let res = try await executeWithRevocationGuard { transport in
             try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/sessions/\(urlEscape(sessionId))/fork",
-                body: Body(atTurn: atTurn, title: title),
+                body: Body(
+                    atTurn: atTurn,
+                    title: title,
+                    cloneWorktree: cloneWorktree,
+                    includeUncommitted: includeUncommitted
+                ),
                 idempotencyKey: UUID().uuidString,
                 as: SessionForkResponse.self
             )

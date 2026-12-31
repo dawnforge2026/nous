@@ -30,24 +30,34 @@ export function registerSidechatCommands(ctx: CliContext): void {
 
   sideCmd
     .command("create <parentSessionId>")
-    .description("Create a new sidechat bound to a parent session")
+    .description("Create a new sidechat bound to a parent session (defaults to inheriting parent permission mode)")
     .option("--title <title>", "Optional explicit title")
     .option("--provider <provider>", "Optional independent provider override")
     .option("--model <model>", "Optional independent model override")
     .option("--effort <effort>", "Optional effort override (low|medium|high|xhigh|max)")
-    .option("--can-run", "Enable command execution (capped at L1 / parent permission)", false)
+    .option("--permission-mode <mode>", "Permission mode override (inherit|full_access|auto_edit|ask|read_only)")
+    .option("--can-run", "Legacy compat: inherit parent permission mode")
+    .option("--no-can-run", "Legacy compat: create sidechat in read_only mode")
     .action(async (parentSessionId: string, opts) => {
       const g = program.opts<{ json: boolean }>();
+      const body: Record<string, unknown> = {
+        ...(opts.title ? { title: String(opts.title) } : {}),
+        ...(opts.provider ? { provider: String(opts.provider) } : {}),
+        ...(opts.model ? { model: String(opts.model) } : {}),
+        ...(opts.effort ? { effort: String(opts.effort) } : {}),
+      };
+      if (opts.permissionMode !== undefined) {
+        const rawMode = String(opts.permissionMode).trim().toLowerCase();
+        body.permissionMode = rawMode === "inherit" || rawMode === "follow" ? null : rawMode;
+      } else if (opts.canRun === false) {
+        body.canRun = false;
+      } else if (opts.canRun === true) {
+        body.canRun = true;
+      }
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(parentSessionId)}/sidechats`, {
           method: "POST",
-          body: JSON.stringify({
-            ...(opts.title ? { title: String(opts.title) } : {}),
-            ...(opts.provider ? { provider: String(opts.provider) } : {}),
-            ...(opts.model ? { model: String(opts.model) } : {}),
-            ...(opts.effort ? { effort: String(opts.effort) } : {}),
-            ...(opts.canRun ? { canRun: true } : {}),
-          }),
+          body: JSON.stringify(body),
         }),
         g.json,
       );
@@ -55,18 +65,26 @@ export function registerSidechatCommands(ctx: CliContext): void {
 
   sideCmd
     .command("update <sidechatId>")
-    .description("Update a sidechat's title, canRun permission toggle, or closed state")
+    .description("Update a sidechat's title, permission mode, or closed state")
     .option("--title <title>", "New title (empty string clears)")
-    .option("--can-run", "Allow command execution (capped at L1 / parent permission)")
-    .option("--read-only", "Force read-only L0 mode")
+    .option("--permission-mode <mode>", "Permission mode (inherit|full_access|auto_edit|ask|read_only)")
+    .option("--can-run", "Legacy compat: reset to inherit parent permission mode")
+    .option("--no-can-run", "Legacy compat: force read_only mode")
+    .option("--read-only", "Force read_only mode")
     .option("--close", "Mark sidechat tab as closed")
     .option("--reopen", "Reopen a closed sidechat tab")
     .action(async (sidechatId: string, opts) => {
       const g = program.opts<{ json: boolean }>();
       const patch: Record<string, unknown> = {};
       if (opts.title !== undefined) patch.title = opts.title === "" ? null : String(opts.title);
-      if (opts.canRun) patch.canRun = true;
-      if (opts.readOnly) patch.canRun = false;
+      if (opts.permissionMode !== undefined) {
+        const rawMode = String(opts.permissionMode).trim().toLowerCase();
+        patch.permissionMode = rawMode === "inherit" || rawMode === "follow" ? null : rawMode;
+      } else if (opts.readOnly || opts.canRun === false) {
+        patch.permissionMode = "read_only";
+      } else if (opts.canRun === true) {
+        patch.permissionMode = null;
+      }
       if (opts.close) patch.closed = true;
       if (opts.reopen) patch.closed = false;
       printOut(
@@ -86,7 +104,9 @@ export function registerSidechatCommands(ctx: CliContext): void {
     .option("--provider <provider>", "Optional independent provider override")
     .option("--model <model>", "Optional independent model override")
     .option("--effort <effort>", "Optional effort override (low|medium|high|xhigh|max)")
-    .option("--can-run", "Enable command execution (capped at L1 / parent permission)", false)
+    .option("--permission-mode <mode>", "Permission mode override (inherit|full_access|auto_edit|ask|read_only)")
+    .option("--can-run", "Legacy compat: inherit parent permission mode")
+    .option("--no-can-run", "Legacy compat: create sidechat in read_only mode")
     .option("--wait", "Wait for the sidechat turn to finish and print the final reply", false)
     .option("--wait-timeout-ms <ms>", "Max wait time in milliseconds when --wait is set", "120000")
     .action(async (parentSessionId: string, question: string, opts) => {
@@ -100,18 +120,26 @@ export function registerSidechatCommands(ctx: CliContext): void {
       let createdSidechat: Record<string, unknown> | undefined;
 
       if (!sidechatId) {
+        const createBody: Record<string, unknown> = {
+          firstQuestion: cleanQuestion,
+          ...(opts.title ? { title: String(opts.title) } : {}),
+          ...(opts.provider ? { provider: String(opts.provider) } : {}),
+          ...(opts.model ? { model: String(opts.model) } : {}),
+          ...(opts.effort ? { effort: String(opts.effort) } : {}),
+        };
+        if (opts.permissionMode !== undefined) {
+          const rawMode = String(opts.permissionMode).trim().toLowerCase();
+          createBody.permissionMode = rawMode === "inherit" || rawMode === "follow" ? null : rawMode;
+        } else if (opts.canRun === false) {
+          createBody.canRun = false;
+        } else if (opts.canRun === true) {
+          createBody.canRun = true;
+        }
         const created = (await hubApi(
           `/api/v1/sessions/${encodeURIComponent(parentSessionId)}/sidechats`,
           {
             method: "POST",
-            body: JSON.stringify({
-              firstQuestion: cleanQuestion,
-              ...(opts.title ? { title: String(opts.title) } : {}),
-              ...(opts.provider ? { provider: String(opts.provider) } : {}),
-              ...(opts.model ? { model: String(opts.model) } : {}),
-              ...(opts.effort ? { effort: String(opts.effort) } : {}),
-              ...(opts.canRun ? { canRun: true } : {}),
-            }),
+            body: JSON.stringify(createBody),
           },
         )) as { sidechat: Record<string, unknown> & { id: string } };
         sidechatId = created.sidechat.id;
@@ -150,6 +178,7 @@ export function registerSidechatCommands(ctx: CliContext): void {
       const deadline = Date.now() + waitTimeoutMs;
       let finalText = "";
       let status = "running";
+      let printedApprovalHint = false;
       let terminalKind: "assistant_final" | "error" | "cancelled" | "idle" | null = null;
       while (Date.now() < deadline) {
         await sleep(350);
@@ -160,6 +189,12 @@ export function registerSidechatCommands(ctx: CliContext): void {
           events?: Array<{ kind?: string; turnIndex?: number; payload?: Record<string, unknown> }>;
         };
         status = detail.session?.status ?? status;
+        if (status === "awaiting_approval" && !printedApprovalHint) {
+          printedApprovalHint = true;
+          process.stderr.write(
+            `[nous sidechat] SideChat "${sidechatId}" is awaiting Owner approval. Resolve via \`nous approvals list --session ${sidechatId}\` / \`nous approvals resolve <approvalId> --session ${sidechatId} --decision allow_once\` or the Web/iOS NeedsYou inbox.\n`,
+          );
+        }
         const events = detail.events ?? [];
         const targetTurn = Number(turnReceipt.turnIndex ?? 1);
         const finalEv = [...events]

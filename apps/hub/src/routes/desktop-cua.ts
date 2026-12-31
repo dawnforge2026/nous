@@ -170,7 +170,6 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       );
       return c.json(DesktopCuaSnapshotResultSchema.parse(raw));
     } catch (err) {
-      ctx.desktopCuaPreflightCache.invalidateOnError(err, c.req.param("nodeId"));
       const mapped = mapDesktopCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -220,7 +219,6 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       });
       return c.json(materialized);
     } catch (err) {
-      ctx.desktopCuaPreflightCache.invalidateOnError(err, c.req.param("nodeId"));
       const mapped = mapDesktopCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -269,7 +267,6 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       );
       return c.json(DesktopCuaActionResultSchema.parse(raw));
     } catch (err) {
-      ctx.desktopCuaPreflightCache.invalidateOnError(err, c.req.param("nodeId"));
       const mapped = mapDesktopCuaRestError(err, sensitiveText);
       if (mapped) return c.json(mapped.body, mapped.status);
       if (sensitiveText && err instanceof Error) {
@@ -336,7 +333,6 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       }
       return c.json(result);
     } catch (err) {
-      ctx.desktopCuaPreflightCache.invalidateOnError(err, nodeId, windowIdForInvalidation);
       const mapped = mapDesktopCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -494,7 +490,6 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       }
       return c.json({ nodeId, flow: compiled, saved: false });
     } catch (err) {
-      ctx.desktopCuaPreflightCache.invalidateOnError(err, nodeId, windowIdForInvalidation);
       const mapped = mapDesktopCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -586,7 +581,6 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
       }
       return c.json(result);
     } catch (err) {
-      ctx.desktopCuaPreflightCache.invalidateOnError(err, nodeId, windowIdForInvalidation);
       const mapped = mapDesktopCuaRestError(err);
       if (mapped) {
         return c.json(
@@ -770,7 +764,6 @@ export function registerDesktopCuaRoutes(app: Hono, ctx: HubContext): void {
         runResult,
       });
     } catch (err) {
-      ctx.desktopCuaPreflightCache.invalidateOnError(err, nodeId, windowIdForInvalidation);
       const mapped = mapDesktopCuaRestError(err);
       if (mapped) {
         return c.json(
