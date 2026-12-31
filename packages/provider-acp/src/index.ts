@@ -8,5 +8,6 @@ export * from "./generation-timer.js";
 export * from "./acp-warm-pool.js";
 export * from "./acp-adapter.js";
 export * from "./subagent-transcript.js";
+export * from "./agy-swarm.js";
 export * from "./pi-models.js";
 export * from "./launchers.js";

@@ -519,6 +519,82 @@ export function extractOutboundDrafts(rawText: string): ExtractedOutboundDrafts 
   return { cleanMarkdown, drafts };
 }
 
+const CLI_SWARM_OPEN_BOARD_HINT_LINE_RE =
+  /^[ \t]*Run\s+\/swarm\s+board\b[^\n]*open the live board\.?[ \t]*$/i;
+
+/**
+ * Strips standalone AGY CLI TUI swarm board instructions (e.g.
+ * `Run /swarm board (default shortcut alt+s) to open the live board.`) outside fenced
+ * code blocks so Web/Desktop clients never display broken terminal-only shortcuts on
+ * either newly streamed turns or persisted historical sessions.
+ * Preserves identical text inside fenced code blocks (including unclosed streaming fences)
+ * and inline code spans verbatim.
+ */
+export function stripCliSwarmBoardHints(rawText: string): string {
+  if (!rawText || !/\/swarm\s+board\b/i.test(rawText)) {
+    return rawText;
+  }
+
+  const lines = rawText.split(/\r?\n/);
+  const kept: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let removedAny = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!inFence) {
+      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1]!;
+        const rest = openMatch[2] ?? "";
+        // Per CommonMark, backtick fence info strings cannot contain backticks
+        if (marker[0] !== "`" || !rest.includes("`")) {
+          inFence = true;
+          fenceChar = marker[0]!;
+          fenceLen = marker.length;
+        }
+        kept.push(line);
+        continue;
+      }
+
+      if (CLI_SWARM_OPEN_BOARD_HINT_LINE_RE.test(line)) {
+        removedAny = true;
+        while (
+          kept.length > 0 &&
+          kept[kept.length - 1]!.trim() === "" &&
+          i + 1 < lines.length &&
+          lines[i + 1]!.trim() === ""
+        ) {
+          kept.pop();
+        }
+        continue;
+      }
+
+      kept.push(line);
+    } else {
+      kept.push(line);
+      const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    }
+  }
+
+  if (!removedAny) {
+    return rawText;
+  }
+
+  while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") {
+    kept.pop();
+  }
+
+  return kept.join("\n");
+}
+
 export interface ToolExecutionStep {
   id: string;
   callId: string;

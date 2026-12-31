@@ -48,6 +48,7 @@ import { extractMessageSegments } from "../lib/inline-visuals.js";
 import {
   extractOutboundDrafts,
   stabilizeStreamingMarkdown,
+  stripCliSwarmBoardHints,
   type OutboundDraftItem,
 } from "../lib/chat-stream.js";
 import {
@@ -1554,9 +1555,14 @@ function MarkdownRendererInner({
     };
   }, [contextMenu]);
 
+  const sanitizedContent = useMemo(() => stripCliSwarmBoardHints(content), [content]);
+
   const { cleanMarkdown, drafts } = useMemo(
-    () => (streaming && !content.includes("OUTBOUND_DRAFT") ? { cleanMarkdown: content, drafts: [] } : extractOutboundDrafts(content)),
-    [content, streaming],
+    () =>
+      streaming && !sanitizedContent.includes("OUTBOUND_DRAFT")
+        ? { cleanMarkdown: sanitizedContent, drafts: [] }
+        : extractOutboundDrafts(sanitizedContent),
+    [sanitizedContent, streaming],
   );
 
   const streamingBlocks = useMemo(

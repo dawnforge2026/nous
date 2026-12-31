@@ -11,9 +11,11 @@ import {
   buildConversationTimeline,
   clusterRepeatedToolErrors,
   describeToolCall,
+  stripCliSwarmBoardHints,
   type NativeSubagentLane,
   type ToolExecutionStep,
 } from "../../lib/chat-stream.js";
+import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import { SubagentDetailDrawer } from "./SubagentDetailDrawer.js";
 import {
   resolveCleanSubagentRole,
@@ -633,5 +635,195 @@ describe("Subagent visualization, honest error semantics, and drill-down drawer"
     expect(convHtml).toContain("阶段输出");
     expect(convHtml).toContain("最终汇报");
     expect(convHtml).toContain("对话与轨迹 (1)");
+  });
+
+  it("strips standalone AGY open_board CLI hints in static/streaming MarkdownRenderer and persisted TurnBlock while preserving fenced code blocks and inline code", () => {
+    const legacyPersistedMd = [
+      "Swarm coordinated 2 workers and collected all reports.",
+      "",
+      "```text",
+      "Run /swarm board (default shortcut alt+s) to open the live board.",
+      "```",
+      "",
+      "Inline doc mention: `Run /swarm board (default shortcut alt+s) to open the live board.`",
+      "",
+      "Run /swarm board (default shortcut alt+s) to open the live board.",
+    ].join("\n");
+
+    const sanitized = stripCliSwarmBoardHints(legacyPersistedMd);
+    expect(sanitized).toContain(
+      "```text\nRun /swarm board (default shortcut alt+s) to open the live board.\n```",
+    );
+    expect(sanitized).toContain(
+      "Inline doc mention: `Run /swarm board (default shortcut alt+s) to open the live board.`",
+    );
+    expect(sanitized.endsWith("to open the live board.")).toBe(false);
+
+    // Unclosed streaming code fence preserves text verbatim
+    const streamingFence =
+      "Example:\n```bash\nRun /swarm board (default shortcut alt+s) to open the live board.";
+    expect(stripCliSwarmBoardHints(streamingFence)).toBe(streamingFence);
+
+    // Static persisted message without fenced code block removes the dead CLI hint completely
+    const plainLegacy =
+      "All swarm checks finished.\n\nRun /swarm board (default shortcut alt+s) to open the live board.\n";
+    const staticHtml = renderToStaticMarkup(
+      createElement(MarkdownRenderer, {
+        content: plainLegacy,
+        eventId: "ev_swarm_legacy_1",
+        streaming: false,
+      }),
+    );
+    expect(staticHtml).toContain("All swarm checks finished.");
+    expect(staticHtml).not.toContain("/swarm board");
+    expect(staticHtml).not.toContain("alt+s");
+
+    // Streaming mode strips standalone line cleanly as well
+    const streamingHtml = renderToStaticMarkup(
+      createElement(MarkdownRenderer, {
+        content: plainLegacy,
+        eventId: "ev_swarm_stream_1",
+        streaming: true,
+      }),
+    );
+    expect(streamingHtml).toContain("All swarm checks finished.");
+    expect(streamingHtml).not.toContain("/swarm board");
+
+    // Fenced code block inside MarkdownRenderer stays verbatim while trailing standalone line is stripped
+    const mixedHtml = renderToStaticMarkup(
+      createElement(MarkdownRenderer, {
+        content: legacyPersistedMd,
+        eventId: "ev_swarm_mixed_1",
+        streaming: false,
+      }),
+    );
+    const occurrences = mixedHtml.match(/open the live board\./g) ?? [];
+    // Exactly 2 occurrences: 1 in fenced code block + 1 in inline code (3rd standalone line removed)
+    expect(occurrences).toHaveLength(2);
+  });
+
+  it("renders AGY swarm-backed SubagentSwimlanes with member names, models, live thinking, and click-to-inspect details", () => {
+    const baseTs = 1_760_000_000_000;
+    const swarmEvents: DurableEventRecord[] = [
+      {
+        seq: 1,
+        eventId: "ev_sw_u1",
+        sessionId: MOCK_SESSION.id,
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "/swarm audit backend and frontend", permissionLevel: "L1" },
+        createdAt: baseTs,
+      },
+      {
+        seq: 2,
+        eventId: "ev_sw_sp1",
+        sessionId: MOCK_SESSION.id,
+        turnIndex: 1,
+        generation: 1,
+        kind: "subagent_spawn",
+        payload: {
+          type: "subagent_spawn",
+          subagentId: "aaaaaaaa-1111-4222-8333-444444444441",
+          parentCallId: "tc_sw_add_1",
+          role: "researcher",
+          agentType: "swarm",
+          model: "gemini-2.5-pro",
+          promptPreview: "Audit Hub API routes",
+          startedAt: baseTs + 100,
+        },
+        createdAt: baseTs + 100,
+      },
+      {
+        seq: 3,
+        eventId: "ev_sw_sp2",
+        sessionId: MOCK_SESSION.id,
+        turnIndex: 1,
+        generation: 1,
+        kind: "subagent_spawn",
+        payload: {
+          type: "subagent_spawn",
+          subagentId: "bbbbbbbb-1111-4222-8333-444444444442",
+          parentCallId: "tc_sw_add_2",
+          role: "auditor",
+          agentType: "swarm",
+          model: "claude-sonnet-4",
+          promptPreview: "Review Web rendering",
+          startedAt: baseTs + 150,
+        },
+        createdAt: baseTs + 150,
+      },
+      {
+        seq: 4,
+        eventId: "ev_sw_prog1",
+        sessionId: MOCK_SESSION.id,
+        turnIndex: 1,
+        generation: 1,
+        kind: "subagent_progress",
+        payload: {
+          type: "subagent_progress",
+          subagentId: "aaaaaaaa-1111-4222-8333-444444444441",
+          status: "running",
+          stepCount: 3,
+          successCount: 3,
+          errorCount: 0,
+          currentAction: "Inspecting apps/hub/src/routes.ts",
+          thinkingPreview: "Checking auth middleware coverage",
+          usage: { inputTokens: 2000, outputTokens: 450, cachedTokens: 800 },
+          updatedAt: baseTs + 5_000,
+        },
+        createdAt: baseTs + 5_000,
+      },
+      {
+        seq: 5,
+        eventId: "ev_sw_done2",
+        sessionId: MOCK_SESSION.id,
+        turnIndex: 1,
+        generation: 1,
+        kind: "subagent_done",
+        payload: {
+          type: "subagent_done",
+          subagentId: "bbbbbbbb-1111-4222-8333-444444444442",
+          role: "auditor",
+          agentType: "swarm",
+          model: "claude-sonnet-4",
+          status: "completed",
+          startedAt: baseTs + 150,
+          completedAt: baseTs + 12_150,
+          durationMs: 12_000,
+          stepCount: 4,
+          successCount: 4,
+          errorCount: 0,
+          summaryPreview: "@coordinator [done] Web markdown sanitization verified.",
+          finalReport: "@coordinator [done] Web markdown sanitization verified.",
+          usage: { inputTokens: 1800, outputTokens: 320 },
+        },
+        createdAt: baseTs + 12_150,
+      },
+    ];
+
+    const turns = buildConversationTimeline(swarmEvents, [], []);
+    expect(turns).toHaveLength(1);
+    const lanes = turns[0]!.subagents ?? [];
+    expect(lanes).toHaveLength(2);
+
+    const html = renderToStaticMarkup(
+      createElement(SubagentSwimlanes, {
+        lanes,
+        sessionId: MOCK_SESSION.id,
+        hubUrl: "http://127.0.0.1:8787",
+        theme: "light",
+      }),
+    );
+    expect(html).toContain('data-testid="subagent-overview-card"');
+    expect(html).toContain("researcher");
+    expect(html).toContain("auditor");
+    expect(html).toContain("swarm");
+    expect(html).toContain("gemini-2.5-pro");
+    expect(html).toContain("claude-sonnet-4");
+    expect(html).toContain("Inspecting apps/hub/src/routes.ts");
+    expect(html).toContain("Checking auth middleware coverage");
+    expect(html).toContain("Web markdown sanitization verified.");
+    expect(html).toContain("查看轨迹与汇报");
   });
 });

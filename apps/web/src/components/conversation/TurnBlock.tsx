@@ -53,6 +53,7 @@ import {
   isNoticeOnlyTurn,
   parseChannelMessage,
   parseChildReport,
+  stripCliSwarmBoardHints,
   type CheckpointSummary,
   type ConversationTurn,
   type ParsedQuotedChannelMessage,
@@ -961,7 +962,10 @@ function ConversationTurnBlockInner({
     return { inlineChronologicalBlocks: inline, postSummaryDecisionBlocks: post };
   }, [chronologicalBlocks]);
   const extractedFinal = useMemo(
-    () => (turn.assistantFinal ? extractQuickReplyOptions(turn.assistantFinal.finalText) : null),
+    () =>
+      turn.assistantFinal
+        ? extractQuickReplyOptions(stripCliSwarmBoardHints(turn.assistantFinal.finalText))
+        : null,
     [turn.assistantFinal],
   );
   const hasSettledFinalText = Boolean(
