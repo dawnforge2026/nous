@@ -7,7 +7,6 @@ import {
   SidechatTurnItem,
 } from "./components/inspector/InspectorSidechatPane.js";
 import {
-  buildSidechatStarterChips,
   classifySidechatTools,
   deriveSidechatDisplayTitle,
   formatCitationsForPrompt,
@@ -529,7 +528,7 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     );
     expect(paneHtml).toContain('data-testid="sidechat-pane"');
     expect(paneHtml).toContain('data-testid="sidechat-empty-state"');
-    expect(paneHtml).toContain('data-testid="sidechat-starter-chip"');
+    expect(paneHtml).not.toContain('data-testid="sidechat-starter-chip"');
     expect(paneHtml).toContain('data-testid="sidechat-context-badge"');
     // Empty SideChat hides .sidechat-action-bar completely (0px height) and moves L0/L1 shield pill into bottom toolbar
     expect(paneHtml).not.toContain('data-testid="sidechat-action-bar"');
@@ -566,11 +565,6 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(l0PaneHtml).toContain('data-parent-readonly="true"');
     expect(l0PaneHtml).toContain("主会话为 L0 只读，不可提权");
 
-    const starterChips = buildSidechatStarterChips(mockSession);
-    expect(starterChips).toHaveLength(3);
-    const riskChip = starterChips.find((c) => c.id === "risk");
-    expect(riskChip?.prompt).toContain("请结合主会话记录");
-    expect(buildSidechatStarterChips({ ...mockSession, turnCount: 0 })).toHaveLength(0);
     expect(deriveSidechatDisplayTitle({ title: null, firstUserPreview: "Check diff" })).toBe("Check diff");
   });
 

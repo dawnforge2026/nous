@@ -69,13 +69,6 @@ private struct NousShareComposerView: View {
     @State private var isLoading = true
     @State private var previewImage: UIImage? = nil
 
-    private let quickPromptChips: [String] = [
-        "Summarize this",
-        "Review & find issues",
-        "Explain how this works",
-        "Extract action items",
-    ]
-
     var body: some View {
         NavigationStack {
             Form {
@@ -119,24 +112,6 @@ private struct NousShareComposerView: View {
                         TextField("Add instruction (optional)…", text: $noteText, axis: .vertical)
                             .lineLimit(2...5)
                             .font(.subheadline)
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(quickPromptChips, id: \.self) { chip in
-                                    Button {
-                                        noteText = chip
-                                    } label: {
-                                        Text(chip)
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 5)
-                                            .background(Color.blue.opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
                     }
                 }
             }
