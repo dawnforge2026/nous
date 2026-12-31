@@ -958,6 +958,37 @@ public enum SessionDerivedState: String, Codable, Sendable, Equatable {
     }
 }
 
+public enum SessionPermissionMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case fullAccess = "full_access"
+    case autoEdit = "auto_edit"
+    case ask = "ask"
+    case readOnly = "read_only"
+
+    public var rank: Int {
+        switch self {
+        case .fullAccess: return 3
+        case .autoEdit: return 2
+        case .ask: return 1
+        case .readOnly: return 0
+        }
+    }
+
+    public static func from(_ raw: String?, fallback: SessionPermissionMode = .fullAccess) -> SessionPermissionMode {
+        guard let raw else { return fallback }
+        return SessionPermissionMode(rawValue: raw) ?? fallback
+    }
+}
+
+public struct PendingSidechatRoute: Equatable, Sendable {
+    public let parentSessionId: String
+    public let sidechatId: String
+
+    public init(parentSessionId: String, sidechatId: String) {
+        self.parentSessionId = parentSessionId
+        self.sidechatId = sidechatId
+    }
+}
+
 public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let botId: String
@@ -976,6 +1007,8 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public var model: String
     public var effort: String?
     public var currentModeId: String?
+    public var permissionMode: String?
+    public var ownerLockedReadonly: Bool?
     public var extraConfigOptions: [String: String]?
     public let contextWindowTokens: Int?
     public let lastTurnInputTokens: Int?
@@ -1022,6 +1055,8 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         model: String = "gpt-5.4",
         effort: String? = nil,
         currentModeId: String? = nil,
+        permissionMode: String? = nil,
+        ownerLockedReadonly: Bool? = nil,
         extraConfigOptions: [String: String]? = nil,
         contextWindowTokens: Int? = nil,
         lastTurnInputTokens: Int? = nil,
@@ -1067,6 +1102,8 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         self.model = model
         self.effort = effort
         self.currentModeId = currentModeId
+        self.permissionMode = permissionMode
+        self.ownerLockedReadonly = ownerLockedReadonly
         self.extraConfigOptions = extraConfigOptions
         self.contextWindowTokens = contextWindowTokens
         self.lastTurnInputTokens = lastTurnInputTokens
@@ -1563,6 +1600,8 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
     public let botId: String?
     public let nodeId: String?
     public let sessionTitle: String?
+    public let edgeKind: String?
+    public let parentSessionId: String?
     public let toolName: String
     public let summary: String
     public let commandPreview: String?
@@ -1582,6 +1621,8 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
         botId: String? = nil,
         nodeId: String? = nil,
         sessionTitle: String? = nil,
+        edgeKind: String? = nil,
+        parentSessionId: String? = nil,
         toolName: String,
         summary: String,
         commandPreview: String? = nil,
@@ -1600,6 +1641,8 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
         self.botId = botId
         self.nodeId = nodeId
         self.sessionTitle = sessionTitle
+        self.edgeKind = edgeKind
+        self.parentSessionId = parentSessionId
         self.toolName = toolName
         self.summary = summary
         self.commandPreview = commandPreview
@@ -1616,6 +1659,10 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
 
     public var isHardL2: Bool {
         riskTier == .hardL2 || denyAllowSession == true
+    }
+
+    public var isSidechat: Bool {
+        edgeKind == "sidechat" && parentSessionId != nil
     }
 
     /// Server-provided expiration timestamp, falling back to NodeAgent's 300s (5 minute) default timeout.
@@ -1644,6 +1691,8 @@ public struct DecisionRequest: Codable, Sendable, Equatable, Identifiable {
     public let botId: String
     public let botName: String?
     public let sessionTitle: String?
+    public let edgeKind: String?
+    public let parentSessionId: String?
     public let title: String
     public let contextMd: String?
     public let question: String
@@ -1659,6 +1708,8 @@ public struct DecisionRequest: Codable, Sendable, Equatable, Identifiable {
         botId: String,
         botName: String? = nil,
         sessionTitle: String? = nil,
+        edgeKind: String? = nil,
+        parentSessionId: String? = nil,
         title: String,
         contextMd: String? = nil,
         question: String,
@@ -1673,6 +1724,8 @@ public struct DecisionRequest: Codable, Sendable, Equatable, Identifiable {
         self.botId = botId
         self.botName = botName
         self.sessionTitle = sessionTitle
+        self.edgeKind = edgeKind
+        self.parentSessionId = parentSessionId
         self.title = title
         self.contextMd = contextMd
         self.question = question
@@ -1681,6 +1734,10 @@ public struct DecisionRequest: Codable, Sendable, Equatable, Identifiable {
         self.allowCustomText = allowCustomText
         self.status = status
         self.createdAt = createdAt
+    }
+
+    public var isSidechat: Bool {
+        edgeKind == "sidechat" && parentSessionId != nil
     }
 }
 

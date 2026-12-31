@@ -6480,12 +6480,13 @@ describe("@nous/core-engine", () => {
     // Legacy recurring cron preserves scheduleMode='recurring'
     expect(orch.getCronJob("c_legacy")?.scheduleMode).toBe("recurring");
 
-    // New session freezes effectiveToolGroups excluding 'computer' (no desktopCua node)
+    // New session enables all 10 standard MCP groups by default (including 'computer') without 'lifecycle'
     const fresh = orch.createSession({ botId: "b1" });
     expect(fresh.effectiveToolGroups).toBeTruthy();
-    expect(fresh.effectiveToolGroups).not.toContain("computer");
+    expect(fresh.effectiveToolGroups).toContain("computer");
     expect(fresh.effectiveToolGroups).toContain("scheduling");
     expect(fresh.effectiveToolGroups).toContain("decisions");
+    expect(fresh.effectiveToolGroups).not.toContain("lifecycle");
 
     // Atomic one-shot claim fires strictly once
     const runAt = Date.now() + 30_000;
@@ -6589,7 +6590,9 @@ describe("@nous/core-engine", () => {
       toolGroups: ["core", "lifecycle"],
     });
     const maintSess = orch.createSession({ botId: maintBot.id });
-    expect(maintSess.effectiveToolGroups).toEqual(["core", "lifecycle"]);
+    expect(maintSess.effectiveToolGroups).toContain("core");
+    expect(maintSess.effectiveToolGroups).toContain("lifecycle");
+    expect(maintBot.allowLifecycleTools).toBe(true);
 
     // 2. pending_lifecycle_reports CRUD + atomic consumption
     const created = orch.createPendingLifecycleReport({

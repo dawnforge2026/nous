@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import {
+  clampPermissionMode,
   deriveSidechatTitle,
   normalizeSessionTags,
+  permissionModeRank,
   SessionContextModeSchema,
   SessionPermissionModeSchema,
   type EffortLevel,
@@ -245,17 +247,65 @@ export class SessionService {
     return this.getSession(id)!;
   }
 
+  private normalizeComparableWorkspacePath(raw: string): string {
+    const normalized = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    return process.platform === "win32" || process.platform === "darwin"
+      ? normalized.toLowerCase()
+      : normalized;
+  }
+
+  public resolveActiveParentSession(parentSessionId: string): SessionRecord | null {
+    let cursor = this.getSession(parentSessionId);
+    const visited = new Set<string>();
+    while (cursor?.rolledOverTo && !visited.has(cursor.id) && visited.size < 64) {
+      visited.add(cursor.id);
+      const next = this.getSession(cursor.rolledOverTo);
+      if (!next) break;
+      cursor = next;
+    }
+    return cursor;
+  }
+
+  public doesSidechatShareParentWorkspace(
+    sidechat: SessionRecord,
+    parent: SessionRecord | null,
+  ): boolean {
+    if (!parent) return false;
+    if (sidechat.worktreeId && parent.worktreeId && sidechat.worktreeId === parent.worktreeId) {
+      return true;
+    }
+    if (sidechat.worktreePath && parent.worktreePath) {
+      if (
+        this.normalizeComparableWorkspacePath(sidechat.worktreePath) ===
+        this.normalizeComparableWorkspacePath(parent.worktreePath)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    // No independent worktree configured -> executes inside parent / bot default workspace
+    return !sidechat.worktreeId && !sidechat.worktreePath;
+  }
+
   public toSidechatSummary(sess: SessionRecord): SidechatSummary {
+    const parent = sess.parentSessionId
+      ? this.resolveActiveParentSession(sess.parentSessionId)
+      : null;
+    const effectivePermissionMode = this.deps.getSessionEffectivePermissionMode(sess.id);
+    const sharesParentWorkspace = this.doesSidechatShareParentWorkspace(sess, parent);
     return {
       id: sess.id,
-      parentSessionId: sess.parentSessionId ?? "",
+      parentSessionId: parent?.id ?? sess.parentSessionId ?? "",
       botId: sess.botId,
       nodeId: sess.nodeId,
       title: sess.title,
       provider: sess.provider,
       model: sess.model,
       effort: sess.effort,
-      canRun: Boolean(sess.sidechatCanRun),
+      canRun: effectivePermissionMode !== "read_only",
+      permissionMode: sess.permissionMode,
+      effectivePermissionMode,
+      sharesParentWorkspace,
       closed: Boolean(sess.sidechatClosed),
       status: sess.status,
       turnCount: sess.turnCount,
@@ -273,15 +323,17 @@ export class SessionService {
     provider?: string;
     model?: string;
     effort?: EffortLevel;
+    permissionMode?: SessionPermissionMode | null;
     canRun?: boolean;
   }): SessionRecord {
-    const parent = this.getSession(params.parentSessionId);
-    if (!parent) {
+    const rawParent = this.getSession(params.parentSessionId);
+    if (!rawParent) {
       throw new GuardrailError(
         "SESSION_NOT_FOUND",
         `Parent session not found: ${params.parentSessionId}`,
       );
     }
+    const parent = this.resolveActiveParentSession(rawParent.id) ?? rawParent;
     if (parent.edgeKind === "sidechat") {
       throw new GuardrailError(
         "VALIDATION_ERROR",
@@ -293,13 +345,60 @@ export class SessionService {
       throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${parent.botId}`);
     }
 
-    const wantsCanRun = Boolean(params.canRun);
-    if (wantsCanRun && this.isReadOnlyOrNonOwnerSession(parent.id)) {
-      throw new GuardrailError(
-        "FORBIDDEN_PERMISSION_ESCALATION",
-        "Parent session is read-only (L0); sidechat cannot enable command execution",
-      );
+    const parentNonOwnerLocked = this.isNonOwnerLockedSession(parent.id);
+    const parentEffectiveMode = this.deps.getSessionEffectivePermissionMode(parent.id);
+
+    // Resolve requested permissionMode:
+    // - Explicit `permissionMode` (`null` = dynamically inherit parent; or concrete mode)
+    // - Legacy `canRun`: `false -> "read_only"`, `true -> null (inherit)`
+    // - Default (both omitted): `null` (dynamically inherit parent session's effectivePermissionMode)
+    let requestedPermissionMode: SessionPermissionMode | null = null;
+    if (params.permissionMode !== undefined) {
+      requestedPermissionMode =
+        params.permissionMode === null
+          ? null
+          : SessionPermissionModeSchema.parse(params.permissionMode);
+    } else if (params.canRun !== undefined) {
+      requestedPermissionMode = params.canRun ? null : "read_only";
     }
+
+    if (parentNonOwnerLocked) {
+      if (
+        (requestedPermissionMode !== null && requestedPermissionMode !== "read_only") ||
+        params.canRun === true
+      ) {
+        throw new GuardrailError(
+          "FORBIDDEN_PERMISSION_ESCALATION",
+          "Parent session is locked read-only for non-owner traffic; sidechat cannot escalate permission mode",
+        );
+      }
+    } else {
+      if (
+        requestedPermissionMode !== null &&
+        permissionModeRank(requestedPermissionMode) > permissionModeRank(parentEffectiveMode)
+      ) {
+        throw new GuardrailError(
+          "FORBIDDEN_PERMISSION_ESCALATION",
+          `Sidechat permissionMode "${requestedPermissionMode}" cannot exceed parent session effectivePermissionMode "${parentEffectiveMode}"`,
+        );
+      }
+      if (
+        params.canRun === true &&
+        params.permissionMode === undefined &&
+        parentEffectiveMode === "read_only"
+      ) {
+        throw new GuardrailError(
+          "FORBIDDEN_PERMISSION_ESCALATION",
+          "Parent session is read-only (L0); sidechat cannot enable command execution",
+        );
+      }
+    }
+
+    const storedPermissionMode: SessionPermissionMode | null = parentNonOwnerLocked
+      ? "read_only"
+      : requestedPermissionMode;
+    const effectiveMode = clampPermissionMode(storedPermissionMode, parentEffectiveMode);
+    const sidechatCanRun = effectiveMode !== "read_only";
 
     const id = `side_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const now = Date.now();
@@ -324,8 +423,8 @@ export class SessionService {
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name,
           provider, model, effort, context_window_tokens, peak_context_tokens,
-          continuity_brief, effective_tool_groups_json, sidechat_can_run, sidechat_closed, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'sidechat', ?, ?, NULL, ?, 'sidechat', ?, NULL, NULL, 'standard', ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, 0, ?, ?)`,
+          continuity_brief, effective_tool_groups_json, permission_mode, owner_locked_readonly, sidechat_can_run, sidechat_closed, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'sidechat', ?, ?, NULL, ?, 'sidechat', ?, NULL, NULL, 'standard', ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         id,
@@ -345,7 +444,9 @@ export class SessionService {
         resolvedEffort,
         resolvedContextWindowTokens,
         JSON.stringify(effectiveToolGroups),
-        wantsCanRun ? 1 : 0,
+        storedPermissionMode,
+        parentNonOwnerLocked ? 1 : 0,
+        sidechatCanRun ? 1 : 0,
         now,
         now,
       );
@@ -369,6 +470,7 @@ export class SessionService {
     sessionId: string,
     patch: {
       title?: string | null;
+      permissionMode?: SessionPermissionMode | null;
       canRun?: boolean;
       closed?: boolean;
     },
@@ -382,15 +484,58 @@ export class SessionService {
       );
     }
 
-    const nextCanRun =
-      patch.canRun === undefined ? existing.sidechatCanRun : Boolean(patch.canRun);
-    if (nextCanRun && existing.parentSessionId && this.isReadOnlyOrNonOwnerSession(existing.parentSessionId)) {
-      throw new GuardrailError(
-        "FORBIDDEN_PERMISSION_ESCALATION",
-        "Parent session is read-only (L0); sidechat cannot enable command execution",
-      );
+    const parent = existing.parentSessionId
+      ? this.resolveActiveParentSession(existing.parentSessionId)
+      : null;
+    const parentNonOwnerLocked =
+      existing.ownerLockedReadonly ||
+      (parent ? this.isNonOwnerLockedSession(parent.id) : false);
+    const parentEffectiveMode: SessionPermissionMode = parent
+      ? this.deps.getSessionEffectivePermissionMode(parent.id)
+      : "read_only";
+
+    const hasPermMutation = patch.permissionMode !== undefined || patch.canRun !== undefined;
+    let nextPermissionMode: SessionPermissionMode | null = existing.permissionMode;
+
+    if (hasPermMutation) {
+      if (parentNonOwnerLocked) {
+        throw new GuardrailError(
+          "FORBIDDEN_PERMISSION_ESCALATION",
+          "Parent session is locked read-only for non-owner traffic; sidechat permission mode cannot be mutated",
+        );
+      }
+      if (patch.permissionMode !== undefined) {
+        nextPermissionMode =
+          patch.permissionMode === null
+            ? null
+            : SessionPermissionModeSchema.parse(patch.permissionMode);
+      } else if (patch.canRun !== undefined) {
+        nextPermissionMode = patch.canRun ? null : "read_only";
+      }
+
+      if (
+        nextPermissionMode !== null &&
+        permissionModeRank(nextPermissionMode) > permissionModeRank(parentEffectiveMode)
+      ) {
+        throw new GuardrailError(
+          "FORBIDDEN_PERMISSION_ESCALATION",
+          `Sidechat permissionMode "${nextPermissionMode}" cannot exceed parent session effectivePermissionMode "${parentEffectiveMode}"`,
+        );
+      }
+      if (
+        patch.canRun === true &&
+        patch.permissionMode === undefined &&
+        parentEffectiveMode === "read_only"
+      ) {
+        throw new GuardrailError(
+          "FORBIDDEN_PERMISSION_ESCALATION",
+          "Parent session is read-only (L0); sidechat cannot enable command execution",
+        );
+      }
     }
 
+    const effectiveMode = clampPermissionMode(nextPermissionMode, parentEffectiveMode);
+    const nextCanRun = effectiveMode !== "read_only";
     const nextClosed =
       patch.closed === undefined ? existing.sidechatClosed : Boolean(patch.closed);
     const nextTitle =
@@ -404,10 +549,10 @@ export class SessionService {
     this.ctx.coreDb.db
       .prepare(
         `UPDATE sessions
-         SET title = ?, sidechat_can_run = ?, sidechat_closed = ?, updated_at = ?
+         SET title = ?, permission_mode = ?, sidechat_can_run = ?, sidechat_closed = ?, updated_at = ?
          WHERE id = ?`,
       )
-      .run(nextTitle, nextCanRun ? 1 : 0, nextClosed ? 1 : 0, now, sessionId);
+      .run(nextTitle, nextPermissionMode, nextCanRun ? 1 : 0, nextClosed ? 1 : 0, now, sessionId);
 
     const updated = this.getSession(sessionId);
     if (!updated) return null;
@@ -443,8 +588,43 @@ export class SessionService {
     const currentlyNonOwnerLocked = existing.ownerLockedReadonly || this.isNonOwnerLockedSession(sessionId);
     const nextOwnerLockedReadonly = currentlyNonOwnerLocked || Boolean(patch.ownerLockedReadonly);
     let nextPermissionMode: SessionPermissionMode | null = existing.permissionMode;
+    let nextSidechatCanRun: boolean = existing.sidechatCanRun;
     if (patch.permissionMode !== undefined) {
-      if (patch.permissionMode !== null) {
+      if (existing.edgeKind === "sidechat") {
+        const parent = existing.parentSessionId
+          ? this.resolveActiveParentSession(existing.parentSessionId)
+          : null;
+        const parentNonOwnerLocked =
+          nextOwnerLockedReadonly || (parent ? this.isNonOwnerLockedSession(parent.id) : false);
+        if (parentNonOwnerLocked) {
+          throw new GuardrailError(
+            "FORBIDDEN_PERMISSION_ESCALATION",
+            `Sidechat "${sessionId}" belongs to a non-owner read-only session and cannot mutate permissionMode`,
+          );
+        }
+        const parentEffectiveMode: SessionPermissionMode = parent
+          ? this.deps.getSessionEffectivePermissionMode(parent.id)
+          : "read_only";
+        if (patch.permissionMode !== null) {
+          const parsedMode = SessionPermissionModeSchema.safeParse(patch.permissionMode);
+          if (!parsedMode.success) {
+            throw new GuardrailError(
+              "INVALID_PERMISSION_MODE",
+              `Invalid permissionMode: ${String(patch.permissionMode)}`,
+            );
+          }
+          if (permissionModeRank(parsedMode.data) > permissionModeRank(parentEffectiveMode)) {
+            throw new GuardrailError(
+              "FORBIDDEN_PERMISSION_ESCALATION",
+              `Sidechat permissionMode "${parsedMode.data}" cannot exceed parent session effectivePermissionMode "${parentEffectiveMode}"`,
+            );
+          }
+          nextPermissionMode = parsedMode.data;
+        } else {
+          nextPermissionMode = null;
+        }
+        nextSidechatCanRun = clampPermissionMode(nextPermissionMode, parentEffectiveMode) !== "read_only";
+      } else if (patch.permissionMode !== null) {
         const parsedMode = SessionPermissionModeSchema.safeParse(patch.permissionMode);
         if (!parsedMode.success) {
           throw new GuardrailError(
@@ -471,6 +651,7 @@ export class SessionService {
     }
     if (nextOwnerLockedReadonly) {
       nextPermissionMode = "read_only";
+      nextSidechatCanRun = false;
     }
     const nextTitle =
       patch.title === undefined ? existing.title : patch.title === null ? null : patch.title.trim() || null;
@@ -652,7 +833,7 @@ export class SessionService {
           `UPDATE sessions
            SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?,
                project_id = ?, worktree_id = ?, worktree_path = ?, branch_name = ?,
-               current_mode_id = ?, extra_config_options_json = ?, permission_mode = ?, owner_locked_readonly = ?, tags_json = ?, updated_at = ?
+               current_mode_id = ?, extra_config_options_json = ?, permission_mode = ?, owner_locked_readonly = ?, sidechat_can_run = ?, tags_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -670,6 +851,7 @@ export class SessionService {
           nextExtraConfigOptionsJson,
           nextPermissionMode,
           nextOwnerLockedReadonly ? 1 : 0,
+          nextSidechatCanRun ? 1 : 0,
           nextTagsJson,
           now,
           sessionId,
@@ -951,6 +1133,12 @@ export class SessionService {
     const sess = this.getSession(sessionId);
     if (!sess) return false;
     if (sess.ownerLockedReadonly) return true;
+    if (sess.edgeKind === "sidechat" && sess.parentSessionId) {
+      const parent = this.resolveActiveParentSession(sess.parentSessionId);
+      if (parent && this.isNonOwnerLockedSession(parent.id)) {
+        return true;
+      }
+    }
 
     // Collect the rollover chain (self + rolledOverTo successors + rollover predecessors) so
     // channel_bindings migrated on rollover never strip non-owner security flags from S1 or S2.

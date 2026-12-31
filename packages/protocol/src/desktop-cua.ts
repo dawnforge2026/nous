@@ -116,15 +116,21 @@ export const DesktopCuaPolicyModeSchema = z.enum(["allowlist_only", "allowlist_w
 export type DesktopCuaPolicyMode = z.infer<typeof DesktopCuaPolicyModeSchema>;
 
 export const DesktopCuaPolicySchema = z.object({
-  enabled: z.boolean().default(false),
-  mode: DesktopCuaPolicyModeSchema.default("allowlist_only"),
-  allowlistApps: z.array(DesktopCuaAppRuleSchema).default([]),
+  enabled: z.boolean().default(true),
   denylistApps: z.array(z.string().trim().min(1)).default([]),
-  allowUnlistedApps: z.boolean().default(false),
-  allowInsecureTransport: z.boolean().default(false),
   screenshotTtlMs: z.number().int().min(60_000).max(86_400_000).default(900_000),
   maxScreenshotWidth: z.number().int().min(320).max(1920).default(1280),
-  defaultFocusPolicy: DesktopCuaFocusPolicySchema.default("background_only"),
+  defaultFocusPolicy: DesktopCuaFocusPolicySchema.default("allow_focus"),
+  /** Explicit opt-in allowing >= 2 co-resident profiles on the same host to enable Default-Allow Desktop CUA. */
+  allowCoResidentCua: z.boolean().optional(),
+  /** @deprecated Legacy allowlist mode parsed for compatibility and ignored at runtime. */
+  mode: DesktopCuaPolicyModeSchema.optional(),
+  /** @deprecated Legacy app allowlist parsed for compatibility and ignored at runtime. */
+  allowlistApps: z.array(DesktopCuaAppRuleSchema).optional().default([]),
+  /** @deprecated Legacy flag parsed for compatibility and ignored at runtime. */
+  allowUnlistedApps: z.boolean().optional(),
+  /** @deprecated Legacy flag parsed for compatibility and ignored at runtime. */
+  allowInsecureTransport: z.boolean().optional(),
 });
 export type DesktopCuaPolicy = z.infer<typeof DesktopCuaPolicySchema>;
 

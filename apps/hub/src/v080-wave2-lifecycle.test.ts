@@ -279,13 +279,18 @@ describe("@nous/hub v0.8.0 Wave 2 — Self-Lifecycle API, L2 MCP Guard & Post-Re
     expect(legacyCall.isError).toBe(true);
     expect(legacyCall.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
 
-    // 2c. L0 session even with `lifecycle` group MUST be hard-blocked!
-    const l0Tools = (
-      (await mcpRequest(baseUrl, hub, l0Sess.id, "tools/list")).json.result as {
+    // 2c. L0 session even with `lifecycle` group MUST be hard-blocked at invokeTool (and hidden for non-owner-locked guests)!
+    const guestLockedL0 = hub.orchestrator.createSession({
+      botId: l0Sess.botId,
+      title: "Guest Locked Lifecycle",
+      ownerLockedReadonly: true,
+    });
+    const guestL0Tools = (
+      (await mcpRequest(baseUrl, hub, guestLockedL0.id, "tools/list")).json.result as {
         tools: Array<{ name: string }>;
       }
     ).tools.map((t) => t.name);
-    expect(l0Tools).not.toContain("nous_lifecycle_manage");
+    expect(guestL0Tools).not.toContain("nous_lifecycle_manage");
     const l0Call = await callMcpTool(baseUrl, hub, l0Sess.id, "nous_lifecycle_manage", {
       action: "restart",
     });

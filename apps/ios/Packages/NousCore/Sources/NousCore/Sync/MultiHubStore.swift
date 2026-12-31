@@ -130,6 +130,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
     public var selectedWorkstreamId: String?
     public var pendingHighlightTurnIndex: Int? = nil
+    public var pendingSidechatRoute: PendingSidechatRoute? = nil
 
     public private(set) var snapshot: CachedHubSnapshot = CachedHubSnapshot()
     /// Monotonic revision incremented ONLY when `snapshot` is replaced/mutated by authoritative sync/state transitions.
@@ -2638,10 +2639,22 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
-    public func forkSession(sessionId: String, atTurn: Int? = nil, title: String? = nil) async -> SessionSummary? {
+    public func forkSession(
+        sessionId: String,
+        atTurn: Int? = nil,
+        title: String? = nil,
+        cloneWorktree: Bool? = nil,
+        includeUncommitted: Bool? = nil
+    ) async -> SessionSummary? {
         guard !isShowcaseMode, let engine = activeEngine else { return nil }
         do {
-            let res = try await engine.forkSession(sessionId: sessionId, atTurn: atTurn, title: title)
+            let res = try await engine.forkSession(
+                sessionId: sessionId,
+                atTurn: atTurn,
+                title: title,
+                cloneWorktree: cloneWorktree,
+                includeUncommitted: includeUncommitted
+            )
             lastErrorMessage = nil
             selectedTab = .sessions
             await openSession(res.session.id)

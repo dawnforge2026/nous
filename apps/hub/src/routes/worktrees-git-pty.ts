@@ -43,6 +43,7 @@ import {
   type WorktreeStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import { findActiveSessionsBoundToWorktree } from "../mcp/worktree.js";
 import {
   assertSafeGitRef,
   classifyNodeFsRpcError,
@@ -867,6 +868,17 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
   app.delete("/api/v1/nodes/:nodeId/worktrees", async (c) => {
     const nodeId = c.req.param("nodeId");
     const body = WorktreeRemoveParamsSchema.parse(await c.req.json());
+    const inUseSessions = findActiveSessionsBoundToWorktree(ctx, nodeId, body.worktreePath);
+    if (inUseSessions.length > 0) {
+      return c.json(
+        {
+          error: "WORKTREE_IN_USE",
+          message: `Refusing to remove worktree "${body.worktreePath}" because active session(s) are currently using it: ${inUseSessions.join(", ")}`,
+          activeSessionIds: inUseSessions,
+        },
+        409,
+      );
+    }
     const res = await ctx.nodeBridge.callNodeRpc(nodeId, "worktree.remove", body, {
       priority: "normal",
       timeoutMs: 30_000,

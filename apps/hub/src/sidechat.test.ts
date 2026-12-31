@@ -137,7 +137,8 @@ describe("Hub Side Chat REST API, Live Context Builder & CORS Matrix", () => {
     expect(created.sidechat.title).toBe("Review the SQLite migration");
     expect(created.sidechat.provider).toBe("claude-code-acp");
     expect(created.sidechat.model).toBe("claude-sonnet-4-6");
-    expect(created.sidechat.canRun).toBe(false);
+    // PR 2: defaults to inheriting parent's effectivePermissionMode (permissionMode: null -> full_access / canRun: true)
+    expect(created.sidechat.canRun).toBe(true);
     expect(created.sidechat.closed).toBe(false);
 
     // Unlisted from GET /api/v1/sessions by default, included when includeSidechats=true
@@ -306,23 +307,28 @@ describe("Hub Side Chat REST API, Live Context Builder & CORS Matrix", () => {
     expect(snapshot.xml).toContain("run_benchmark");
     expect(snapshot.xml).toContain("(running)");
     expect(snapshot.xml).toContain("LIVE_STREAMING_PARTIAL_REPLY_IN_PROGRESS");
-    // Live L0 runtime policy directive embedded ephemerally with strict no-shell guidance
-    expect(snapshot.xml).toContain('sidechat_mode="read_only_l0"');
-    expect(snapshot.xml).toContain('<sidechat_runtime_policy mode="read_only_l0">');
+    // Live read_only runtime policy directive embedded ephemerally with strict no-shell guidance
+    expect(snapshot.xml).toContain('permission_mode="read_only"');
+    expect(snapshot.xml).toContain('<sidechat_runtime_policy mode="read_only_l0" permission_mode="read_only"');
     expect(snapshot.xml).toContain("NEVER call any shell");
     expect(snapshot.xml).toContain("git status");
 
-    // Flipping canRun=true immediately updates per-turn ephemeralContext for warm Turn 2+ resumes
+    // Flipping canRun=true (full_access) immediately updates per-turn ephemeralContext for warm Turn 2+ resumes
+    // and includes non-blocking shared-workspace concurrency guidance when parent is running
     const canRunSnapshot = buildSidechatParentContext(hubCtx, parent.id, {
       maxTotalChars: 12_000,
       canRun: true,
+      sharesParentWorkspace: true,
     });
     expect(canRunSnapshot.sidechatMode).toBe("can_run_l1");
-    expect(canRunSnapshot.xml).toContain('sidechat_mode="can_run_l1"');
-    expect(canRunSnapshot.xml).toContain('<sidechat_runtime_policy mode="can_run_l1">');
-    expect(canRunSnapshot.xml).not.toContain('mode="read_only_l0"');
+    expect(canRunSnapshot.xml).toContain('permission_mode="full_access"');
+    expect(canRunSnapshot.xml).toContain('<sidechat_runtime_policy mode="can_run_l1" permission_mode="full_access"');
+    expect(canRunSnapshot.xml).toContain('parent_active="true"');
+    expect(canRunSnapshot.xml).toContain('shared_workspace="true"');
+    expect(canRunSnapshot.xml).toContain("Concurrency notice:");
+    expect(canRunSnapshot.xml).not.toContain('permission_mode="read_only"');
 
-    // System instructions also enforce strict no-shell under L0 & reference live runtime policy
+    // System instructions also enforce strict no-shell under read_only & reference live runtime policy
     const l0Instructions = buildSidechatSystemInstructions({
       canRun: false,
       parentSessionId: parent.id,
@@ -334,7 +340,7 @@ describe("Hub Side Chat REST API, Live Context Builder & CORS Matrix", () => {
     expect(l0Instructions).toContain("<sidechat_runtime_policy>");
 
     const l1Directive = buildSidechatRuntimePolicyDirective(true);
-    expect(l1Directive).toContain('mode="can_run_l1"');
+    expect(l1Directive).toContain('permission_mode="full_access"');
 
     // Verify submitting a sidechat turn NEVER persists `<parent_session>` or `<sidechat_runtime_policy>` in SQLite
     const side = hub.orchestrator.createSidechatSession({

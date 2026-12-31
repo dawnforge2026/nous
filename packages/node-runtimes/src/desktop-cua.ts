@@ -220,6 +220,21 @@ const PASSWORD_MANAGER_PREFIXES = [
   "com.dashlane.",
   "agilebits.1password",
   "8bitsolutionsllc.bitwarden",
+  "keepass",
+  "kwallet",
+  "gnome-keyring",
+  "1password",
+  "bitwarden",
+  "dashlane",
+  "seahorse",
+] as const;
+
+const SECURITY_AGENT_PREFIXES = [
+  "polkit-",
+  "pinentry",
+  "ssh-askpass",
+  "ksshaskpass",
+  "gcr-prompter",
 ] as const;
 
 const SECURITY_AGENT_EXACT_IDS = new Set<string>([
@@ -927,13 +942,19 @@ export function isHardDenylistedApp(app: DesktopCuaVerifiedAppIdentity): boolean
 
   for (const id of tokens.fullIds) {
     if (HARD_DENYLIST_SET.has(id)) return true;
+    if (SECURITY_AGENT_PREFIXES.some((p) => id.startsWith(p))) return true;
+    if (PASSWORD_MANAGER_PREFIXES.some((p) => id.startsWith(p))) return true;
   }
   for (const base of tokens.basenames) {
     if (HARD_DENYLIST_SET.has(base)) return true;
     if (HARD_DENYLIST_SET.has(`${base}.exe`)) return true;
+    if (SECURITY_AGENT_PREFIXES.some((p) => base.startsWith(p))) return true;
+    if (PASSWORD_MANAGER_PREFIXES.some((p) => base.startsWith(p))) return true;
   }
   for (const stem of tokens.stems) {
     if (PASSWORD_MANAGER_STEMS.has(stem) || SECURITY_AGENT_STEMS.has(stem)) return true;
+    if (SECURITY_AGENT_PREFIXES.some((p) => stem.startsWith(p))) return true;
+    if (PASSWORD_MANAGER_PREFIXES.some((p) => stem.startsWith(p))) return true;
   }
   for (const fam of tokens.packageFamilyNames) {
     if (HARD_DENYLIST_SET.has(fam)) return true;
@@ -960,80 +981,17 @@ function matchesPolicyDenylist(denylistApps: readonly string[], app: DesktopCuaV
   return false;
 }
 
-function findMatchingAllowlistRule(
-  allowlistApps: readonly DesktopCuaAppRule[],
-  app: DesktopCuaVerifiedAppIdentity,
-): DesktopCuaAppRule | undefined {
-  if (allowlistApps.length === 0) return undefined;
-
-  const exactVerifiedIds = new Set<string>();
-  const addId = (val: string | undefined): void => {
-    if (!val) return;
-    const norm = normalizeDesktopCuaAppId(val);
-    if (norm) exactVerifiedIds.add(norm);
-  };
-  addId(app.appId);
-  addId(app.bundleId);
-  addId(app.executablePath);
-  addId(app.packageFamilyName);
-
-  for (const rule of allowlistApps) {
-    const normRuleId = normalizeDesktopCuaAppId(rule.appId);
-    if (!normRuleId || normRuleId.includes("*")) continue;
-    if (!exactVerifiedIds.has(normRuleId)) continue;
-
-    if (rule.teamId && rule.teamId.trim().length > 0) {
-      if (app.codeSignValid === false) continue;
-      if (app.signingTeamId?.trim() !== rule.teamId.trim()) continue;
-    }
-
-    return rule;
-  }
-
-  return undefined;
-}
-
 /**
- * Built-in safe app identifiers for Nous Desktop Cockpit itself so launching/focusing
- * Nous works smoothly at L1 without unnecessary L2 approval friction (still respects
- * `policy.enabled === false` and explicit `policy.denylistApps`).
- */
-export const DEFAULT_SAFE_NOUS_SELF_APP_IDS = Object.freeze([
-  "dev.nous.cockpit",
-  "nous",
-  "nous.app",
-  "nous.exe",
-] as const);
-
-const DEFAULT_SAFE_NOUS_SELF_APP_SET = new Set<string>(DEFAULT_SAFE_NOUS_SELF_APP_IDS);
-
-/**
- * Returns `true` when the OS-verified application identity refers to Nous Desktop Cockpit itself
- * (`dev.nous.cockpit`, `Nous`, `Nous.app`, `Nous.exe`).
- */
-export function isDefaultSafeNousSelfApp(app: DesktopCuaVerifiedAppIdentity): boolean {
-  const tokens = extractVerifiedIdentityTokens(app);
-  for (const id of tokens.fullIds) {
-    if (DEFAULT_SAFE_NOUS_SELF_APP_SET.has(id)) return true;
-  }
-  for (const base of tokens.basenames) {
-    if (DEFAULT_SAFE_NOUS_SELF_APP_SET.has(base)) return true;
-  }
-  for (const stem of tokens.stems) {
-    if (DEFAULT_SAFE_NOUS_SELF_APP_SET.has(stem)) return true;
-  }
-  return false;
-}
-
-/**
- * Local Node-side defense-in-depth policy evaluator.
- * Enforces `enabled`, immutable hard-denylist, user `denylistApps`, verified `allowlistApps`
- * (including `teamId` code-signing verification), and strict L2 gating for non-allowlisted apps.
+ * Local Node-side 3-step Default-Allow policy evaluator:
+ * 1. `!enabled` -> `DESKTOP_CUA_DISABLED`.
+ * 2. Hardcoded OS-verified identity denylist (Keychain / password managers / OS elevation &
+ *    lock-screen agents) + user `denylistApps` -> `APP_DENYLISTED`.
+ * 3. Default-Allow (`allow_l1`) for all other apps.
  */
 export function evaluateDesktopCuaPolicy(
   policy: DesktopCuaPolicy,
   app: DesktopCuaVerifiedAppIdentity,
-  operation: DesktopCuaOperation,
+  _operation: DesktopCuaOperation,
 ): DesktopCuaPolicyEvaluation {
   const sensitiveCategory = classifySensitiveDesktopApp(app);
 
@@ -1057,60 +1015,10 @@ export function evaluateDesktopCuaPolicy(
     };
   }
 
-  if (isDefaultSafeNousSelfApp(app)) {
-    return {
-      allowed: true,
-      policyDecision: "allow_l1",
-      denyAllowSession: false,
-      sensitiveCategory,
-    };
-  }
-
-  const matchedRule = findMatchingAllowlistRule(policy.allowlistApps, app);
-  if (matchedRule) {
-    if (operation === "read" || operation === "screenshot") {
-      return {
-        allowed: true,
-        policyDecision: "allow_l1",
-        denyAllowSession: false,
-        sensitiveCategory,
-        matchedRule,
-      };
-    }
-
-    if (matchedRule.allowWrite) {
-      return {
-        allowed: true,
-        policyDecision: "allow_l1",
-        denyAllowSession: false,
-        sensitiveCategory,
-        matchedRule,
-      };
-    }
-
-    return {
-      allowed: true,
-      policyDecision: "require_l2",
-      denyAllowSession: sensitiveCategory !== "none",
-      sensitiveCategory,
-      matchedRule,
-    };
-  }
-
-  if (policy.mode === "allowlist_only" && !policy.allowUnlistedApps) {
-    return {
-      allowed: false,
-      reason: "APP_NOT_ALLOWLISTED",
-      policyDecision: "deny",
-      denyAllowSession: true,
-      sensitiveCategory,
-    };
-  }
-
   return {
     allowed: true,
-    policyDecision: "require_l2",
-    denyAllowSession: true,
+    policyDecision: "allow_l1",
+    denyAllowSession: false,
     sensitiveCategory,
   };
 }

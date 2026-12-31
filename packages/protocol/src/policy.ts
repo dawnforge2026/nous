@@ -23,6 +23,33 @@ export type SessionPermissionMode = z.infer<typeof SessionPermissionModeSchema>;
 
 export const DEFAULT_OWNER_PERMISSION_MODE: SessionPermissionMode = "full_access";
 
+export const SESSION_PERMISSION_MODE_RANK: Readonly<Record<SessionPermissionMode, number>> = {
+  read_only: 0,
+  ask: 1,
+  auto_edit: 2,
+  full_access: 3,
+};
+
+/**
+ * Returns the monotonic privilege rank for a canonical `SessionPermissionMode`:
+ * `full_access (3) > auto_edit (2) > ask (1) > read_only (0)`.
+ */
+export function permissionModeRank(mode: SessionPermissionMode): number {
+  return SESSION_PERMISSION_MODE_RANK[mode];
+}
+
+/**
+ * Monotonically clamps `requested` so `rank(result) <= rank(ceiling)`.
+ * If `requested` is `null` or `undefined`, dynamically inherits `ceiling`.
+ */
+export function clampPermissionMode(
+  requested: SessionPermissionMode | null | undefined,
+  ceiling: SessionPermissionMode,
+): SessionPermissionMode {
+  if (!requested) return ceiling;
+  return permissionModeRank(requested) <= permissionModeRank(ceiling) ? requested : ceiling;
+}
+
 export interface LegacyPermissionModeInput {
   permissionMode?: SessionPermissionMode | string | null;
   permissionPolicy?: PermissionLevel | string | null;
@@ -401,6 +428,8 @@ export const ApprovalRecordSchema = z.object({
   botId: z.string().min(1),
   nodeId: z.string().min(1),
   sessionTitle: z.string().nullable(),
+  edgeKind: z.enum(["root", "delegation", "rollover", "fork", "sidechat"]).optional(),
+  parentSessionId: z.string().min(1).nullable().optional(),
   toolName: z.string().min(1),
   summary: z.string(),
   commandPreview: z.string().optional(),

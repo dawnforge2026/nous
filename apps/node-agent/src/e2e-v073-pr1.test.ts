@@ -785,7 +785,8 @@ describe("v0.7.3 PR-1 Multi-Component E2E: Non-Worktree Rollback + Web CUA Secur
     }
     expect(mockAllowed.calls.some((c) => c.args.includes("upload"))).toBe(false);
 
-    // Valid regular file via MCP `nous_browser_act(upload)`: MUST pause for Hub L2 Owner approval!
+    // Valid regular file via MCP `nous_browser_act(upload)` in `ask` mode: MUST pause for Hub L2 Owner approval!
+    hub.orchestrator.updateSession(sess.id, { permissionMode: "ask" });
     const uploadPromise = callMcpTool(hub, hubInfo.baseUrl, sess.id, "nous_browser_act", {
       leaseId,
       action: "upload",
@@ -824,6 +825,27 @@ describe("v0.7.3 PR-1 Multi-Component E2E: Non-Worktree Rollback + Web CUA Secur
     const uploadCliCall = mockAllowed.calls.find((c) => c.args.includes("upload"));
     expect(uploadCliCall).toBeDefined();
     expect(uploadCliCall!.args).toContain(realpathSync(validFile));
+
+    // In `full_access` mode, valid upload succeeds without an extra L2 approval prompt
+    // while Node-side browser-upload-guard still blocks sensitive files!
+    hub.orchestrator.updateSession(sess.id, { permissionMode: "full_access" });
+    const fullAccessUpload = await callMcpTool(hub, hubInfo.baseUrl, sess.id, "nous_browser_act", {
+      leaseId,
+      action: "upload",
+      target: "#file-input",
+      files: [validFile],
+    });
+    expect(fullAccessUpload.isError).toBe(false);
+    expect(hub.orchestrator.listSessionEvents(sess.id).filter((e) => e.kind === "approval_req")).toHaveLength(1);
+
+    const blockedSensitiveInFullAccess = await callMcpTool(hub, hubInfo.baseUrl, sess.id, "nous_browser_act", {
+      leaseId,
+      action: "upload",
+      target: "#file-input",
+      files: [dotEnvFile],
+    });
+    expect(blockedSensitiveInFullAccess.isError).toBe(true);
+    expect(blockedSensitiveInFullAccess.text).toContain("UPLOAD_SENSITIVE_FILE");
   }, 25_000);
 
   it("Part B allowedDomains Containment: blocks file://, redirect & popup escapes in --profile mode (without passing --allowed-domains), and passes --allowed-domains natively in ephemeral mode", async () => {

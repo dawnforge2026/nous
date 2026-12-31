@@ -29,6 +29,7 @@ import {
   applyMobileCuaFlowHealPatch,
   classifyMobileCuaError,
   discoverFleetMobileDevices,
+  extractMobileCuaErrorCode,
   materializeMobileCuaScreenshot,
   scrubMobileFlowInputsFromErrorMessage,
   scrubRawMobileTextFromErrorMessage,
@@ -143,7 +144,7 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
       );
       const parsed = MobileCuaDevicesResultSchema.parse(raw);
       const nodeRec = ctx.orchestrator.getNode(nodeId);
-      ctx.mobileCuaPreflightCache.routeTable.recordNodeDevices(nodeId, parsed.devices, {
+      ctx.mobileDeviceRouteTable.recordNodeDevices(nodeId, parsed.devices, {
         nodeName: nodeRec?.name,
         platformFilter: paramsParsed.data.platform,
       });
@@ -192,7 +193,12 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
       );
       return c.json(MobileCuaSnapshotResultSchema.parse(raw));
     } catch (err) {
-      ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, deviceIdForInvalidation);
+      const code = extractMobileCuaErrorCode(err);
+      if (code === "MOBILE_CUA_DISABLED") {
+        ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
+      } else if ((code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") && deviceIdForInvalidation) {
+        ctx.mobileDeviceRouteTable.invalidateDevice(nodeId, deviceIdForInvalidation);
+      }
       const mapped = mapMobileCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -244,7 +250,12 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
       });
       return c.json(materialized);
     } catch (err) {
-      ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, deviceIdForInvalidation);
+      const code = extractMobileCuaErrorCode(err);
+      if (code === "MOBILE_CUA_DISABLED") {
+        ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
+      } else if ((code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") && deviceIdForInvalidation) {
+        ctx.mobileDeviceRouteTable.invalidateDevice(nodeId, deviceIdForInvalidation);
+      }
       const mapped = mapMobileCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -307,7 +318,6 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
       }
       return c.json(result);
     } catch (err) {
-      ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, deviceIdForInvalidation);
       const mapped = mapMobileCuaRestError(err, sensitiveText);
       if (mapped) return c.json(mapped.body, mapped.status);
       if (sensitiveText && err instanceof Error) {
@@ -382,7 +392,6 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
       }
       return c.json(result);
     } catch (err) {
-      ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, deviceIdForInvalidation);
       const mapped = mapMobileCuaRestError(err, rawScriptForScrub);
       if (mapped) return c.json(mapped.body, mapped.status);
       if (rawScriptForScrub && err instanceof Error) {
@@ -546,7 +555,12 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
         saved: false,
       });
     } catch (err) {
-      ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, deviceIdForInvalidation);
+      const code = extractMobileCuaErrorCode(err);
+      if (code === "MOBILE_CUA_DISABLED") {
+        ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
+      } else if ((code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") && deviceIdForInvalidation) {
+        ctx.mobileDeviceRouteTable.invalidateDevice(nodeId, deviceIdForInvalidation);
+      }
       const mapped = mapMobileCuaRestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
@@ -637,7 +651,12 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
       }
       return c.json(result);
     } catch (err) {
-      ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, deviceIdForInvalidation);
+      const code = extractMobileCuaErrorCode(err);
+      if (code === "MOBILE_CUA_DISABLED") {
+        ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
+      } else if ((code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") && deviceIdForInvalidation) {
+        ctx.mobileDeviceRouteTable.invalidateDevice(nodeId, deviceIdForInvalidation);
+      }
       const mapped = mapMobileCuaRestError(err);
       if (mapped) {
         return c.json(
@@ -819,7 +838,12 @@ export function registerMobileCuaRoutes(app: Hono, ctx: HubContext): void {
         runResult,
       });
     } catch (err) {
-      ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, deviceIdForInvalidation);
+      const code = extractMobileCuaErrorCode(err);
+      if (code === "MOBILE_CUA_DISABLED") {
+        ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
+      } else if ((code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") && deviceIdForInvalidation) {
+        ctx.mobileDeviceRouteTable.invalidateDevice(nodeId, deviceIdForInvalidation);
+      }
       const mapped = mapMobileCuaRestError(err);
       if (mapped) {
         return c.json(

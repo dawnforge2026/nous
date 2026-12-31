@@ -1215,25 +1215,40 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
       denyAllowSession: true,
     });
 
-    // Cloud TCP device gets read allow_l1 and write Soft L2 with bounded 1h TTL
+    // Cloud TCP device AND unprotected USB phone are Default-Allow (allow_l1)
     expect(evaluateMobileCuaPolicy(policy, { device: cloudPhone }, "read")).toMatchObject({
       allowed: true,
       policyDecision: "allow_l1",
       denyAllowSession: false,
-      matchedRuleId: "cloud-tcp",
     });
     expect(evaluateMobileCuaPolicy(policy, { device: cloudPhone }, "write")).toMatchObject({
       allowed: true,
-      policyDecision: "require_l2",
+      policyDecision: "allow_l1",
       denyAllowSession: false,
-      approvalRuleId: "mobile_device_write",
-      grantTtlMs: 3_600_000,
+    });
+    expect(evaluateMobileCuaPolicy(policy, { device: usbUnknownPhone }, "write")).toMatchObject({
+      allowed: true,
+      policyDecision: "allow_l1",
+      denyAllowSession: false,
     });
 
-    // Sensitive foreground app (`banking`) ALWAYS escalates to Hard L2 (`mobile_sensitive_app`)
+    // Banking foreground app defaults to deny, or single-use confirm when bankingAppAction="confirm"
     expect(
       evaluateMobileCuaPolicy(
         policy,
+        { device: { ...cloudPhone, foregroundApp: "com.chase.mobile" } },
+        "read",
+      ),
+    ).toMatchObject({
+      allowed: false,
+      reason: "APP_DENYLISTED",
+      policyDecision: "deny",
+      denyAllowSession: true,
+      sensitiveCategory: "banking",
+    });
+    expect(
+      evaluateMobileCuaPolicy(
+        { ...policy, bankingAppAction: "confirm" },
         { device: { ...cloudPhone, foregroundApp: "com.chase.mobile" } },
         "read",
       ),
@@ -1245,12 +1260,21 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
       sensitiveCategory: "banking",
     });
 
-    // Unknown USB real phone stays Hard L2 by default
-    expect(evaluateMobileCuaPolicy(policy, { device: usbUnknownPhone }, "write")).toMatchObject({
-      allowed: true,
-      policyDecision: "require_l2",
-      denyAllowSession: true,
-    });
+    // system_settings and messaging are NOT blocked by default
+    expect(
+      evaluateMobileCuaPolicy(
+        policy,
+        { device: { ...cloudPhone, foregroundApp: "com.android.settings" } },
+        "write",
+      ),
+    ).toMatchObject({ allowed: true, policyDecision: "allow_l1" });
+    expect(
+      evaluateMobileCuaPolicy(
+        policy,
+        { device: { ...cloudPhone, foregroundApp: "com.whatsapp" } },
+        "write",
+      ),
+    ).toMatchObject({ allowed: true, policyDecision: "allow_l1" });
 
     // 2. deviceCache hit avoids redundant listDevices()/getForegroundApp() AND stream frames skip resolveDevice()
     let nowMs = 10_000;

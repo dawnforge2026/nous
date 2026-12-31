@@ -7,7 +7,6 @@ import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
 import {
   MOBILE_CUA_ERROR_HTTP_STATUS,
-  MobileCuaPreflightCache,
   MobileDeviceRouteTable,
   sanitizeMobileCuaToolInput,
 } from "./mobile-cua-helpers.js";
@@ -142,7 +141,7 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     return { status: res.status, isError: Boolean(json.result?.isError || json.error), text };
   }
 
-  it("covers exhaustive HTTP status mapping, input scrubbing, and fail-closed MobileCuaPreflightCache", () => {
+  it("covers exhaustive HTTP status mapping and input scrubbing", () => {
     expect(Object.keys(MOBILE_CUA_ERROR_HTTP_STATUS).sort()).toEqual(
       [...MobileCuaErrorCodeSchema.options].sort(),
     );
@@ -187,51 +186,6 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(sanitizeMobileCuaToolInput("nous_knowledge_search", { text: "keep" })).toEqual({
       text: "keep",
     });
-
-    // MobileCuaPreflightCache: ONLY caches non-sensitive allow_l1; never caches L2, deny, or sensitive
-    const cache = new MobileCuaPreflightCache({ ttlMs: 5_000 });
-    const allowRes = {
-      allowed: true,
-      policyDecision: "allow_l1" as const,
-      denyAllowSession: false,
-      sensitiveCategory: "none" as const,
-    };
-    expect(cache.set("n1", 1, "emu-1", "write", allowRes, 1000)).toBe(true);
-    expect(cache.get("n1", 1, "emu-1", "write", 2000)).toEqual(allowRes);
-    // Connection gen change auto-invalidates
-    expect(cache.get("n1", 2, "emu-1", "write", 2000)).toBeUndefined();
-
-    // L2, deny, and sensitive are NEVER cached
-    expect(
-      cache.set(
-        "n1",
-        1,
-        "emu-2",
-        "write",
-        { allowed: true, policyDecision: "require_l2", denyAllowSession: true, sensitiveCategory: "none" },
-        1000,
-      ),
-    ).toBe(false);
-    expect(
-      cache.set(
-        "n1",
-        1,
-        "emu-3",
-        "write",
-        { allowed: false, policyDecision: "deny", reason: "APP_DENYLISTED", denyAllowSession: true },
-        1000,
-      ),
-    ).toBe(false);
-    expect(
-      cache.set(
-        "n1",
-        1,
-        "real-1",
-        "write",
-        { allowed: true, policyDecision: "allow_l1", denyAllowSession: false, sensitiveCategory: "banking" },
-        1000,
-      ),
-    ).toBe(false);
   });
 
   it("enforces 7 MCP tools, L0 hard-block (0 preflight RPC), MOBILE_CUA_DISABLED, REAL_DEVICE_NOT_ALLOWED, APP_DENYLISTED, L2 redaction, 15m ArtifactRef, preflight cache & REST/CORS", async () => {
@@ -297,58 +251,59 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
         }
         if (method === "mobile.preflight") {
           preflightCalls += 1;
+          return {
+            error: {
+              code: -32601,
+              message: "mobile.preflight should not be called in PR-2 direct-RPC mode",
+            },
+          };
+        }
+        if (
+          method === "mobile.snapshot" ||
+          method === "mobile.screenshot" ||
+          method === "mobile.action" ||
+          method === "mobile.script"
+        ) {
           if (mode === "disabled") {
             return {
-              result: {
-                allowed: false,
-                reason: "MOBILE_CUA_DISABLED",
-                policyDecision: "deny",
-                denyAllowSession: true,
+              error: {
+                code: MOBILE_CUA_JSONRPC_ERROR_CODES.MOBILE_CUA_DISABLED,
+                message: "[MOBILE_CUA_DISABLED] Mobile CUA disabled",
+                data: { errorCode: "MOBILE_CUA_DISABLED" },
               },
             };
           }
           if (mode === "real_blocked") {
             return {
-              result: {
-                allowed: false,
-                reason: "REAL_DEVICE_NOT_ALLOWED",
-                policyDecision: "deny",
-                denyAllowSession: true,
+              error: {
+                code: MOBILE_CUA_JSONRPC_ERROR_CODES.DEVICE_PROTECTED,
+                message: "[DEVICE_PROTECTED] Protected personal device",
+                data: { errorCode: "DEVICE_PROTECTED" },
               },
             };
           }
           if (mode === "app_denied") {
             return {
-              result: {
-                allowed: false,
-                reason: "APP_DENYLISTED",
-                policyDecision: "deny",
-                denyAllowSession: true,
+              error: {
+                code: MOBILE_CUA_JSONRPC_ERROR_CODES.APP_DENYLISTED,
+                message: "[APP_DENYLISTED] Password manager blocked",
+                data: { errorCode: "APP_DENYLISTED" },
               },
             };
           }
-          if (mode === "require_l2") {
+          if (mode === "require_l2" && params.confirmedByOwner !== true) {
             return {
-              result: {
-                allowed: true,
-                policyDecision: "require_l2",
-                denyAllowSession: true,
-                device: sampleDevice,
-                foregroundApp: "com.example.demo",
-                sensitiveCategory: "none",
+              error: {
+                code: MOBILE_CUA_JSONRPC_ERROR_CODES.CONFIRMATION_REQUIRED,
+                message: "[CONFIRMATION_REQUIRED] Protected device requires single-use owner confirmation",
+                data: {
+                  errorCode: "CONFIRMATION_REQUIRED",
+                  approvalRuleId: "mobile_protected_device",
+                  deviceProtected: true,
+                },
               },
             };
           }
-          return {
-            result: {
-              allowed: true,
-              policyDecision: "allow_l1",
-              denyAllowSession: false,
-              device: sampleDevice,
-              foregroundApp: "com.example.demo",
-              sensitiveCategory: "none",
-            },
-          };
         }
         if (method === "mobile.snapshot") {
           return {
@@ -470,13 +425,13 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(disabledRes.isError).toBe(true);
     expect(disabledRes.text).toContain("MOBILE_CUA_DISABLED");
 
-    // 3. allowRealDevices: false -> REAL_DEVICE_NOT_ALLOWED
+    // 3. protectedDevices(deny) -> DEVICE_PROTECTED
     mode = "real_blocked";
     const realBlocked = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_snapshot", {
       deviceId: "real-phone-1",
     });
     expect(realBlocked.isError).toBe(true);
-    expect(realBlocked.text).toContain("REAL_DEVICE_NOT_ALLOWED");
+    expect(realBlocked.text).toContain("DEVICE_PROTECTED");
 
     // 4. APP_DENYLISTED hard-deny
     mode = "app_denied";
@@ -487,7 +442,7 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(appDenied.isError).toBe(true);
     expect(appDenied.text).toContain("APP_DENYLISTED");
 
-    // 5. allow_l1 preflight cache hits on repeated writes + screenshot returns 15m TTL ArtifactRef with ZERO base64
+    // 5. Direct-RPC Default-Allow (ZERO preflight RPCs) + screenshot returns 15m TTL ArtifactRef with ZERO base64
     mode = "allow_l1";
     preflightCalls = 0;
     const shotRes = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_screenshot", {
@@ -500,8 +455,6 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(shotParsed.downloadUrl).toContain("/api/v1/artifacts/");
     expect(shotParsed.expiresAt).toBeGreaterThan(Date.now() + 60_000);
 
-    // Two consecutive writes -> only 1 mobile.preflight RPC (second is cache hit!)
-    preflightCalls = 0;
     const act1 = await callMcp(hub, baseUrl, sessL1.id, "nous_mobile_act", {
       deviceId: "emulator-5554",
       action: "back",
@@ -514,11 +467,10 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(act1.isError).toBe(false);
     expect(act2.isError).toBe(false);
     expect(act2.text).not.toContain(PNG_1X1_BASE64);
-    expect(preflightCalls).toBe(1);
+    expect(preflightCalls).toBe(0);
 
-    // 6. Per-device L2 approval redacts raw text in approval summary!
+    // 6. Per-device confirmation redacts raw text in approval summary!
     mode = "require_l2";
-    hub.mobileCuaPreflightCache.clear();
     const secretTyped = "TopSecretPin_778899";
     const pendingAct = callMcp(hub, baseUrl, sessL1.id, "nous_mobile_act", {
       deviceId: "emulator-5554",
@@ -530,7 +482,6 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     const pendingApprovals = hub.orchestrator.listPendingApprovals(10);
     expect(pendingApprovals).toHaveLength(1);
     expect(pendingApprovals[0]!.summary).not.toContain(secretTyped);
-    expect(pendingApprovals[0]!.summary).toContain("[redacted text, 19 chars]");
     expect(JSON.stringify(pendingApprovals[0]!.rawInput)).not.toContain(secretTyped);
     hub.orchestrator.resolveApproval({
       approvalId: pendingApprovals[0]!.approvalId,
@@ -686,6 +637,19 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
           };
         }
         if (method === "mobile.flow_run") {
+          if (flowMode === "require_l2" && params.confirmedByOwner !== true) {
+            return {
+              error: {
+                code: MOBILE_CUA_JSONRPC_ERROR_CODES.CONFIRMATION_REQUIRED,
+                message: "[CONFIRMATION_REQUIRED] Protected device requires confirmation",
+                data: {
+                  errorCode: "CONFIRMATION_REQUIRED",
+                  approvalRuleId: "mobile_protected_device",
+                  deviceProtected: true,
+                },
+              },
+            };
+          }
           const p = params as { flow: { slug: string; version: number; steps: unknown[] } };
           return {
             result: {
@@ -781,9 +745,8 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(runRes.text).not.toContain(PNG_1X1_BASE64);
     expect(JSON.parse(runRes.text).finalScreenshot.artifactId).toBeTruthy();
 
-    // L2 approval redacts `inputs`
+    // Confirmation redacts `inputs`
     flowMode = "require_l2";
-    hub.mobileCuaPreflightCache.clear();
     const secretVal = "TopSecretFlowVal#88";
     const pendingRun = callMcp(hub, baseUrl, sessL1.id, "nous_mobile_flow", {
       action: "run",
@@ -935,15 +898,40 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
             },
           };
         }
-        // Live sensitive app shift triggers POLICY_ESCALATION_REQUIRED when Hub sent soft_l2/allow_l1
-        if (sensitiveAppActive && params.policyAssumedTier !== "hard_l2") {
-          return {
-            error: {
-              code: MOBILE_CUA_JSONRPC_ERROR_CODES.POLICY_ESCALATION_REQUIRED,
-              message: "[POLICY_ESCALATION_REQUIRED] Foreground shifted to banking app",
-              data: { errorCode: "POLICY_ESCALATION_REQUIRED" },
-            },
-          };
+        // PR-2 direct-RPC: Node returns CONFIRMATION_REQUIRED (-32118) only for protectedDevices(confirm) or banking(confirm)
+        if (
+          method === "mobile.snapshot" ||
+          method === "mobile.screenshot" ||
+          method === "mobile.action" ||
+          method === "mobile.script" ||
+          method === "mobile.flow_run"
+        ) {
+          if (protectedMode && params.confirmedByOwner !== true) {
+            return {
+              error: {
+                code: MOBILE_CUA_JSONRPC_ERROR_CODES.CONFIRMATION_REQUIRED,
+                message: "[CONFIRMATION_REQUIRED] Protected device requires single-use owner confirmation",
+                data: {
+                  errorCode: "CONFIRMATION_REQUIRED",
+                  approvalRuleId: "mobile_protected_device",
+                  deviceProtected: true,
+                },
+              },
+            };
+          }
+          if (sensitiveAppActive && params.confirmedByOwner !== true) {
+            return {
+              error: {
+                code: MOBILE_CUA_JSONRPC_ERROR_CODES.CONFIRMATION_REQUIRED,
+                message: "[CONFIRMATION_REQUIRED] Banking app requires single-use owner confirmation",
+                data: {
+                  errorCode: "CONFIRMATION_REQUIRED",
+                  approvalRuleId: "mobile_sensitive_app",
+                  sensitiveCategory: "banking",
+                },
+              },
+            };
+          }
         }
         if (method === "mobile.snapshot") {
           return {
@@ -1196,32 +1184,16 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
       nodeId: "n2",
     });
 
-    // 2. Unified Soft L2 grant on real TCP cloud device (NO blanket kind === "real" Hard L2 override!)
-    const actPending = callMcp(hub, baseUrl, sess.id, "nous_mobile_act", {
+    // 2. Default-Allow direct execution on cloud TCP device (ZERO L2 prompts, ZERO preflight RPCs, inlineImage & screenshotQuality forwarded!)
+    const actDone = await callMcp(hub, baseUrl, sess.id, "nous_mobile_act", {
       deviceId: "10.0.1.50:39123",
       action: "back",
       finalObserve: "screenshot",
       inlineImage: true,
     });
-    await new Promise((r) => setTimeout(r, 80));
-    const pending1 = hub.orchestrator.listPendingApprovals(10);
-    expect(pending1).toHaveLength(1);
-    expect(pending1[0]!.matchedRule).toBe("mobile_device_write");
-    expect(pending1[0]!.denyAllowSession).toBe(false);
-    expect(pending1[0]!.grantScopeHint).toBe("rule:mobile_device_write:mobile:node-fleet-a:10.0.1.50:39123");
-    const resolvedGrant = hub.orchestrator.resolveApproval({
-      approvalId: pending1[0]!.approvalId,
-      sessionId: sess.id,
-      decision: "allow_session",
-      resolvedBy: "owner",
-    });
-    expect(resolvedGrant.grant?.expiresAt).toBeGreaterThan(Date.now());
-    const actDone = await actPending;
     expect(actDone.isError).toBe(false);
     expect(forwardedInlineFlags.action).toBe(true);
 
-    // Subsequent snapshot, screenshot, script (with screenshotQuality), and flow ALL reuse the ONE unified grant with ZERO extra L2 prompts!
-    const preflightBeforeBurst = preflightCallsNodeA;
     const snap2 = await callMcp(hub, baseUrl, sess.id, "nous_mobile_snapshot", {
       deviceId: "10.0.1.50:39123",
     });
@@ -1251,11 +1223,10 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     });
     expect(flow2.isError).toBe(false);
     expect(forwardedInlineFlags.flow_run).toBe(true);
-    // Lease-aware Soft L2 cache avoided redundant preflight scans across all 4 calls!
-    expect(preflightCallsNodeA - preflightBeforeBurst).toBeLessThanOrEqual(1);
+    expect(preflightCallsNodeA).toBe(0);
 
-    // 3. Live sensitive app shift -> Node throws POLICY_ESCALATION_REQUIRED (-32118) ->
-    //    Hub invalidates cache and immediately triggers Hard L2 (`mobile_sensitive_app`, immune to ruleOverrides & allow_session)!
+    // 3. Banking app (confirm) -> Node throws CONFIRMATION_REQUIRED (-32118) ->
+    //    Hub prompts non-cacheable single-use confirmation (`mobile_sensitive_app`) and replays with confirmedByOwner=true!
     sensitiveAppActive = true;
     const escalatedCall = callMcp(hub, baseUrl, sess.id, "nous_mobile_act", {
       deviceId: "10.0.1.50:39123",
@@ -1276,44 +1247,41 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
     expect(escalatedDone.isError).toBe(false);
     sensitiveAppActive = false;
 
-    // 4. Instant revocation invalidation: revoking the grant forces L2 prompt on next call
-    expect(resolvedGrant.grant?.id).toBeTruthy();
-    hub.orchestrator.revokeApprovalGrant(resolvedGrant.grant!.id);
-    const afterRevokeCall = callMcp(hub, baseUrl, sess.id, "nous_mobile_act", {
-      deviceId: "10.0.1.50:39123",
-      action: "back",
-    });
-    await new Promise((r) => setTimeout(r, 80));
-    const pendingAfterRevoke = hub.orchestrator.listPendingApprovals(10);
-    expect(pendingAfterRevoke).toHaveLength(1);
-    hub.orchestrator.resolveApproval({
-      approvalId: pendingAfterRevoke[0]!.approvalId,
-      sessionId: sess.id,
-      decision: "reject",
-      resolvedBy: "owner",
-    });
-    const revokedRes = await afterRevokeCall;
-    expect(revokedRes.isError).toBe(true);
-    expect(revokedRes.text).toContain("L2_APPROVAL_REJECTED");
-
-    // 5. `protectedDevices` (`mobile_protected_device`) stays Hard L2 despite bot `ruleOverrides: { mobile_protected_device: "allow_l1" }`
+    // 4. `protectedDevices` (`mobile_protected_device`) requires non-cacheable single-use confirmation on EVERY call!
     protectedMode = true;
-    hub.mobileCuaPreflightCache.clear();
-    const protCall = callMcp(hub, baseUrl, sess.id, "nous_mobile_snapshot", {
+    const protCall1 = callMcp(hub, baseUrl, sess.id, "nous_mobile_snapshot", {
       deviceId: "10.0.1.50:39123",
     });
     await new Promise((r) => setTimeout(r, 80));
-    const pendingProt = hub.orchestrator.listPendingApprovals(10);
-    expect(pendingProt).toHaveLength(1);
-    expect(pendingProt[0]!.matchedRule).toBe("mobile_protected_device");
-    expect(pendingProt[0]!.denyAllowSession).toBe(true);
+    const pendingProt1 = hub.orchestrator.listPendingApprovals(10);
+    expect(pendingProt1).toHaveLength(1);
+    expect(pendingProt1[0]!.matchedRule).toBe("mobile_protected_device");
+    expect(pendingProt1[0]!.denyAllowSession).toBe(true);
     hub.orchestrator.resolveApproval({
-      approvalId: pendingProt[0]!.approvalId,
+      approvalId: pendingProt1[0]!.approvalId,
+      sessionId: sess.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+    });
+    expect((await protCall1).isError).toBe(false);
+
+    // Second call on protected device MUST prompt again (non-cacheable single-use confirmation!)
+    const protCall2 = callMcp(hub, baseUrl, sess.id, "nous_mobile_snapshot", {
+      deviceId: "10.0.1.50:39123",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const pendingProt2 = hub.orchestrator.listPendingApprovals(10);
+    expect(pendingProt2).toHaveLength(1);
+    expect(pendingProt2[0]!.matchedRule).toBe("mobile_protected_device");
+    expect(pendingProt2[0]!.denyAllowSession).toBe(true);
+    hub.orchestrator.resolveApproval({
+      approvalId: pendingProt2[0]!.approvalId,
       sessionId: sess.id,
       decision: "reject",
       resolvedBy: "owner",
     });
-    const protRes = await protCall;
+    const protRes = await protCall2;
     expect(protRes.isError).toBe(true);
+    expect(protRes.text).toContain("L2_APPROVAL_REJECTED");
   });
 });

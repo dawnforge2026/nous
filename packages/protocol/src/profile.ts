@@ -7,15 +7,10 @@ import {
   isCloudPortAllowedForBoundary,
   isLoopbackHostname,
 } from "./cloud-port.js";
-import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.js";
+import { DesktopCuaPolicySchema } from "./desktop-cua.js";
 import {
-  extractMobileCuaClaimDomains,
-  isSafeMobileDeviceIdPattern,
-  mobileCuaClaimsCanOverlap,
   MobileCuaPolicySchema,
   normalizeMobileCuaDeviceId,
-  parseMobileDeviceHostPort,
-  type MobileCuaClaimDomain,
 } from "./mobile-cua.js";
 import { FederationHttpUrlSchema, isSafeFederationHttpUrl } from "./federation.js";
 import {
@@ -311,9 +306,11 @@ export const NousProfileConfigSchema = z.object({
     publicBaseUrl: z.string().url().optional(),
     /** Default OS-level sandbox wrapping for ACP turns (defaults to false; ACP CLIs manage internal sandboxes and require LLM API network access). */
     defaultUseSandbox: z.boolean().default(false),
-    /** Explicitly allow Desktop CUA (`computer.*`) RPC over non-loopback cleartext ws:// links (for trusted private LANs without TLS). Defaults to false (fail-closed). */
+    /** Unified opt-in to allow plaintext ws:// CUA RPCs over public non-private IP addresses. Private-LAN/Tailscale/loopback sockets are permitted directly without enabling this. Defaults to false (fail-closed). */
+    allowPublicInsecureCuaTransport: z.boolean().default(false),
+    /** @deprecated Backward-compatible alias for `allowPublicInsecureCuaTransport` (Desktop CUA). Defaults to false. */
     allowInsecureDesktopCuaTransport: z.boolean().default(false),
-    /** Explicitly allow Mobile CUA (`mobile.*`) RPC over non-loopback cleartext ws:// links (for trusted private LANs without TLS). Defaults to false (fail-closed). */
+    /** @deprecated Backward-compatible alias for `allowPublicInsecureCuaTransport` (Mobile CUA). Defaults to false. */
     allowInsecureMobileCuaTransport: z.boolean().default(false),
     /** Optional static external MCP servers injected into turns alongside the Hub's built-in `nous-hub` MCP server. */
     mcpServers: z.array(McpServerConfigSchema).default([]),
@@ -446,6 +443,7 @@ export type BinaryManifest = z.infer<typeof BinaryManifestSchema>;
 export interface ProfileIsolationReport {
   isolated: boolean;
   violations: string[];
+  warnings?: string[];
 }
 
 /**
@@ -600,6 +598,7 @@ export function assertProfilesPhysicallyIsolated(
   profiles: NousProfileConfig[],
 ): ProfileIsolationReport {
   const violations: string[] = [];
+  const warnings: string[] = [];
 
   for (let i = 0; i < profiles.length; i++) {
     for (let j = i + 1; j < profiles.length; j++) {
@@ -786,242 +785,43 @@ export function assertProfilesPhysicallyIsolated(
     }
   }
 
-  // Dual-instance shared desktop isolation (AGENTS.md §4.8):
-  // If >= 2 co-resident profiles enable native Desktop CUA on the same OS desktop session,
-  // every enabled profile must lock down to `allowlist_only` with `allowUnlistedApps: false`
-  // and a non-empty allowlist, and normalized `allowlistApps` sets must be strictly mutually disjoint.
+  // Dual-instance co-resident CUA isolation guard (AGENTS.md §4.8):
+  // When >= 2 profiles co-reside on the same host, at most 1 profile may enable Default-Allow
+  // Desktop CUA / Mobile CUA unless extra profiles explicitly opt in via `allowCoResidentCua: true`.
   const desktopCuaEnabled = profiles.filter((p) => p.node.desktopCua?.enabled === true);
   if (desktopCuaEnabled.length >= 2) {
-    const normalizedAllowlists: Array<Set<string>> = [];
-    for (const prof of desktopCuaEnabled) {
-      const policy = prof.node.desktopCua!;
-      if (policy.allowUnlistedApps === true) {
-        violations.push(
-          `[${prof.profile}] node.desktopCua.allowUnlistedApps must be false when multiple co-resident profiles enable desktopCua`,
-        );
-      }
-      if (policy.mode !== "allowlist_only") {
-        violations.push(
-          `[${prof.profile}] node.desktopCua.mode must be "allowlist_only" (got "${policy.mode}") when multiple co-resident profiles enable desktopCua`,
-        );
-      }
-
-      const normalizedSet = new Set<string>();
-      for (const rule of policy.allowlistApps) {
-        const norm = normalizeDesktopCuaAppId(rule.appId);
-        if (!norm) continue;
-        if (norm.includes("*")) {
-          violations.push(
-            `[${prof.profile}] node.desktopCua.allowlistApps must not contain wildcard "${rule.appId}" when multiple co-resident profiles enable desktopCua`,
-          );
-          continue;
-        }
-        normalizedSet.add(norm);
-      }
-
-      if (normalizedSet.size === 0) {
-        violations.push(
-          `[${prof.profile}] node.desktopCua.allowlistApps must be non-empty when multiple co-resident profiles enable desktopCua`,
-        );
-      }
-      normalizedAllowlists.push(normalizedSet);
-    }
-
-    for (let i = 0; i < desktopCuaEnabled.length; i++) {
-      for (let j = i + 1; j < desktopCuaEnabled.length; j++) {
-        const a = desktopCuaEnabled[i]!;
-        const b = desktopCuaEnabled[j]!;
-        const setA = normalizedAllowlists[i]!;
-        const setB = normalizedAllowlists[j]!;
-        const overlapping: string[] = [];
-        for (const appId of setA) {
-          if (setB.has(appId)) {
-            overlapping.push(appId);
-          }
-        }
-        if (overlapping.length > 0) {
-          violations.push(
-            `[${a.profile} <-> ${b.profile}] overlapping node.desktopCua.allowlistApps: ${overlapping.sort().join(", ")}`,
-          );
-        }
-      }
+    const withoutOptIn = desktopCuaEnabled.filter((p) => p.node.desktopCua?.allowCoResidentCua !== true);
+    if (withoutOptIn.length > 1) {
+      const names = withoutOptIn.map((p) => `"${p.profile}"`).join(", ");
+      violations.push(
+        `[${withoutOptIn.map((p) => p.profile).join(" <-> ")}] multiple co-resident profiles (${names}) enable Default-Allow node.desktopCua; at most 1 profile may enable it unless extra profiles explicitly set allowCoResidentCua: true`,
+      );
     }
   }
 
-  // Dual-instance shared Mobile CUA isolation (AGENTS.md §4.8):
-  // If >= 2 co-resident profiles enable Mobile CUA, every enabled profile must lock down to
-  // `allowlist_only` with `allowUnlistedDevices: false`, wildcard-free `allowlistDevices`,
-  // non-empty declared claims (`allowlistDevices` or active `deviceRules`), strictly disjoint
-  // symbolic claim domains (`platform × kind × transport × exactId × CIDR × portRange × prefix`),
-  // and zero cross-profile `protectedDevices` / `denylistDevices` intrusion.
   const mobileCuaEnabled = profiles.filter((p) => p.node.mobileCua?.enabled === true);
   if (mobileCuaEnabled.length >= 2) {
-    const normalizedDeviceAllowlists: Array<Set<string>> = [];
-    const profileClaims: Array<MobileCuaClaimDomain[]> = [];
-    const profileProtectedAndDenied: Array<Array<{ kind: "protectedDevices" | "denylistDevices"; deviceId: string; claim: MobileCuaClaimDomain }>> = [];
-
-    for (const prof of mobileCuaEnabled) {
-      const policy = prof.node.mobileCua!;
-      if (policy.allowUnlistedDevices === true) {
-        violations.push(
-          `[${prof.profile}] node.mobileCua.allowUnlistedDevices must be false when multiple co-resident profiles enable mobileCua`,
-        );
-      }
-      if (policy.mode !== "allowlist_only") {
-        violations.push(
-          `[${prof.profile}] node.mobileCua.mode must be "allowlist_only" (got "${policy.mode}") when multiple co-resident profiles enable mobileCua`,
-        );
-      }
-
-      const normalizedSet = new Set<string>();
-      for (const rule of policy.allowlistDevices) {
-        const norm = normalizeMobileCuaDeviceId(rule.deviceId);
-        if (!norm) continue;
-        if (norm.includes("*")) {
-          violations.push(
-            `[${prof.profile}] node.mobileCua.allowlistDevices must not contain wildcard "${rule.deviceId}" when multiple co-resident profiles enable mobileCua`,
-          );
-          continue;
-        }
-        normalizedSet.add(norm);
-      }
-
-      for (const rule of policy.deviceRules) {
-        if (rule.match.deviceIdPattern && !isSafeMobileDeviceIdPattern(rule.match.deviceIdPattern)) {
-          violations.push(
-            `[${prof.profile}] node.mobileCua.deviceRules[${rule.id}].match.deviceIdPattern must not contain bare wildcard "${rule.match.deviceIdPattern}"`,
-          );
-        }
-      }
-
-      const claims = extractMobileCuaClaimDomains(policy).filter(
-        (c) => !(c.exactId && c.exactId.includes("*")),
+    const withoutOptIn = mobileCuaEnabled.filter((p) => p.node.mobileCua?.allowCoResidentCua !== true);
+    if (withoutOptIn.length > 1) {
+      const names = withoutOptIn.map((p) => `"${p.profile}"`).join(", ");
+      violations.push(
+        `[${withoutOptIn.map((p) => p.profile).join(" <-> ")}] multiple co-resident profiles (${names}) enable Default-Allow node.mobileCua; at most 1 profile may enable it unless extra profiles explicitly set allowCoResidentCua: true`,
       );
-      if (normalizedSet.size === 0 && claims.length === 0) {
-        violations.push(
-          `[${prof.profile}] node.mobileCua.allowlistDevices or deviceRules must be non-empty when multiple co-resident profiles enable mobileCua`,
-        );
-      }
-      normalizedDeviceAllowlists.push(normalizedSet);
-      profileClaims.push(claims);
-
-      const protectedEntries: Array<{
-        kind: "protectedDevices" | "denylistDevices";
-        deviceId: string;
-        claim: MobileCuaClaimDomain;
-      }> = [];
-      for (const pRule of policy.protectedDevices) {
-        const norm = normalizeMobileCuaDeviceId(pRule.deviceId);
-        if (!norm) continue;
-        const parsedHost = parseMobileDeviceHostPort(norm);
-        protectedEntries.push({
-          kind: "protectedDevices",
-          deviceId: norm,
-          claim: {
-            source: `protectedDevices:${pRule.deviceId}`,
-            exactId: norm,
-            ...(parsedHost?.ipv4 !== null && parsedHost?.ipv4 !== undefined
-              ? {
-                  cidr: {
-                    cidr: `${parsedHost.host}/32`,
-                    prefix: 32,
-                    start: parsedHost.ipv4,
-                    end: parsedHost.ipv4,
-                  },
-                }
-              : {}),
-            ...(parsedHost?.port !== null && parsedHost?.port !== undefined
-              ? { portRange: { min: parsedHost.port, max: parsedHost.port } }
-              : {}),
-          },
-        });
-      }
-      for (const rawDenied of policy.denylistDevices) {
-        const norm = normalizeMobileCuaDeviceId(rawDenied);
-        if (!norm) continue;
-        const parsedHost = parseMobileDeviceHostPort(norm);
-        protectedEntries.push({
-          kind: "denylistDevices",
-          deviceId: norm,
-          claim: {
-            source: `denylistDevices:${rawDenied}`,
-            exactId: norm,
-            ...(parsedHost?.ipv4 !== null && parsedHost?.ipv4 !== undefined
-              ? {
-                  cidr: {
-                    cidr: `${parsedHost.host}/32`,
-                    prefix: 32,
-                    start: parsedHost.ipv4,
-                    end: parsedHost.ipv4,
-                  },
-                }
-              : {}),
-            ...(parsedHost?.port !== null && parsedHost?.port !== undefined
-              ? { portRange: { min: parsedHost.port, max: parsedHost.port } }
-              : {}),
-          },
-        });
-      }
-      profileProtectedAndDenied.push(protectedEntries);
     }
 
+    const protectedSignature = (prof: NousProfileConfig): string =>
+      (prof.node.mobileCua?.protectedDevices ?? [])
+        .map((r) => `${normalizeMobileCuaDeviceId(r.deviceId)}=${r.action}`)
+        .sort()
+        .join(",");
     for (let i = 0; i < mobileCuaEnabled.length; i++) {
       for (let j = i + 1; j < mobileCuaEnabled.length; j++) {
         const a = mobileCuaEnabled[i]!;
         const b = mobileCuaEnabled[j]!;
-        const setA = normalizedDeviceAllowlists[i]!;
-        const setB = normalizedDeviceAllowlists[j]!;
-        const overlappingExact: string[] = [];
-        for (const deviceId of setA) {
-          if (setB.has(deviceId)) {
-            overlappingExact.push(deviceId);
-          }
-        }
-        if (overlappingExact.length > 0) {
-          violations.push(
-            `[${a.profile} <-> ${b.profile}] overlapping node.mobileCua.allowlistDevices: ${overlappingExact.sort().join(", ")}`,
+        if (protectedSignature(a) !== protectedSignature(b)) {
+          warnings.push(
+            `[${a.profile} <-> ${b.profile}] co-resident profiles have diverging node.mobileCua.protectedDevices; synchronize protectedDevices across profiles to keep personal devices consistently protected`,
           );
-        }
-
-        const claimsA = profileClaims[i]!;
-        const claimsB = profileClaims[j]!;
-        const exactOverlapSet = new Set(overlappingExact);
-        for (const claimA of claimsA) {
-          for (const claimB of claimsB) {
-            if (
-              claimA.exactId &&
-              claimB.exactId &&
-              claimA.exactId === claimB.exactId &&
-              exactOverlapSet.has(claimA.exactId)
-            ) {
-              continue;
-            }
-            if (mobileCuaClaimsCanOverlap(claimA, claimB)) {
-              violations.push(
-                `[${a.profile} <-> ${b.profile}] overlapping node.mobileCua claim domains: ${claimA.source} <-> ${claimB.source}`,
-              );
-            }
-          }
-        }
-
-        // Cross-profile protectedDevices / denylistDevices intrusion check
-        for (const entryA of profileProtectedAndDenied[i]!) {
-          for (const claimB of claimsB) {
-            if (mobileCuaClaimsCanOverlap(entryA.claim, claimB)) {
-              violations.push(
-                `[${a.profile} <-> ${b.profile}] ${b.profile} claim (${claimB.source}) intrudes on ${a.profile}.node.mobileCua.${entryA.kind} "${entryA.deviceId}"`,
-              );
-            }
-          }
-        }
-        for (const entryB of profileProtectedAndDenied[j]!) {
-          for (const claimA of claimsA) {
-            if (mobileCuaClaimsCanOverlap(entryB.claim, claimA)) {
-              violations.push(
-                `[${a.profile} <-> ${b.profile}] ${a.profile} claim (${claimA.source}) intrudes on ${b.profile}.node.mobileCua.${entryB.kind} "${entryB.deviceId}"`,
-              );
-            }
-          }
         }
       }
     }
@@ -1145,7 +945,11 @@ export function assertProfilesPhysicallyIsolated(
     }
   }
 
-  return { isolated: violations.length === 0, violations };
+  return {
+    isolated: violations.length === 0,
+    violations,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 export function ensureProfilesPhysicallyIsolated(profiles: NousProfileConfig[]): void {

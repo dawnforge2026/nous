@@ -1,6 +1,5 @@
 import { KnowledgeGuardError, redactSecrets } from "@nous/knowledge";
 import {
-  DESKTOP_CUA_FLOW_SLUG_REGEX,
   DesktopCuaActionParamsSchema,
   DesktopCuaActionResultSchema,
   DesktopCuaAppsParamsSchema,
@@ -15,8 +14,6 @@ import {
   DesktopCuaFlowSchema,
   DesktopCuaFocusPolicySchema,
   DesktopCuaPointSpaceSchema,
-  DesktopCuaPreflightParamsSchema,
-  DesktopCuaPreflightResultSchema,
   DesktopCuaScreenshotParamsSchema,
   DesktopCuaScreenshotResultSchema,
   DesktopCuaScriptParamsSchema,
@@ -30,9 +27,6 @@ import {
   type DesktopCuaActionResult,
   type DesktopCuaAppsResult,
   type DesktopCuaCapabilities,
-  type DesktopCuaErrorCode,
-  type DesktopCuaOperation,
-  type DesktopCuaPreflightResult,
   type DesktopCuaSnapshotResult,
   type DesktopCuaWindowsResult,
 } from "@nous/protocol";
@@ -41,12 +35,10 @@ import {
   buildMcpImageToolResult,
   createMcpRichToolResult,
   MCP_INLINE_IMAGE_MAX_BYTES,
-  type ControlledToolLevelDecision,
   type McpToolContentBlock,
 } from "../controlled-tools.js";
 import {
   applyDesktopCuaFlowHealPatch,
-  buildDesktopCuaApprovalSummary,
   DesktopCuaHubError,
   extractDesktopCuaErrorCode,
   formatRedactedDesktopCuaScript,
@@ -58,9 +50,12 @@ import {
 import type { DesktopCuaRpcMethod } from "../ws/node-bridge.js";
 
 /**
- * Registers the 14 `computer` (Native Desktop CUA) MCP tools with shared
- * L0 zero-RPC ceiling, short-TTL `allow_l1`-only preflight cache, monotonic
- * `resolveDesktopCuaLevel`, and per-app L2 scoping.
+ * Registers the 14 `computer` (Native Desktop CUA) MCP tools under Default-Allow:
+ * - Zero preflight RPCs and zero `DesktopCuaPreflightCache`: RPCs go directly to Node!
+ * - ControlledToolGateway enforces the hard L0 read-only ceiling (zero Node RPCs in L0).
+ * - Node evaluates the 3-step Default-Allow policy locally in 0ms (`DESKTOP_CUA_DISABLED`,
+ *   hardcoded OS-verified password/elevation denylist + user `denylistApps` -> `APP_DENYLISTED`,
+ *   else direct execution).
  */
 export function registerDesktopCuaMcpTools(ctx: HubContext): void {
   const resolveComputerNodeId = (args: Record<string, unknown>, sessionId: string): string => {
@@ -80,14 +75,9 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
     params: unknown,
     opts?: { timeoutMs?: number; windowId?: string },
   ): Promise<T> => {
-    try {
-      return await ctx.nodeBridge.callDesktopCuaRpc<T>(nodeId, method, params, {
-        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-      });
-    } catch (err) {
-      ctx.desktopCuaPreflightCache.invalidateOnError(err, nodeId, opts?.windowId);
-      throw err;
-    }
+    return await ctx.nodeBridge.callDesktopCuaRpc<T>(nodeId, method, params, {
+      ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    });
   };
 
   const desktopCuaPointInputSchema = {
@@ -114,121 +104,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       screenshotId: { type: "string" },
     },
     required: ["x", "y", "width", "height", "space"],
-  };
-
-  const resolveDesktopCuaLevel = async (
-    args: Record<string, unknown>,
-    toolCtx: { sessionId: string; isReadOnlyL0: boolean },
-    operation: DesktopCuaOperation,
-    opts?: { detail?: string; validateArgs?: () => void; targetKind?: "window" | "app" },
-  ): Promise<ControlledToolLevelDecision> => {
-    // Hard L0 ceiling must never trigger node preflight RPCs; ControlledToolGateway blocks L1/L2 for L0.
-    if (toolCtx.isReadOnlyL0) {
-      return { level: "L1" };
-    }
-    opts?.validateArgs?.();
-    const targetKind = opts?.targetKind ?? "window";
-    const windowId =
-      targetKind === "window" && typeof args.windowId === "string" ? args.windowId.trim() : "";
-    const appId =
-      typeof args.appId === "string" && args.appId.trim().length > 0 ? args.appId.trim() : undefined;
-    if (targetKind === "app") {
-      if (!appId) {
-        throw new Error("INVALID_ARGUMENT: `appId` must be a non-empty string");
-      }
-    } else if (!windowId) {
-      throw new Error("INVALID_ARGUMENT: `windowId` must be a non-empty string");
-    }
-    const targetNodeId = resolveComputerNodeId(args, toolCtx.sessionId);
-    const connectionGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
-
-    // Strictly fail-closed `allow_l1`-only window preflight cache (NEVER caches `launch_app`,
-    // `require_l2`, `deny`, or sensitive app categories; auto-invalidates on reconnect/TTL/error).
-    let preflight: DesktopCuaPreflightResult | undefined;
-    if (targetKind === "window" && connectionGen !== undefined) {
-      const cached = ctx.desktopCuaPreflightCache.get(
-        targetNodeId,
-        connectionGen,
-        windowId,
-        operation,
-      );
-      if (cached) {
-        ctx.nodeBridge.assertDesktopCuaTransportAllowed(targetNodeId);
-        preflight = cached;
-      }
-    }
-
-    if (!preflight) {
-      const preflightParams = DesktopCuaPreflightParamsSchema.parse(
-        targetKind === "app"
-          ? { appId, operation }
-          : {
-              windowId,
-              ...(appId ? { appId } : {}),
-              operation,
-            },
-      );
-      const rawPreflight = await callDesktopCuaRpcChecked<unknown>(
-        targetNodeId,
-        "computer.preflight",
-        preflightParams,
-        { timeoutMs: 20_000, ...(windowId ? { windowId } : {}) },
-      );
-      preflight = DesktopCuaPreflightResultSchema.parse(rawPreflight);
-
-      if (targetKind === "window" && connectionGen !== undefined) {
-        const currentGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
-        if (currentGen === connectionGen) {
-          ctx.desktopCuaPreflightCache.set(
-            targetNodeId,
-            connectionGen,
-            windowId,
-            operation,
-            preflight,
-          );
-        }
-      }
-    }
-
-    if (preflight.policyDecision === "deny" || !preflight.allowed) {
-      if (windowId) {
-        ctx.desktopCuaPreflightCache.invalidateWindow(targetNodeId, windowId);
-      }
-      const reason: DesktopCuaErrorCode = preflight.reason ?? "APP_NOT_ALLOWLISTED";
-      const targetLabel = preflight.app?.appId ?? (targetKind === "app" ? appId! : windowId);
-      throw new DesktopCuaHubError(reason, `Desktop CUA ${operation} blocked for "${targetLabel}"`, {
-        ...(windowId ? { windowId } : {}),
-        ...(preflight.app?.appId ? { appId: preflight.app.appId } : appId ? { appId } : {}),
-      });
-    }
-
-    if (preflight.policyDecision === "allow_l1") {
-      return { level: "L1" };
-    }
-
-    const verifiedAppId = preflight.app?.appId?.trim() || "unknown";
-    const sensitiveCategory = preflight.app?.sensitiveCategory ?? "none";
-    const isBenignLaunchApp =
-      targetKind === "app" &&
-      verifiedAppId !== "unknown" &&
-      sensitiveCategory === "none";
-    return {
-      level: "L2",
-      approvalScopeKey: verifiedAppId,
-      // For `nous_computer_launch_app` targeting non-sensitive, non-denylisted apps,
-      // escalate as Soft L2 (`denyAllowSession: false`) so `allow_session`/`allow_tree`
-      // and Bot/Node `ruleOverrides["hub_tool:nous_computer_launch_app"]` work cleanly;
-      // sensitive categories (terminal, system_settings, etc.) remain strictly Hard L2.
-      denyAllowSession: isBenignLaunchApp
-        ? false
-        : preflight.denyAllowSession || verifiedAppId === "unknown",
-      summary: buildDesktopCuaApprovalSummary({
-        operation,
-        appId: verifiedAppId,
-        windowTitle: preflight.windowTitle,
-        ...(opts?.detail ? { detail: opts.detail } : {}),
-      }),
-    };
   };
 
   // 1. L1: Query Desktop CUA capabilities & permission state on a Node
@@ -414,9 +289,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       commandPreview: `nous_computer_snapshot(windowId=${String(args.windowId ?? "")}, interactiveOnly=${String(args.interactiveOnly ?? true)}, delta=${String(args.delta ?? false)})`,
       matchedSnippet: `windowId=${String(args.windowId ?? "")}`,
     }),
-    {
-      resolveLevel: (args, toolCtx) => resolveDesktopCuaLevel(args, toolCtx, "read"),
-    },
   );
 
   // 5. L1 / per-app L2: Capture password-masked window screenshot stored in ArtifactStore (15m TTL, zero raw base64)
@@ -494,9 +366,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       commandPreview: `nous_computer_screenshot(windowId=${String(args.windowId ?? "")}, annotated=${String(args.annotated ?? false)}, format=${String(args.format ?? "jpeg")})`,
       matchedSnippet: `windowId=${String(args.windowId ?? "")}`,
     }),
-    {
-      resolveLevel: (args, toolCtx) => resolveDesktopCuaLevel(args, toolCtx, "screenshot"),
-    },
   );
 
   // 6. L1 / per-app L2: Click (left / double / right) on an element ref or image/normalized point
@@ -581,30 +450,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         commandPreview: `nous_computer_click(windowId=${String(args.windowId ?? "")}, button=${btn}, target=${target})`,
         matchedSnippet: `click:${btn}:${target}`,
       };
-    },
-    {
-      resolveLevel: (args, toolCtx) =>
-        resolveDesktopCuaLevel(args, toolCtx, "write", {
-          validateArgs: () => {
-            const rawButton = typeof args.button === "string" ? args.button.trim() : "left";
-            if (
-              rawButton !== "" &&
-              rawButton !== "left" &&
-              rawButton !== "double" &&
-              rawButton !== "right"
-            ) {
-              throw new Error(
-                `INVALID_ARGUMENT: \`button\` must be "left", "double", or "right" (got "${rawButton}")`,
-              );
-            }
-            const hasTarget = typeof args.target === "string" && args.target.trim().length > 0;
-            if (!hasTarget && args.point === undefined) {
-              throw new Error(
-                "INVALID_ARGUMENT: `nous_computer_click` requires either `target` or `point`",
-              );
-            }
-          },
-        }),
     },
   );
 
@@ -701,26 +546,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         matchedSnippet: redactedText,
       };
     },
-    {
-      resolveLevel: (args, toolCtx) => {
-        const mode = args.mode === "set_value" ? "set_value" : "type_text";
-        const textLen = typeof args.text === "string" ? args.text.length : 0;
-        return resolveDesktopCuaLevel(args, toolCtx, "write", {
-          detail: `${mode} ${formatRedactedDesktopCuaText(textLen)}`,
-          validateArgs: () => {
-            if (typeof args.text !== "string") {
-              throw new Error("INVALID_ARGUMENT: `text` must be a string");
-            }
-            const rawMode = typeof args.mode === "string" ? args.mode.trim() : "type_text";
-            if (rawMode !== "" && rawMode !== "type_text" && rawMode !== "set_value") {
-              throw new Error(
-                `INVALID_ARGUMENT: \`mode\` must be "type_text" or "set_value" (got "${rawMode}")`,
-              );
-            }
-          },
-        });
-      },
-    },
   );
 
   // 8. L1 / per-app L2: Press a key or key chord in a desktop window
@@ -786,23 +611,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         matchedSnippet: keysPreview || "press_key",
       };
     },
-    {
-      resolveLevel: (args, toolCtx) =>
-        resolveDesktopCuaLevel(args, toolCtx, "write", {
-          validateArgs: () => {
-            if (
-              !Array.isArray(args.keys) ||
-              args.keys.length === 0 ||
-              args.keys.length > 8 ||
-              args.keys.some((k) => typeof k !== "string" || k.trim().length === 0)
-            ) {
-              throw new Error(
-                "INVALID_ARGUMENT: `keys` must be a non-empty array of 1..8 key strings",
-              );
-            }
-          },
-        }),
-    },
   );
 
   // 9. L1 / per-app L2: Scroll within a desktop window or element
@@ -867,18 +675,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       commandPreview: `nous_computer_scroll(windowId=${String(args.windowId ?? "")}, direction=${String(args.direction ?? "")}, amount=${String(args.amount ?? "default")})`,
       matchedSnippet: `scroll:${String(args.direction ?? "")}`,
     }),
-    {
-      resolveLevel: (args, toolCtx) =>
-        resolveDesktopCuaLevel(args, toolCtx, "write", {
-          validateArgs: () => {
-            if (!DesktopCuaScrollDirectionSchema.safeParse(args.direction).success) {
-              throw new Error(
-                `INVALID_ARGUMENT: \`direction\` must be one of ${DesktopCuaScrollDirectionSchema.options.join(", ")}`,
-              );
-            }
-          },
-        }),
-    },
   );
 
   // 10. L1 / per-app L2: Bring a desktop window to the foreground
@@ -920,9 +716,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       commandPreview: `nous_computer_focus(windowId=${String(args.windowId ?? "")})`,
       matchedSnippet: `focus:${String(args.windowId ?? "")}`,
     }),
-    {
-      resolveLevel: (args, toolCtx) => resolveDesktopCuaLevel(args, toolCtx, "write"),
-    },
   );
 
   // 11. L1 / per-app L2: Move and/or resize a desktop window
@@ -980,18 +773,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
       commandPreview: `nous_computer_move_resize(windowId=${String(args.windowId ?? "")}, bounds=${JSON.stringify(args.bounds ?? {})})`,
       matchedSnippet: `move_resize:${String(args.windowId ?? "")}`,
     }),
-    {
-      resolveLevel: (args, toolCtx) =>
-        resolveDesktopCuaLevel(args, toolCtx, "write", {
-          validateArgs: () => {
-            if (!args.bounds || typeof args.bounds !== "object" || Array.isArray(args.bounds)) {
-              throw new Error(
-                "INVALID_ARGUMENT: `bounds` must be an object with { x, y, width, height }",
-              );
-            }
-          },
-        }),
-    },
   );
 
   // 12. L1 / per-app L2: Launch a desktop application by appId (app name / Bundle ID / .desktop ID / executable path)
@@ -1044,13 +825,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         commandPreview: `nous_computer_launch_app(appId=${safeAppId})`,
         matchedSnippet: `launch_app:${safeAppId}`,
       };
-    },
-    {
-      resolveLevel: (args, toolCtx) =>
-        resolveDesktopCuaLevel(args, toolCtx, "write", {
-          targetKind: "app",
-          detail: "launch_app",
-        }),
     },
   );
 
@@ -1212,22 +986,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         commandPreview: `nous_computer_script(windowId=${String(args.windowId ?? "")}, script=${redactedScript}, finalObserve=${finalObserve})`,
         matchedSnippet: redactedScript,
       };
-    },
-    {
-      resolveLevel: (args, toolCtx) => {
-        const scriptLen = typeof args.script === "string" ? args.script.length : 0;
-        return resolveDesktopCuaLevel(args, toolCtx, "write", {
-          detail: `script ${formatRedactedDesktopCuaScript(scriptLen)}`,
-          validateArgs: () => {
-            if (typeof args.script !== "string" || args.script.trim().length === 0) {
-              throw new Error("INVALID_ARGUMENT: `script` must be a non-empty string");
-            }
-            if (args.script.length > 16_384) {
-              throw new Error("INVALID_ARGUMENT: `script` must not exceed 16384 characters");
-            }
-          },
-        });
-      },
     },
   );
 
@@ -1674,67 +1432,6 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
         commandPreview: `nous_computer_flow(action=${action}${slug ? `, slug=${slug}` : ""}${args.windowId ? `, windowId=${String(args.windowId)}` : ""}${inputsSummary})`,
         matchedSnippet: `flow:${action}${slug ? `:${slug}` : ""}`,
       };
-    },
-    {
-      resolveLevel: async (args, toolCtx) => {
-        // Hard L0 ceiling must never trigger node preflight RPCs
-        if (toolCtx.isReadOnlyL0) {
-          return { level: "L1" };
-        }
-        const action = typeof args.action === "string" ? args.action.trim() : "";
-        if (action === "list" || action === "get" || action === "save" || action === "delete") {
-          return { level: "L1" };
-        }
-        if (action === "compile") {
-          return resolveDesktopCuaLevel(args, toolCtx, "read", {
-            detail: `flow compile "${typeof args.slug === "string" ? args.slug.trim() : ""}"`,
-            validateArgs: () => {
-              const slug = typeof args.slug === "string" ? args.slug.trim() : "";
-              if (!DESKTOP_CUA_FLOW_SLUG_REGEX.test(slug)) {
-                throw new Error(
-                  `INVALID_ARGUMENT: \`slug\` must match ${DESKTOP_CUA_FLOW_SLUG_REGEX.source}`,
-                );
-              }
-            },
-          });
-        }
-        if (action === "run") {
-          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
-          const inputCount =
-            args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
-              ? Object.keys(args.inputs as Record<string, unknown>).length
-              : 0;
-          return resolveDesktopCuaLevel(args, toolCtx, "write", {
-            detail: `flow run "${slug}" (${inputCount} redacted input${inputCount === 1 ? "" : "s"})`,
-            validateArgs: () => {
-              if (!DESKTOP_CUA_FLOW_SLUG_REGEX.test(slug)) {
-                throw new Error(
-                  `INVALID_ARGUMENT: \`slug\` must match ${DESKTOP_CUA_FLOW_SLUG_REGEX.source}`,
-                );
-              }
-            },
-          });
-        }
-        if (action === "heal") {
-          if (args.replayRemaining === true) {
-            const slug = typeof args.slug === "string" ? args.slug.trim() : "";
-            return resolveDesktopCuaLevel(args, toolCtx, "write", {
-              detail: `flow heal+replay "${slug}"`,
-              validateArgs: () => {
-                if (!DESKTOP_CUA_FLOW_SLUG_REGEX.test(slug)) {
-                  throw new Error(
-                    `INVALID_ARGUMENT: \`slug\` must match ${DESKTOP_CUA_FLOW_SLUG_REGEX.source}`,
-                  );
-                }
-              },
-            });
-          }
-          return { level: "L1" };
-        }
-        throw new Error(
-          `INVALID_ARGUMENT: \`action\` must be one of list|get|save|delete|compile|run|heal (got "${action}")`,
-        );
-      },
     },
   );
 }

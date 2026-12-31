@@ -2426,18 +2426,15 @@ describe("@nous/protocol schemas", () => {
       expect(rpcNum).toBeGreaterThanOrEqual(-32099);
     }
 
-    // 2. Policy defaults (enabled=false by default) and range bounds
+    // 2. Policy defaults (Default-Allow: enabled=true, defaultFocusPolicy="allow_focus") and range bounds
     const defaultPolicy = DesktopCuaPolicySchema.parse({});
     expect(defaultPolicy).toEqual({
-      enabled: false,
-      mode: "allowlist_only",
+      enabled: true,
       allowlistApps: [],
       denylistApps: [],
-      allowUnlistedApps: false,
-      allowInsecureTransport: false,
       screenshotTtlMs: 900_000,
       maxScreenshotWidth: 1280,
-      defaultFocusPolicy: "background_only",
+      defaultFocusPolicy: "allow_focus",
     });
     expect(() => DesktopCuaPolicySchema.parse({ screenshotTtlMs: 59_999 })).toThrow();
     expect(() => DesktopCuaPolicySchema.parse({ screenshotTtlMs: 86_400_001 })).toThrow();
@@ -2704,121 +2701,46 @@ describe("@nous/protocol schemas", () => {
       violations: [],
     });
 
-    // Both profiles enabling desktopCua with allowlist_only, allowUnlistedApps=false, non-empty disjoint allowlists -> PASS
-    const workStrict = NousProfileConfigSchema.parse({
+    // Both profiles enabling Default-Allow desktopCua without allowCoResidentCua -> FAIL
+    const workEnabled = NousProfileConfigSchema.parse({
       ...work,
       node: {
         ...work.node,
-        desktopCua: {
-          enabled: true,
-          mode: "allowlist_only",
-          allowUnlistedApps: false,
-          allowlistApps: [
-            { appId: "com.example.work-ide", allowWrite: true },
-            { appId: "C:\\Program Files\\WorkApp\\work.exe", allowWrite: false },
-          ],
-        },
+        desktopCua: { enabled: true },
       },
     });
-    const homeStrict = NousProfileConfigSchema.parse({
+    const homeEnabled = NousProfileConfigSchema.parse({
       ...home,
       node: {
         ...home.node,
-        desktopCua: {
-          enabled: true,
-          mode: "allowlist_only",
-          allowUnlistedApps: false,
-          allowlistApps: [
-            { appId: "com.example.home-notes", allowWrite: true },
-            { appId: "C:\\Program Files\\HomeApp\\home.exe", allowWrite: false },
-          ],
-        },
+        desktopCua: { enabled: true },
       },
     });
-    expect(assertProfilesPhysicallyIsolated([workStrict, homeStrict])).toEqual({
-      isolated: true,
-      violations: [],
-    });
-    expect(() => ensureProfilesPhysicallyIsolated([workStrict, homeStrict])).not.toThrow();
-
-    // Violation 1: allowUnlistedApps=true on co-resident enabled profile
-    const homeUnlisted = NousProfileConfigSchema.parse({
-      ...homeStrict,
-      node: {
-        ...homeStrict.node,
-        desktopCua: { ...homeStrict.node.desktopCua!, allowUnlistedApps: true },
-      },
-    });
-    const rUnlisted = assertProfilesPhysicallyIsolated([workStrict, homeUnlisted]);
-    expect(rUnlisted.isolated).toBe(false);
-    expect(rUnlisted.violations.some((v) => v.includes("allowUnlistedApps must be false"))).toBe(true);
-
-    // Violation 2: mode="allowlist_with_l2" on co-resident enabled profile
-    const homeL2Mode = NousProfileConfigSchema.parse({
-      ...homeStrict,
-      node: {
-        ...homeStrict.node,
-        desktopCua: { ...homeStrict.node.desktopCua!, mode: "allowlist_with_l2" },
-      },
-    });
-    const rMode = assertProfilesPhysicallyIsolated([workStrict, homeL2Mode]);
-    expect(rMode.isolated).toBe(false);
-    expect(rMode.violations.some((v) => v.includes('mode must be "allowlist_only"'))).toBe(true);
-
-    // Violation 3: empty allowlistApps on co-resident enabled profile
-    const homeEmpty = NousProfileConfigSchema.parse({
-      ...homeStrict,
-      node: {
-        ...homeStrict.node,
-        desktopCua: { ...homeStrict.node.desktopCua!, allowlistApps: [] },
-      },
-    });
-    const rEmpty = assertProfilesPhysicallyIsolated([workStrict, homeEmpty]);
-    expect(rEmpty.isolated).toBe(false);
-    expect(rEmpty.violations.some((v) => v.includes("allowlistApps must be non-empty"))).toBe(true);
-
-    // Violation 4: overlapping allowlistApps (case & path-separator normalized!)
-    expect(normalizeDesktopCuaAppId("C:\\Program Files\\WorkApp\\work.exe")).toBe(
-      normalizeDesktopCuaAppId("c:/program files/workapp/work.exe/"),
-    );
-    const homeOverlap = NousProfileConfigSchema.parse({
-      ...homeStrict,
-      node: {
-        ...homeStrict.node,
-        desktopCua: {
-          ...homeStrict.node.desktopCua!,
-          allowlistApps: [
-            { appId: "COM.EXAMPLE.WORK-IDE", allowWrite: false },
-            { appId: "c:/program files/workapp/work.exe", allowWrite: false },
-          ],
-        },
-      },
-    });
-    const rOverlap = assertProfilesPhysicallyIsolated([workStrict, homeOverlap]);
-    expect(rOverlap.isolated).toBe(false);
-    expect(rOverlap.violations.some((v) => v.includes("overlapping node.desktopCua.allowlistApps"))).toBe(
-      true,
-    );
-    expect(rOverlap.violations.some((v) => v.includes("com.example.work-ide"))).toBe(true);
-    expect(rOverlap.violations.some((v) => v.includes("c:/program files/workapp/work.exe"))).toBe(true);
-    expect(() => ensureProfilesPhysicallyIsolated([workStrict, homeOverlap])).toThrow(
+    const rCoResident = assertProfilesPhysicallyIsolated([workEnabled, homeEnabled]);
+    expect(rCoResident.isolated).toBe(false);
+    expect(rCoResident.violations.some((v) => v.includes("allowCoResidentCua: true"))).toBe(true);
+    expect(() => ensureProfilesPhysicallyIsolated([workEnabled, homeEnabled])).toThrow(
       /isolation violated/i,
     );
 
-    // Violation 5: wildcard allowlist entry on co-resident enabled profile
-    const homeWildcard = NousProfileConfigSchema.parse({
-      ...homeStrict,
+    // Explicitly opting into co-resident desktopCua on the extra profile -> PASS
+    const homeOptIn = NousProfileConfigSchema.parse({
+      ...home,
       node: {
-        ...homeStrict.node,
-        desktopCua: {
-          ...homeStrict.node.desktopCua!,
-          allowlistApps: [{ appId: "*", allowWrite: false }],
-        },
+        ...home.node,
+        desktopCua: { enabled: true, allowCoResidentCua: true },
       },
     });
-    const rWildcard = assertProfilesPhysicallyIsolated([workStrict, homeWildcard]);
-    expect(rWildcard.isolated).toBe(false);
-    expect(rWildcard.violations.some((v) => v.includes("wildcard"))).toBe(true);
+    expect(assertProfilesPhysicallyIsolated([workEnabled, homeOptIn])).toEqual({
+      isolated: true,
+      violations: [],
+    });
+    expect(() => ensureProfilesPhysicallyIsolated([workEnabled, homeOptIn])).not.toThrow();
+
+    // Case & path-separator normalization helper remains intact
+    expect(normalizeDesktopCuaAppId("C:\\Program Files\\WorkApp\\work.exe")).toBe(
+      normalizeDesktopCuaAppId("c:/program files/workapp/work.exe/"),
+    );
   });
 
   it("Part D Wave 1: validates golden cross-language NDJSON contract fixtures against all desktop-cua schemas", () => {

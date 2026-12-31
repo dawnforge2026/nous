@@ -631,86 +631,77 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
         ?.capabilities?.tools?.listChanged,
     ).toBe(false);
 
-    // 2. Default bot in cluster WITHOUT desktopCua hides all 14 nous_computer_* tools & rejects invocation
+    // 2. PR 2 Cache-Safe MCP Unfreeze: ALL 10 standard MCP groups (including computer & mobile)
+    //    are enabled by default for all bots regardless of transient node capabilities, in strict ASCII order!
     const defaultListBefore = await mcpRequest(baseUrl, hub, defaultSess.id, "tools/list");
     const defaultToolsBefore = (
       defaultListBefore.json.result as { tools: Array<{ name: string; description: string }> }
     ).tools;
     const defaultNamesBefore = defaultToolsBefore.map((t) => t.name);
-    expect(defaultNamesBefore.some((n) => n.startsWith("nous_computer_"))).toBe(false);
+    expect(defaultNamesBefore.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(14);
+    expect(defaultNamesBefore.filter((n) => n.startsWith("nous_mobile_"))).toHaveLength(7);
     expect(defaultNamesBefore).toContain("nous_schedule_wakeup");
     expect(defaultNamesBefore).toContain("nous_ask_decision");
     expect(defaultNamesBefore).toContain("nous_browser_open");
+    expect(defaultNamesBefore).not.toContain("nous_lifecycle_manage");
     // Strict deterministic ASCII sort
     const sortedDefault = [...defaultNamesBefore].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     expect(defaultNamesBefore).toEqual(sortedDefault);
 
-    const blockedCua = await callMcpTool(
+    // Opt-in lifecycle tool remains blocked unless allowLifecycleTools is enabled on the bot
+    const blockedLifecycle = await callMcpTool(
       baseUrl,
       hub,
       defaultSess.id,
-      "nous_computer_capabilities",
-      {},
+      "nous_lifecycle_manage",
+      { action: "status" },
     );
-    expect(blockedCua.isError).toBe(true);
-    expect(blockedCua.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
+    expect(blockedLifecycle.isError).toBe(true);
+    expect(blockedLifecycle.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
 
-    // 3. Explicit toolGroups: ["git"] -> exposes ONLY core + git tools in sorted ASCII order, rejects out-of-group calls
+    // 3. Legacy frozen `effective_tool_groups_json` (e.g. `["core","git"]`) is ignored for the 10 standard groups
+    //    so existing sessions immediately see all 10 standard groups in ASCII order
+    hub.coreDb.db
+      .prepare("UPDATE sessions SET effective_tool_groups_json = ? WHERE id = ?")
+      .run(JSON.stringify(["core", "git"]), gitSess.id);
     const gitListBefore = await mcpRequest(baseUrl, hub, gitSess.id, "tools/list");
     const gitNamesBefore = (
       gitListBefore.json.result as { tools: Array<{ name: string }> }
     ).tools.map((t) => t.name);
-    expect(gitNamesBefore).toEqual([
-      "nous_bot_list",
-      "nous_knowledge_load_skill",
-      "nous_knowledge_propose_draft",
-      "nous_knowledge_search",
-      "nous_memory_delete",
-      "nous_memory_promote",
-      "nous_memory_read",
-      "nous_memory_upsert",
-      "nous_session_status",
-      "nous_state_board_delete",
-      "nous_state_board_read",
-      "nous_state_board_upsert",
-      "nous_worktree_create",
-      "nous_worktree_list",
-      "nous_worktree_remove",
-    ]);
+    expect(gitNamesBefore).toEqual(defaultNamesBefore);
 
-    const blockedBrowser = await callMcpTool(baseUrl, hub, gitSess.id, "nous_browser_open", {
-      profileId: "default",
-      url: "https://example.com",
-    });
-    expect(blockedBrowser.isError).toBe(true);
-    expect(blockedBrowser.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
-
-    const blockedDecision = await callMcpTool(baseUrl, hub, gitSess.id, "nous_ask_decision", {
-      title: "Out of group",
-      question: "Allowed?",
-      options: [{ label: "Yes" }, { label: "No" }],
-    });
-    expect(blockedDecision.isError).toBe(true);
-    expect(blockedDecision.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
-
-    // 4. L0 session hides ALL L1 and L2 tools in tools/list
+    // 4. Owner switching between full_access <-> read_only keeps byte-for-byte IDENTICAL tools/list
+    //    (KV cache stability!), while invokeTool enforces read_only live; ONLY non-owner-locked guest sessions filter tools/list!
     const l0ListRes = await mcpRequest(baseUrl, hub, l0Sess.id, "tools/list");
-    const l0Tools = (
-      l0ListRes.json.result as { tools: Array<{ name: string; description: string }> }
+    expect(l0ListRes.rawText).toBe(defaultListBefore.rawText);
+    const l0WriteBlocked = await callMcpTool(baseUrl, hub, l0Sess.id, "nous_schedule_wakeup", {
+      delaySeconds: 60,
+      reason: "test",
+    });
+    expect(l0WriteBlocked.isError).toBe(true);
+    expect(l0WriteBlocked.text).toContain("FORBIDDEN_BY_L0_POLICY");
+
+    const guestLockedSess = hub.orchestrator.createSession({
+      botId: l0Bot.id,
+      ownerLockedReadonly: true,
+    });
+    const guestListRes = await mcpRequest(baseUrl, hub, guestLockedSess.id, "tools/list");
+    const guestTools = (
+      guestListRes.json.result as { tools: Array<{ name: string; description: string }> }
     ).tools;
-    expect(l0Tools.length).toBeGreaterThan(0);
-    for (const t of l0Tools) {
+    expect(guestTools.length).toBeGreaterThan(0);
+    for (const t of guestTools) {
       expect(t.description.startsWith("[L0] ")).toBe(true);
     }
-    const l0Names = l0Tools.map((t) => t.name);
-    expect(l0Names).toContain("nous_knowledge_search");
-    expect(l0Names).toContain("nous_schedule_list");
-    expect(l0Names).not.toContain("nous_schedule_wakeup");
-    expect(l0Names).not.toContain("nous_ask_decision");
-    expect(l0Names).not.toContain("nous_channel_send");
-    expect(l0Names).not.toContain("nous_browser_open");
+    const guestNames = guestTools.map((t) => t.name);
+    expect(guestNames).toContain("nous_knowledge_search");
+    expect(guestNames).toContain("nous_schedule_list");
+    expect(guestNames).not.toContain("nous_schedule_wakeup");
+    expect(guestNames).not.toContain("nous_ask_decision");
+    expect(guestNames).not.toContain("nous_channel_send");
+    expect(guestNames).not.toContain("nous_browser_open");
 
-    // 5. CACHE-STABILITY TEST: mutate Bot toolGroups AND connect a Desktop CUA node mid-session!
+    // 5. CACHE-STABILITY TEST: connect a Desktop CUA node & toggle Owner session permissionMode mid-session!
     await connectMockNode({
       wsUrl: wsNodeUrl,
       nodeId: "node-with-cua",
@@ -718,29 +709,21 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
       capabilities: { desktopCua: SAMPLE_DESKTOP_CUA_CAPS },
     });
 
+    hub.orchestrator.updateSession(defaultSess.id, { permissionMode: "read_only" });
+    const defaultListAfterRo = await mcpRequest(baseUrl, hub, defaultSess.id, "tools/list");
+    expect(defaultListAfterRo.rawText).toBe(defaultListBefore.rawText);
+    hub.orchestrator.updateSession(defaultSess.id, { permissionMode: "full_access" });
+    const defaultListAfterFa = await mcpRequest(baseUrl, hub, defaultSess.id, "tools/list");
+    expect(defaultListAfterFa.rawText).toBe(defaultListBefore.rawText);
+
+    // Enabling allowLifecycleTools on a bot exposes nous_lifecycle_manage on sessions for that bot
     const patchBotRes = await fetch(`${baseUrl}/api/v1/bots/${encodeURIComponent(gitCoderBot.id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ toolGroups: [...MCP_TOOL_GROUPS] }),
+      body: JSON.stringify({ allowLifecycleTools: true }),
     });
     expect(patchBotRes.status).toBe(200);
 
-    // Existing sessions MUST return byte-for-byte IDENTICAL tools/list output (zero KV cache invalidation!)
-    const defaultListAfter = await mcpRequest(baseUrl, hub, defaultSess.id, "tools/list");
-    expect(defaultListAfter.rawText).toBe(defaultListBefore.rawText);
-
-    const gitListAfter = await mcpRequest(baseUrl, hub, gitSess.id, "tools/list");
-    expect(gitListAfter.rawText).toBe(gitListBefore.rawText);
-
-    // Existing gitSess STILL rejects browser & computer calls even after Bot config changed
-    const stillBlocked = await callMcpTool(baseUrl, hub, gitSess.id, "nous_browser_open", {
-      profileId: "default",
-      url: "https://example.com",
-    });
-    expect(stillBlocked.isError).toBe(true);
-    expect(stillBlocked.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
-
-    // Brand-new session created AFTER mutation picks up updated toolGroups + all 14 computer tools!
     const freshSess = hub.orchestrator.createSession({ botId: gitCoderBot.id });
     const freshList = await mcpRequest(baseUrl, hub, freshSess.id, "tools/list");
     const freshNames = (
@@ -748,6 +731,7 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
     ).tools.map((t) => t.name);
     expect(freshNames.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(14);
     expect(freshNames.filter((n) => n.startsWith("nous_mobile_"))).toHaveLength(7);
+    expect(freshNames).toContain("nous_lifecycle_manage");
     expect(freshNames).toContain("nous_browser_open");
     expect(freshNames).toContain("nous_ask_decision");
     expect(freshNames).toContain("nous_schedule_wakeup");

@@ -149,17 +149,48 @@ export function buildGitPathspecs(opts?: {
   return specs;
 }
 
+const GIT_LOCK_RETRY_DELAYS_MS = [100, 300] as const;
+const TRANSIENT_GIT_LOCK_ERROR_RE =
+  /\.git[/\\](?:[^'"\r\n]*[/\\])?index\.lock|index\.lock\b|unable to create '[^']*\.lock'|cannot lock ref\b/i;
+
+export function isTransientGitLockError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { message?: unknown; stderr?: unknown; stdout?: unknown };
+  const combined = [e.message, e.stderr, e.stdout]
+    .filter((v): v is string => typeof v === "string")
+    .join("\n");
+  return TRANSIENT_GIT_LOCK_ERROR_RE.test(combined);
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
 export async function runGit(
   cwd: string,
   args: string[],
   extraEnv?: Record<string, string>,
 ): Promise<GitExecResult> {
-  const { stdout, stderr } = await execFileAsync("git", args, {
-    cwd,
-    maxBuffer: 32 * 1024 * 1024,
-    env: buildSanitizedGitEnv(extraEnv),
-  });
-  return { stdout, stderr };
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const { stdout, stderr } = await execFileAsync("git", args, {
+        cwd,
+        maxBuffer: 32 * 1024 * 1024,
+        env: buildSanitizedGitEnv(extraEnv),
+      });
+      return { stdout, stderr };
+    } catch (err) {
+      const delayMs = GIT_LOCK_RETRY_DELAYS_MS[attempt];
+      if (delayMs !== undefined && isTransientGitLockError(err)) {
+        await sleepMs(delayMs);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 function terminateGitChild(pid: number | undefined, child: ReturnType<typeof spawn>): void {

@@ -1409,6 +1409,9 @@ public struct SidechatSummary: Codable, Sendable, Equatable, Identifiable {
     public let model: String
     public let effort: String?
     public let canRun: Bool
+    public let permissionMode: String?
+    public let effectivePermissionMode: String
+    public let sharesParentWorkspace: Bool
     public let closed: Bool
     public let status: String
     public let turnCount: Int
@@ -1426,7 +1429,10 @@ public struct SidechatSummary: Codable, Sendable, Equatable, Identifiable {
         provider: String = "claude",
         model: String = "default",
         effort: String? = nil,
-        canRun: Bool = false,
+        canRun: Bool = true,
+        permissionMode: String? = nil,
+        effectivePermissionMode: String? = nil,
+        sharesParentWorkspace: Bool = true,
         closed: Bool = false,
         status: String = "idle",
         turnCount: Int = 0,
@@ -1444,6 +1450,9 @@ public struct SidechatSummary: Codable, Sendable, Equatable, Identifiable {
         self.model = model
         self.effort = effort
         self.canRun = canRun
+        self.permissionMode = permissionMode
+        self.effectivePermissionMode = effectivePermissionMode ?? (canRun ? "full_access" : "read_only")
+        self.sharesParentWorkspace = sharesParentWorkspace
         self.closed = closed
         self.status = status
         self.turnCount = turnCount
@@ -1463,7 +1472,13 @@ public struct SidechatSummary: Codable, Sendable, Equatable, Identifiable {
         self.provider = (try? c.decodeIfPresent(String.self, forKey: .provider)) ?? "unknown"
         self.model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? "default"
         self.effort = try? c.decodeIfPresent(String.self, forKey: .effort)
-        self.canRun = (try? c.decodeIfPresent(Bool.self, forKey: .canRun)) ?? false
+        let decodedCanRun = (try? c.decodeIfPresent(Bool.self, forKey: .canRun)) ?? true
+        let decodedEffective = (try? c.decodeIfPresent(String.self, forKey: .effectivePermissionMode))
+            ?? (decodedCanRun ? "full_access" : "read_only")
+        self.canRun = decodedCanRun
+        self.permissionMode = try? c.decodeIfPresent(String.self, forKey: .permissionMode)
+        self.effectivePermissionMode = decodedEffective
+        self.sharesParentWorkspace = (try? c.decodeIfPresent(Bool.self, forKey: .sharesParentWorkspace)) ?? true
         self.closed = (try? c.decodeIfPresent(Bool.self, forKey: .closed)) ?? false
         self.status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "idle"
         self.turnCount = (try? c.decodeIfPresent(Int.self, forKey: .turnCount)) ?? 0
@@ -1495,6 +1510,7 @@ public struct SidechatCreateInput: Encodable, Sendable, Equatable {
     public let model: String?
     public let effort: String?
     public let canRun: Bool?
+    public let permissionMode: String?
 
     public init(
         title: String? = nil,
@@ -1502,7 +1518,8 @@ public struct SidechatCreateInput: Encodable, Sendable, Equatable {
         provider: String? = nil,
         model: String? = nil,
         effort: String? = nil,
-        canRun: Bool? = nil
+        canRun: Bool? = nil,
+        permissionMode: String? = nil
     ) {
         self.title = title
         self.firstQuestion = firstQuestion
@@ -1510,18 +1527,48 @@ public struct SidechatCreateInput: Encodable, Sendable, Equatable {
         self.model = model
         self.effort = effort
         self.canRun = canRun
+        self.permissionMode = permissionMode
     }
 }
 
 public struct SidechatUpdateInput: Encodable, Sendable, Equatable {
     public let title: String?
     public let canRun: Bool?
+    public let permissionMode: String?
+    public let includePermissionModeNull: Bool
     public let closed: Bool?
 
-    public init(title: String? = nil, canRun: Bool? = nil, closed: Bool? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case title
+        case canRun
+        case permissionMode
+        case closed
+    }
+
+    public init(
+        title: String? = nil,
+        canRun: Bool? = nil,
+        permissionMode: String? = nil,
+        includePermissionModeNull: Bool = false,
+        closed: Bool? = nil
+    ) {
         self.title = title
         self.canRun = canRun
+        self.permissionMode = permissionMode
+        self.includePermissionModeNull = includePermissionModeNull
         self.closed = closed
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if let title { try c.encode(title, forKey: .title) }
+        if let canRun { try c.encode(canRun, forKey: .canRun) }
+        if let permissionMode {
+            try c.encode(permissionMode, forKey: .permissionMode)
+        } else if includePermissionModeNull {
+            try c.encodeNil(forKey: .permissionMode)
+        }
+        if let closed { try c.encode(closed, forKey: .closed) }
     }
 }
 

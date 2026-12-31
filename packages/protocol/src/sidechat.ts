@@ -4,6 +4,7 @@ import {
   SessionRecordSchema,
   SessionStatusSchema,
 } from "./common.js";
+import { SessionPermissionModeSchema } from "./policy.js";
 
 export const SidechatSummarySchema = z.object({
   id: z.string().min(1),
@@ -14,7 +15,14 @@ export const SidechatSummarySchema = z.object({
   provider: z.string().min(1),
   model: z.string().min(1),
   effort: EffortLevelSchema,
+  /** Derived backward-compatible flag (`effectivePermissionMode !== "read_only"`). */
   canRun: z.boolean(),
+  /** Explicit SideChat permission override (`null` = dynamically inherit parent session's effectivePermissionMode). */
+  permissionMode: SessionPermissionModeSchema.nullable().default(null),
+  /** Live monotonically clamped effective permission mode (`rank(effective) <= rank(parent)`). */
+  effectivePermissionMode: SessionPermissionModeSchema.default("full_access"),
+  /** True when the SideChat operates on the same workspace/worktree as its parent session. */
+  sharesParentWorkspace: z.boolean().default(false),
   closed: z.boolean(),
   status: SessionStatusSchema,
   turnCount: z.number().int().nonnegative(),
@@ -31,12 +39,18 @@ export const SidechatCreateInputSchema = z.object({
   provider: z.string().trim().min(1).max(120).optional(),
   model: z.string().trim().min(1).max(200).optional(),
   effort: EffortLevelSchema.optional(),
+  /** Explicit permission override (`null` / omitted = dynamically inherit parent session's effective mode). */
+  permissionMode: SessionPermissionModeSchema.nullable().optional(),
+  /** @deprecated Legacy boolean mapped to `false -> "read_only"`, `true -> null (inherit)`. */
   canRun: z.boolean().optional(),
 });
 export type SidechatCreateInput = z.infer<typeof SidechatCreateInputSchema>;
 
 export const SidechatUpdateInputSchema = z.object({
   title: z.string().max(200).nullable().optional(),
+  /** Explicit permission override (`null` = reset to dynamically inherit parent session's effective mode). */
+  permissionMode: SessionPermissionModeSchema.nullable().optional(),
+  /** @deprecated Legacy boolean mapped to `false -> "read_only"`, `true -> null (inherit)`. */
   canRun: z.boolean().optional(),
   closed: z.boolean().optional(),
 });

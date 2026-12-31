@@ -52,10 +52,22 @@ export class DecisionService {
         selectedOptionIds = null;
       }
     }
+    const edgeKind =
+      row.session_edge_kind === "delegation" ||
+      row.session_edge_kind === "rollover" ||
+      row.session_edge_kind === "fork" ||
+      row.session_edge_kind === "sidechat" ||
+      row.session_edge_kind === "root"
+        ? row.session_edge_kind
+        : undefined;
     return {
       id: String(row.id),
       sessionId: String(row.session_id),
       botId: String(row.bot_id),
+      ...(edgeKind !== undefined ? { edgeKind } : {}),
+      ...(row.session_parent_session_id !== undefined
+        ? { parentSessionId: (row.session_parent_session_id as string | null) ?? null }
+        : {}),
       title: String(row.title),
       contextMd: (row.context_md as string | null) ?? null,
       question: String(row.question),
@@ -222,7 +234,12 @@ export class DecisionService {
 
   public getDecisionRequest(decisionId: string): DecisionRequestRecord | null {
     const row = this.ctx.coreDb.db
-      .prepare("SELECT * FROM decision_requests WHERE id = ?")
+      .prepare(
+        `SELECT d.*, s.edge_kind AS session_edge_kind, s.parent_session_id AS session_parent_session_id
+         FROM decision_requests d
+         LEFT JOIN sessions s ON s.id = d.session_id
+         WHERE d.id = ?`,
+      )
       .get(decisionId) as Record<string, unknown> | undefined;
     return row ? this.mapDecisionRow(row) : null;
   }
@@ -232,22 +249,22 @@ export class DecisionService {
     const args: Array<string | number> = [];
     if (filter?.status && filter.status !== "all") {
       const valid = DecisionStatusSchema.parse(filter.status);
-      conditions.push("status = ?");
+      conditions.push("d.status = ?");
       args.push(valid);
     }
     if (filter?.sessionId) {
-      conditions.push("session_id = ?");
+      conditions.push("d.session_id = ?");
       args.push(filter.sessionId);
     }
     if (filter?.botId) {
-      conditions.push("bot_id = ?");
+      conditions.push("d.bot_id = ?");
       args.push(filter.botId);
     }
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const orderClause =
       filter?.status === "pending"
-        ? "ORDER BY created_at ASC, rowid ASC"
-        : "ORDER BY created_at DESC, rowid DESC";
+        ? "ORDER BY d.created_at ASC, d.rowid ASC"
+        : "ORDER BY d.created_at DESC, d.rowid DESC";
     const limit =
       filter?.limit !== undefined && Number.isFinite(filter.limit)
         ? Math.max(1, Math.min(1000, Math.trunc(filter.limit)))
@@ -255,7 +272,12 @@ export class DecisionService {
     args.push(limit);
 
     const rows = this.ctx.coreDb.db
-      .prepare(`SELECT * FROM decision_requests ${whereClause} ${orderClause} LIMIT ?`)
+      .prepare(
+        `SELECT d.*, s.edge_kind AS session_edge_kind, s.parent_session_id AS session_parent_session_id
+         FROM decision_requests d
+         LEFT JOIN sessions s ON s.id = d.session_id
+         ${whereClause} ${orderClause} LIMIT ?`,
+      )
       .all(...args) as Array<Record<string, unknown>>;
     return rows.map((row) => this.mapDecisionRow(row));
   }

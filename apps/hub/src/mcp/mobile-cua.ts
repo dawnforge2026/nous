@@ -1,8 +1,6 @@
 import { KnowledgeGuardError } from "@nous/knowledge";
 import {
   formatApprovalGrantScopeHint,
-  isHardL2Rule,
-  MOBILE_CUA_FLOW_SLUG_REGEX,
   MobileCuaActionNameSchema,
   MobileCuaActionParamsSchema,
   MobileCuaActionResultSchema,
@@ -18,8 +16,6 @@ import {
   MobileCuaFlowSchema,
   MobileCuaPlatformSchema,
   MobileCuaPointSpaceSchema,
-  MobileCuaPreflightParamsSchema,
-  MobileCuaPreflightResultSchema,
   MobileCuaScreenshotParamsSchema,
   MobileCuaScreenshotResultSchema,
   MobileCuaScriptParamsSchema,
@@ -31,10 +27,8 @@ import {
   type MobileCuaActionResult,
   type MobileCuaCapabilities,
   type MobileCuaDevicesResult,
-  type MobileCuaErrorCode,
   type MobileCuaOperation,
-  type MobileCuaPolicyAssumedTier,
-  type MobileCuaPreflightResult,
+  type MobileCuaPlatform,
   type MobileCuaSnapshotResult,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
@@ -42,9 +36,9 @@ import {
   buildMcpImageToolResult,
   createMcpRichToolResult,
   MCP_INLINE_IMAGE_MAX_BYTES,
-  type ControlledToolLevelDecision,
   type McpToolContentBlock,
 } from "../controlled-tools.js";
+import { NodeRpcError } from "../desktop-cua-helpers.js";
 import {
   applyMobileCuaFlowHealPatch,
   buildMobileCuaApprovalSummary,
@@ -61,11 +55,13 @@ import {
 import type { MobileCuaRpcMethod } from "../ws/node-bridge.js";
 
 /**
- * Registers the 7 `mobile` (Mobile CUA) MCP tools with shared L0 zero-RPC ceiling,
- * sliding-TTL `MobileCuaPreflightCache` + lease-aware Soft L2 fast-path + live
- * `POLICY_ESCALATION_REQUIRED` Hard L2 re-escalation, unified per-device Soft L2
- * scoping (`mobile:<nodeId>:<deviceId>`), fleet-wide discovery & auto-routing,
- * 15m TTL `ArtifactStore` screenshots (with forwarded `inlineImage`), and 0-LLM compiled flows.
+ * Registers the 7 `mobile` (Mobile CUA) MCP tools under Default-Allow:
+ * - Zero preflight RPCs and zero Soft L2 grant caching: RPCs go directly to Node!
+ * - Node evaluates local 4-step policy in 0ms and returns structured `CONFIRMATION_REQUIRED`
+ *   (`-32118`) ONLY for `protectedDevices(confirm)` or `bankingAppAction: "confirm"`,
+ *   upon which Hub prompts a single-use non-cacheable owner confirmation and replays with
+ *   `confirmedByOwner: true`.
+ * - Preserves fleet discovery & auto-routing, 15m TTL `ArtifactStore` screenshots, and 0-LLM flows.
  */
 export function registerMobileCuaMcpTools(ctx: HubContext): void {
   const resolveExplicitOrSessionNodeId = (
@@ -98,10 +94,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     const onlineNodeIds = new Set(ctx.nodeBridge.listConnectedNodeIds());
 
     if (deviceId && onlineNodeIds.size > 0) {
-      const firstLookup = ctx.mobileCuaPreflightCache.routeTable.resolveNodeForDevice(
-        deviceId,
-        onlineNodeIds,
-      );
+      const firstLookup = ctx.mobileDeviceRouteTable.resolveNodeForDevice(deviceId, onlineNodeIds);
       if (firstLookup.status === "unique") {
         return firstLookup.nodeId;
       }
@@ -114,10 +107,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       // If multiple online nodes are connected, refresh fleet routes once before falling back
       if (onlineNodeIds.size >= 2) {
         await discoverFleetMobileDevices(ctx, { includeOffline: false }).catch(() => undefined);
-        const refreshed = ctx.mobileCuaPreflightCache.routeTable.resolveNodeForDevice(
-          deviceId,
-          onlineNodeIds,
-        );
+        const refreshed = ctx.mobileDeviceRouteTable.resolveNodeForDevice(deviceId, onlineNodeIds);
         if (refreshed.status === "unique") {
           return refreshed.nodeId;
         }
@@ -132,41 +122,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     return resolveExplicitOrSessionNodeId(args, sessionId);
   };
 
-  const hasActiveMobileSoftGrant = (
-    sessionId: string,
-    nodeId: string,
-    deviceId: string,
-    operation: MobileCuaOperation,
-  ): boolean => {
-    const scopeKey = `mobile:${nodeId}:${deviceId}`;
-    if (ctx.orchestrator.hasMatchingApprovalGrant(sessionId, "mobile_device_write", scopeKey)) {
-      return true;
-    }
-    if (
-      operation !== "write" &&
-      ctx.orchestrator.hasMatchingApprovalGrant(sessionId, "mobile_device_read", scopeKey)
-    ) {
-      return true;
-    }
-    return false;
-  };
-
-  const resolveAssumedTierForExecution = (
-    sessionId: string,
-    nodeId: string,
-    deviceId: string,
-    operation: MobileCuaOperation,
-    approvalId?: string,
-  ): MobileCuaPolicyAssumedTier => {
-    if (approvalId) {
-      return "hard_l2";
-    }
-    if (hasActiveMobileSoftGrant(sessionId, nodeId, deviceId, operation)) {
-      return "soft_l2";
-    }
-    return "allow_l1";
-  };
-
   const callMobileCuaRpcChecked = async <T = unknown>(
     nodeId: string,
     method: MobileCuaRpcMethod,
@@ -178,7 +133,12 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       });
     } catch (err) {
-      ctx.mobileCuaPreflightCache.invalidateOnError(err, nodeId, opts?.deviceId);
+      const code = extractMobileCuaErrorCode(err);
+      if (code === "MOBILE_CUA_DISABLED") {
+        ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
+      } else if ((code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") && opts?.deviceId) {
+        ctx.mobileDeviceRouteTable.invalidateDevice(nodeId, opts.deviceId);
+      }
       throw err;
     }
   };
@@ -198,95 +158,71 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       detail?: string;
     },
   ): Promise<T> => {
-    const assumedTier = resolveAssumedTierForExecution(
-      opts.sessionId,
-      nodeId,
-      opts.deviceId,
-      opts.operation,
-      opts.approvalId,
-    );
-    const enrichedParams = { ...params, policyAssumedTier: assumedTier };
     try {
-      return await callMobileCuaRpcChecked<T>(nodeId, method, enrichedParams, {
+      return await callMobileCuaRpcChecked<T>(nodeId, method, params, {
         timeoutMs: opts.timeoutMs,
         deviceId: opts.deviceId,
       });
     } catch (err) {
       const code = extractMobileCuaErrorCode(err);
-      if (code !== "POLICY_ESCALATION_REQUIRED") {
+      if (code !== "CONFIRMATION_REQUIRED" && code !== "POLICY_ESCALATION_REQUIRED") {
         throw err;
       }
-      // Live sensitive-app / policy escalation detected on Node -> invalidate cache,
-      // fetch live preflight, prompt Owner with Hard L2, and retry once only if approved!
-      ctx.mobileCuaPreflightCache.invalidateDevice(nodeId, opts.deviceId);
-      const liveRaw = await callMobileCuaRpcChecked<unknown>(
-        nodeId,
-        "mobile.preflight",
-        MobileCuaPreflightParamsSchema.parse({
-          deviceId: opts.deviceId,
-          operation: opts.operation,
-          ...(opts.appId ? { appId: opts.appId } : {}),
-        }),
-        { timeoutMs: 20_000, deviceId: opts.deviceId },
-      );
-      const livePreflight = MobileCuaPreflightResultSchema.parse(liveRaw);
-      if (livePreflight.policyDecision === "deny" || !livePreflight.allowed) {
-        const reason: MobileCuaErrorCode = livePreflight.reason ?? "DEVICE_NOT_ALLOWLISTED";
-        throw new MobileCuaHubError(
-          reason,
-          `Mobile CUA ${opts.operation} blocked for device "${opts.deviceId}"`,
-          { deviceId: opts.deviceId, ...(opts.appId ? { appId: opts.appId } : {}) },
-        );
-      }
-      if (livePreflight.policyDecision === "require_l2") {
-        const scopeDevice = livePreflight.device?.deviceId ?? opts.deviceId;
-        const scopeKey = `mobile:${nodeId}:${scopeDevice}`;
-        const isSensitive =
-          (livePreflight.sensitiveCategory ?? "none") !== "none";
-        const matchedRule =
-          livePreflight.approvalRuleId ??
-          (livePreflight.deviceProtected
+      // Node returned structured CONFIRMATION_REQUIRED (-32118) for `protectedDevices(confirm)`
+      // or `bankingAppAction: "confirm"`. Prompt strictly single-use non-cacheable confirmation
+      // and replay once with `confirmedByOwner: true` if approved.
+      const rpcData = err instanceof NodeRpcError ? err.rpcData : undefined;
+      const scopeDevice =
+        typeof rpcData?.deviceId === "string" && rpcData.deviceId.trim()
+          ? rpcData.deviceId.trim()
+          : opts.deviceId;
+      const foregroundApp =
+        typeof rpcData?.foregroundApp === "string" && rpcData.foregroundApp.trim()
+          ? rpcData.foregroundApp.trim()
+          : opts.appId;
+      const platform =
+        rpcData?.platform === "android" || rpcData?.platform === "ios" || rpcData?.platform === "harmony"
+          ? (rpcData.platform as MobileCuaPlatform)
+          : undefined;
+      const kind = typeof rpcData?.kind === "string" ? rpcData.kind : undefined;
+      const deviceProtected = rpcData?.deviceProtected === true;
+      const matchedRule =
+        typeof rpcData?.approvalRuleId === "string" && rpcData.approvalRuleId.trim()
+          ? rpcData.approvalRuleId.trim()
+          : deviceProtected
             ? "mobile_protected_device"
-            : isSensitive
-              ? "mobile_sensitive_app"
-              : opts.operation === "write"
-                ? "mobile_device_write"
-                : "mobile_device_read");
-        const denyAllowSession =
-          livePreflight.denyAllowSession || isHardL2Rule(matchedRule) || isSensitive;
-        const approvalRes = await ctx.tools.requestDirectL2Approval({
-          sessionId: opts.sessionId,
-          toolName: opts.toolName,
-          summary: buildMobileCuaApprovalSummary({
-            operation: opts.operation,
-            deviceId: scopeDevice,
-            platform: livePreflight.device?.platform,
-            kind: livePreflight.device?.kind,
-            foregroundApp: livePreflight.foregroundApp ?? livePreflight.device?.foregroundApp,
-            detail: opts.detail
-              ? `${opts.detail} (escalated: ${matchedRule})`
-              : `escalated: ${matchedRule}`,
-          }),
-          matchedRule,
-          matchedSnippet: `${opts.operation}:${scopeDevice}`,
-          denyAllowSession,
-          riskTier: denyAllowSession ? "hard_l2" : "soft_l2",
-          grantScopeHint: formatApprovalGrantScopeHint(matchedRule, scopeKey),
-          ...(!denyAllowSession && livePreflight.grantTtlMs !== undefined
-            ? { grantTtlMs: livePreflight.grantTtlMs }
-            : {}),
-          rawInput: { deviceId: scopeDevice, operation: opts.operation },
-        });
-        if (approvalRes.decision === "reject") {
-          throw new Error(
-            `L2_APPROVAL_REJECTED: Owner rejected escalated Mobile CUA tool "${opts.toolName}"`,
-          );
-        }
+            : "mobile_sensitive_app";
+      const scopeKey = `mobile:${nodeId}:${scopeDevice}`;
+
+      const approvalRes = await ctx.tools.requestDirectL2Approval({
+        sessionId: opts.sessionId,
+        toolName: opts.toolName,
+        summary: buildMobileCuaApprovalSummary({
+          operation: opts.operation,
+          deviceId: scopeDevice,
+          platform,
+          kind,
+          foregroundApp,
+          detail: opts.detail
+            ? `${opts.detail} (confirmation: ${matchedRule})`
+            : `confirmation: ${matchedRule}`,
+        }),
+        matchedRule,
+        matchedSnippet: `${opts.operation}:${scopeDevice}`,
+        denyAllowSession: true,
+        riskTier: "hard_l2",
+        grantScopeHint: formatApprovalGrantScopeHint(matchedRule, scopeKey),
+        rawInput: { deviceId: scopeDevice, operation: opts.operation },
+      });
+      if (approvalRes.decision === "reject") {
+        throw new Error(
+          `L2_APPROVAL_REJECTED: Owner rejected Mobile CUA tool "${opts.toolName}"`,
+        );
       }
       return await callMobileCuaRpcChecked<T>(
         nodeId,
         method,
-        { ...params, policyAssumedTier: "hard_l2" },
+        { ...params, confirmedByOwner: true, policyAssumedTier: "hard_l2" },
         { timeoutMs: opts.timeoutMs, deviceId: opts.deviceId },
       );
     }
@@ -303,151 +239,12 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     required: ["x", "y", "space"],
   };
 
-  const resolveMobileCuaLevel = async (
-    args: Record<string, unknown>,
-    toolCtx: { sessionId: string; isReadOnlyL0: boolean },
-    operation: MobileCuaOperation,
-    opts?: { detail?: string; validateArgs?: () => void },
-  ): Promise<ControlledToolLevelDecision> => {
-    // Hard L0 ceiling must never trigger node preflight RPCs; ControlledToolGateway blocks L1/L2 for L0.
-    if (toolCtx.isReadOnlyL0) {
-      return { level: "L1" };
-    }
-    opts?.validateArgs?.();
-    const deviceId = typeof args.deviceId === "string" ? args.deviceId.trim() : "";
-    if (!deviceId) {
-      throw new Error("INVALID_ARGUMENT: `deviceId` must be a non-empty string");
-    }
-    const appId =
-      typeof args.appId === "string" && args.appId.trim().length > 0 ? args.appId.trim() : undefined;
-    const targetNodeId = await resolveMobileNodeId(args, toolCtx.sessionId, deviceId);
-    const connectionGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
-    const hasActiveSoftGrant = hasActiveMobileSoftGrant(
-      toolCtx.sessionId,
-      targetNodeId,
-      deviceId,
-      operation,
-    );
-
-    // Sliding-TTL cache (keyed by nodeId + policyRevision + deviceId, sharing read/screenshot/write
-    // and supporting lease-aware Soft L2 fast-path when an active grant is verified).
-    let preflight: MobileCuaPreflightResult | undefined;
-    if (!appId && connectionGen !== undefined) {
-      const cached = ctx.mobileCuaPreflightCache.get(
-        targetNodeId,
-        connectionGen,
-        deviceId,
-        operation,
-        Date.now(),
-        { hasActiveSoftL2Grant: hasActiveSoftGrant },
-      );
-      if (cached) {
-        ctx.nodeBridge.assertMobileCuaTransportAllowed(targetNodeId);
-        preflight = cached;
-      }
-    }
-
-    if (!preflight) {
-      const preflightParams = MobileCuaPreflightParamsSchema.parse({
-        deviceId,
-        operation,
-        ...(appId ? { appId } : {}),
-      });
-      const rawPreflight = await callMobileCuaRpcChecked<unknown>(
-        targetNodeId,
-        "mobile.preflight",
-        preflightParams,
-        { timeoutMs: 20_000, deviceId },
-      );
-      preflight = MobileCuaPreflightResultSchema.parse(rawPreflight);
-
-      if (preflight.device) {
-        ctx.mobileCuaPreflightCache.routeTable.recordDevice(
-          targetNodeId,
-          preflight.device.deviceId,
-          { platform: preflight.device.platform },
-        );
-      }
-
-      if (!appId && connectionGen !== undefined) {
-        const currentGen = ctx.nodeBridge.getNodeConnectionGeneration?.(targetNodeId);
-        if (currentGen === connectionGen) {
-          const scopeDeviceForGrant = preflight.device?.deviceId ?? deviceId;
-          const activeGrantForDevice = hasActiveMobileSoftGrant(
-            toolCtx.sessionId,
-            targetNodeId,
-            scopeDeviceForGrant,
-            operation,
-          );
-          ctx.mobileCuaPreflightCache.set(
-            targetNodeId,
-            connectionGen,
-            deviceId,
-            operation,
-            preflight,
-            Date.now(),
-            { hasActiveSoftL2Grant: activeGrantForDevice },
-          );
-        }
-      }
-    }
-
-    if (preflight.policyDecision === "deny" || !preflight.allowed) {
-      ctx.mobileCuaPreflightCache.invalidateDevice(targetNodeId, deviceId);
-      const reason: MobileCuaErrorCode = preflight.reason ?? "DEVICE_NOT_ALLOWLISTED";
-      throw new MobileCuaHubError(
-        reason,
-        `Mobile CUA ${operation} blocked for device "${deviceId}"`,
-        { deviceId, ...(appId ? { appId } : {}) },
-      );
-    }
-
-    if (preflight.policyDecision === "allow_l1") {
-      return { level: "L1" };
-    }
-
-    const scopeDevice = preflight.device?.deviceId ?? deviceId;
-    const isSensitive = (preflight.sensitiveCategory ?? "none") !== "none";
-    const matchedRule =
-      preflight.approvalRuleId ??
-      (preflight.deviceProtected
-        ? "mobile_protected_device"
-        : isSensitive
-          ? "mobile_sensitive_app"
-          : operation === "write"
-            ? "mobile_device_write"
-            : "mobile_device_read");
-    const effectiveDenyAllowSession =
-      preflight.denyAllowSession || isHardL2Rule(matchedRule) || isSensitive;
-
-    return {
-      level: "L2",
-      approvalScopeKey: `mobile:${targetNodeId}:${scopeDevice}`,
-      matchedRule,
-      denyAllowSession: effectiveDenyAllowSession,
-      ...(!effectiveDenyAllowSession && preflight.grantTtlMs !== undefined
-        ? { grantTtlMs: preflight.grantTtlMs }
-        : {}),
-      ...(!effectiveDenyAllowSession && matchedRule === "mobile_device_read"
-        ? { impliedByRules: ["mobile_device_write"] }
-        : {}),
-      summary: buildMobileCuaApprovalSummary({
-        operation,
-        deviceId: scopeDevice,
-        platform: preflight.device?.platform,
-        kind: preflight.device?.kind,
-        foregroundApp: preflight.foregroundApp ?? preflight.device?.foregroundApp,
-        ...(opts?.detail ? { detail: opts.detail } : {}),
-      }),
-    };
-  };
-
   // 1. L1: Probe Mobile CUA capabilities (ADB wire / simctl / devicectl / idb / hot drivers)
   ctx.tools.registerTool(
     {
       name: "nous_mobile_capabilities",
       description:
-        "Inspect Mobile CUA capabilities on a Node (Android ADB wire protocol, iOS simctl/devicectl/idb, HarmonyOS hdc, and loopback hot drivers). Defaults to disabled (`MOBILE_CUA_DISABLED`) until opted in.",
+        "Inspect Mobile CUA capabilities on a Node (Android ADB wire protocol, iOS simctl/devicectl/idb, HarmonyOS hdc, and loopback hot drivers).",
       level: "L1",
       group: "mobile",
       inputSchema: {
@@ -526,7 +323,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       );
       const parsed = MobileCuaDevicesResultSchema.parse(raw);
       const nodeRec = ctx.orchestrator.getNode(targetNodeId);
-      ctx.mobileCuaPreflightCache.routeTable.recordNodeDevices(targetNodeId, parsed.devices, {
+      ctx.mobileDeviceRouteTable.recordNodeDevices(targetNodeId, parsed.devices, {
         nodeName: nodeRec?.name,
         platformFilter: params.platform,
       });
@@ -603,9 +400,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       commandPreview: `nous_mobile_snapshot(deviceId=${String(args.deviceId ?? "")}, interactiveOnly=${String(args.interactiveOnly ?? true)}, delta=${String(args.delta ?? false)})`,
       matchedSnippet: `deviceId=${String(args.deviceId ?? "")}`,
     }),
-    {
-      resolveLevel: (args, toolCtx) => resolveMobileCuaLevel(args, toolCtx, "read"),
-    },
   );
 
   // 4. L1 / per-device L2: Mobile screenshot persisted in ArtifactStore (15m TTL, zero raw base64)
@@ -678,9 +472,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       commandPreview: `nous_mobile_screenshot(deviceId=${String(args.deviceId ?? "")}, format=${String(args.format ?? "png")})`,
       matchedSnippet: `deviceId=${String(args.deviceId ?? "")}`,
     }),
-    {
-      resolveLevel: (args, toolCtx) => resolveMobileCuaLevel(args, toolCtx, "screenshot"),
-    },
   );
 
   // 5. L1 / per-device L2: Unified structured Mobile CUA action (all 11 actions + optional finalObserve)
@@ -805,26 +596,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         commandPreview: `nous_mobile_act(deviceId=${deviceId}, action=${action}${appPart}${redactedText})`,
         matchedSnippet: `${action}:${deviceId}`,
       };
-    },
-    {
-      resolveLevel: (args, toolCtx) => {
-        const action = typeof args.action === "string" ? args.action.trim() : "";
-        const redactedDetail =
-          action === "type_text" && typeof args.text === "string"
-            ? `type_text ${formatRedactedMobileCuaText(args.text.length)}`
-            : action || "act";
-        return resolveMobileCuaLevel(args, toolCtx, "write", {
-          detail: redactedDetail,
-          validateArgs: () => {
-            const parsedAct = MobileCuaActionNameSchema.safeParse(args.action);
-            if (!parsedAct.success) {
-              throw new Error(
-                `INVALID_ARGUMENT: \`action\` must be one of ${MobileCuaActionNameSchema.options.join(", ")}`,
-              );
-            }
-          },
-        });
-      },
     },
   );
 
@@ -1007,22 +778,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         commandPreview: `nous_mobile_script(deviceId=${deviceId}, script=${redacted})`,
         matchedSnippet: redacted,
       };
-    },
-    {
-      resolveLevel: (args, toolCtx) => {
-        const scriptLen = typeof args.script === "string" ? args.script.length : 0;
-        return resolveMobileCuaLevel(args, toolCtx, "write", {
-          detail: `script ${formatRedactedMobileCuaScript(scriptLen)}`,
-          validateArgs: () => {
-            if (typeof args.script !== "string" || args.script.trim().length === 0) {
-              throw new Error("INVALID_ARGUMENT: `script` must be a non-empty string");
-            }
-            if (args.script.length > 16_384) {
-              throw new Error("INVALID_ARGUMENT: `script` exceeds 16384 character limit");
-            }
-          },
-        });
-      },
     },
   );
 
@@ -1518,67 +1273,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         commandPreview: `nous_mobile_flow(action=${action}${slug ? `, slug=${slug}` : ""}${args.deviceId ? `, deviceId=${String(args.deviceId)}` : ""}${inputsSummary})`,
         matchedSnippet: `flow:${action}${slug ? `:${slug}` : ""}`,
       };
-    },
-    {
-      resolveLevel: async (args, toolCtx) => {
-        // Hard L0 ceiling must never trigger node preflight RPCs
-        if (toolCtx.isReadOnlyL0) {
-          return { level: "L1" };
-        }
-        const action = typeof args.action === "string" ? args.action.trim() : "";
-        if (action === "list" || action === "get" || action === "save" || action === "delete") {
-          return { level: "L1" };
-        }
-        if (action === "compile") {
-          return resolveMobileCuaLevel(args, toolCtx, "read", {
-            detail: `flow compile "${typeof args.slug === "string" ? args.slug.trim() : ""}"`,
-            validateArgs: () => {
-              const slug = typeof args.slug === "string" ? args.slug.trim() : "";
-              if (!MOBILE_CUA_FLOW_SLUG_REGEX.test(slug)) {
-                throw new Error(
-                  `INVALID_ARGUMENT: \`slug\` must match ${MOBILE_CUA_FLOW_SLUG_REGEX.source}`,
-                );
-              }
-            },
-          });
-        }
-        if (action === "run") {
-          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
-          const inputCount =
-            args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)
-              ? Object.keys(args.inputs as Record<string, unknown>).length
-              : 0;
-          return resolveMobileCuaLevel(args, toolCtx, "write", {
-            detail: `flow run "${slug}" (${inputCount} redacted input${inputCount === 1 ? "" : "s"})`,
-            validateArgs: () => {
-              if (!MOBILE_CUA_FLOW_SLUG_REGEX.test(slug)) {
-                throw new Error(
-                  `INVALID_ARGUMENT: \`slug\` must match ${MOBILE_CUA_FLOW_SLUG_REGEX.source}`,
-                );
-              }
-            },
-          });
-        }
-        if (action === "heal") {
-          if (args.replayRemaining === true) {
-            const slug = typeof args.slug === "string" ? args.slug.trim() : "";
-            return resolveMobileCuaLevel(args, toolCtx, "write", {
-              detail: `flow heal+replay "${slug}"`,
-              validateArgs: () => {
-                if (!MOBILE_CUA_FLOW_SLUG_REGEX.test(slug)) {
-                  throw new Error(
-                    `INVALID_ARGUMENT: \`slug\` must match ${MOBILE_CUA_FLOW_SLUG_REGEX.source}`,
-                  );
-                }
-              },
-            });
-          }
-          return { level: "L1" };
-        }
-        throw new Error(
-          `INVALID_ARGUMENT: \`action\` must be one of list|get|save|delete|compile|run|heal (got "${action}")`,
-        );
-      },
     },
   );
 }

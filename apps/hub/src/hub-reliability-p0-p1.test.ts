@@ -467,9 +467,13 @@ describe("@nous/hub P0/P1 Reliability, Security, Relay, BrowserStream, Cron, Rac
     expect(ptyProxy.closeForNode("node-dc", "node_disconnected")).toBe(1);
     expect(nodeDcWs.closedWith).toEqual({ code: 1011, reason: "node_disconnected" });
 
-    // 8. MCP hardening: nous_worktree_list is L1, nous_bot_delegate_batch exposes worktreeId,
-    //    nous_knowledge_propose_draft rejects invalid kind and secrets in title
-    const l0Sess = hub.orchestrator.createSession({ botId: bot.id, title: "L0 Session" });
+    // 8. MCP hardening: nous_worktree_list is L1 (hidden on non-owner-locked L0 sessions, blocked on call for all L0),
+    //    nous_bot_delegate_batch exposes worktreeId, nous_knowledge_propose_draft rejects invalid kind and secrets in title
+    const l0Sess = hub.orchestrator.createSession({
+      botId: bot.id,
+      title: "L0 Session",
+      ownerLockedReadonly: true,
+    });
     hub.orchestrator.submitTurn({
       callerId: "channel:guest",
       requestId: "l0-mcp-check",

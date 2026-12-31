@@ -74,14 +74,33 @@ describe("CLI sidechat commands", () => {
 
     const createdOut = JSON.parse(
       await runCli([...common, "sidechat", "create", parent.id, "--title", "CLI Audit", "--model", "gpt-5.4"]),
-    ) as { sidechat: { id: string; title: string; canRun: boolean; closed: boolean } };
+    ) as {
+      sidechat: {
+        id: string;
+        title: string;
+        canRun: boolean;
+        permissionMode: string | null;
+        effectivePermissionMode: string;
+        closed: boolean;
+      };
+    };
     expect(createdOut.sidechat.title).toBe("CLI Audit");
-    expect(createdOut.sidechat.canRun).toBe(false);
+    expect(createdOut.sidechat.permissionMode).toBeNull();
+    expect(createdOut.sidechat.effectivePermissionMode).toBe("full_access");
+    expect(createdOut.sidechat.canRun).toBe(true);
+
+    const downgradedOut = JSON.parse(
+      await runCli([...common, "sidechat", "update", createdOut.sidechat.id, "--no-can-run"]),
+    ) as { sidechat: { canRun: boolean; permissionMode: string | null; effectivePermissionMode: string } };
+    expect(downgradedOut.sidechat.canRun).toBe(false);
+    expect(downgradedOut.sidechat.permissionMode).toBe("read_only");
+    expect(downgradedOut.sidechat.effectivePermissionMode).toBe("read_only");
 
     const updatedOut = JSON.parse(
       await runCli([...common, "sidechat", "update", createdOut.sidechat.id, "--can-run", "--close"]),
-    ) as { sidechat: { canRun: boolean; closed: boolean } };
+    ) as { sidechat: { canRun: boolean; closed: boolean; permissionMode: string | null } };
     expect(updatedOut.sidechat.canRun).toBe(true);
+    expect(updatedOut.sidechat.permissionMode).toBeNull();
     expect(updatedOut.sidechat.closed).toBe(true);
 
     const listOut = JSON.parse(await runCli([...common, "sidechat", "list", parent.id])) as {

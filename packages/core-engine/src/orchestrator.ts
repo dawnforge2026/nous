@@ -527,7 +527,6 @@ export class CoreOrchestrator {
       deleteSessionIdsInTx: (sessionIds) => this.sessions.deleteSessionIdsInTx(sessionIds),
       getNode: (nodeId) => this.nodes.getNode(nodeId),
       getSession: (sessionId) => this.sessions.getSession(sessionId),
-      hasClusterDesktopCuaCapability: () => this.nodes.hasClusterDesktopCuaCapability(),
       mergeAffectedBatchParents: (entries) => this.delegations.mergeAffectedBatchParents(entries),
     });
     this.workstreams = new WorkstreamService(this.ctx, {
@@ -816,6 +815,7 @@ export class CoreOrchestrator {
     skillPacks?: string[];
     mcpServers?: McpServerConfig[];
     toolGroups?: McpToolGroup[] | null;
+    allowLifecycleTools?: boolean;
     fallbackProviders?: FallbackProviderTarget[];
     failoverPolicy?: Partial<FailoverPolicy>;
   }): BotRecord {
@@ -846,6 +846,7 @@ export class CoreOrchestrator {
       skillPacks?: string[];
       mcpServers?: McpServerConfig[];
       toolGroups?: McpToolGroup[] | null;
+      allowLifecycleTools?: boolean;
       fallbackProviders?: FallbackProviderTarget[] | null;
       failoverPolicy?: Partial<FailoverPolicy> | null;
     },
@@ -1047,8 +1048,6 @@ export class CoreOrchestrator {
   } {
     return this.sessionWorktrees.resolveDefaultBaseRefForSessionWorktree(params);
   }
-
-  public hasClusterDesktopCuaCapability(): boolean { return this.nodes.hasClusterDesktopCuaCapability(); }
 
   public computeEffectiveToolGroups(bot: BotRecord): McpToolGroup[] {
     return this.botsProjects.computeEffectiveToolGroups(bot);
@@ -1262,6 +1261,7 @@ export class CoreOrchestrator {
     provider?: string;
     model?: string;
     effort?: EffortLevel;
+    permissionMode?: SessionPermissionMode | null;
     canRun?: boolean;
   }): SessionRecord {
     return this.sessions.createSidechatSession(params);
@@ -1275,6 +1275,7 @@ export class CoreOrchestrator {
     sessionId: string,
     patch: {
       title?: string | null;
+      permissionMode?: SessionPermissionMode | null;
       canRun?: boolean;
       closed?: boolean;
     },

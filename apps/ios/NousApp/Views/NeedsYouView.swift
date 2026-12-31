@@ -66,7 +66,7 @@ struct NeedsYouView: View {
                                 bot: botFor(approval.botId),
                                 requireFaceId: store.requireFaceIdForHardL2,
                                 store: store,
-                                onOpenSession: { jumpToSession(approval.sessionId) },
+                                onOpenSession: { jumpToApprovalSession(approval) },
                                 onResolve: { decision in
                                     await store.resolveApproval(approval, decision: decision)
                                 }
@@ -147,7 +147,7 @@ struct NeedsYouView: View {
                                 bot: botFor(approval.botId),
                                 requireFaceId: false,
                                 store: store,
-                                onOpenSession: { jumpToSession(approval.sessionId) },
+                                onOpenSession: { jumpToApprovalSession(approval) },
                                 onResolve: { decision in
                                     await store.resolveApproval(approval, decision: decision)
                                 }
@@ -189,7 +189,7 @@ struct NeedsYouView: View {
                                 decision: decision,
                                 bot: botFor(decision.botId),
                                 store: store,
-                                onOpenSession: { jumpToSession(decision.sessionId) },
+                                onOpenSession: { jumpToDecisionSession(decision) },
                                 onSubmit: { optionIds, customText in
                                     await store.answerDecision(decision, optionIds: optionIds, customText: customText)
                                 },
@@ -433,6 +433,30 @@ struct NeedsYouView: View {
     private func botFor(_ botId: String?) -> BotSummary? {
         guard let botId else { return nil }
         return store.snapshot.bots.first(where: { $0.id == botId })
+    }
+
+    private func jumpToApprovalSession(_ approval: ApprovalRequest) {
+        if approval.isSidechat, let parentId = approval.parentSessionId {
+            jumpToSidechat(parentSessionId: parentId, sidechatId: approval.sessionId)
+            return
+        }
+        jumpToSession(approval.sessionId)
+    }
+
+    private func jumpToDecisionSession(_ decision: DecisionRequest) {
+        if decision.isSidechat, let parentId = decision.parentSessionId {
+            jumpToSidechat(parentSessionId: parentId, sidechatId: decision.sessionId)
+            return
+        }
+        jumpToSession(decision.sessionId)
+    }
+
+    private func jumpToSidechat(parentSessionId: String, sidechatId: String) {
+        store.pendingSidechatRoute = PendingSidechatRoute(
+            parentSessionId: parentSessionId,
+            sidechatId: sidechatId
+        )
+        jumpToSession(parentSessionId)
     }
 
     private func jumpToSession(_ sessionId: String) {

@@ -65,6 +65,7 @@ struct ConversationDetailView: View {
     @State private var renameSessionDraft: String = ""
     @State private var showSessionInspector = false
     @State private var showSideChatSheet = false
+    @State private var pendingInitialSidechatId: String? = nil
     @State private var diffSheetSessionId: String? = nil
     @State private var selectableTextPayload: SelectableTextPayload? = nil
     @State private var isFindBarPresented = false
@@ -328,6 +329,7 @@ struct ConversationDetailView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     Haptics.light()
+                    pendingInitialSidechatId = nil
                     showSideChatSheet = true
                 } label: {
                     Image(systemName: "bubble.left.and.text.bubble.right")
@@ -433,14 +435,23 @@ struct ConversationDetailView: View {
                 }
             )
         }
-        .sheet(isPresented: $showSideChatSheet) {
+        .sheet(isPresented: $showSideChatSheet, onDismiss: {
+            pendingInitialSidechatId = nil
+        }) {
             SideChatSheetView(
                 store: store,
                 parentSessionId: sessionId,
+                initialSidechatId: pendingInitialSidechatId,
                 onInsertIntoMainComposer: { quoted in
                     appendQuotedTextToComposer(quoted)
                 }
             )
+        }
+        .onAppear {
+            consumePendingSidechatRouteIfMatching()
+        }
+        .onChange(of: store.pendingSidechatRoute) { _, _ in
+            consumePendingSidechatRouteIfMatching()
         }
         .sheet(isPresented: Binding(
             get: { diffSheetSessionId != nil },
@@ -522,6 +533,15 @@ struct ConversationDetailView: View {
     }
 
     // MARK: - Timeline Memoization & Find Cache
+
+    private func consumePendingSidechatRouteIfMatching() {
+        guard let route = store.pendingSidechatRoute, route.parentSessionId == sessionId else {
+            return
+        }
+        pendingInitialSidechatId = route.sidechatId
+        store.pendingSidechatRoute = nil
+        showSideChatSheet = true
+    }
 
     private func appendQuotedTextToComposer(_ quoted: String) {
         composerBridge.appendQuotedText(quoted)

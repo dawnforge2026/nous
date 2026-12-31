@@ -416,6 +416,15 @@ export class RolloverService {
       )
       .run(nextSessionId, now, initialSess.id);
 
+    // Migrate attached SideChat sessions atomically to successor session (preventing orphaned SideChats)
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE sessions
+         SET parent_session_id = ?, root_session_id = ?, updated_at = ?
+         WHERE parent_session_id = ? AND edge_kind = 'sidechat'`,
+      )
+      .run(nextSessionId, nextRootSessionId, now, initialSess.id);
+
     // Migrate unconsumed child reports & active delegation batches if this rolled-over session is a parent
     this.ctx.coreDb.db
       .prepare(

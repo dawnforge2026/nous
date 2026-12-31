@@ -706,14 +706,4 @@ export class NodeService {
     const affectedBatchParents = this.deps.mergeAffectedBatchParents(rawAffectedParents);
     return { nodeId, reattachedRunIds, retiredRunIds, retiredRuns, staleRunsToCancel, affectedBatchParents };
   }
-
-  /**
-   * Returns true if at least one registered node currently reports Desktop CUA as available.
-   */
-  public hasClusterDesktopCuaCapability(): boolean {
-    return this.listNodes().some((n) => {
-      const dc = n.capabilities?.desktopCua;
-      return Boolean(dc && dc.available === true && dc.provider !== "none");
-    });
-  }
 }

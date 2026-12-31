@@ -631,10 +631,12 @@ public extension MultiHubStore {
         provider: String? = nil,
         model: String? = nil,
         effort: String? = nil,
-        canRun: Bool = false
+        canRun: Bool? = nil,
+        permissionMode: String? = nil
     ) async throws -> SidechatDetailResponse {
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let effectiveMode = permissionMode ?? (canRun == false ? "read_only" : "full_access")
             let created = SidechatSummary(
                 id: "sidechat_demo_\(UUID().uuidString.prefix(6))",
                 parentSessionId: parentSessionId,
@@ -644,7 +646,10 @@ public extension MultiHubStore {
                 provider: provider ?? "claude",
                 model: model ?? "claude-sonnet-4-5",
                 effort: effort ?? "medium",
-                canRun: canRun,
+                canRun: effectiveMode != "read_only",
+                permissionMode: permissionMode,
+                effectivePermissionMode: effectiveMode,
+                sharesParentWorkspace: true,
                 closed: false,
                 status: "idle",
                 turnCount: 1,
@@ -666,7 +671,44 @@ public extension MultiHubStore {
                 provider: provider,
                 model: model,
                 effort: effort,
-                canRun: canRun
+                canRun: canRun,
+                permissionMode: permissionMode
+            )
+        )
+    }
+
+    func updateSidechatPermissionMode(
+        sidechatId: String,
+        permissionMode: String?
+    ) async throws -> SidechatDetailResponse {
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let effective = permissionMode ?? "full_access"
+            return SidechatDetailResponse(
+                sidechat: SidechatSummary(
+                    id: sidechatId,
+                    parentSessionId: selectedSessionId ?? "",
+                    botId: "bot_dev",
+                    nodeId: "node_mac_studio",
+                    canRun: effective != "read_only",
+                    permissionMode: permissionMode,
+                    effectivePermissionMode: effective,
+                    sharesParentWorkspace: true,
+                    closed: false,
+                    status: "idle",
+                    createdAt: nowMs,
+                    updatedAt: nowMs
+                )
+            )
+        }
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        return try await engine.updateSidechat(
+            sidechatId: sidechatId,
+            input: SidechatUpdateInput(
+                permissionMode: permissionMode,
+                includePermissionModeNull: permissionMode == nil
             )
         )
     }

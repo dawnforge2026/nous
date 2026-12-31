@@ -104,11 +104,8 @@ import type {
   PausedBrowserLeaseEntry,
 } from "./browser-takeover-helpers.js";
 import type { ControlledToolGateway } from "./controlled-tools.js";
-import type {
-  DesktopCuaMaterializedScreenshot,
-  DesktopCuaPreflightCache,
-} from "./desktop-cua-helpers.js";
-import type { MobileCuaPreflightCache } from "./mobile-cua-helpers.js";
+import type { DesktopCuaMaterializedScreenshot } from "./desktop-cua-helpers.js";
+import type { MobileDeviceRouteTable } from "./mobile-cua-helpers.js";
 import type { HubHookRegistry } from "./hook-registry.js";
 import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
 import type { HubCliQuotaService } from "./services/cli-quota-service.js";
@@ -357,9 +354,11 @@ export interface HubServerOptions {
   browserLeaseIdleTtlMs?: number;
   /** Inactivity TTL (ms) after which an interactive browser profile lock auto-releases. Default 10 minutes. */
   interactiveProfileLockTtlMs?: number;
-  /** Explicitly allow Desktop CUA (`computer.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
+  /** Unified opt-in to allow plaintext ws:// CUA RPCs over public non-private IP addresses (private LAN / Tailscale / loopback are permitted directly). Default false. */
+  allowPublicInsecureCuaTransport?: boolean;
+  /** @deprecated Backward-compatible alias for `allowPublicInsecureCuaTransport` (Desktop CUA). Default false. */
   allowInsecureDesktopCuaTransport?: boolean;
-  /** Explicitly allow Mobile CUA (`mobile.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
+  /** @deprecated Backward-compatible alias for `allowPublicInsecureCuaTransport` (Mobile CUA). Default false. */
   allowInsecureMobileCuaTransport?: boolean;
   /** Optional System 1 visual grounding fallback config (disabled by default; zero latency/cost until opted in). */
   visualGrounding?: Partial<VisualGroundingConfigInput>;
@@ -1343,6 +1342,7 @@ export interface HubContext {
   readonly browserLeaseIdleTtlMs: number;
   readonly lifecycleResumeDelayMs: number;
   readonly deltaCoalesceWindowMs: number;
+  readonly allowPublicInsecureCuaTransport: boolean;
   readonly allowInsecureDesktopCuaTransport: boolean;
   readonly allowInsecureMobileCuaTransport: boolean;
   readonly visualGroundingConfig: VisualGroundingConfig;
@@ -1409,8 +1409,7 @@ export interface HubContext {
   readonly interactiveProfileLocks: Map<string, InteractiveProfileLock>;
   readonly pausedLeases: Map<string, PausedBrowserLeaseEntry>;
   readonly ephemeralRunResolvers: Map<string, EphemeralRunResolver>;
-  readonly desktopCuaPreflightCache: DesktopCuaPreflightCache;
-  readonly mobileCuaPreflightCache: MobileCuaPreflightCache;
+  readonly mobileDeviceRouteTable: MobileDeviceRouteTable;
 
   // Bound domain services
   readonly services: HubServices;

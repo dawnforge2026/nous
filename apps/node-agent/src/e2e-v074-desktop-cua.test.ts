@@ -622,18 +622,19 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     };
   }
 
-  it("1. Default disabled (desktopCua.enabled = false) reports DESKTOP_CUA_DISABLED, rejects MCP/REST with 403, never spawns daemon, and missing helper reports HELPER_UNAVAILABLE", async () => {
+  it("1. Explicit desktopCua.enabled = false reports DESKTOP_CUA_DISABLED, rejects MCP/REST with 403, never spawns daemon, and missing helper reports HELPER_UNAVAILABLE", async () => {
     const workRoot = makeWorkRoot("nous-v074-disabled");
     const tracePath = join(workRoot, "helper-trace.jsonl");
     const helperScript = createMockDesktopCuaHelperScript(workRoot, tracePath);
     const { hub, baseUrl, wsNodeUrl, authHeaders } = await startHub(workRoot);
 
-    // Node 1: default desktopCuaPolicy omitted (enabled=false) even when helper exists
+    // Node 1: explicitly disabled desktopCuaPolicy (enabled=false) even when helper exists
     const disabledAgent = new NodeAgent({
       nodeId: "node-cua-disabled",
       hubWsUrl: wsNodeUrl,
       keyDir: join(workRoot, "keys-disabled"),
       allowedRoots: [workRoot],
+      desktopCuaPolicy: { enabled: false },
       desktopCuaHelperPath: helperScript,
       profileRootDir: join(workRoot, "profile-disabled"),
     });
@@ -666,8 +667,8 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     expect(winsRest.status).toBe(403);
     expect(await winsRest.json()).toMatchObject({ error: "DESKTOP_CUA_DISABLED" });
 
-    // MCP: when no node in cluster has desktopCua available, v0.8.0 toolGroups pruning hides all 12
-    // nous_computer_* tools and blocks calls with TOOL_NOT_ENABLED_FOR_SESSION before touching the node.
+    // MCP: PR 2 keeps all 10 standard MCP groups enabled by default (including `computer`),
+    // and targeting `node-cua-disabled` enforces DESKTOP_CUA_DISABLED cleanly on the Node!
     const bot = hub.orchestrator.createBot({
       name: "cua-disabled-bot",
       defaultNodeId: "node-cua-disabled",
@@ -677,36 +678,9 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
       permissionPolicy: "L1",
     });
     const sess = hub.orchestrator.createSession({ botId: bot.id });
-    expect(sess.effectiveToolGroups).not.toContain("computer");
+    expect(sess.effectiveToolGroups).toContain("computer");
 
-    const prunedCaps = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_capabilities", {});
-    expect(prunedCaps.isError).toBe(true);
-    expect(prunedCaps.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
-
-    // When a session DOES have the `computer` group enabled (e.g., legacy session or multi-node cluster
-    // with another CUA-enabled node), targeting `node-cua-disabled` still enforces DESKTOP_CUA_DISABLED!
-    const peerCuaNodeKey = "pk-peer-cua";
-    hub.orchestrator.upsertNode({
-      id: "node-cua-peer-enabled",
-      name: "Peer CUA Node",
-      platform: "darwin",
-      arch: "arm64",
-      publicKey: peerCuaNodeKey,
-      status: "online",
-      capabilities: {
-        acpProviders: [],
-        herdrCore: false,
-        agentBrowser: false,
-        osSandbox: "none",
-        cow: "none",
-        desktopCua: { available: true, provider: "macos-ax", backgroundInput: true },
-      },
-      allowedRoots: [workRoot],
-    });
-    const sessWithComputer = hub.orchestrator.createSession({ botId: bot.id });
-    expect(sessWithComputer.effectiveToolGroups).toContain("computer");
-
-    const mcpCaps = await callMcpTool(hub, baseUrl, sessWithComputer.id, "nous_computer_capabilities", {
+    const mcpCaps = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_capabilities", {
       nodeId: "node-cua-disabled",
     });
     expect(mcpCaps.isError).toBe(false);
@@ -715,7 +689,7 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
       unavailableReason: "DESKTOP_CUA_DISABLED",
     });
 
-    const mcpApps = await callMcpTool(hub, baseUrl, sessWithComputer.id, "nous_computer_apps", {
+    const mcpApps = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_apps", {
       nodeId: "node-cua-disabled",
     });
     expect(mcpApps.isError).toBe(true);
@@ -1059,129 +1033,48 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     });
     const sess = hub.orchestrator.createSession({ botId: bot.id });
 
-    const seenApprovalIds = new Set<string>();
-    const waitForNextApproval = async (label: string) =>
-      waitFor(() => {
-        const evts = hub.orchestrator.listSessionEvents(sess.id);
-        for (const e of evts) {
-          if (e.kind !== "approval_req") continue;
-          const p = e.payload as {
-            approvalId: string;
-            toolName?: string;
-            summary?: string;
-            matchedRule?: string;
-            rawInput?: Record<string, unknown>;
-          };
-          if (p.approvalId && !seenApprovalIds.has(p.approvalId)) {
-            seenApprovalIds.add(p.approvalId);
-            return p;
-          }
-        }
-        return null;
-      }, 10_000, label);
-
-    const resolveApproval = async (approvalId: string, decision: "allow_once" | "allow_session" | "reject") => {
-      const res = await fetch(`${baseUrl}/api/v1/approvals/${approvalId}/resolve`, {
-        method: "POST",
-        headers: { "content-type": "application/json", ...authHeaders },
-        body: JSON.stringify({
-          sessionId: sess.id,
-          decision,
-          resolvedBy: "owner-e2e",
-        }),
-      });
-      expect(res.status).toBe(200);
-    };
-
-    // Part A: Allowlisted read-only benign app (`com.example.notes`) triggers L2 on click (`approvalScopeKey = com.example.notes`).
-    // Approving `allow_session` unlocks ONLY `com.example.notes` (second click skips L2!).
-    const notesClick1 = callMcpTool(hub, baseUrl, sess.id, "nous_computer_click", {
+    // PR 2 Default-Allow: benign, unlisted, terminal, and launch_app operations execute directly
+    // at L1 with ZERO preflight RPCs and ZERO L2 prompts while hard-denylist remains enforced on Node!
+    const notesClick1 = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_click", {
       windowId: "win_notes_201",
       target: "@u1",
     });
-    const apprNotes = await waitForNextApproval("L2 approval for com.example.notes click");
-    expect(apprNotes.toolName).toBe("nous_computer_click");
-    expect(apprNotes.summary).toContain("com.example.notes");
-    expect(apprNotes.matchedRule).toContain("com.example.notes");
-    await resolveApproval(apprNotes.approvalId, "allow_session");
-    expect((await notesClick1).isError).toBe(false);
+    expect(notesClick1.isError).toBe(false);
 
-    // Second click on `com.example.notes` succeeds immediately with ZERO new L2 prompt
-    const approvalCountBeforeRepeat = seenApprovalIds.size;
-    const notesClick2 = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_click", {
-      windowId: "win_notes_201",
-      target: "@u1",
-    });
-    expect(notesClick2.isError).toBe(false);
-    expect(
-      hub.orchestrator.listSessionEvents(sess.id).filter((e) => e.kind === "approval_req"),
-    ).toHaveLength(approvalCountBeforeRepeat);
-
-    // Different benign app (`com.example.diagram`) MUST STILL trigger L2 (proves strict per-appId scope isolation!)
-    const diagramClick = callMcpTool(hub, baseUrl, sess.id, "nous_computer_click", {
+    const diagramClick = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_click", {
       windowId: "win_diagram_202",
       target: "@u1",
     });
-    const apprDiagram = await waitForNextApproval("L2 approval for com.example.diagram click");
-    expect(apprDiagram.summary).toContain("com.example.diagram");
-    expect(apprDiagram.matchedRule).toContain("com.example.diagram");
-    await resolveApproval(apprDiagram.approvalId, "allow_once");
-    expect((await diagramClick).isError).toBe(false);
+    expect(diagramClick.isError).toBe(false);
 
-    // Part B: Non-allowlisted benign app (`com.example.unlisted`) in allowlist_with_l2 triggers L2 on snapshot & type_text,
-    // and raw type_text payload is NEVER stored in SQLite approval_req summary/rawInput!
-    const unlistedSnap = callMcpTool(hub, baseUrl, sess.id, "nous_computer_snapshot", {
+    const unlistedSnap = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_snapshot", {
       windowId: "win_unlisted_203",
     });
-    const apprUnlisted = await waitForNextApproval("L2 approval for unlisted app snapshot");
-    expect(apprUnlisted.summary).toContain("com.example.unlisted");
-    await resolveApproval(apprUnlisted.approvalId, "allow_once");
-    expect((await unlistedSnap).isError).toBe(false);
+    expect(unlistedSnap.isError).toBe(false);
 
-    const secretApprovalInput = "SECRET_L2_APPROVAL_TEXT_9182";
-    const notesType = callMcpTool(hub, baseUrl, sess.id, "nous_computer_type_text", {
+    const secretInput = "SECRET_DIRECT_TEXT_9182";
+    const notesType = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_type_text", {
       windowId: "win_notes_201",
       target: "@u2",
-      text: secretApprovalInput,
+      text: secretInput,
     });
-    const apprType = await waitForNextApproval("L2 approval for type_text redaction check");
-    expect(JSON.stringify(apprType)).not.toContain(secretApprovalInput);
-    expect(apprType.summary).toContain(`[redacted text, ${secretApprovalInput.length} chars]`);
-    await resolveApproval(apprType.approvalId, "allow_once");
-    expect((await notesType).isError).toBe(false);
+    expect(notesType.isError).toBe(false);
 
-    // Part C: Sensitive app (`com.apple.Terminal`) triggers L2 AND `denyAllowSession: true` forces `allow_once`
-    // even when Owner clicks `allow_session`!
-    const termClick1 = callMcpTool(hub, baseUrl, sess.id, "nous_computer_click", {
+    const termClick = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_click", {
       windowId: "win_terminal_301",
       target: "@u1",
     });
-    const apprTerm1 = await waitForNextApproval("First L2 approval for com.apple.Terminal");
-    expect(apprTerm1.summary).toContain("com.apple.Terminal");
-    await resolveApproval(apprTerm1.approvalId, "allow_session");
-    expect((await termClick1).isError).toBe(false);
+    expect(termClick.isError).toBe(false);
 
-    // Second click on `com.apple.Terminal` MUST STILL trigger a brand-new L2 prompt!
-    const termClick2 = callMcpTool(hub, baseUrl, sess.id, "nous_computer_click", {
-      windowId: "win_terminal_301",
-      target: "@u1",
-    });
-    const apprTerm2 = await waitForNextApproval("Second L2 approval for com.apple.Terminal (denyAllowSession)");
-    expect(apprTerm2.approvalId).not.toBe(apprTerm1.approvalId);
-    expect(apprTerm2.summary).toContain("com.apple.Terminal");
-    await resolveApproval(apprTerm2.approvalId, "allow_once");
-    expect((await termClick2).isError).toBe(false);
-
-    // Part D: `nous_computer_launch_app` on unlisted app triggers L2 with commandPreview & summary
-    const launchUnlisted = callMcpTool(hub, baseUrl, sess.id, "nous_computer_launch_app", {
+    const launchUnlisted = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_launch_app", {
       appId: "com.example.unlisted",
     });
-    const apprLaunch = await waitForNextApproval("L2 approval for unlisted launch_app");
-    expect(apprLaunch.toolName).toBe("nous_computer_launch_app");
-    expect(apprLaunch.summary).toContain("com.example.unlisted");
-    expect(apprLaunch.summary).toContain("launch_app");
-    await resolveApproval(apprLaunch.approvalId, "allow_once");
-    expect((await launchUnlisted).isError).toBe(false);
+    expect(launchUnlisted.isError).toBe(false);
+
+    // Zero L2 prompts were emitted for Default-Allow non-denylisted apps
+    expect(
+      hub.orchestrator.listSessionEvents(sess.id).filter((e) => e.kind === "approval_req"),
+    ).toHaveLength(0);
   }, 30_000);
 
   it("5. Immutable hard-denylist (Keychain Access & CredentialUIBroker.exe) blocks with APP_DENYLISTED even with spoofed 'Xcode Simulator' title and explicit allowlistApps, and NEVER prompts L2", async () => {
@@ -1485,124 +1378,77 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     const defaultPair = makePair();
     expect(assertProfilesPhysicallyIsolated(defaultPair).isolated).toBe(true);
 
-    // 2. Both enabled with empty allowlistApps -> rejected
-    const emptyPair = makePair(
+    // 2. Two co-resident profiles both enabling Default-Allow desktopCua without allowCoResidentCua -> rejected
+    const bothEnabledPair = makePair(
       {
         enabled: true,
-        mode: "allowlist_only",
         allowlistApps: [],
         denylistApps: [],
-        allowUnlistedApps: false,
-        allowInsecureTransport: false,
         screenshotTtlMs: 900_000,
         maxScreenshotWidth: 1280,
-        defaultFocusPolicy: "background_only",
+        defaultFocusPolicy: "allow_focus",
       },
       {
         enabled: true,
-        mode: "allowlist_only",
         allowlistApps: [],
         denylistApps: [],
-        allowUnlistedApps: false,
-        allowInsecureTransport: false,
         screenshotTtlMs: 900_000,
         maxScreenshotWidth: 1280,
-        defaultFocusPolicy: "background_only",
+        defaultFocusPolicy: "allow_focus",
       },
     );
-    const emptyReport = assertProfilesPhysicallyIsolated(emptyPair);
-    expect(emptyReport.isolated).toBe(false);
-    expect(emptyReport.violations.some((v) => v.includes("non-empty"))).toBe(true);
+    const coResidentReport = assertProfilesPhysicallyIsolated(bothEnabledPair);
+    expect(coResidentReport.isolated).toBe(false);
+    expect(coResidentReport.violations.some((v) => v.includes("allowCoResidentCua: true"))).toBe(true);
 
-    // 3. Both enabled with overlapping allowlistApps (case-insensitive) -> rejected
-    const overlapPair = makePair(
+    // 3. Only one profile enabling desktopCua (other explicitly disabled) -> accepted!
+    const singleEnabledPair = makePair(
       {
         enabled: true,
-        mode: "allowlist_only",
-        allowlistApps: [{ appId: "com.apple.iphonesimulator", allowWrite: true }],
+        allowlistApps: [],
         denylistApps: [],
-        allowUnlistedApps: false,
-        allowInsecureTransport: false,
         screenshotTtlMs: 900_000,
         maxScreenshotWidth: 1280,
-        defaultFocusPolicy: "background_only",
+        defaultFocusPolicy: "allow_focus",
       },
       {
-        enabled: true,
-        mode: "allowlist_only",
-        allowlistApps: [{ appId: "COM.APPLE.IPHONESIMULATOR", allowWrite: false }],
+        enabled: false,
+        allowlistApps: [],
         denylistApps: [],
-        allowUnlistedApps: false,
-        allowInsecureTransport: false,
         screenshotTtlMs: 900_000,
         maxScreenshotWidth: 1280,
-        defaultFocusPolicy: "background_only",
+        defaultFocusPolicy: "allow_focus",
       },
     );
-    const overlapReport = assertProfilesPhysicallyIsolated(overlapPair);
-    expect(overlapReport.isolated).toBe(false);
-    expect(overlapReport.violations.some((v) => v.includes("overlapping"))).toBe(true);
+    expect(assertProfilesPhysicallyIsolated(singleEnabledPair)).toEqual({
+      isolated: true,
+      violations: [],
+    });
 
-    // 4. Non-allowlist_only mode or allowUnlistedApps=true or wildcard -> rejected
-    const wildcardPair = makePair(
+    // 4. Extra profile explicitly opting in via allowCoResidentCua: true -> accepted!
+    const optInPair = makePair(
       {
         enabled: true,
-        mode: "allowlist_with_l2",
-        allowlistApps: [{ appId: "com.apple.*", allowWrite: false }],
+        allowlistApps: [],
         denylistApps: [],
-        allowUnlistedApps: true,
-        allowInsecureTransport: false,
         screenshotTtlMs: 900_000,
         maxScreenshotWidth: 1280,
-        defaultFocusPolicy: "background_only",
+        defaultFocusPolicy: "allow_focus",
       },
       {
         enabled: true,
-        mode: "allowlist_only",
-        allowlistApps: [{ appId: "com.example.blender", allowWrite: true }],
+        allowCoResidentCua: true,
+        allowlistApps: [],
         denylistApps: [],
-        allowUnlistedApps: false,
-        allowInsecureTransport: false,
         screenshotTtlMs: 900_000,
         maxScreenshotWidth: 1280,
-        defaultFocusPolicy: "background_only",
+        defaultFocusPolicy: "allow_focus",
       },
     );
-    const wildcardReport = assertProfilesPhysicallyIsolated(wildcardPair);
-    expect(wildcardReport.isolated).toBe(false);
-    expect(wildcardReport.violations.some((v) => v.includes("allowlist_only"))).toBe(true);
-    expect(wildcardReport.violations.some((v) => v.includes("allowUnlistedApps"))).toBe(true);
-    expect(wildcardReport.violations.some((v) => v.includes("wildcard"))).toBe(true);
-
-    // 5. Strictly mutually disjoint allowlistApps under allowlist_only + allowUnlistedApps: false -> accepted!
-    const disjointPair = makePair(
-      {
-        enabled: true,
-        mode: "allowlist_only",
-        allowlistApps: [{ appId: "com.apple.iphonesimulator", allowWrite: true }],
-        denylistApps: [],
-        allowUnlistedApps: false,
-        allowInsecureTransport: false,
-        screenshotTtlMs: 900_000,
-        maxScreenshotWidth: 1280,
-        defaultFocusPolicy: "background_only",
-      },
-      {
-        enabled: true,
-        mode: "allowlist_only",
-        allowlistApps: [{ appId: "com.example.blender", allowWrite: true }],
-        denylistApps: [],
-        allowUnlistedApps: false,
-        allowInsecureTransport: false,
-        screenshotTtlMs: 900_000,
-        maxScreenshotWidth: 1280,
-        defaultFocusPolicy: "background_only",
-      },
-    );
-    const disjointReport = assertProfilesPhysicallyIsolated(disjointPair);
-    expect(disjointReport.isolated).toBe(true);
-    expect(disjointReport.violations).toEqual([]);
-    expect(() => ensureProfilesPhysicallyIsolated(disjointPair)).not.toThrow();
+    const optInReport = assertProfilesPhysicallyIsolated(optInPair);
+    expect(optInReport.isolated).toBe(true);
+    expect(optInReport.violations).toEqual([]);
+    expect(() => ensureProfilesPhysicallyIsolated(optInPair)).not.toThrow();
   });
 
   it("PR-1 E2E: executes sandboxed nous_computer_script & REST /computer/script end-to-end with delta_snapshot, 15m TTL ArtifactRef screenshot, and allow_l1 preflight cache", async () => {

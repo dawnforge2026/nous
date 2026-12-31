@@ -759,7 +759,7 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
     expect(overCap.isError).toBe(true);
     expect(overCap.text).toContain("BROWSER_LEASE_LIMIT_EXCEEDED");
 
-    // 6. nous_browser_act: upload escalates to L2 approval with approvalScopeKey "upload"
+    // 6. nous_browser_act(upload): direct allow in full_access, L2 approval in ask/auto_edit, blocked in read_only
     const uploadApprovals: Array<{ approvalId: string; summary: string; matchedRule?: string }> = [];
     const unsubUpload = hub.eventBus.onDurable((evt) => {
       if (evt.kind === "approval_req") {
@@ -768,6 +768,18 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
     });
     cleanups.push(unsubUpload);
 
+    // 6a. full_access allows upload without approval prompt (Node-side browser-upload-guard still runs)
+    const fullAccessUpload = await callMcpTool(info.baseUrl, hub, sessA.id, "nous_browser_act", {
+      leaseId: "lease_1",
+      action: "upload",
+      target: "#file",
+      files: [join(dir, "report.pdf")],
+    });
+    expect(fullAccessUpload.isError).toBe(false);
+    expect(uploadApprovals).toHaveLength(0);
+
+    // 6b. ask mode escalates upload to L2 approval
+    hub.orchestrator.updateSession(sessA.id, { permissionMode: "ask" });
     const uploadPromise = callMcpTool(info.baseUrl, hub, sessA.id, "nous_browser_act", {
       leaseId: "lease_1",
       action: "upload",
@@ -787,6 +799,19 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
     });
     const uploadRes = await uploadPromise;
     expect(uploadRes.isError).toBe(false);
+
+    // 6c. read_only denies upload
+    hub.orchestrator.updateSession(sessA.id, { permissionMode: "read_only" });
+    const roUpload = await callMcpTool(info.baseUrl, hub, sessA.id, "nous_browser_act", {
+      leaseId: "lease_1",
+      action: "upload",
+      target: "#file",
+      files: [join(dir, "report.pdf")],
+    });
+    expect(roUpload.isError).toBe(true);
+    expect(roUpload.text).toContain("FORBIDDEN_BY_L0_POLICY");
+    // Restore full_access for subsequent assertions
+    hub.orchestrator.updateSession(sessA.id, { permissionMode: "full_access" });
 
     // 7. nous_browser_act(screenshot) and nous_browser_inspect(screenshot) return ArtifactRef (ZERO raw base64!)
     const actShot = await callMcpTool(info.baseUrl, hub, sessA.id, "nous_browser_act", {

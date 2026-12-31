@@ -423,10 +423,12 @@ describe("@nous/core-engine SQLite v15 & Non-Destructive session/fork (Wave 2B)"
     expect(forkTurn.handoffInjected).toBe(true);
     expect(forkTurn.turnIndex).toBe(2);
 
-    // Monotonic privilege preservation: L0 stays L0, and toolGroups never expand even if Bot expanded later
+    // Monotonic privilege preservation: L0 stays L0, and opt-in lifecycle never expands onto forked session
     orch.updateBot(botL1.id, { toolGroups: ["core", "git", "channel", "lifecycle"] });
     const forkAfterBotExpand = orch.forkSession({ sourceSessionId: src.id, atTurn: 1 });
-    expect(forkAfterBotExpand.session.effectiveToolGroups).toEqual(["core", "git"]);
+    expect(forkAfterBotExpand.session.effectiveToolGroups).toContain("core");
+    expect(forkAfterBotExpand.session.effectiveToolGroups).toContain("git");
+    expect(forkAfterBotExpand.session.effectiveToolGroups).not.toContain("lifecycle");
 
     const l0Sess = orch.createSession({ botId: botL0.id, title: "Guest L0" });
     const l0Run = orch.submitTurn({

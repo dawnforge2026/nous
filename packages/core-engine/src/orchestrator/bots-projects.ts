@@ -49,7 +49,6 @@ export interface BotProjectServiceDeps {
   deleteSessionIdsInTx(sessionIds: string[]): void;
   getNode(nodeId: string): NodeRecord | null;
   getSession(sessionId: string): SessionRecord | null;
-  hasClusterDesktopCuaCapability(): boolean;
   mergeAffectedBatchParents(entries: AffectedBatchParent[]): AffectedBatchParent[];
 }
 
@@ -167,6 +166,7 @@ export class BotProjectService {
     skillPacks?: string[];
     mcpServers?: McpServerConfig[];
     toolGroups?: McpToolGroup[] | null;
+    allowLifecycleTools?: boolean;
     fallbackProviders?: FallbackProviderTarget[];
     failoverPolicy?: Partial<FailoverPolicy>;
   }): BotRecord {
@@ -279,10 +279,14 @@ export class BotProjectService {
       params.additionalReadDirs !== undefined
         ? validateAdditionalReadDirs(params.additionalReadDirs)
         : undefined;
+    const allowLifecycleTools =
+      params.allowLifecycleTools === true ||
+      Boolean(validatedToolGroups?.includes("lifecycle"));
     const baseConfigObj: Record<string, unknown> = {
       slug,
       skillPacks: params.skillPacks ?? [],
       permissionMode: resolvedPermissionMode,
+      allowLifecycleTools,
       ...(validatedAcpPolicy ? { acpPermissionPolicy: validatedAcpPolicy } : {}),
       ...(validatedApprovalRules ? { approvalRules: validatedApprovalRules } : {}),
       ...(validatedMcpServers.length > 0 ? { mcpServers: validatedMcpServers } : {}),
@@ -351,6 +355,7 @@ export class BotProjectService {
       skillPacks?: string[];
       mcpServers?: McpServerConfig[];
       toolGroups?: McpToolGroup[] | null;
+      allowLifecycleTools?: boolean;
       fallbackProviders?: FallbackProviderTarget[] | null;
       failoverPolicy?: Partial<FailoverPolicy> | null;
     },
@@ -530,10 +535,17 @@ export class BotProjectService {
     const nextSkillPacks = patch.skillPacks ?? existing.skillPacks;
     const now = Date.now();
 
+    const nextAllowLifecycleTools =
+      patch.allowLifecycleTools !== undefined
+        ? Boolean(patch.allowLifecycleTools)
+        : patch.toolGroups !== undefined
+          ? Boolean(nextToolGroups?.includes("lifecycle"))
+          : Boolean(existing.allowLifecycleTools || nextToolGroups?.includes("lifecycle"));
     const baseConfigObj: Record<string, unknown> = {
       slug: nextSlug,
       skillPacks: nextSkillPacks,
       permissionMode: nextPermissionMode,
+      allowLifecycleTools: nextAllowLifecycleTools,
       ...(nextAcpPolicy ? { acpPermissionPolicy: nextAcpPolicy } : {}),
       ...(nextApprovalRules ? { approvalRules: nextApprovalRules } : {}),
       ...(nextMcpServers.length > 0 ? { mcpServers: nextMcpServers } : {}),
@@ -686,6 +698,7 @@ export class BotProjectService {
       approvalRules?: ApprovalRulesConfig;
       mcpServers?: McpServerConfig[];
       toolGroups?: McpToolGroup[];
+      allowLifecycleTools?: boolean;
       additionalReadDirs?: string[];
       description?: string;
       defaultProjectId?: string | null;
@@ -755,6 +768,8 @@ export class BotProjectService {
       typeof parsedCfg.defaultProjectId === "string" && parsedCfg.defaultProjectId.trim().length > 0
         ? parsedCfg.defaultProjectId.trim()
         : null;
+    const allowLifecycleTools =
+      parsedCfg.allowLifecycleTools === true || Boolean(toolGroups?.includes("lifecycle"));
     const softRolloverSteps = parseBotSoftRolloverSteps(parsedCfg);
     const failoverCfg = parseBotFailoverConfig(parsedCfg);
     return {
@@ -784,6 +799,7 @@ export class BotProjectService {
       skillPacks: Array.isArray(parsedCfg.skillPacks) ? parsedCfg.skillPacks : [],
       mcpServers,
       ...(toolGroups ? { toolGroups } : {}),
+      allowLifecycleTools,
       ...(failoverCfg.fallbackProviders.length > 0
         ? { fallbackProviders: failoverCfg.fallbackProviders }
         : {}),
@@ -809,15 +825,14 @@ export class BotProjectService {
   }
 
   /**
-   * Computes the deterministic, ASCII-sorted MCP tool group list to freeze onto a session
-   * at creation time (preserving KV Prompt Cache prefix stability for the session lifetime).
+   * Computes the deterministic, ASCII-sorted MCP tool group list for a Bot:
+   * all 10 standard groups are always enabled by default; `lifecycle` is opt-in only
+   * via `bot.allowLifecycleTools === true` (or backward-compat `bot.toolGroups?.includes("lifecycle")`).
    */
   public computeEffectiveToolGroups(bot: BotRecord): McpToolGroup[] {
-    const groups = new Set<McpToolGroup>(
-      bot.toolGroups && bot.toolGroups.length > 0 ? ["core", ...bot.toolGroups] : DEFAULT_MCP_TOOL_GROUPS,
-    );
-    if (!this.deps.hasClusterDesktopCuaCapability()) {
-      groups.delete("computer");
+    const groups = new Set<McpToolGroup>(DEFAULT_MCP_TOOL_GROUPS);
+    if (bot.allowLifecycleTools === true || bot.toolGroups?.includes("lifecycle")) {
+      groups.add("lifecycle");
     }
     return [...groups].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }

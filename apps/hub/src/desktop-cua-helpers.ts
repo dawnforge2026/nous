@@ -21,20 +21,6 @@ import {
 /** Default ArtifactStore TTL for Desktop CUA screenshots (15 minutes). */
 export const DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS = 900_000;
 
-/** Default short TTL for Hub-side `allow_l1`-only Desktop CUA preflight cache (5 seconds). */
-export const DESKTOP_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS = 5_000;
-
-/** Maximum bounded entries retained in `DesktopCuaPreflightCache`. */
-export const DESKTOP_CUA_PREFLIGHT_CACHE_MAX_ENTRIES = 512;
-
-/** Desktop CUA RPC errors that must immediately invalidate Hub preflight cache entries. */
-export const DESKTOP_CUA_CACHE_INVALIDATING_ERRORS: ReadonlySet<DesktopCuaErrorCode> = new Set([
-  "WINDOW_NOT_FOUND",
-  "APP_DENYLISTED",
-  "APP_NOT_ALLOWLISTED",
-  "DESKTOP_CUA_DISABLED",
-]);
-
 /** Defense-in-depth cap on decoded Desktop CUA screenshot payload size (4 MiB). */
 export const DESKTOP_CUA_MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 
@@ -76,9 +62,14 @@ for (const [code, rpcCode] of Object.entries(DESKTOP_CUA_JSONRPC_ERROR_CODES) as
   }
 }
 
+export type NodeTransportKind = "tls" | "loopback" | "private_lan" | "public_cleartext";
+
 export interface NodeTransportSecurityInfo {
   remoteAddress?: string;
   isSecureTransport: boolean;
+  /** True when the direct TCP socket peer (`req.socket.remoteAddress`, never X-Forwarded-For) is a private LAN / Tailscale CGNAT / RFC4193 / link-local address. */
+  isPrivateLanTransport?: boolean;
+  transportKind?: NodeTransportKind;
 }
 
 export interface DesktopCuaMaterializedScreenshot {
@@ -228,6 +219,56 @@ export function isLoopbackRemoteAddress(remoteAddress?: string | null): boolean 
   return false;
 }
 
+/**
+ * Returns true when `remoteAddress` is a direct-socket private network address permitted for
+ * plaintext LAN CUA RPCs:
+ * - RFC1918 IPv4: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+ * - Tailscale / CGNAT IPv4: `100.64.0.0/10`
+ * - RFC4193 Unique Local IPv6: `fc00::/7` (`fc00`..`fdff`)
+ * - Link-local IPv6: `fe80::/10` (`fe80`..`febf`)
+ * - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) matching the IPv4 ranges above.
+ *
+ * Explicitly returns `false` for cloud-metadata IPv4 link-local (`169.254.0.0/16`),
+ * unspecified (`0.0.0.0`, `::`), loopback (handled by `isLoopbackRemoteAddress`), and public IPs.
+ */
+export function isPrivateLanRemoteAddress(remoteAddress?: string | null): boolean {
+  const addr = normalizeCandidateIp(remoteAddress);
+  if (!addr) return false;
+  const family = isIP(addr);
+  if (family === 4) {
+    const octets = parseIpv4Octets(addr);
+    if (!octets) return false;
+    const [a, b] = octets;
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (Tailscale CGNAT)
+    return false;
+  }
+  if (family === 6) {
+    const words = parseIpv6Words(addr);
+    if (!words) return false;
+    // IPv4-mapped IPv6 ::ffff:a.b.c.d
+    const isV4Mapped = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff;
+    if (isV4Mapped) {
+      const a = (words[6]! >> 8) & 0xff;
+      const b = words[6]! & 0xff;
+      if (a === 10) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      return false;
+    }
+    const firstWord = words[0]!;
+    // RFC4193 fc00::/7 (0xfc00..0xfdff)
+    if ((firstWord & 0xfe00) === 0xfc00) return true;
+    // Link-local fe80::/10 (0xfe80..0xfebf)
+    if ((firstWord & 0xffc0) === 0xfe80) return true;
+    return false;
+  }
+  return false;
+}
+
 function headerFirstValue(raw: string | string[] | undefined): string | undefined {
   const value = Array.isArray(raw) ? raw[0] : raw;
   if (typeof value !== "string") return undefined;
@@ -248,8 +289,13 @@ function extractForwardedFor(forwardedHeader?: string): string | undefined {
 }
 
 /**
- * Determines whether a `/ws/node` WebSocket upgrade arrived over a secure transport
- * (loopback peer without cleartext reverse-proxy forwarding, direct TLS socket, or TLS proxy `wss`/`https`).
+ * Determines the transport security tier for a `/ws/node` WebSocket upgrade:
+ * - `tls` (`isSecureTransport: true`): direct TLS socket or loopback reverse proxy with `https`/`wss`.
+ * - `loopback` (`isSecureTransport: true`): direct loopback peer (not proxied over plaintext `http`/`ws`).
+ * - `private_lan` (`isPrivateLanTransport: true`): direct TCP socket `req.socket.remoteAddress`
+ *   in RFC1918 / RFC4193 / `fe80::/10` / Tailscale CGNAT `100.64.0.0/10` (NEVER trusts
+ *   spoofable `X-Forwarded-For` headers from non-loopback peers!).
+ * - `public_cleartext`: plaintext non-private public IP (blocked for CUA unless explicitly enabled).
  */
 export function inspectNodeUpgradeTransport(
   req: Pick<IncomingMessage, "url" | "headers" | "socket">,
@@ -270,14 +316,40 @@ export function inspectNodeUpgradeTransport(
   const xfFor = headerFirstValue(req.headers["x-forwarded-for"]) ?? extractForwardedFor(forwardedHeader);
   const effectiveRemote = socketIsLoopback && xfFor ? xfFor : socketRemote;
 
-  const isSecureTransport =
-    socketEncrypted ||
-    headerIndicatesTls ||
-    (isLoopbackRemoteAddress(effectiveRemote) && proto !== "http" && proto !== "ws");
+  if (socketEncrypted || headerIndicatesTls) {
+    return {
+      ...(effectiveRemote ? { remoteAddress: effectiveRemote } : {}),
+      isSecureTransport: true,
+      isPrivateLanTransport: false,
+      transportKind: "tls",
+    };
+  }
+
+  if (isLoopbackRemoteAddress(effectiveRemote) && proto !== "http" && proto !== "ws") {
+    return {
+      ...(effectiveRemote ? { remoteAddress: effectiveRemote } : {}),
+      isSecureTransport: true,
+      isPrivateLanTransport: false,
+      transportKind: "loopback",
+    };
+  }
+
+  // Strictly check ONLY `req.socket.remoteAddress` for private-LAN classification;
+  // never trust spoofable X-Forwarded-For from non-loopback peers (or plaintext proxy headers).
+  if (!socketIsLoopback && isPrivateLanRemoteAddress(socketRemote)) {
+    return {
+      ...(socketRemote ? { remoteAddress: socketRemote } : {}),
+      isSecureTransport: false,
+      isPrivateLanTransport: true,
+      transportKind: "private_lan",
+    };
+  }
 
   return {
     ...(effectiveRemote ? { remoteAddress: effectiveRemote } : {}),
-    isSecureTransport,
+    isSecureTransport: false,
+    isPrivateLanTransport: false,
+    transportKind: "public_cleartext",
   };
 }
 
@@ -680,140 +752,6 @@ export function sanitizeDesktopCuaToolInput(toolName: string, input: unknown): u
     return redactDesktopCuaFieldsInRecord(input as Record<string, unknown>, redactOpts);
   }
   return input;
-}
-
-interface DesktopCuaPreflightCacheEntry {
-  nodeId: string;
-  windowId: string;
-  connectionGen: number;
-  result: DesktopCuaPreflightResult;
-  expiresAt: number;
-}
-
-/**
- * Short-TTL, strictly fail-closed Hub-side cache for `allow_l1` window-scoped `computer.preflight`
- * decisions. NEVER caches `require_l2`, `deny`, sensitive app categories, or `launch_app`.
- * Auto-invalidates on TTL expiry, node connection generation changes, explicit disconnect/reconnect,
- * or policy/window errors (`WINDOW_NOT_FOUND`, `APP_DENYLISTED`, `APP_NOT_ALLOWLISTED`,
- * `DESKTOP_CUA_DISABLED`). Node-side `DesktopCuaBridge` always re-evaluates local policy on every call.
- */
-export class DesktopCuaPreflightCache {
-  private readonly entries = new Map<string, DesktopCuaPreflightCacheEntry>();
-  private readonly ttlMs: number;
-  private readonly maxEntries: number;
-
-  constructor(opts: { ttlMs?: number; maxEntries?: number } = {}) {
-    this.ttlMs = Math.max(100, opts.ttlMs ?? DESKTOP_CUA_PREFLIGHT_CACHE_DEFAULT_TTL_MS);
-    this.maxEntries = Math.max(1, opts.maxEntries ?? DESKTOP_CUA_PREFLIGHT_CACHE_MAX_ENTRIES);
-  }
-
-  private buildKey(nodeId: string, windowId: string, operation: DesktopCuaOperation): string {
-    return `${nodeId}::${windowId}::${operation}`;
-  }
-
-  public get(
-    nodeId: string,
-    connectionGen: number,
-    windowId: string,
-    operation: DesktopCuaOperation,
-    now = Date.now(),
-  ): DesktopCuaPreflightResult | undefined {
-    const key = this.buildKey(nodeId, windowId, operation);
-    const entry = this.entries.get(key);
-    if (!entry) return undefined;
-    if (entry.expiresAt <= now || entry.connectionGen !== connectionGen) {
-      this.entries.delete(key);
-      return undefined;
-    }
-    return entry.result;
-  }
-
-  public set(
-    nodeId: string,
-    connectionGen: number,
-    windowId: string,
-    operation: DesktopCuaOperation,
-    result: DesktopCuaPreflightResult,
-    now = Date.now(),
-  ): boolean {
-    // Strict fail-closed eligibility: ONLY non-sensitive allow_l1 window decisions may be cached
-    if (
-      result.allowed !== true ||
-      result.policyDecision !== "allow_l1" ||
-      (result.app?.sensitiveCategory ?? "none") !== "none"
-    ) {
-      return false;
-    }
-
-    const key = this.buildKey(nodeId, windowId, operation);
-    if (this.entries.has(key)) {
-      this.entries.delete(key);
-    } else if (this.entries.size >= this.maxEntries) {
-      // Sweep expired entries first before LRU-evicting oldest entry
-      for (const [k, existing] of this.entries.entries()) {
-        if (existing.expiresAt <= now) {
-          this.entries.delete(k);
-        }
-      }
-      while (this.entries.size >= this.maxEntries) {
-        const oldestKey = this.entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        this.entries.delete(oldestKey);
-      }
-    }
-
-    this.entries.set(key, {
-      nodeId,
-      windowId,
-      connectionGen,
-      result,
-      expiresAt: now + this.ttlMs,
-    });
-    return true;
-  }
-
-  public invalidateWindow(nodeId: string, windowId: string): number {
-    let removed = 0;
-    for (const [key, entry] of this.entries.entries()) {
-      if (entry.nodeId === nodeId && entry.windowId === windowId) {
-        this.entries.delete(key);
-        removed += 1;
-      }
-    }
-    return removed;
-  }
-
-  public invalidateNode(nodeId: string): number {
-    let removed = 0;
-    for (const [key, entry] of this.entries.entries()) {
-      if (entry.nodeId === nodeId) {
-        this.entries.delete(key);
-        removed += 1;
-      }
-    }
-    return removed;
-  }
-
-  public invalidateOnError(err: unknown, nodeId: string, windowId?: string): boolean {
-    const code = extractDesktopCuaErrorCode(err);
-    if (!code || !DESKTOP_CUA_CACHE_INVALIDATING_ERRORS.has(code)) {
-      return false;
-    }
-    if (code === "DESKTOP_CUA_DISABLED" || !windowId) {
-      this.invalidateNode(nodeId);
-    } else {
-      this.invalidateWindow(nodeId, windowId);
-    }
-    return true;
-  }
-
-  public clear(): void {
-    this.entries.clear();
-  }
-
-  public size(): number {
-    return this.entries.size;
-  }
 }
 
 /**
