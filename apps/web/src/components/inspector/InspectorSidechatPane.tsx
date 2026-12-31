@@ -160,7 +160,6 @@ import {
 } from "../QuickKnowledgeCaptureModal.js";
 import { ProviderBrandIcon } from "../ui/ProviderBrandIcon.js";
 import {
-  buildSidechatStarterChips,
   consumePendingOpenSidechatEvents,
   deriveSidechatDisplayTitle,
   dispatchSidechatStatusSummary,
@@ -2608,7 +2607,6 @@ function InspectorSidechatPaneInner({
 
   // Tab strip visibility: hidden cleanly when only 1 untouched blank draft & 0 closed sidechats
   const showTabStrip = openSidechats.length > 0 || closedSidechats.length > 0;
-  const starterChips = useMemo(() => buildSidechatStarterChips(session), [session]);
 
   if (!active) {
     return null;
@@ -2927,21 +2925,6 @@ function InspectorSidechatPaneInner({
             <p className="sidechat-empty-desc">
               围绕当前会话自由提问、审视进展或核查代码，不会打断主会话执行
             </p>
-            {starterChips.length > 0 && (
-              <div className="sidechat-starter-list">
-                {starterChips.map((chip) => (
-                  <button
-                    key={chip.id}
-                    type="button"
-                    data-testid="sidechat-starter-chip"
-                    className="sidechat-starter-chip"
-                    onClick={() => void sendQuestion(chip.prompt)}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
         ) : (
           <>

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ConversationTurn, ToolExecutionStep } from "../../lib/chat-stream.js";
-import type { SessionSummary, SidechatSummary } from "../../lib/api.js";
+import type { SidechatSummary } from "../../lib/api.js";
 
 export const OPEN_SIDECHAT_EVENT = "nous:open-sidechat";
 export const SIDECHAT_WS_EVENT = "nous:sidechat-ws-event";
@@ -309,37 +309,6 @@ export function deriveSidechatDisplayTitle(
   if (!raw) return "新旁聊";
   const cleaned = raw.replace(/\s+/g, " ").trim();
   return cleaned.length > 60 ? `${cleaned.slice(0, 59)}…` : cleaned;
-}
-
-export interface SidechatStarterChip {
-  id: string;
-  label: string;
-  prompt: string;
-}
-
-export function buildSidechatStarterChips(
-  parentSession: SessionSummary | null,
-): SidechatStarterChip[] {
-  if (!parentSession || (parentSession.turnCount ?? 0) < 1) {
-    return [];
-  }
-  return [
-    {
-      id: "summary",
-      label: "总结当前进展",
-      prompt: "请结合主会话记录，简明总结目前已完成的内容、当前进度与待处理事项。",
-    },
-    {
-      id: "risk",
-      label: "审查当前改动风险",
-      prompt: "请结合主会话记录，审视目前涉及的改动或方案，指出潜在边界条件、回归风险或遗漏。",
-    },
-    {
-      id: "explain",
-      label: "解释刚才的操作",
-      prompt: "请用清晰简洁的方式解释主会话最近一步执行的操作及其原因和影响。",
-    },
-  ];
 }
 
 export function formatRelativeCompactTime(tsMs: number, nowMs: number = Date.now()): string {

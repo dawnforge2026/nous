@@ -243,31 +243,6 @@ struct SideChatSheetView: View {
         return store.liveStream.durableEventVersionBySession[sid] ?? 0
     }
 
-    private var starterQuestionChips: [(id: String, title: String, prompt: String)] {
-        [
-            (
-                "summarize",
-                L10n.t("Summarize progress", "总结当前进展"),
-                L10n.t("Summarize the main session's current progress and open questions in 3 bullets.", "用 3 条要点总结当前主会话的进展与待确认项。")
-            ),
-            (
-                "risks",
-                L10n.t("Check edge cases", "排查边界风险"),
-                L10n.t("What edge cases or regressions should we watch out for in this change?", "这次改动有哪些需要重点防范的边界情况或回归风险？")
-            ),
-            (
-                "tests",
-                L10n.t("Suggest test cases", "补充测试用例"),
-                L10n.t("Suggest concise unit and E2E test cases to verify the current implementation.", "为当前实现补充精炼的单元测试与端到端测试用例。")
-            ),
-            (
-                "explain",
-                L10n.t("Explain architecture", "梳理架构链路"),
-                L10n.t("Walk me through the key components and data flow touched in this session.", "梳理一下当前会话涉及的关键模块与数据流。")
-            ),
-        ]
-    }
-
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -401,8 +376,7 @@ struct SideChatSheetView: View {
         #endif
         .sheet(isPresented: $showPromptPresetsSheet) {
             SideChatPromptPresetsSheet(
-                templates: store.promptTemplates,
-                presets: starterQuestionChips
+                templates: store.promptTemplates
             ) { selectedText in
                 showPromptPresetsSheet = false
                 if draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -594,44 +568,6 @@ struct SideChatSheetView: View {
                 }
                 .padding(14)
                 .calmCard(cornerRadius: 14)
-
-                // Starter Question Chips
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(L10n.t("Quick Starters", "快捷提问"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkSecondary)
-
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                        ForEach(starterQuestionChips, id: \.id) { chip in
-                            Button {
-                                Haptics.selection()
-                                draftPrompt = chip.prompt
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "sparkles")
-                                        .font(.caption2)
-                                        .foregroundStyle(NousTheme.accent)
-                                    Text(chip.title)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 9)
-                                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                        .strokeBorder(NousTheme.hairline, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(CalmPressButtonStyle())
-                            .accessibilityIdentifier("sidechat-starter-chip-\(chip.id)")
-                        }
-                    }
-                }
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("sidechat-starter-chips")
 
                 Toggle(isOn: $allowToolsInNewSidechat) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -1253,7 +1189,7 @@ struct SideChatSheetView: View {
                         Haptics.light()
                         showPromptPresetsSheet = true
                     } label: {
-                        Label(L10n.t("Prompt Templates & Presets", "提示词模板与预设"), systemImage: "text.badge.plus")
+                        Label(L10n.t("Prompt Templates", "提示词模板"), systemImage: "text.badge.plus")
                     }
                     .accessibilityIdentifier("sidechat-menu-templates")
                 } label: {
@@ -2331,56 +2267,48 @@ private struct SideChatHistorySheet: View {
     }
 }
 
-// MARK: - Prompt Templates & SideChat Presets Sheet
+// MARK: - Prompt Templates Sheet
 
 private struct SideChatPromptPresetsSheet: View {
     let templates: [PromptTemplateSummary]
-    let presets: [(id: String, title: String, prompt: String)]
     let onSelect: (String) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            List {
-                Section(L10n.t("Quick Side Chat Presets", "旁聊常用预设")) {
-                    ForEach(presets, id: \.id) { item in
-                        Button {
-                            onSelect(item.prompt)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                Text(item.prompt)
-                                    .font(.caption)
-                                    .foregroundStyle(NousTheme.inkSecondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                    }
-                }
-
-                if !templates.isEmpty {
-                    Section(L10n.t("Hub Prompt Templates", "Hub 提示词模板")) {
-                        ForEach(templates) { tpl in
-                            Button {
-                                let text = tpl.body ?? "/\(tpl.slug)"
-                                onSelect(text)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text("/\(tpl.slug)")
-                                            .font(.caption.monospaced().weight(.semibold))
-                                            .foregroundStyle(NousTheme.accent)
-                                        Text(tpl.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(NousTheme.inkPrimary)
-                                    }
-                                    if !tpl.description.isEmpty {
-                                        Text(tpl.description)
-                                            .font(.caption)
-                                            .foregroundStyle(NousTheme.inkSecondary)
-                                            .lineLimit(2)
+            Group {
+                if templates.isEmpty {
+                    ContentUnavailableView(
+                        L10n.t("No Prompt Templates Yet", "暂无提示词模板"),
+                        systemImage: "text.badge.plus",
+                        description: Text(L10n.t(
+                            "Create prompt templates on your Hub to reuse them here.",
+                            "在 Hub 中创建提示词模板后，即可在此快速插入。"
+                        ))
+                    )
+                } else {
+                    List {
+                        Section(L10n.t("Hub Prompt Templates", "Hub 提示词模板")) {
+                            ForEach(templates) { tpl in
+                                Button {
+                                    let text = tpl.body ?? "/\(tpl.slug)"
+                                    onSelect(text)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text("/\(tpl.slug)")
+                                                .font(.caption.monospaced().weight(.semibold))
+                                                .foregroundStyle(NousTheme.accent)
+                                            Text(tpl.title)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(NousTheme.inkPrimary)
+                                        }
+                                        if !tpl.description.isEmpty {
+                                            Text(tpl.description)
+                                                .font(.caption)
+                                                .foregroundStyle(NousTheme.inkSecondary)
+                                                .lineLimit(2)
+                                        }
                                     }
                                 }
                             }

@@ -240,7 +240,6 @@ function ConversationStageInner({
   const handleOpenRenameTitle = useCallback(() => actions.setEditingTitle(true), [actions.setEditingTitle]);
   const handleCloseCaptureModal = useCallback(() => setCapturePrefill(null), []);
   const handleOpenActiveGrants = useCallback(() => onOpenInspector("info"), [onOpenInspector]);
-  const handleSelectZeroStateSuggestion = useCallback((p: string) => { actions.setPromptProgrammatically(p); actions.textareaRef.current?.focus(); }, [actions.setPromptProgrammatically, actions.textareaRef]);
 
   const sharedTurnProps = useMemo(() => ({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
@@ -404,7 +403,6 @@ function ConversationStageInner({
         bookmarkedTurns={stream.bookmarkedTurns} visibleTurnCount={stream.visibleTurnCount}
         onVisibleTurnCountChange={stream.setVisibleTurnCount} isStreaming={stream.hasLiveStream}
         hasUnseenNewContent={stream.hasUnseenNewContent}
-        onSelectSuggestion={handleSelectZeroStateSuggestion}
       />
 
       {/* Sticky Micro-Level SessionPlanBar, Active Collaboration & Wakeup Banner directly above Composer */}

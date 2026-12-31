@@ -1433,14 +1433,24 @@ final class NousAppUITests: XCTestCase {
         let reopenedTab = app.buttons["sidechat-tab-sidechat_demo_closed_1"]
         XCTAssertTrue(ensureExists(reopenedTab, timeout: 4), "Reopened sidechat should appear in open tab strip")
 
-        // Switch to New draft tab & verify Starter Question Chips populate the composer
+        // Switch to New draft tab & verify no hardcoded starter question chips appear and typing enables Send
         app.buttons["sidechat-new-tab"].tap()
-        let starterChip = app.buttons["sidechat-starter-chip-summarize"]
-        XCTAssertTrue(ensureExists(starterChip, timeout: 4), "Starter question chips should appear on New sidechat tab")
-        starterChip.tap()
+        XCTAssertFalse(
+            app.descendants(matching: .any)["sidechat-starter-chips"].waitForExistence(timeout: 1.5),
+            "Hardcoded starter question chips grid should not appear on New sidechat tab"
+        )
+        XCTAssertFalse(
+            app.buttons["sidechat-starter-chip-summarize"].exists,
+            "Hardcoded starter question chip should not exist on New sidechat tab"
+        )
+
+        let composerField = app.descendants(matching: .any)["sidechat-composer-field"].firstMatch
+        XCTAssertTrue(ensureExists(composerField, timeout: 4), "SideChat composer field should appear on New draft tab")
+        composerField.tap()
+        composerField.typeText("Check current test coverage")
 
         let sendBtn = app.buttons["sidechat-send-button"]
-        XCTAssertTrue(sendBtn.isEnabled, "Tapping a starter chip should populate draft prompt and enable Send")
+        XCTAssertTrue(sendBtn.isEnabled, "Typing text into the SideChat draft composer should enable Send")
         app.buttons["sidechat-done-button"].tap()
         app.terminate()
 

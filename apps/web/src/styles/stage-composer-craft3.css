@@ -236,62 +236,7 @@
   color: inherit;
 }
 
-/* 5. New-Session Zero-State Suggestion Cards */
-.nous-zero-suggestions-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  width: 100%;
-  max-width: 560px;
-  margin-top: 10px;
-  text-align: left;
-}
-
-@media (max-width: 600px) {
-  .nous-zero-suggestions-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.nous-zero-suggestion-card {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  cursor: pointer;
-  text-align: left;
-  transition:
-    border-color 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
-    background-color 140ms ease,
-    transform 140ms ease;
-}
-
-.nous-zero-suggestion-card:hover {
-  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--border-strong));
-  background: var(--bg-hover);
-  transform: translateY(-1px);
-}
-
-.nous-zero-suggestion-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.nous-zero-suggestion-desc {
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--text-muted);
-}
-
-/* 6. Model Picker Pinned Favorite Star Button */
+/* 5. Model Picker Pinned Favorite Star Button */
 .nous-model-option-row {
   display: flex;
   align-items: center;

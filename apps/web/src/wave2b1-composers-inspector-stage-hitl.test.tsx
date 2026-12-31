@@ -433,7 +433,7 @@ describe("Wave 2B-1: Main Composer Unified + Menu, Mid-Draft /, Effort Cycle, Fa
     expect(composerHtml).toContain("/code-review");
   });
 
-  it("renders New-Session zero-state suggestion cards when session has 0 turns", () => {
+  it("renders clean New-Session zero-state header without hardcoded suggestion cards when session has 0 turns", () => {
     const html = renderToStaticMarkup(
       createElement(ConversationStreamList, {
         scrollContainerRef: createRef<HTMLDivElement>(),
@@ -482,8 +482,10 @@ describe("Wave 2B-1: Main Composer Unified + Menu, Mid-Draft /, Effort Cycle, Fa
         sharedTurnProps: {} as never,
       }),
     );
-    expect(html).toContain('data-testid="zero-state-suggestion-cards"');
-    expect(html).toContain('data-testid="zero-state-suggestion-arch"');
+    expect(html).toContain("开始与");
+    expect(html).toContain("工作目录：/workspace/repo");
+    expect(html).not.toContain('data-testid="zero-state-suggestion-cards"');
+    expect(html).not.toContain('data-testid="zero-state-suggestion-');
   });
 });
 
