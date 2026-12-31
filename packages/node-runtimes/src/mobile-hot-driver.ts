@@ -588,7 +588,24 @@ async function fetchLoopbackJson(
   }
 }
 
+function isWdaUnhandledEndpointResponse(res: HttpJsonResponse): boolean {
+  const parts: string[] = [];
+  if (typeof res.json.error === "string") parts.push(res.json.error);
+  if (typeof res.json.message === "string") parts.push(res.json.message);
+  const val = res.json.value;
+  if (typeof val === "string") {
+    parts.push(val);
+  } else if (val && typeof val === "object" && !Array.isArray(val)) {
+    const rec = val as Record<string, unknown>;
+    if (typeof rec.error === "string") parts.push(rec.error);
+    if (typeof rec.message === "string") parts.push(rec.message);
+  }
+  const lower = parts.join(" ").toLowerCase();
+  return lower.includes("unhandled endpoint") || lower.includes("unknown command");
+}
+
 function isWdaInvalidSessionResponse(res: HttpJsonResponse): boolean {
+  if (isWdaUnhandledEndpointResponse(res)) return false;
   if (res.status === 404) return true;
   const val = res.json.value;
   if (val && typeof val === "object" && !Array.isArray(val)) {
@@ -805,7 +822,7 @@ export class WdaHttpClient {
     return sid;
   }
 
-  private async withSessionRequest(
+  private async requestWithSessionRecovery(
     pathSuffix: string,
     method: "GET" | "POST" | "DELETE",
     body?: Record<string, unknown>,
@@ -823,17 +840,40 @@ export class WdaHttpClient {
         this.clearSession();
         continue;
       }
-      if (res.status < 200 || res.status >= 300) {
-        const val = res.json.value as Record<string, unknown> | undefined;
-        const msg =
-          typeof val?.message === "string"
-            ? val.message
-            : `WDA ${method} ${pathSuffix} failed with HTTP ${res.status}`;
-        throw new MobileCuaError("DRIVER_UNAVAILABLE", msg);
-      }
       return res;
     }
     throw new MobileCuaError("DRIVER_UNAVAILABLE", `WDA session recovery failed for ${pathSuffix}`);
+  }
+
+  private assertOkResponse(
+    res: HttpJsonResponse,
+    method: "GET" | "POST" | "DELETE",
+    pathSuffix: string,
+  ): HttpJsonResponse {
+    if (res.status < 200 || res.status >= 300) {
+      const val = res.json.value;
+      const msg =
+        typeof val === "string" && val.trim().length > 0
+          ? val.trim()
+          : val &&
+              typeof val === "object" &&
+              !Array.isArray(val) &&
+              typeof (val as Record<string, unknown>).message === "string"
+            ? String((val as Record<string, unknown>).message)
+            : `WDA ${method} ${pathSuffix} failed with HTTP ${res.status}`;
+      throw new MobileCuaError("DRIVER_UNAVAILABLE", msg);
+    }
+    return res;
+  }
+
+  private async withSessionRequest(
+    pathSuffix: string,
+    method: "GET" | "POST" | "DELETE",
+    body?: Record<string, unknown>,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<HttpJsonResponse> {
+    const res = await this.requestWithSessionRecovery(pathSuffix, method, body, opts);
+    return this.assertOkResponse(res, method, pathSuffix);
   }
 
   public async source(opts?: {
@@ -985,7 +1025,15 @@ export class WdaHttpClient {
     y: number,
     opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<void> {
-    await this.withSessionRequest("/wda/tap/0", "POST", { x, y }, opts);
+    const res = await this.requestWithSessionRecovery("/wda/tap", "POST", { x, y }, opts);
+    if (res.status >= 200 && res.status < 300) {
+      return;
+    }
+    if (res.status === 404 || isWdaUnhandledEndpointResponse(res)) {
+      await this.withSessionRequest("/wda/tap/0", "POST", { x, y }, opts);
+      return;
+    }
+    this.assertOkResponse(res, "POST", "/wda/tap");
   }
 
   public async doubleTap(
