@@ -619,8 +619,14 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
     // Re-queue 3 items to verify compact count badge (>2) + remove button
     await promptInput.press("Enter");
     await page.getByTestId("queued-turns-tray").waitFor({ state: "visible", timeout: 5_000 });
+    await expect
+      .poll(() => page.locator('[data-testid^="queued-turn-item-"]').count(), { timeout: 5_000 })
+      .toBe(1);
     await promptInput.fill("Second queued task");
     await promptInput.press("Enter");
+    await expect
+      .poll(() => page.locator('[data-testid^="queued-turn-item-"]').count(), { timeout: 5_000 })
+      .toBe(2);
     await promptInput.fill("Third queued task");
     await promptInput.press("Enter");
     await page.getByTestId("queued-turns-count-badge").waitFor({ state: "visible", timeout: 5_000 });

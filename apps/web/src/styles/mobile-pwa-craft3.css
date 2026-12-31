@@ -389,6 +389,12 @@ body,
 
   .nous-composer-send-btn,
   .nous-composer-stop-btn,
+  button.nous-composer-send-btn.nous-composer-send-btn--circle,
+  button.nous-composer-stop-btn.nous-composer-stop-btn--icon,
+  button.nous-composer-stop-btn.nous-composer-stop-btn--circle,
+  button[data-testid="composer-stop-btn"],
+  button.sidechat-send-btn.sidechat-send-btn--circle,
+  button.sidechat-stop-btn.sidechat-stop-btn--circle,
   #send-turn-btn,
   [data-testid="composer-stop-btn"] {
     min-width: 44px !important;
@@ -396,6 +402,12 @@ body,
     height: 44px !important;
   }
 
+  button.nous-composer-send-btn.nous-composer-send-btn--circle,
+  button.nous-composer-stop-btn.nous-composer-stop-btn--icon,
+  button.nous-composer-stop-btn.nous-composer-stop-btn--circle,
+  button[data-testid="composer-stop-btn"],
+  button.sidechat-send-btn.sidechat-send-btn--circle,
+  button.sidechat-stop-btn.sidechat-stop-btn--circle,
   .nous-composer-send-btn--circle,
   .nous-composer-stop-btn--icon,
   .nous-composer-stop-btn--circle {
