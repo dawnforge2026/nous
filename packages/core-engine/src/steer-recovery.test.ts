@@ -105,4 +105,69 @@ describe("@nous/core-engine SQLite v23: pending_steer_recoveries & steer consump
       coreDb.close();
     }
   });
+
+  it("enqueues unconsumed cancel_redirect steers on disconnect reconcile and tracks consumed state via findSteerEventById", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    try {
+      const { session } = seedSession(orch);
+      const turn = orch.submitTurn({
+        callerId: "test",
+        requestId: "req-cr-1",
+        sessionId: session.id,
+        cwd: "/tmp",
+        userPrompt: "Run long build",
+      });
+      orch.ingestTurnEvent({
+        sessionId: session.id,
+        runId: turn.runId,
+        generation: turn.generation,
+        event: { type: "text_delta", text: "Building..." },
+      });
+      orch.recordSteerEvent({
+        sessionId: session.id,
+        runId: turn.runId,
+        generation: turn.generation,
+        steerId: "str_cr_1",
+        text: "Cancel build and run unit tests",
+        mode: "cancel_redirect",
+      });
+
+      const foundBefore = orch.findSteerEventById(session.id, "str_cr_1");
+      expect(foundBefore).not.toBeNull();
+      expect(foundBefore!.mode).toBe("cancel_redirect");
+      expect(foundBefore!.consumed).toBe(false);
+
+      // Once steer_consumed arrives on an active turn, findSteerEventById reflects consumed=true
+      orch.recordSteerEvent({
+        sessionId: session.id,
+        runId: turn.runId,
+        generation: turn.generation,
+        steerId: "str_cr_consumed",
+        text: "Already consumed cancel_redirect",
+        mode: "cancel_redirect",
+      });
+      orch.ingestTurnEvent({
+        sessionId: session.id,
+        runId: turn.runId,
+        generation: turn.generation,
+        event: {
+          type: "steer_consumed",
+          steerId: "str_cr_consumed",
+          mode: "cancel_redirect",
+          consumedAt: Date.now(),
+        },
+      });
+      expect(orch.findSteerEventById(session.id, "str_cr_consumed")?.consumed).toBe(true);
+
+      // Node disconnects mid-redirect before steer_consumed arrives for str_cr_1 -> ONLY str_cr_1 is recoverable
+      orch.reconcileNodeRuns("node-1", []);
+      const pending = orch.listPendingSteerRecoveries(session.id);
+      expect(pending).toHaveLength(1);
+      expect(pending[0]!.steerId).toBe("str_cr_1");
+      expect(pending[0]!.text).toBe("Cancel build and run unit tests");
+    } finally {
+      coreDb.close();
+    }
+  });
 });

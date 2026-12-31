@@ -715,6 +715,7 @@ export function useSessionNativeCapabilities({
   );
   const goalState = effectiveCapabilities?.goalState ?? null;
   const supportsCompact = Boolean(effectiveCapabilities?.supportsCompact);
+  const supportsSteer = resolveProviderSupportsSteer(session.provider, effectiveCapabilities);
 
   const handleSetMode = useCallback(
     async (modeId: string) => {
@@ -804,6 +805,7 @@ export function useSessionNativeCapabilities({
     extraConfigOptions: effectiveCapabilities?.extraConfigOptions ?? [],
     activeExtraConfigBadge,
     supportsCompact,
+    supportsSteer,
     compacting,
     compactionStatus,
     goalState: isActiveGoalState(goalState) ? goalState : null,
@@ -814,4 +816,22 @@ export function useSessionNativeCapabilities({
     handleSetConfigOption,
     handleTriggerCompact,
   };
+}
+
+/**
+ * Resolves whether the active session's ACP harness supports native soft mid-turn steering
+ * (`_meta.steering.supported` or `sessionCapabilities.steer`).
+ * Uses the live/fallback `ProviderNativeCapabilitiesSnapshot.supportsSteer` flag when present,
+ * falling back to known native-steer harnesses (`pi-acp`) vs non-native harnesses (`agy-acp`,
+ * `claude-acp`, `codex-acp`).
+ */
+export function resolveProviderSupportsSteer(
+  provider?: string | null,
+  snapshot?: Pick<ProviderNativeCapabilitiesSnapshot, "supportsSteer"> | null,
+): boolean {
+  if (typeof snapshot?.supportsSteer === "boolean") {
+    return snapshot.supportsSteer;
+  }
+  const norm = (provider ?? "").trim().toLowerCase();
+  return norm === "pi-acp" || norm === "pi" || norm === "nous-pi-acp";
 }

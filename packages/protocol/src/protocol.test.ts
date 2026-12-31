@@ -3836,4 +3836,68 @@ describe("@nous/protocol schemas", () => {
     );
     expect(desktopCuaSrc).not.toMatch(/from\s+["']node:/);
   });
+
+  it("validates steer strategy, cancel_redirect mode, HTTP steer request schema, and supportsSteer capability fallbacks", async () => {
+    const proto = await import("./index.js");
+
+    // SessionSteerParamsSchema defaults strategy to "auto" and accepts "interrupt" | "followup"
+    const defaultRpc = proto.SessionSteerParamsSchema.parse({
+      sessionId: "sess_1",
+      runId: "run_1",
+      generation: 1,
+      text: "Check unit tests",
+    });
+    expect(defaultRpc.strategy).toBe("auto");
+
+    const interruptRpc = proto.SessionSteerParamsSchema.parse({
+      sessionId: "sess_1",
+      runId: "run_1",
+      generation: 1,
+      steerId: "str_abc",
+      text: "Switch to fix build",
+      strategy: "interrupt",
+    });
+    expect(interruptRpc.strategy).toBe("interrupt");
+
+    expect(() =>
+      proto.SessionSteerParamsSchema.parse({
+        sessionId: "sess_1",
+        runId: "run_1",
+        generation: 1,
+        text: "Bad strategy",
+        strategy: "force_kill",
+      }),
+    ).toThrow();
+
+    // HTTP SessionSteerRequestSchema allows upgrading by steerId with strategy="interrupt"
+    const upgradeReq = proto.SessionSteerRequestSchema.parse({
+      steerId: "str_abc",
+      strategy: "interrupt",
+    });
+    expect(upgradeReq.steerId).toBe("str_abc");
+    expect(upgradeReq.strategy).toBe("interrupt");
+
+    // SteerConsumedEventSchema supports cancel_redirect alongside native_steer and prompt_followup
+    const consumed = proto.SteerConsumedEventSchema.parse({
+      type: "steer_consumed",
+      steerId: "str_abc",
+      mode: "cancel_redirect",
+      consumedAt: Date.now(),
+    });
+    expect(consumed.mode).toBe("cancel_redirect");
+
+    // NativeMetaEventSchema & fallback ProviderNativeCapabilitiesSnapshot surface honest supportsSteer
+    const metaEvt = proto.NativeMetaEventSchema.parse({
+      type: "native_meta",
+      provider: "codex-acp",
+      supportsSteer: false,
+      updatedAt: Date.now(),
+    });
+    expect(metaEvt.supportsSteer).toBe(false);
+
+    expect(proto.getBuiltinProviderNativeCapabilitiesFallback("pi-acp")?.supportsSteer).toBe(true);
+    expect(proto.getBuiltinProviderNativeCapabilitiesFallback("agy-acp")?.supportsSteer).toBe(false);
+    expect(proto.getBuiltinProviderNativeCapabilitiesFallback("claude-acp")?.supportsSteer).toBe(false);
+    expect(proto.getBuiltinProviderNativeCapabilitiesFallback("codex-acp")?.supportsSteer).toBe(false);
+  });
 });

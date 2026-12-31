@@ -270,6 +270,12 @@ export const SessionSetConfigOptionResultSchema = z.object({
 });
 export type SessionSetConfigOptionResult = z.infer<typeof SessionSetConfigOptionResultSchema>;
 
+export const SteerStrategySchema = z.enum(["auto", "interrupt", "followup"]);
+export type SteerStrategy = z.infer<typeof SteerStrategySchema>;
+
+export const SteerModeSchema = z.enum(["native_steer", "prompt_followup", "cancel_redirect"]);
+export type SteerMode = z.infer<typeof SteerModeSchema>;
+
 export const SessionSteerParamsSchema = z.object({
   sessionId: z.string().min(1),
   runId: z.string().min(1),
@@ -277,8 +283,17 @@ export const SessionSteerParamsSchema = z.object({
   steerId: z.string().min(1).optional(),
   text: z.string().min(1),
   artifacts: z.array(ArtifactRefSchema).optional(),
+  strategy: SteerStrategySchema.default("auto"),
 });
 export type SessionSteerParams = z.infer<typeof SessionSteerParamsSchema>;
+
+export const SessionSteerRequestSchema = z.object({
+  text: z.string().optional(),
+  artifacts: z.array(z.unknown()).optional(),
+  strategy: SteerStrategySchema.optional(),
+  steerId: z.string().trim().min(1).max(128).optional(),
+});
+export type SessionSteerRequest = z.infer<typeof SessionSteerRequestSchema>;
 
 export const SessionCancelParamsSchema = z.object({
   sessionId: z.string().min(1),

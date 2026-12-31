@@ -97,6 +97,7 @@ export const ProviderNativeCapabilitiesSnapshotSchema = z.object({
   availableModels: z.array(ProviderCapabilityModelOptionSchema).optional(),
   availableEfforts: z.array(z.string().min(1)).optional(),
   supportsEffort: z.boolean().optional(),
+  supportsSteer: z.boolean().optional(),
   supportsCompact: z.boolean().default(false),
   goalState: SessionNativeGoalStateSchema.nullable().optional(),
   updatedAt: z.number().int().nonnegative(),
@@ -595,6 +596,7 @@ export function getBuiltinProviderNativeCapabilitiesFallback(
       availableModes: DEFAULT_FALLBACK_MODES.map((m) => ({ ...m })),
       currentModeId: "default",
       extraConfigOptions: [],
+      supportsSteer: true,
       supportsCompact: true,
       updatedAt: now,
     };
@@ -620,6 +622,7 @@ export function getBuiltinProviderNativeCapabilitiesFallback(
       availableModes: DEFAULT_FALLBACK_MODES.map((m) => ({ ...m })),
       currentModeId: "default",
       extraConfigOptions: [],
+      supportsSteer: false,
       supportsCompact: true,
       updatedAt: now,
     };
@@ -679,6 +682,7 @@ export function getBuiltinProviderNativeCapabilitiesFallback(
           ],
         },
       ],
+      supportsSteer: false,
       supportsCompact: true,
       updatedAt: now,
     };
@@ -706,6 +710,7 @@ export function getBuiltinProviderNativeCapabilitiesFallback(
       availableModes: DEFAULT_FALLBACK_MODES.map((m) => ({ ...m })),
       currentModeId: "default",
       extraConfigOptions: [],
+      supportsSteer: false,
       supportsCompact: true,
       updatedAt: now,
     };

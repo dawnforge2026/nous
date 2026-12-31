@@ -65,6 +65,7 @@ import {
   reconcileEffortForProvider,
   resolveCurrentProviderMode,
   resolveModelEffortState,
+  resolveProviderSupportsSteer,
 } from "./useSessionNativeCapabilities.js";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
 import {
@@ -691,6 +692,18 @@ export function ConversationComposer({
 }: ConversationComposerProps) {
   const effectiveBusySendMode: "queue" | "steer" =
     busySendMode ?? (onChangeBusySendMode ? "queue" : "steer");
+  const supportsNativeSteer = useMemo(
+    () => resolveProviderSupportsSteer(session.provider, nativeCapabilities),
+    [session.provider, nativeCapabilities],
+  );
+  const busySteerButtonLabel = supportsNativeSteer ? "插话纠偏" : "立即打断并纠偏";
+  const busyQueueMenuTitle = supportsNativeSteer ? "排队发送" : "排队（本轮结束后执行）";
+  const busyQueueMenuDesc = supportsNativeSteer
+    ? "不打断当前推理，本轮完成后自动按序发送"
+    : "安全默认，不打断当前构建/写入工具，本轮结束后自动执行";
+  const busySteerMenuDesc = supportsNativeSteer
+    ? "立即注入当前运行轮次，调整执行方向"
+    : "中止当前步骤并立即纠偏，同时保留当前会话上下文";
   const composerIme = useImeCompositionGuard();
   const customModelIme = useImeCompositionGuard();
   const [localSendShortcut, setLocalSendShortcut] = useState<ComposerSendShortcut>(() =>
@@ -2429,10 +2442,16 @@ export function ConversationComposer({
                         ? effectiveBusySendMode === "queue"
                           ? suppressDesktopShortcutHints
                             ? "运行中 · 输入加入待发队列…"
-                            : `运行中 · ${shortcutLabels.sendComboLabel} 排队，Alt+Enter 立即插话…`
+                            : supportsNativeSteer
+                              ? `运行中 · ${shortcutLabels.sendComboLabel} 排队，Alt+Enter 立即插话…`
+                              : `运行中 · ${shortcutLabels.sendComboLabel} 排队（本轮结束后执行），Alt+Enter 立即打断并纠偏…`
                           : suppressDesktopShortcutHints
-                            ? "运行中 · 输入即时插话纠偏…"
-                            : `运行中 · ${shortcutLabels.sendComboLabel} 或 Alt+Enter 中途插话纠偏…`
+                            ? supportsNativeSteer
+                              ? "运行中 · 输入即时插话纠偏…"
+                              : "运行中 · 输入立即打断并纠偏…"
+                            : supportsNativeSteer
+                              ? `运行中 · ${shortcutLabels.sendComboLabel} 或 Alt+Enter 中途插话纠偏…`
+                              : `运行中 · ${shortcutLabels.sendComboLabel} 或 Alt+Enter 立即打断并纠偏（保留上下文）…`
                         : suppressDesktopShortcutHints
                           ? "输入指令，或输入 / 唤起原生指令与模板..."
                           : `输入指令、/ 唤起原生指令或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
@@ -3245,6 +3264,7 @@ export function ConversationComposer({
                   className="nous-composer-split-send"
                   data-testid="composer-busy-send-split"
                   data-mode={effectiveBusySendMode}
+                  data-supports-steer={supportsNativeSteer ? "true" : "false"}
                   data-can-send={!isSendDisabled ? "true" : "false"}
                   role="group"
                   aria-label="运行中发送操作"
@@ -3255,13 +3275,14 @@ export function ConversationComposer({
                     type="button"
                     data-send-shortcut={activeSendShortcut}
                     data-busy-mode={effectiveBusySendMode}
+                    data-supports-steer={supportsNativeSteer ? "true" : "false"}
                     className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-split-send-main"
                     disabled={isSendDisabled}
                     onClick={() => void onSendOrSteer()}
                     title={
                       effectiveBusySendMode === "queue"
-                        ? `加入待发队列 (${shortcutLabels.sendComboLabel}) · 当前轮次正常完成后自动按序发送`
-                        : `插话纠偏 (${shortcutLabels.sendComboLabel}) · 立即注入当前运行轮次`
+                        ? `${busyQueueMenuTitle} (${shortcutLabels.sendComboLabel}) · ${busyQueueMenuDesc}`
+                        : `${busySteerButtonLabel} (${shortcutLabels.sendComboLabel}) · ${busySteerMenuDesc}`
                     }
                     style={{ whiteSpace: "nowrap" }}
                   >
@@ -3270,7 +3291,7 @@ export function ConversationComposer({
                     ) : (
                       <Zap size={13} />
                     )}
-                    <span>{effectiveBusySendMode === "queue" ? "排队发送" : "插话纠偏"}</span>
+                    <span>{effectiveBusySendMode === "queue" ? "排队发送" : busySteerButtonLabel}</span>
                   </button>
 
                   <DropdownMenu.Root>
@@ -3282,8 +3303,8 @@ export function ConversationComposer({
                         className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-split-send-chevron"
                         disabled={isViewingOlderSegment}
                         aria-haspopup="menu"
-                        aria-label={`切换运行中发送模式（当前：${effectiveBusySendMode === "queue" ? "排队发送" : "插话纠偏"}）`}
-                        title="切换发送模式：排队发送 / 插话纠偏"
+                        aria-label={`切换运行中发送模式（当前：${effectiveBusySendMode === "queue" ? busyQueueMenuTitle : busySteerButtonLabel}）`}
+                        title={`切换发送模式：${busyQueueMenuTitle} / ${busySteerButtonLabel}`}
                       >
                         <ChevronDown size={12.5} />
                       </button>
@@ -3309,10 +3330,10 @@ export function ConversationComposer({
                           <ListPlus size={13} style={{ marginTop: 2, flexShrink: 0, color: "var(--accent-primary)" }} />
                           <span style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
                             <span style={{ fontWeight: effectiveBusySendMode === "queue" ? 600 : 500, fontSize: 12 }}>
-                              排队发送
+                              {busyQueueMenuTitle}
                             </span>
                             <span style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "normal", lineHeight: 1.35 }}>
-                              不打断当前推理，本轮完成后自动按序发送
+                              {busyQueueMenuDesc}
                             </span>
                           </span>
                           {effectiveBusySendMode === "queue" && (
@@ -3329,10 +3350,10 @@ export function ConversationComposer({
                           <Zap size={13} style={{ marginTop: 2, flexShrink: 0, color: "var(--status-warn)" }} />
                           <span style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
                             <span style={{ fontWeight: effectiveBusySendMode === "steer" ? 600 : 500, fontSize: 12 }}>
-                              插话纠偏
+                              {busySteerButtonLabel}
                             </span>
                             <span style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "normal", lineHeight: 1.35 }}>
-                              立即注入当前运行轮次，调整执行方向
+                              {busySteerMenuDesc}
                             </span>
                           </span>
                           {effectiveBusySendMode === "steer" && (
@@ -3350,6 +3371,7 @@ export function ConversationComposer({
                   type="button"
                   data-send-shortcut={activeSendShortcut}
                   data-busy-mode={isRunning ? effectiveBusySendMode : "idle"}
+                  data-supports-steer={supportsNativeSteer ? "true" : "false"}
                   className={
                     !isRollbackEdit && !isRunning
                       ? "ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn nous-composer-send-btn--circle"
@@ -3362,8 +3384,8 @@ export function ConversationComposer({
                       ? "回退并重发"
                       : isRunning
                         ? effectiveBusySendMode === "queue"
-                          ? "排队发送"
-                          : "插话纠偏"
+                          ? busyQueueMenuTitle
+                          : busySteerButtonLabel
                         : "发送"
                   }
                   title={
@@ -3371,8 +3393,8 @@ export function ConversationComposer({
                       ? `回退并重发 (${shortcutLabels.sendComboLabel})`
                       : isRunning
                         ? effectiveBusySendMode === "queue"
-                          ? `加入待发队列 (${shortcutLabels.sendComboLabel}) · 当前轮次正常完成后自动按序发送`
-                          : `插话纠偏 (${shortcutLabels.sendComboLabel}) · 立即注入当前运行轮次`
+                          ? `${busyQueueMenuTitle} (${shortcutLabels.sendComboLabel}) · ${busyQueueMenuDesc}`
+                          : `${busySteerButtonLabel} (${shortcutLabels.sendComboLabel}) · ${busySteerMenuDesc}`
                         : `发送 (${shortcutLabels.sendComboLabel} · ${shortcutLabels.newlineComboLabel} 换行)`
                   }
                   style={{ whiteSpace: "nowrap" }}
@@ -3389,7 +3411,7 @@ export function ConversationComposer({
                       ) : (
                         <Zap size={13} />
                       )}
-                      <span>{effectiveBusySendMode === "queue" ? "排队发送" : "插话纠偏"}</span>
+                      <span>{effectiveBusySendMode === "queue" ? "排队发送" : busySteerButtonLabel}</span>
                     </>
                   ) : sending ? (
                     <Loader2 size={13.5} className="nous-spin" />

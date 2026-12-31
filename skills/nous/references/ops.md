@@ -208,7 +208,7 @@ nous sidechat list <parentSessionId> --json
 nous sidechat create <parentSessionId> [--title "..."] [--provider <id>] [--model <id>] [--effort medium|high] [--can-run] --json
 nous sidechat update <sidechatId> [--title "..."] [--can-run|--read-only] [--close|--reopen] --json
 nous sidechat ask <parentSessionId> "<question>" [--sidechat <id>] [--model <id>] [--can-run] [--wait] --json
-nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--artifact <artId>] --json
+nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--strategy auto|interrupt|followup] [--steer-id <steerId>] [--artifact <artId>] --json
 nous search "query" [--types all|sessions|messages|workstreams|docs] [--bot <botId>] [--workstream <workstreamId>] [--no-archived] [--limit <n>] --json
 
 nous inbox --json

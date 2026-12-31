@@ -28,9 +28,11 @@ import {
   SessionCompletionCallbackInputSchema,
   SessionSetConfigOptionRequestSchema,
   SessionSetModeRequestSchema,
+  SessionSteerRequestSchema,
   SessionUpdateInputSchema,
   SidechatCreateInputSchema,
   SidechatUpdateInputSchema,
+  SteerStrategySchema,
   UpdateQueuedTurnRequestSchema,
   UpsertTurnBookmarkRequestSchema,
   WorktreeLiveDiffModeSchema,
@@ -1767,7 +1769,20 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
   app.post("/api/v1/sessions/:id/steer", async (c) => {
     try {
       const sessionId = c.req.param("id");
-      const body = (await c.req.json().catch(() => ({}))) as { text?: string; artifacts?: unknown[] };
+      const rawBody = await c.req.json().catch(() => ({}));
+      const parsedBody = SessionSteerRequestSchema.safeParse(rawBody);
+      if (!parsedBody.success) {
+        return c.json(
+          {
+            error: "INVALID_STEER",
+            message: parsedBody.error.issues[0]?.message ?? "Invalid steer request payload",
+          },
+          400,
+        );
+      }
+      const body = parsedBody.data;
+      const strategy = body.strategy ?? "auto";
+      const requestedSteerId = body.steerId?.trim() || undefined;
       const reqBaseUrl = ctx.resolveRequestBaseUrl({
         host: c.req.header("host"),
         xForwardedProto: c.req.header("x-forwarded-proto"),
@@ -1777,10 +1792,62 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         reqBaseUrl,
       );
       const rawText = typeof body.text === "string" ? body.text.trim() : "";
-      const text = rawText || (resolvedArtifacts.length > 0 ? "[Attached files]" : "");
+
+      const active = ctx.orchestrator.getActiveRun(sessionId);
+      if (!active) {
+        return c.json({ delivered: false, mode: "not_running" }, 409);
+      }
+
+      const existingSteer = requestedSteerId
+        ? ctx.orchestrator.findSteerEventById(sessionId, requestedSteerId)
+        : null;
+      if (existingSteer) {
+        if (existingSteer.consumed) {
+          return c.json(
+            {
+              error: "STEER_ALREADY_CONSUMED",
+              delivered: false,
+              mode: "not_running",
+              message: "Steer has already been consumed",
+            },
+            409,
+          );
+        }
+        if (existingSteer.runId && existingSteer.runId !== active.runId) {
+          return c.json(
+            {
+              error: "STEER_RUN_MISMATCH",
+              delivered: false,
+              mode: "not_running",
+              message: "Steer belongs to a different run",
+            },
+            409,
+          );
+        }
+      }
+
+      const effectiveArtifacts =
+        resolvedArtifacts.length > 0
+          ? resolvedArtifacts
+          : existingSteer && existingSteer.artifacts.length > 0
+            ? ctx.services.turnLifecycle.resolveTurnArtifacts(existingSteer.artifacts, reqBaseUrl, {
+                skipUnknown: true,
+              })
+            : [];
+      const text =
+        rawText ||
+        existingSteer?.text ||
+        (effectiveArtifacts.length > 0 ? "[Attached files]" : "");
       if (!text) {
+        if (requestedSteerId && !existingSteer) {
+          return c.json(
+            { error: "STEER_NOT_FOUND", message: `Queued steer "${requestedSteerId}" not found` },
+            404,
+          );
+        }
         return c.json({ error: "INVALID_STEER", message: "text or artifacts is required" }, 400);
       }
+
       const targetSession = ctx.orchestrator.getSession(sessionId);
       const cachedNativeCommands = targetSession
         ? ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands
@@ -1798,11 +1865,8 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           400,
         );
       }
-      const active = ctx.orchestrator.getActiveRun(sessionId);
-      if (!active) {
-        return c.json({ delivered: false, mode: "not_running" }, 409);
-      }
-      const steerId = `str_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+
+      const steerId = requestedSteerId ?? `str_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const result = await ctx.nodeBridge.callNodeRpc<{ delivered: boolean; mode: string }>(
         active.nodeId,
         "session.steer",
@@ -1812,11 +1876,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           generation: active.generation,
           steerId,
           text,
-          ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+          strategy,
+          ...(effectiveArtifacts.length > 0 ? { artifacts: effectiveArtifacts } : {}),
         },
         { priority: "control", timeoutMs: 10_000 },
       );
-      if (result.delivered) {
+      if (result.delivered && !existingSteer) {
         ctx.orchestrator.recordSteerEvent({
           sessionId,
           runId: active.runId,
@@ -1824,10 +1889,16 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           steerId,
           text,
           mode: result.mode,
-          ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+          ...(effectiveArtifacts.length > 0 ? { artifacts: effectiveArtifacts } : {}),
         });
       }
-      return c.json({ ok: result.delivered, runId: active.runId, steerId, ...result });
+      return c.json({
+        ok: result.delivered,
+        runId: active.runId,
+        steerId,
+        ...(existingSteer ? { upgraded: true } : {}),
+        ...result,
+      });
     } catch (err) {
       if (err instanceof GuardrailError) {
         return c.json(
@@ -2095,6 +2166,21 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     try {
       const sessionId = c.req.param("id");
       const itemId = c.req.param("itemId");
+      const rawBody = (await c.req.json().catch(() => ({}))) as { strategy?: unknown };
+      let strategy: "auto" | "interrupt" | "followup" = "auto";
+      if (rawBody.strategy !== undefined) {
+        const parsedStrategy = SteerStrategySchema.safeParse(rawBody.strategy);
+        if (!parsedStrategy.success) {
+          return c.json(
+            {
+              error: "INVALID_STEER",
+              message: parsedStrategy.error.issues[0]?.message ?? "Invalid steer strategy",
+            },
+            400,
+          );
+        }
+        strategy = parsedStrategy.data;
+      }
       const active = ctx.orchestrator.getActiveRun(sessionId);
       if (!active) {
         return c.json(
@@ -2130,6 +2216,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
             generation: active.generation,
             steerId,
             text: promoted.item.userPrompt,
+            strategy,
             ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
           },
           { priority: "control", timeoutMs: 10_000 },

@@ -38,6 +38,7 @@ import {
   type ProviderNativeCapabilitiesSnapshot,
   type ProviderSlashCommand,
   type SessionNativeGoalState,
+  type SteerStrategy,
   type StepUsageEvent,
   type SubagentErrorGroup,
   type SubagentUsageMetrics,
@@ -154,6 +155,8 @@ export interface AcpServerLaunchConfig {
   backgroundTaskHeartbeatMaxMs?: number;
   /** Optional polling interval (ms) for local AGY background task-log activity probe while a non-daemon background command is open (default 10_000 ms). */
   backgroundTaskHeartbeatProbeMs?: number;
+  /** Bounded grace timeout (ms) waiting for an in-flight `session/prompt` to settle after sending `session/cancel` for a `cancel_redirect` steer (default 5_000 ms). */
+  interruptCancelGraceMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
   idleTimeoutMs?: number;
   /** Maximum simultaneous warm processes per adapter (default 8). */
@@ -242,7 +245,7 @@ export interface AcpTurnResult {
 
 export interface AcpSteerResult {
   delivered: boolean;
-  mode: "native_steer" | "prompt_followup" | "not_running";
+  mode: "native_steer" | "prompt_followup" | "cancel_redirect" | "not_running";
 }
 
 interface TrackedSubagentState {
@@ -333,7 +336,14 @@ interface ActiveTurnContext {
   mutatingToolCallIds: Set<string>;
   explicitCumulative: boolean;
   priorRoundUsage: AcpUsageMetrics | null;
-  queuedSteers: Array<{ steerId?: string; text: string }>;
+  queuedSteers: Array<{
+    steerId?: string;
+    text: string;
+    mode: "prompt_followup" | "cancel_redirect";
+  }>;
+  consumedSteerIds: Set<string>;
+  externalAborted: boolean;
+  triggerInterruptCancel?: () => void;
   genTimer: GenerationPhaseTimer;
   pendingApprovalCount: number;
   onActivity?: () => void;
@@ -3328,6 +3338,15 @@ const MAX_SETUP_RPC_COLD_START_RETRIES = 2;
 export const DEFAULT_TURN_INACTIVITY_TIMEOUT_MS = 300_000;
 export const DEFAULT_BACKGROUND_TASK_HEARTBEAT_MAX_MS = 30 * 60 * 1_000;
 export const DEFAULT_BACKGROUND_TASK_HEARTBEAT_PROBE_MS = 10_000;
+export const DEFAULT_INTERRUPT_CANCEL_GRACE_MS = 5_000;
+
+function isAcpCancelledPromptError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; name?: unknown; message?: unknown };
+  if (rec.code === -32800 || rec.name === "AbortError") return true;
+  const msg = typeof rec.message === "string" ? rec.message : "";
+  return /\b(?:cancel(?:led|ed)?|aborted)\b/i.test(msg);
+}
 const TASK_LOG_FILENAME_RE = /^task-[^/\\]+\.log$/i;
 const TASK_LOG_CLOCK_TOLERANCE_MS = 2_000;
 const MAX_TASK_LOG_FILES_SCANNED = 256;
@@ -3439,6 +3458,7 @@ export class AcpProviderAdapter {
   private readonly turnInactivityTimeoutMs: number;
   private readonly backgroundTaskHeartbeatMaxMs: number;
   private readonly backgroundTaskHeartbeatProbeMs: number;
+  private readonly interruptCancelGraceMs: number;
   private readonly idleTimeoutMs: number;
   private readonly maxWarmProcesses: number;
   private readonly warmPool?: AcpWarmPool;
@@ -3494,6 +3514,11 @@ export class AcpProviderAdapter {
       typeof rawHeartbeatProbeMs === "number" && Number.isFinite(rawHeartbeatProbeMs) && rawHeartbeatProbeMs > 0
         ? Math.max(10, Math.trunc(rawHeartbeatProbeMs))
         : DEFAULT_BACKGROUND_TASK_HEARTBEAT_PROBE_MS;
+    const rawInterruptGraceMs = config.interruptCancelGraceMs;
+    this.interruptCancelGraceMs =
+      typeof rawInterruptGraceMs === "number" && Number.isFinite(rawInterruptGraceMs) && rawInterruptGraceMs > 0
+        ? Math.max(50, Math.trunc(rawInterruptGraceMs))
+        : DEFAULT_INTERRUPT_CANCEL_GRACE_MS;
     this.idleTimeoutMs = config.idleTimeoutMs ?? 300_000;
     this.maxWarmProcesses = config.maxWarmProcesses ?? 8;
   }
@@ -4256,23 +4281,31 @@ export class AcpProviderAdapter {
    *   JSON-RPC Request and must confirm acceptance; rejections or errors surface `delivered: false`
    *   without falsely emitting `steer_consumed`.
    * - Agents advertising `sessionCapabilities.steer` receive a `session/steer` Notification.
-   * - Agents without native steering queue an immediate same-turn follow-up prompt (`prompt_followup`).
+   * - Agents without native steering either:
+   *   - queue an immediate same-turn follow-up prompt (`prompt_followup`) when `strategy` is `"auto"` or `"followup"`, OR
+   *   - perform **Cancel-and-Redirect** (`cancel_redirect`) when `strategy === "interrupt"` (cancelling only the
+   *     in-flight `session/prompt` via ACP `session/cancel` without tearing down the warm process or clearing
+   *     `nativeSessionRef`, then immediately dispatching the steering prompt inside the same `runTurn()` loop).
    */
   public async steer(
     runId: string,
     text: string,
-    opts?: { steerId?: string },
+    opts?: { steerId?: string; strategy?: SteerStrategy },
   ): Promise<AcpSteerResult> {
     const active = this.activeRuns.get(runId);
-    if (!active || !active.entry.alive) {
+    if (!active || !active.entry.alive || active.turn.externalAborted) {
       return { delivered: false, mode: "not_running" };
     }
+    if (opts?.steerId && active.turn.consumedSteerIds.has(opts.steerId)) {
+      return { delivered: false, mode: "not_running" };
+    }
+    const strategy: SteerStrategy = opts?.strategy ?? "auto";
     const steerParams = {
       sessionId: active.sessionId,
       prompt: [{ type: "text", text }],
       text,
     };
-    if (active.entry.supportsMetaSteeringRequest) {
+    if (strategy !== "followup" && active.entry.supportsMetaSteeringRequest) {
       try {
         const resp = (await active.entry.conn.agent.request(
           "_session/steering",
@@ -4285,6 +4318,7 @@ export class AcpProviderAdapter {
         ) {
           return { delivered: false, mode: "native_steer" };
         }
+        if (opts?.steerId) active.turn.consumedSteerIds.add(opts.steerId);
         active.turn.onEvent({
           type: "steer_consumed",
           ...(opts?.steerId ? { steerId: opts.steerId } : {}),
@@ -4297,6 +4331,7 @@ export class AcpProviderAdapter {
         if (errCode === -32601 && active.entry.supportsSessionSteerNotification) {
           try {
             await active.entry.conn.agent.notify("session/steer", steerParams);
+            if (opts?.steerId) active.turn.consumedSteerIds.add(opts.steerId);
             active.turn.onEvent({
               type: "steer_consumed",
               ...(opts?.steerId ? { steerId: opts.steerId } : {}),
@@ -4311,9 +4346,10 @@ export class AcpProviderAdapter {
         return { delivered: false, mode: "native_steer" };
       }
     }
-    if (active.entry.supportsSessionSteerNotification) {
+    if (strategy !== "followup" && active.entry.supportsSessionSteerNotification) {
       try {
         await active.entry.conn.agent.notify("session/steer", steerParams);
+        if (opts?.steerId) active.turn.consumedSteerIds.add(opts.steerId);
         active.turn.onEvent({
           type: "steer_consumed",
           ...(opts?.steerId ? { steerId: opts.steerId } : {}),
@@ -4325,10 +4361,52 @@ export class AcpProviderAdapter {
         return { delivered: false, mode: "native_steer" };
       }
     }
-    active.turn.queuedSteers.push({
-      ...(opts?.steerId ? { steerId: opts.steerId } : {}),
-      text,
-    });
+
+    const existingIdx = opts?.steerId
+      ? active.turn.queuedSteers.findIndex((q) => q.steerId === opts.steerId)
+      : -1;
+
+    if (strategy === "interrupt") {
+      let item: { steerId?: string; text: string; mode: "cancel_redirect" };
+      if (existingIdx >= 0) {
+        const [existing] = active.turn.queuedSteers.splice(existingIdx, 1);
+        item = {
+          ...(existing!.steerId ? { steerId: existing!.steerId } : {}),
+          text: text || existing!.text,
+          mode: "cancel_redirect",
+        };
+      } else {
+        item = {
+          ...(opts?.steerId ? { steerId: opts.steerId } : {}),
+          text,
+          mode: "cancel_redirect",
+        };
+      }
+      // Place interrupt steers ahead of deferred `prompt_followup` steers while preserving FIFO order among interrupts
+      let insertAt = 0;
+      while (
+        insertAt < active.turn.queuedSteers.length &&
+        active.turn.queuedSteers[insertAt]!.mode === "cancel_redirect"
+      ) {
+        insertAt += 1;
+      }
+      active.turn.queuedSteers.splice(insertAt, 0, item);
+      active.turn.triggerInterruptCancel?.();
+      return { delivered: true, mode: "cancel_redirect" };
+    }
+
+    if (existingIdx >= 0) {
+      active.turn.queuedSteers[existingIdx] = {
+        ...active.turn.queuedSteers[existingIdx]!,
+        text: text || active.turn.queuedSteers[existingIdx]!.text,
+      };
+    } else {
+      active.turn.queuedSteers.push({
+        ...(opts?.steerId ? { steerId: opts.steerId } : {}),
+        text,
+        mode: "prompt_followup",
+      });
+    }
     return { delivered: true, mode: "prompt_followup" };
   }
 
@@ -4842,6 +4920,8 @@ export class AcpProviderAdapter {
         explicitCumulative: Boolean(this.config.explicitCumulative),
         priorRoundUsage: null,
         queuedSteers: [],
+        consumedSteerIds: new Set(),
+        externalAborted: Boolean(opts.signal?.aborted),
         genTimer: new GenerationPhaseTimer(Date.now()),
         pendingApprovalCount: 0,
       };
@@ -4855,7 +4935,8 @@ export class AcpProviderAdapter {
         initialNativeSnapshot.availableCommands.length > 0 ||
         initialNativeSnapshot.availableModes.length > 0 ||
         initialNativeSnapshot.extraConfigOptions.length > 0 ||
-        initialNativeSnapshot.currentModeId
+        initialNativeSnapshot.currentModeId ||
+        initialNativeSnapshot.supportsSteer !== undefined
       ) {
         turnCtx.onEvent(this.toNativeMetaEvent(sessionId, initialNativeSnapshot));
       }
@@ -5108,7 +5189,54 @@ export class AcpProviderAdapter {
         }
       };
 
+      let promptInFlight = false;
+      let interruptCancelInFlight = false;
+      let interruptCancelTimedOut = false;
+      let interruptCancelGraceTimer: NodeJS.Timeout | null = null;
+      let interruptCancelGraceReject: ((err: Error) => void) | null = null;
+
+      const clearInterruptCancelGraceTimer = () => {
+        if (interruptCancelGraceTimer) {
+          clearTimeout(interruptCancelGraceTimer);
+          interruptCancelGraceTimer = null;
+        }
+      };
+
+      turnCtx.triggerInterruptCancel = () => {
+        if (
+          opts.signal?.aborted ||
+          turnCtx.externalAborted ||
+          inactivityTimedOut ||
+          interruptCancelInFlight ||
+          !promptInFlight
+        ) {
+          return;
+        }
+        interruptCancelInFlight = true;
+        clearInactivityTimer();
+        void activeEntry.conn.agent
+          .notify(acp.methods.agent.session.cancel, { sessionId })
+          .catch(() => undefined);
+        clearInterruptCancelGraceTimer();
+        interruptCancelGraceTimer = setTimeout(() => {
+          if (opts.signal?.aborted || turnCtx.externalAborted || !interruptCancelInFlight) {
+            return;
+          }
+          interruptCancelTimedOut = true;
+          turnFailedTransport = true;
+          interruptCancelGraceReject?.(
+            new Error(
+              `ACP interrupt steer cancel grace timeout (${this.interruptCancelGraceMs}ms) for ${this.config.id} (session ${sessionId})`,
+            ),
+          );
+        }, this.interruptCancelGraceMs);
+        interruptCancelGraceTimer.unref?.();
+      };
+
       const onAbort = () => {
+        turnCtx.externalAborted = true;
+        clearInterruptCancelGraceTimer();
+        interruptCancelInFlight = false;
         clearInactivityTimer();
         stopSubagentTranscriptPoller(turnCtx);
         void activeEntry.conn.agent
@@ -5130,6 +5258,63 @@ export class AcpProviderAdapter {
         opts.signal?.addEventListener("abort", onAbort, { once: true });
       }
 
+      const awaitPromptRound = async (
+        promptReq: Promise<acp.PromptResponse>,
+        roundOpts?: { checkPreQueuedInterrupt?: boolean },
+      ): Promise<{ promptRes: acp.PromptResponse; interruptedByRedirect: boolean }> => {
+        interruptCancelInFlight = false;
+        interruptCancelTimedOut = false;
+        let localReject: ((err: Error) => void) | null = null;
+        const roundInterruptGracePromise = new Promise<never>((_, reject) => {
+          localReject = reject;
+        });
+        roundInterruptGracePromise.catch(() => undefined);
+        interruptCancelGraceReject = localReject;
+        promptInFlight = true;
+        if (
+          roundOpts?.checkPreQueuedInterrupt &&
+          turnCtx.queuedSteers.some((s) => s.mode === "cancel_redirect")
+        ) {
+          turnCtx.triggerInterruptCancel?.();
+        }
+        try {
+          const res = await Promise.race([
+            promptReq,
+            cancelGracePromise,
+            inactivityPromise,
+            roundInterruptGracePromise,
+          ]);
+          const wasRedirect =
+            interruptCancelInFlight &&
+            !opts.signal?.aborted &&
+            !turnCtx.externalAborted &&
+            !inactivityTimedOut &&
+            !interruptCancelTimedOut;
+          return { promptRes: res, interruptedByRedirect: wasRedirect };
+        } catch (err) {
+          if (
+            interruptCancelInFlight &&
+            !opts.signal?.aborted &&
+            !turnCtx.externalAborted &&
+            !inactivityTimedOut &&
+            !interruptCancelTimedOut &&
+            activeEntry.alive &&
+            isAcpCancelledPromptError(err)
+          ) {
+            return {
+              promptRes: { stopReason: "cancelled" },
+              interruptedByRedirect: true,
+            };
+          }
+          throw err;
+        } finally {
+          promptInFlight = false;
+          clearInterruptCancelGraceTimer();
+          interruptCancelInFlight = false;
+          interruptCancelGraceReject = null;
+        }
+      };
+
       try {
         const promptBlocks = await buildPromptContentBlocks(
           promptTextBlocks,
@@ -5145,18 +5330,18 @@ export class AcpProviderAdapter {
           prompt: promptBlocks,
         });
         firstPromptReq.catch(() => undefined);
-        let promptRes = await Promise.race([
-          firstPromptReq,
-          cancelGracePromise,
-          inactivityPromise,
-        ]);
+        let { promptRes, interruptedByRedirect } = await awaitPromptRound(firstPromptReq, {
+          checkPreQueuedInterrupt: true,
+        });
 
-        // Drain any non-native queued steers seamlessly before finishing the turn,
-        // explicitly accumulating billing totals across every prompt round and taking max peakContextTokens.
+        // Drain any non-native queued steers (including `cancel_redirect` interrupts) seamlessly
+        // inside the same `runTurn()` loop reusing the exact same `sessionId` (`nativeSessionRef`),
+        // explicitly accumulating billing totals across every round and taking max peakContextTokens.
         while (
           turnCtx.queuedSteers.length > 0 &&
-          promptRes.stopReason !== "cancelled" &&
-          !opts.signal?.aborted
+          !opts.signal?.aborted &&
+          !turnCtx.externalAborted &&
+          (promptRes.stopReason !== "cancelled" || interruptedByRedirect)
         ) {
           const roundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
           if (roundUsage) {
@@ -5172,10 +5357,13 @@ export class AcpProviderAdapter {
           turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
 
           const nextSteer = turnCtx.queuedSteers.shift()!;
+          if (nextSteer.steerId) {
+            turnCtx.consumedSteerIds.add(nextSteer.steerId);
+          }
           opts.onEvent({
             type: "steer_consumed",
             ...(nextSteer.steerId ? { steerId: nextSteer.steerId } : {}),
-            mode: "prompt_followup",
+            mode: nextSteer.mode,
             consumedAt: Date.now(),
           });
           lastRealActivityAt = Date.now();
@@ -5186,11 +5374,7 @@ export class AcpProviderAdapter {
             prompt: [{ type: "text", text: nextSteer.text }],
           });
           steerPromptReq.catch(() => undefined);
-          promptRes = await Promise.race([
-            steerPromptReq,
-            cancelGracePromise,
-            inactivityPromise,
-          ]);
+          ({ promptRes, interruptedByRedirect } = await awaitPromptRound(steerPromptReq));
         }
 
         const finalRoundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
@@ -5346,6 +5530,7 @@ export class AcpProviderAdapter {
         throw turnErr;
       } finally {
         clearInactivityTimer();
+        clearInterruptCancelGraceTimer();
         stopSubagentTranscriptPoller(turnCtx);
         if (cancelGraceTimer) clearTimeout(cancelGraceTimer);
         opts.signal?.removeEventListener("abort", onAbort);
@@ -7160,6 +7345,7 @@ export class AcpProviderAdapter {
       availableModels,
       availableEfforts,
       ...(supportsEffort !== undefined ? { supportsEffort } : {}),
+      supportsSteer: entry.capabilities.supportsSteer,
       ...(goalState !== undefined ? { goalState } : {}),
     });
   }
@@ -7183,6 +7369,7 @@ export class AcpProviderAdapter {
         ? { availableEfforts: snapshot.availableEfforts }
         : {}),
       ...(snapshot.supportsEffort !== undefined ? { supportsEffort: snapshot.supportsEffort } : {}),
+      ...(snapshot.supportsSteer !== undefined ? { supportsSteer: snapshot.supportsSteer } : {}),
       supportsCompact: snapshot.supportsCompact,
       ...(snapshot.goalState !== undefined ? { goalState: snapshot.goalState } : {}),
       updatedAt: snapshot.updatedAt,
