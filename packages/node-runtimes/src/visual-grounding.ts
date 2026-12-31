@@ -485,6 +485,30 @@ export function matchLocalOcrQuery(
   };
 }
 
+/**
+ * Builds a sanitized environment for visual grounding subprocesses: strips all secrets via
+ * `sanitizeSubprocessEnv` and, on macOS (`darwin`), drops stale/empty/nonexistent `SDKROOT`
+ * values that would otherwise cause `xcrun` / `swiftc` / `swift` to exit 72 immediately.
+ */
+export function buildSanitizedVisualSubprocessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  opts: {
+    platform?: NodeJS.Platform;
+    exists?: (targetPath: string) => boolean;
+  } = {},
+): NodeJS.ProcessEnv {
+  const env = sanitizeSubprocessEnv(baseEnv);
+  const platform = opts.platform ?? process.platform;
+  if (platform === "darwin" && typeof env.SDKROOT === "string") {
+    const sdkRoot = env.SDKROOT.trim();
+    const checkExists = opts.exists ?? existsSync;
+    if (!sdkRoot || !checkExists(sdkRoot)) {
+      delete env.SDKROOT;
+    }
+  }
+  return env;
+}
+
 async function runSafeVisualSubprocess(
   bin: string,
   args: readonly string[],
@@ -499,7 +523,7 @@ async function runSafeVisualSubprocess(
       detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env: sanitizeSubprocessEnv(process.env),
+      env: buildSanitizedVisualSubprocessEnv(process.env),
     });
 
     let stdout = "";
@@ -573,16 +597,42 @@ guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
   exit(3)
 }
 
-let request = VNRecognizedTextRequest()
-request.recognitionLevel = .fast
-request.usesLanguageCorrection = false
+func makeVisionRequest(cpuOnly: Bool) -> VNRecognizeTextRequest {
+  let req = VNRecognizeTextRequest()
+  req.recognitionLevel = .accurate
+  req.usesLanguageCorrection = true
+  let preferredLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+  if #available(macOS 12.0, *),
+     let supported = try? req.supportedRecognitionLanguages(),
+     !supported.isEmpty {
+    let supportedSet = Set(supported)
+    let filtered = preferredLanguages.filter { supportedSet.contains($0) }
+    if !filtered.isEmpty {
+      req.recognitionLanguages = filtered
+    }
+  } else {
+    req.recognitionLanguages = preferredLanguages
+  }
+  if cpuOnly {
+    req.usesCPUOnly = true
+  }
+  return req
+}
 
 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+var request = makeVisionRequest(cpuOnly: false)
 do {
   try handler.perform([request])
 } catch {
-  fputs("vision error\\n", stderr)
-  exit(4)
+  // Virtualized macOS runners lacking Metal/ANE passthrough can fail Espresso init; retry on CPU.
+  let cpuRequest = makeVisionRequest(cpuOnly: true)
+  do {
+    try handler.perform([cpuRequest])
+    request = cpuRequest
+  } catch {
+    fputs("vision error\\n", stderr)
+    exit(4)
+  }
 }
 
 var out: [[String: Any]] = []
@@ -590,10 +640,17 @@ for obs in request.results ?? [] {
   guard let cand = obs.topCandidates(1).first else { continue }
   let box = obs.boundingBox
   // Vision uses bottom-left origin; flip Y to top-left origin in [0, 1]
-  let topY = max(0.0, min(1.0, 1.0 - Double(box.origin.y) - Double(box.size.height)))
-  let leftX = max(0.0, min(1.0, Double(box.origin.x)))
-  let w = max(0.0, min(1.0 - leftX, Double(box.size.width)))
-  let h = max(0.0, min(1.0 - topY, Double(box.size.height)))
+  let boxX = Double(box.origin.x)
+  let boxY = Double(box.origin.y)
+  let boxW = Double(box.size.width)
+  let boxH = Double(box.size.height)
+  let rawTopY = 1.0 - boxY - boxH
+  let topY = max(0.0, min(1.0, rawTopY))
+  let leftX = max(0.0, min(1.0, boxX))
+  let maxW = 1.0 - leftX
+  let maxH = 1.0 - topY
+  let w = max(0.0, min(maxW, boxW))
+  let h = max(0.0, min(maxH, boxH))
   out.append([
     "text": cand.string,
     "confidence": Double(cand.confidence),
@@ -631,13 +688,39 @@ export function getCachedMacOsVisionOcrBinaryPath(cacheDir = tmpdir()): string {
   return join(cacheDir, `nous-vg-ocr-${MACOS_VISION_OCR_HASH}`);
 }
 
+async function resolveMacOsSdkPath(opts: {
+  xcrunBin: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  runSubprocess: VisualSubprocessRunner;
+}): Promise<string | null> {
+  try {
+    const res = await opts.runSubprocess(opts.xcrunBin, ["--sdk", "macosx", "--show-sdk-path"], {
+      timeoutMs: Math.min(Math.max(opts.timeoutMs, 3_000), 8_000),
+      signal: opts.signal,
+    });
+    if (res.code !== 0 || res.timedOut) {
+      return null;
+    }
+    const lines = res.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return lines.length > 0 ? lines[lines.length - 1]! : null;
+  } catch {
+    return null;
+  }
+}
+
 async function ensureCompiledMacOsVisionOcrBinary(opts: {
-  swiftcBin: string;
+  xcrunBin: string | null;
+  swiftcBin: string | null;
   scriptPath: string;
   cacheDir: string;
   timeoutMs: number;
   signal?: AbortSignal;
   runSubprocess: VisualSubprocessRunner;
+  resolveSdkPath: () => Promise<string | null>;
 }): Promise<string | null> {
   const targetBin = getCachedMacOsVisionOcrBinaryPath(opts.cacheDir);
   if (isExecutableFile(targetBin)) {
@@ -653,15 +736,37 @@ async function ensureCompiledMacOsVisionOcrBinary(opts: {
       `.nous-vg-ocr-${MACOS_VISION_OCR_HASH}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`,
     );
     try {
-      const compileRes = await opts.runSubprocess(
-        opts.swiftcBin,
-        ["-O", opts.scriptPath, "-o", tmpBin],
-        {
-          timeoutMs: Math.min(Math.max(opts.timeoutMs, 10_000), 30_000),
+      const compileTimeoutMs = Math.min(Math.max(opts.timeoutMs, 10_000), 30_000);
+      const sdkPath = opts.xcrunBin ? await opts.resolveSdkPath() : null;
+      let compileRes: SubprocessResult | null = null;
+
+      if (opts.xcrunBin) {
+        const xcrunArgs = sdkPath
+          ? ["--sdk", "macosx", "swiftc", "-O", "-sdk", sdkPath, opts.scriptPath, "-o", tmpBin]
+          : ["--sdk", "macosx", "swiftc", "-O", opts.scriptPath, "-o", tmpBin];
+        compileRes = await opts.runSubprocess(opts.xcrunBin, xcrunArgs, {
+          timeoutMs: compileTimeoutMs,
           signal: opts.signal,
-        },
-      );
-      if (compileRes.code !== 0 || compileRes.timedOut || !existsSync(tmpBin)) {
+        });
+      }
+
+      if (
+        (!compileRes || compileRes.code !== 0 || !existsSync(tmpBin)) &&
+        !compileRes?.timedOut &&
+        !opts.signal?.aborted &&
+        opts.swiftcBin
+      ) {
+        rmSync(tmpBin, { force: true });
+        const swiftcArgs = sdkPath
+          ? ["-O", "-sdk", sdkPath, opts.scriptPath, "-o", tmpBin]
+          : ["-O", opts.scriptPath, "-o", tmpBin];
+        compileRes = await opts.runSubprocess(opts.swiftcBin, swiftcArgs, {
+          timeoutMs: compileTimeoutMs,
+          signal: opts.signal,
+        });
+      }
+
+      if (!compileRes || compileRes.code !== 0 || compileRes.timedOut || !existsSync(tmpBin)) {
         return null;
       }
       if (process.platform !== "win32") {
@@ -694,11 +799,12 @@ async function ensureCompiledMacOsVisionOcrBinary(opts: {
 }
 
 /**
- * macOS zero-cost local Apple Vision OCR runner (returns `null` on non-macOS or if `swiftc`/`swift`
- * is unavailable). Compiles the static Vision helper once via `swiftc -O` into a deterministic
- * hash-keyed cached binary under `os.tmpdir()` (atomic rename) for sub-second repeat runs, falling
- * back to `swift <script>` if `swiftc` is absent or compilation fails. Never leaks environment
- * secrets and always removes temporary image/script files.
+ * macOS zero-cost local Apple Vision OCR runner (returns `null` on non-macOS or if `xcrun`/`swiftc`/`swift`
+ * is unavailable). Resolves the matching macOS SDK via `xcrun --sdk macosx --show-sdk-path` (avoiding
+ * Xcode/CLT SDK mismatch), compiles the static Vision helper once via `xcrun --sdk macosx swiftc -O`
+ * (falling back to `swiftc -O`) into a deterministic hash-keyed cached binary under `os.tmpdir()`
+ * (atomic rename) for sub-second repeat runs, and falls back to `swift <script>` if compilation fails.
+ * Never leaks environment secrets and always removes temporary image/script files.
  */
 export async function runMacOsVisionOcr(input: {
   data: Buffer;
@@ -720,9 +826,10 @@ export async function runMacOsVisionOcr(input: {
   const cacheDir = input.cacheDir ?? tmpdir();
   const cachedBinPath = getCachedMacOsVisionOcrBinaryPath(cacheDir);
   const hasPrebuiltBin = isExecutableFile(cachedBinPath);
+  const xcrunBin = hasPrebuiltBin ? null : findBin("xcrun");
   const swiftcBin = hasPrebuiltBin ? null : findBin("swiftc");
   const swiftBin = findBin("swift");
-  if (!hasPrebuiltBin && !swiftcBin && !swiftBin) {
+  if (!hasPrebuiltBin && !xcrunBin && !swiftcBin && !swiftBin) {
     return null;
   }
 
@@ -735,32 +842,68 @@ export async function runMacOsVisionOcr(input: {
     writeFileSync(imagePath, input.data, { mode: 0o600 });
 
     let compiledBin: string | null = hasPrebuiltBin ? cachedBinPath : null;
-    if (!compiledBin && swiftcBin) {
+    let resolvedSdkPath: string | null | undefined;
+    const getResolvedSdkPath = async (): Promise<string | null> => {
+      if (resolvedSdkPath !== undefined) return resolvedSdkPath;
+      if (!xcrunBin) {
+        resolvedSdkPath = null;
+        return null;
+      }
+      resolvedSdkPath = await resolveMacOsSdkPath({
+        xcrunBin,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+        runSubprocess: runProc,
+      });
+      return resolvedSdkPath;
+    };
+
+    if (!compiledBin && (xcrunBin || swiftcBin)) {
       writeFileSync(scriptPath, MACOS_VISION_OCR_SWIFT_SOURCE, { mode: 0o600 });
       compiledBin = await ensureCompiledMacOsVisionOcrBinary({
+        xcrunBin,
         swiftcBin,
         scriptPath,
         cacheDir,
         timeoutMs: input.timeoutMs,
         signal: input.signal,
         runSubprocess: runProc,
+        resolveSdkPath: getResolvedSdkPath,
       });
     }
 
     let res: SubprocessResult | null = null;
+    // Respect caller timeout up to 30s (first launch of a freshly compiled macOS binary can
+    // spend ~10-15s in macOS first-launch verification + Vision model warm-up).
+    const runTimeoutMs = Math.min(Math.max(input.timeoutMs, 100), 30_000);
     if (compiledBin) {
       res = await runProc(compiledBin, [imagePath], {
-        timeoutMs: Math.min(input.timeoutMs, 8_000),
+        timeoutMs: runTimeoutMs,
         signal: input.signal,
       });
-    } else if (swiftBin) {
+    } else if (xcrunBin || swiftBin) {
       if (!existsSync(scriptPath)) {
         writeFileSync(scriptPath, MACOS_VISION_OCR_SWIFT_SOURCE, { mode: 0o600 });
       }
-      res = await runProc(swiftBin, [scriptPath, imagePath], {
-        timeoutMs: Math.min(input.timeoutMs, 8_000),
-        signal: input.signal,
-      });
+      const sdkPath = xcrunBin ? await getResolvedSdkPath() : null;
+      if (xcrunBin) {
+        const xcrunSwiftArgs = sdkPath
+          ? ["--sdk", "macosx", "swift", "-sdk", sdkPath, scriptPath, imagePath]
+          : ["--sdk", "macosx", "swift", scriptPath, imagePath];
+        res = await runProc(xcrunBin, xcrunSwiftArgs, {
+          timeoutMs: runTimeoutMs,
+          signal: input.signal,
+        });
+      }
+      if ((!res || res.code !== 0) && !res?.timedOut && !input.signal?.aborted && swiftBin) {
+        const swiftArgs = sdkPath
+          ? ["-sdk", sdkPath, scriptPath, imagePath]
+          : [scriptPath, imagePath];
+        res = await runProc(swiftBin, swiftArgs, {
+          timeoutMs: runTimeoutMs,
+          signal: input.signal,
+        });
+      }
     }
 
     if (!res || res.code !== 0 || res.timedOut) {

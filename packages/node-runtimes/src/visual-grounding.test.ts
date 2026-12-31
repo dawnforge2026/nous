@@ -1,9 +1,11 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildSanitizedVisualSubprocessEnv,
   computeCropWindowNorm,
   cropNormToPixelRect,
   getCachedMacOsVisionOcrBinaryPath,
@@ -37,6 +39,48 @@ function makeSyntheticPng(width: number, height: number): Buffer {
   buf[24] = 8; // bit depth
   buf[25] = 2; // RGB
   return buf;
+}
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i]!;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+/** Builds a complete, decoder-valid solid-white RGB PNG (IHDR + zlib IDAT + IEND). */
+function makeValidSolidPng(width: number, height: number): Buffer {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const rowLen = 1 + width * 3;
+  const raw = Buffer.alloc(rowLen * height, 0xff);
+  for (let y = 0; y < height; y += 1) {
+    raw[y * rowLen] = 0; // filter type None
+  }
+  const idat = deflateSync(raw);
+  return Buffer.concat([
+    sig,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", idat),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
 describe("System 1 Visual Grounding Engine", () => {
@@ -707,4 +751,245 @@ describe("System 1 Visual Grounding Engine", () => {
       rmSync(cacheDir, { recursive: true, force: true });
     }
   });
+
+  it("strips stale or empty SDKROOT on darwin while preserving valid paths, non-darwin env, and stripping secrets", () => {
+    const staleDarwin = buildSanitizedVisualSubprocessEnv(
+      {
+        PATH: "/usr/bin",
+        SDKROOT: "/Library/Developer/CommandLineTools/SDKs/MacOSX14.5.sdk",
+        OPENAI_API_KEY: "sk-should-not-leak",
+        NOUS_API_TOKEN: "nous-secret-token",
+      },
+      { platform: "darwin", exists: () => false },
+    );
+    expect(staleDarwin.SDKROOT).toBeUndefined();
+    expect(staleDarwin.OPENAI_API_KEY).toBeUndefined();
+    expect(staleDarwin.NOUS_API_TOKEN).toBeUndefined();
+    expect(staleDarwin.PATH).toBe("/usr/bin");
+
+    const emptyDarwin = buildSanitizedVisualSubprocessEnv(
+      { PATH: "/usr/bin", SDKROOT: "   " },
+      { platform: "darwin", exists: () => true },
+    );
+    expect(emptyDarwin.SDKROOT).toBeUndefined();
+
+    const validSdkPath = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk";
+    const validDarwin = buildSanitizedVisualSubprocessEnv(
+      { PATH: "/usr/bin", SDKROOT: validSdkPath },
+      { platform: "darwin", exists: (p) => p === validSdkPath },
+    );
+    expect(validDarwin.SDKROOT).toBe(validSdkPath);
+
+    const linuxEnv = buildSanitizedVisualSubprocessEnv(
+      { PATH: "/usr/bin", SDKROOT: "/nonexistent/sdk" },
+      { platform: "linux", exists: () => false },
+    );
+    expect(linuxEnv.SDKROOT).toBe("/nonexistent/sdk");
+  });
+
+  it("resolves macOS SDK via xcrun --sdk macosx and falls back cleanly to swiftc -O or xcrun swift", async () => {
+    const png = makeSyntheticPng(800, 600);
+    const mockSdkPath =
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk";
+    const mockVisionJson = JSON.stringify([
+      { text: "确认提交", confidence: 0.98, x: 0.2, y: 0.7, width: 0.3, height: 0.08 },
+    ]);
+
+    // 1. Happy path: xcrun resolves SDK and compiles with `xcrun --sdk macosx swiftc -O -sdk <sdkPath>`
+    const cacheDir1 = mkdtempSync(join(tmpdir(), "nous-vg-xcrun-ok-"));
+    try {
+      const invoked: Array<{ bin: string; args: readonly string[]; timeoutMs: number }> = [];
+      const r1 = await runMacOsVisionOcr({
+        data: png,
+        mimeType: "image/png",
+        imageSizePx: { width: 800, height: 600 },
+        timeoutMs: 25_000,
+        platform: "darwin",
+        cacheDir: cacheDir1,
+        findOnPath: (b) =>
+          b === "xcrun"
+            ? "/usr/bin/xcrun"
+            : b === "swiftc"
+              ? "/usr/bin/swiftc"
+              : b === "swift"
+                ? "/usr/bin/swift"
+                : null,
+        runSubprocess: async (bin, args, opts) => {
+          invoked.push({ bin, args, timeoutMs: opts.timeoutMs });
+          if (bin === "/usr/bin/xcrun" && args.includes("--show-sdk-path")) {
+            return { code: 0, stdout: `${mockSdkPath}\n`, stderr: "", timedOut: false };
+          }
+          if (bin === "/usr/bin/xcrun" && args.includes("swiftc")) {
+            const outFile = args[args.indexOf("-o") + 1]!;
+            writeFileSync(outFile, "#!/bin/sh\necho ok\n", "utf-8");
+            if (process.platform !== "win32") chmodSync(outFile, 0o755);
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          }
+          return { code: 0, stdout: mockVisionJson, stderr: "", timedOut: false };
+        },
+      });
+      expect(r1).toHaveLength(1);
+      expect(r1![0]!.text).toBe("确认提交");
+      const expectedBin = getCachedMacOsVisionOcrBinaryPath(cacheDir1);
+      expect(invoked).toHaveLength(3);
+      expect(invoked[0]).toMatchObject({
+        bin: "/usr/bin/xcrun",
+        args: ["--sdk", "macosx", "--show-sdk-path"],
+      });
+      expect(invoked[1]!.bin).toBe("/usr/bin/xcrun");
+      expect(invoked[1]!.args.slice(0, 6)).toEqual([
+        "--sdk",
+        "macosx",
+        "swiftc",
+        "-O",
+        "-sdk",
+        mockSdkPath,
+      ]);
+      expect(invoked[2]!.bin).toBe(expectedBin);
+      expect(invoked[2]!.timeoutMs).toBe(25_000);
+
+      // Cached binary reuse skips xcrun entirely
+      invoked.length = 0;
+      const r1Cached = await runMacOsVisionOcr({
+        data: png,
+        mimeType: "image/png",
+        imageSizePx: { width: 800, height: 600 },
+        timeoutMs: 5_000,
+        platform: "darwin",
+        cacheDir: cacheDir1,
+        findOnPath: (b) => (b === "xcrun" ? "/usr/bin/xcrun" : null),
+        runSubprocess: async (bin, args, opts) => {
+          invoked.push({ bin, args, timeoutMs: opts.timeoutMs });
+          return { code: 0, stdout: mockVisionJson, stderr: "", timedOut: false };
+        },
+      });
+      expect(r1Cached).toHaveLength(1);
+      expect(invoked.map((c) => c.bin)).toEqual([expectedBin]);
+      expect(invoked[0]!.timeoutMs).toBe(5_000);
+    } finally {
+      rmSync(cacheDir1, { recursive: true, force: true });
+    }
+
+    // 2. Fallback: xcrun fails -> gracefully falls back to `swiftc -O`
+    const cacheDir2 = mkdtempSync(join(tmpdir(), "nous-vg-xcrun-fb-"));
+    try {
+      const invoked: Array<{ bin: string; args: readonly string[] }> = [];
+      const r2 = await runMacOsVisionOcr({
+        data: png,
+        mimeType: "image/png",
+        imageSizePx: { width: 800, height: 600 },
+        timeoutMs: 5_000,
+        platform: "darwin",
+        cacheDir: cacheDir2,
+        findOnPath: (b) =>
+          b === "xcrun" ? "/usr/bin/xcrun" : b === "swiftc" ? "/usr/bin/swiftc" : null,
+        runSubprocess: async (bin, args) => {
+          invoked.push({ bin, args });
+          if (bin === "/usr/bin/xcrun") {
+            return { code: 72, stdout: "", stderr: "xcrun failed", timedOut: false };
+          }
+          if (bin === "/usr/bin/swiftc") {
+            const outFile = args[args.indexOf("-o") + 1]!;
+            writeFileSync(outFile, "#!/bin/sh\necho ok\n", "utf-8");
+            if (process.platform !== "win32") chmodSync(outFile, 0o755);
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          }
+          return { code: 0, stdout: mockVisionJson, stderr: "", timedOut: false };
+        },
+      });
+      expect(r2).toHaveLength(1);
+      const expectedBin2 = getCachedMacOsVisionOcrBinaryPath(cacheDir2);
+      expect(invoked.map((c) => c.bin)).toEqual([
+        "/usr/bin/xcrun",
+        "/usr/bin/xcrun",
+        "/usr/bin/swiftc",
+        expectedBin2,
+      ]);
+      expect(invoked[2]!.args[0]).toBe("-O");
+    } finally {
+      rmSync(cacheDir2, { recursive: true, force: true });
+    }
+
+    // 3. Fallback: xcrun swiftc fails and swiftc absent -> falls back to `xcrun --sdk macosx swift -sdk <sdkPath>`
+    const cacheDir3 = mkdtempSync(join(tmpdir(), "nous-vg-xcrun-swift-"));
+    try {
+      const invoked: Array<{ bin: string; args: readonly string[] }> = [];
+      const r3 = await runMacOsVisionOcr({
+        data: png,
+        mimeType: "image/png",
+        imageSizePx: { width: 800, height: 600 },
+        timeoutMs: 5_000,
+        platform: "darwin",
+        cacheDir: cacheDir3,
+        findOnPath: (b) =>
+          b === "xcrun" ? "/usr/bin/xcrun" : b === "swift" ? "/usr/bin/swift" : null,
+        runSubprocess: async (bin, args) => {
+          invoked.push({ bin, args });
+          if (bin === "/usr/bin/xcrun" && args.includes("--show-sdk-path")) {
+            return { code: 0, stdout: `${mockSdkPath}\n`, stderr: "", timedOut: false };
+          }
+          if (bin === "/usr/bin/xcrun" && args.includes("swiftc")) {
+            return { code: 1, stdout: "", stderr: "compile error", timedOut: false };
+          }
+          return { code: 0, stdout: mockVisionJson, stderr: "", timedOut: false };
+        },
+      });
+      expect(r3).toHaveLength(1);
+      expect(invoked).toHaveLength(3);
+      expect(invoked[2]!.bin).toBe("/usr/bin/xcrun");
+      expect(invoked[2]!.args.slice(0, 5)).toEqual([
+        "--sdk",
+        "macosx",
+        "swift",
+        "-sdk",
+        mockSdkPath,
+      ]);
+    } finally {
+      rmSync(cacheDir3, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "darwin")(
+    "compiles and executes real macOS Apple Vision OCR binary and reuses cached binary even with stale SDKROOT",
+    async () => {
+      const cacheDir = mkdtempSync(join(tmpdir(), "nous-vg-macos-real-"));
+      const prevSdkRoot = process.env.SDKROOT;
+      process.env.SDKROOT = "/nonexistent/nous-stale-sdk/MacOSX99.9.sdk";
+      try {
+        const png = makeValidSolidPng(240, 80);
+        const cachedBin = getCachedMacOsVisionOcrBinaryPath(cacheDir);
+
+        const first = await runMacOsVisionOcr({
+          data: png,
+          mimeType: "image/png",
+          imageSizePx: { width: 240, height: 80 },
+          timeoutMs: 30_000,
+          cacheDir,
+        });
+        expect(Array.isArray(first)).toBe(true);
+        expect(existsSync(cachedBin)).toBe(true);
+        const firstStat = statSync(cachedBin);
+
+        const second = await runMacOsVisionOcr({
+          data: png,
+          mimeType: "image/png",
+          imageSizePx: { width: 240, height: 80 },
+          timeoutMs: 30_000,
+          cacheDir,
+        });
+        expect(Array.isArray(second)).toBe(true);
+        const secondStat = statSync(cachedBin);
+        expect(secondStat.ino).toBe(firstStat.ino);
+        expect(secondStat.mtimeMs).toBe(firstStat.mtimeMs);
+      } finally {
+        if (prevSdkRoot === undefined) {
+          delete process.env.SDKROOT;
+        } else {
+          process.env.SDKROOT = prevSdkRoot;
+        }
+        rmSync(cacheDir, { recursive: true, force: true });
+      }
+    },
+    45_000,
+  );
 });
