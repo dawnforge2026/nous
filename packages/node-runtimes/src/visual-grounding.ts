@@ -873,7 +873,9 @@ export async function runMacOsVisionOcr(input: {
     }
 
     let res: SubprocessResult | null = null;
-    const runTimeoutMs = Math.min(input.timeoutMs, 12_000);
+    // Respect caller timeout up to 30s (first launch of a freshly compiled macOS binary can
+    // spend ~10-15s in macOS first-launch verification + Vision model warm-up).
+    const runTimeoutMs = Math.min(Math.max(input.timeoutMs, 100), 30_000);
     if (compiledBin) {
       res = await runProc(compiledBin, [imagePath], {
         timeoutMs: runTimeoutMs,

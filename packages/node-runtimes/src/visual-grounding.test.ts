@@ -798,12 +798,12 @@ describe("System 1 Visual Grounding Engine", () => {
     // 1. Happy path: xcrun resolves SDK and compiles with `xcrun --sdk macosx swiftc -O -sdk <sdkPath>`
     const cacheDir1 = mkdtempSync(join(tmpdir(), "nous-vg-xcrun-ok-"));
     try {
-      const invoked: Array<{ bin: string; args: readonly string[] }> = [];
+      const invoked: Array<{ bin: string; args: readonly string[]; timeoutMs: number }> = [];
       const r1 = await runMacOsVisionOcr({
         data: png,
         mimeType: "image/png",
         imageSizePx: { width: 800, height: 600 },
-        timeoutMs: 5_000,
+        timeoutMs: 25_000,
         platform: "darwin",
         cacheDir: cacheDir1,
         findOnPath: (b) =>
@@ -814,8 +814,8 @@ describe("System 1 Visual Grounding Engine", () => {
               : b === "swift"
                 ? "/usr/bin/swift"
                 : null,
-        runSubprocess: async (bin, args) => {
-          invoked.push({ bin, args });
+        runSubprocess: async (bin, args, opts) => {
+          invoked.push({ bin, args, timeoutMs: opts.timeoutMs });
           if (bin === "/usr/bin/xcrun" && args.includes("--show-sdk-path")) {
             return { code: 0, stdout: `${mockSdkPath}\n`, stderr: "", timedOut: false };
           }
@@ -832,7 +832,7 @@ describe("System 1 Visual Grounding Engine", () => {
       expect(r1![0]!.text).toBe("确认提交");
       const expectedBin = getCachedMacOsVisionOcrBinaryPath(cacheDir1);
       expect(invoked).toHaveLength(3);
-      expect(invoked[0]).toEqual({
+      expect(invoked[0]).toMatchObject({
         bin: "/usr/bin/xcrun",
         args: ["--sdk", "macosx", "--show-sdk-path"],
       });
@@ -846,6 +846,7 @@ describe("System 1 Visual Grounding Engine", () => {
         mockSdkPath,
       ]);
       expect(invoked[2]!.bin).toBe(expectedBin);
+      expect(invoked[2]!.timeoutMs).toBe(25_000);
 
       // Cached binary reuse skips xcrun entirely
       invoked.length = 0;
@@ -857,13 +858,14 @@ describe("System 1 Visual Grounding Engine", () => {
         platform: "darwin",
         cacheDir: cacheDir1,
         findOnPath: (b) => (b === "xcrun" ? "/usr/bin/xcrun" : null),
-        runSubprocess: async (bin, args) => {
-          invoked.push({ bin, args });
+        runSubprocess: async (bin, args, opts) => {
+          invoked.push({ bin, args, timeoutMs: opts.timeoutMs });
           return { code: 0, stdout: mockVisionJson, stderr: "", timedOut: false };
         },
       });
       expect(r1Cached).toHaveLength(1);
       expect(invoked.map((c) => c.bin)).toEqual([expectedBin]);
+      expect(invoked[0]!.timeoutMs).toBe(5_000);
     } finally {
       rmSync(cacheDir1, { recursive: true, force: true });
     }
@@ -961,7 +963,7 @@ describe("System 1 Visual Grounding Engine", () => {
           data: png,
           mimeType: "image/png",
           imageSizePx: { width: 240, height: 80 },
-          timeoutMs: 25_000,
+          timeoutMs: 30_000,
           cacheDir,
         });
         expect(Array.isArray(first)).toBe(true);
@@ -972,7 +974,7 @@ describe("System 1 Visual Grounding Engine", () => {
           data: png,
           mimeType: "image/png",
           imageSizePx: { width: 240, height: 80 },
-          timeoutMs: 25_000,
+          timeoutMs: 30_000,
           cacheDir,
         });
         expect(Array.isArray(second)).toBe(true);
@@ -988,6 +990,6 @@ describe("System 1 Visual Grounding Engine", () => {
         rmSync(cacheDir, { recursive: true, force: true });
       }
     },
-    30_000,
+    45_000,
   );
 });
