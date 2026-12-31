@@ -3014,7 +3014,7 @@ function InspectorSidechatPaneInner({
 
       {/* 2. Live Context Awareness Bar */}
       <div className="sidechat-context-bar" data-testid="sidechat-context-badge">
-        <div className="sidechat-context-left" style={{ flexWrap: "wrap", rowGap: 4 }}>
+        <div className="sidechat-context-left">
           <span>实时同步主会话 · 第 {session.turnCount} 轮</span>
           {isParentStreaming && (
             <span className="sidechat-live-pill">
@@ -3023,45 +3023,44 @@ function InspectorSidechatPaneInner({
             </span>
           )}
           {showSharedWorkspaceConcurrencyBadge && (
-            <span
-              className="sidechat-meta-pill"
+            <div
+              className="sidechat-shared-ws-pill"
               data-testid="sidechat-shared-workspace-badge"
-              style={{
-                borderColor: "color-mix(in srgb, var(--status-warn) 45%, transparent)",
-                background: "var(--status-warn-bg)",
-                color: "var(--text-primary)",
-                gap: 6,
-              }}
               title="主会话正在同一工作树执行；为避免文件写冲突，可切换为只读或分叉独立工作树"
             >
-              <span>共享工作区</span>
-              <button
-                type="button"
-                data-testid="sidechat-shared-ws-readonly-btn"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
-                style={{ padding: "0 5px", height: 18, fontSize: 10.5 }}
-                disabled={togglingCanRun || parentIsNonOwnerLocked}
-                onClick={() => void handleSetPermissionMode("read_only")}
-              >
-                切只读
-              </button>
-              <button
-                type="button"
-                data-testid="sidechat-shared-ws-fork-btn"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
-                style={{ padding: "0 5px", height: 18, fontSize: 10.5 }}
-                disabled={forkingWorktree}
-                onClick={() => void handleForkIsolatedWorktree()}
-              >
-                <GitFork size={10} />
-                <span>{forkingWorktree ? "分叉中…" : "独立工作树"}</span>
-              </button>
-            </span>
+              <span className="sidechat-shared-ws-label">共享工作区</span>
+              <span className="sidechat-shared-ws-actions">
+                <button
+                  type="button"
+                  data-testid="sidechat-shared-ws-readonly-btn"
+                  className="sidechat-shared-ws-action-btn"
+                  title="将当前旁聊切换为只读模式"
+                  disabled={togglingCanRun || parentIsNonOwnerLocked}
+                  onClick={() => void handleSetPermissionMode("read_only")}
+                >
+                  切只读
+                </button>
+                <button
+                  type="button"
+                  data-testid="sidechat-shared-ws-fork-btn"
+                  className="sidechat-shared-ws-action-btn"
+                  title="分叉至独立 Git 工作树，避免与主会话文件写冲突"
+                  disabled={forkingWorktree}
+                  onClick={() => void handleForkIsolatedWorktree()}
+                >
+                  <GitFork size={10} style={{ flexShrink: 0 }} />
+                  <span>{forkingWorktree ? "分叉中…" : "独立工作树"}</span>
+                </button>
+              </span>
+            </div>
           )}
           {isCrossModel && (
-            <span className="sidechat-meta-pill" title={`独立模型：${currentModelLabel} (${currentModel})（主会话为 ${session.model}）`}>
+            <span
+              className="sidechat-meta-pill"
+              title={`独立模型：${currentModelLabel} (${currentModel})（主会话为 ${session.model}）`}
+            >
               <Sparkles size={10} style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>跨模型 · {currentModelLabel}</span>
+              <span className="sidechat-meta-pill-text">跨模型 · {currentModelLabel}</span>
             </span>
           )}
         </div>
@@ -3409,11 +3408,18 @@ function InspectorSidechatPaneInner({
                     handleSelectSidechatMention(item);
                   }}
                 >
-                  <span style={{ fontWeight: 550, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <span
+                    title={item.label}
+                    style={{ fontWeight: 550, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  >
                     {item.label}
                   </span>
                   {item.subtitle && (
-                    <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)", maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <span
+                      className="mono"
+                      title={item.subtitle}
+                      style={{ fontSize: 10, color: "var(--text-muted)", maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                    >
                       {item.subtitle}
                     </span>
                   )}
@@ -3661,7 +3667,10 @@ function InspectorSidechatPaneInner({
           {!voice.isListening && voice.error && (
             <div className="sidechat-voice-pill" data-testid="sidechat-voice-error-pill">
               <MicOff size={11} style={{ flexShrink: 0 }} />
-              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <span
+                title={getVoiceDictationErrorMessage(voice.error)}
+                style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              >
                 {getVoiceDictationErrorMessage(voice.error)}
               </span>
               <button

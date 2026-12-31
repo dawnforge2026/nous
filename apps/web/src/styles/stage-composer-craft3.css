@@ -406,7 +406,38 @@
   border-radius: 14px 14px 4px 14px;
   padding: 10px 14px;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.nous-user-message-bubble > *,
+.nous-user-message-body,
+.nous-user-message-bubble .nous-markdown {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.nous-user-message-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 14px;
+  line-height: 1.6;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.nous-user-message-bubble .nous-markdown code:not(pre code),
+.nous-user-message-bubble .nous-markdown a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.nous-user-message-bubble .nous-markdown .nous-codeblock,
+.nous-user-message-bubble .nous-markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .nous-user-message-bubble[data-editing-in-composer="true"] {

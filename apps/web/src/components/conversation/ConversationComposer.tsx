@@ -2196,7 +2196,7 @@ export function ConversationComposer({
                 data-command-name={resolvedActiveNativeCommand.name}
                 title={resolvedActiveNativeCommand.description || `/${resolvedActiveNativeCommand.name}`}
               >
-                <span>⚡ /{resolvedActiveNativeCommand.name}</span>
+                <span className="nous-composer-native-cmd-chip-label">⚡ /{resolvedActiveNativeCommand.name}</span>
                 <button
                   type="button"
                   className="nous-composer-native-cmd-chip-dismiss"

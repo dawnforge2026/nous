@@ -799,8 +799,13 @@ export function SpotlightHudView({
                 fontWeight: 600,
                 cursor: "pointer",
                 maxWidth: 230,
+                minWidth: 0,
               }}
-              title="切换派单目标 Bot（或在输入框输入 @名称）"
+              title={
+                effectiveBot
+                  ? `切换派单目标 Bot：${effectiveBot.name}${effectiveBot.slug ? ` (@${effectiveBot.slug})` : ""}（或在输入框输入 @名称）`
+                  : "切换派单目标 Bot（或在输入框输入 @名称）"
+              }
             >
               <Bot size={13} color="var(--accent-primary)" />
               <span
@@ -1035,7 +1040,10 @@ export function SpotlightHudView({
                       <span className="mono" style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
                         /{tpl.name}
                       </span>
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <span
+                        title={tpl.title}
+                        style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      >
                         {tpl.title}
                       </span>
                     </span>

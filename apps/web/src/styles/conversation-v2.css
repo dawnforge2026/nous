@@ -1197,6 +1197,8 @@
   align-items: center;
   gap: 5px;
   height: 24px;
+  max-width: min(220px, 45%);
+  min-width: 0;
   padding: 0 6px 0 8px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--accent-primary) 36%, var(--border-strong));
@@ -1207,6 +1209,13 @@
   flex-shrink: 0;
   align-self: flex-start;
   margin-top: 1px;
+}
+
+.nous-composer-native-cmd-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .nous-composer-native-cmd-chip-dismiss {

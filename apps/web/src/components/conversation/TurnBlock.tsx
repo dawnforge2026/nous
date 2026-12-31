@@ -143,7 +143,7 @@ export function CollapsibleUserMessageBody({
   const shouldCollapse = defaultCollapsedIfLong && isLong && !expanded;
 
   return (
-    <div>
+    <div className="nous-user-message-body">
       <div
         style={
           shouldCollapse
@@ -156,7 +156,7 @@ export function CollapsibleUserMessageBody({
         }
       >
         {renderAsMarkdown ? (
-          <div style={{ fontSize: 13.5 }}>
+          <div style={{ fontSize: 13.5, minWidth: 0, maxWidth: "100%" }}>
             <MarkdownRenderer
               content={body}
               eventId={`u_md_${eventId}`}
@@ -167,7 +167,7 @@ export function CollapsibleUserMessageBody({
             />
           </div>
         ) : (
-          <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 14, lineHeight: 1.6 }}>
+          <div className="nous-user-message-text">
             {body}
           </div>
         )}
@@ -1348,6 +1348,8 @@ function ConversationTurnBlockInner({
             style={{
               alignSelf: "flex-end",
               maxWidth: "80%",
+              minWidth: 0,
+              boxSizing: "border-box",
               padding: "6px 11px",
               borderRadius: 10,
               background: isRecovered
@@ -1361,6 +1363,8 @@ function ConversationTurnBlockInner({
               display: "flex",
               flexDirection: "column",
               gap: 4,
+              overflowWrap: "anywhere",
+              wordBreak: "break-word",
             }}
           >
             <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>

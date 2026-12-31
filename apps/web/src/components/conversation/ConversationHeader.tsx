@@ -899,7 +899,7 @@ export function ConversationHeader({
               }}
               style={{
                 height: 28,
-                padding: "0 7px",
+                padding: "0 8px",
                 borderRadius: 7,
                 color: "var(--text-secondary)",
               }}

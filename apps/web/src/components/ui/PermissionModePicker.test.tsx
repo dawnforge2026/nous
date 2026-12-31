@@ -308,4 +308,25 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
     expect(resolveSidechatEffectivePermissionMode("ask", "auto_edit")).toBe("ask");
     expect(resolveSidechatEffectivePermissionMode("ask", "read_only")).toBe("read_only");
   });
+
+  it("keeps SideChat shared-workspace badge wrap-safe (no 170px clipping) and hardens user bubble wrapping", () => {
+    const sidechatSrc = readFileSync(
+      resolve(WEB_SRC, "components/inspector/InspectorSidechatPane.tsx"),
+      "utf8",
+    );
+    const sidechatCss = readFileSync(resolve(WEB_SRC, "styles/sidechat-v2.css"), "utf8");
+    const craftCss = readFileSync(resolve(WEB_SRC, "styles/stage-composer-craft3.css"), "utf8");
+    const streamSrc = readFileSync(
+      resolve(WEB_SRC, "components/conversation/ConversationStreamList.tsx"),
+      "utf8",
+    );
+
+    expect(sidechatSrc).toContain('className="sidechat-shared-ws-pill"');
+    expect(sidechatSrc).toContain('className="sidechat-shared-ws-action-btn"');
+    expect(sidechatCss).toContain(".sidechat-shared-ws-pill");
+    expect(sidechatCss).toContain("flex-wrap: wrap;");
+    expect(craftCss).toContain("overflow-wrap: anywhere;");
+    expect(craftCss).toContain(".nous-user-message-text");
+    expect(streamSrc).toContain('className="nous-user-message-bubble"');
+  });
 });
