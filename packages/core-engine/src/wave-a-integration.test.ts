@@ -276,18 +276,6 @@ describe("Wave A/B Integration: SQLite v18 -> v19 -> v20 -> v21 chain & A1-A4/B4
       expect(workspaces[0]?.isPrimary).toBe(true);
       expect(workspaces[0]?.worktreePath).toBe("/workspaces/wave-a-wt2");
 
-      // A1: Grant Soft L2 lane-scoped approval
-      const grant = orch.grantApproval({
-        scopeKind: "lane",
-        scopeId: sess.logicalLaneId,
-        botId: bot.id,
-        matchedRule: "git_push_feature",
-        targetScope: "feat/wave-a-wt2",
-        grantedBy: "owner",
-      });
-      expect(grant.scopeKind).toBe("lane");
-      expect(orch.hasMatchingApprovalGrant(sess.id, "git_push_feature", "feat/wave-a-wt2")).toBe(true);
-
       // A2: Submit turn, run parent tool + subagent tool -> only parent tool increments stepCount
       const turn = orch.submitTurn({
         callerId: "web:owner",
@@ -404,7 +392,6 @@ describe("Wave A/B Integration: SQLite v18 -> v19 -> v20 -> v21 chain & A1-A4/B4
       });
       expect(rolledTurn.rolledOverFrom).toBe(sess.id);
       const successorId = rolledTurn.sessionId;
-      expect(orch.hasMatchingApprovalGrant(successorId, "git_push_feature", "feat/wave-a-wt2")).toBe(true);
       expect(orch.getSession(successorId)?.worktreePath).toBe("/workspaces/wave-a-wt2");
       expect(orch.listSessions().find((s) => s.id === sess.id)?.derivedState).toBe("closed");
       expect(orch.listSessions().find((s) => s.id === successorId)?.derivedState).toBe("running");

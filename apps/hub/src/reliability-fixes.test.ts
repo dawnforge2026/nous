@@ -299,13 +299,24 @@ describe("@nous/hub reliability fixes (retry tail, lifecycle active-session guar
       defaultProvider: "codex-acp",
       defaultModel: "gpt-5",
       homeDir: dir,
-      permissionPolicy: "L1",
-      toolGroups: ["core", "lifecycle"],
-      approvalRules: {
-        ruleOverrides: {
-          "hub_tool:nous_lifecycle_manage": "allow_l1",
-        },
-      },
+      permissionMode: "full_access",
+      allowLifecycleTools: true,
+    });
+    hub.eventBus.onDurable((evt) => {
+      if (evt.kind === "approval_req") {
+        const p = evt.payload as { approvalId?: string };
+        if (p.approvalId) {
+          queueMicrotask(() => {
+            hub.orchestrator.resolveApproval({
+              approvalId: p.approvalId!,
+              sessionId: evt.sessionId,
+              decision: "allow_session",
+              resolvedBy: "owner",
+              dispatchToNode: false,
+            });
+          });
+        }
+      }
     });
     const callerSess = hub.orchestrator.createSession({ botId: maintBot.id, title: "Caller Ops" });
     const siblingSess = hub.orchestrator.createSession({

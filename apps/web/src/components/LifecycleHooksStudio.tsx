@@ -899,7 +899,7 @@ export function LifecycleHooksStudio({
     : formMode === "run_recipe_observer";
 
   return (
-    <section data-testid="hub-hooks-panel" className="v2-settings-card">
+    <section id="lifecycle-hooks-studio" data-testid="hub-hooks-panel" className="v2-settings-card">
       <div
         data-testid="lifecycle-hooks-studio"
         style={{ display: "flex", flexDirection: "column", gap: 14 }}

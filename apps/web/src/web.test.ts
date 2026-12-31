@@ -3540,7 +3540,7 @@ describe("@nous/web cockpit utilities", () => {
 
     const botHubSrc = readFileSync(join(srcRoot, "views", "BotHubView.tsx"), "utf8");
     expect(botHubSrc).toContain("bot-tool-groups-section");
-    expect(botHubSrc).toContain("MCP_TOOL_GROUP_PRESETS");
+    expect(botHubSrc).toContain("allowLifecycleTools");
   });
 
   it("SessionPlanBar distinguishes running vs idle/stopped incomplete plans without misleading active labels", () => {

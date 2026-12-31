@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { PermissionLevelSchema } from "./policy.js";
+import { PermissionLevelSchema, type PermissionLevel } from "./policy.js";
 
 export const SkillDraftKindSchema = z.enum(["skill", "invariant", "bot_blueprint"]);
 export type SkillDraftKind = z.infer<typeof SkillDraftKindSchema>;
@@ -634,14 +634,83 @@ export function resolveToolGroupsInput(tokens: readonly string[]): McpToolGroup[
   return [...out].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-export const ControlledToolSpecSchema = z.object({
-  name: z.string().min(1),
-  description: z.string().min(1),
-  level: PermissionLevelSchema,
-  group: McpToolGroupSchema.optional(),
-  inputSchema: z.record(z.string(), z.unknown()),
-});
-export type ControlledToolSpec = z.infer<typeof ControlledToolSpecSchema>;
+/**
+ * Canonical 3-value Hub controlled tool access semantics (bi-directionally compatible with legacy L0/L1/L2):
+ * - `"read"`    <-> `"L0"` (read-only; permitted even in `read_only` / non-owner guest sessions)
+ * - `"write"`   <-> `"L1"` (mutating; blocked in `read_only`, auto-allowed for owner sessions)
+ * - `"confirm"` <-> `"L2"` (requires explicit Owner confirmation; e.g. `nous_channel_send`, protected CUA devices)
+ */
+export const ControlledToolAccessSchema = z.enum(["read", "write", "confirm"]);
+export type ControlledToolAccess = z.infer<typeof ControlledToolAccessSchema>;
+
+export function toolAccessToLegacyLevel(access: ControlledToolAccess): PermissionLevel {
+  switch (access) {
+    case "read":
+      return "L0";
+    case "write":
+      return "L1";
+    case "confirm":
+      return "L2";
+  }
+}
+
+export function legacyLevelToToolAccess(level: PermissionLevel): ControlledToolAccess {
+  switch (level) {
+    case "L0":
+      return "read";
+    case "L1":
+      return "write";
+    case "L2":
+      return "confirm";
+  }
+}
+
+export function resolveControlledToolAccessAndLevel(spec: {
+  access?: ControlledToolAccess;
+  level?: PermissionLevel;
+}): { access: ControlledToolAccess; level: PermissionLevel } {
+  if (spec.access) {
+    return { access: spec.access, level: toolAccessToLegacyLevel(spec.access) };
+  }
+  const level: PermissionLevel = spec.level ?? "L1";
+  return { access: legacyLevelToToolAccess(level), level };
+}
+
+export const ControlledToolSpecSchema = z
+  .object({
+    name: z.string().min(1),
+    description: z.string().min(1),
+    level: PermissionLevelSchema.optional(),
+    access: ControlledToolAccessSchema.optional(),
+    allowSessionCache: z.boolean().optional(),
+    group: McpToolGroupSchema.optional(),
+    inputSchema: z.record(z.string(), z.unknown()),
+  })
+  .refine((v) => v.access !== undefined || v.level !== undefined, {
+    message: "ControlledToolSpec requires either `access` (read|write|confirm) or `level` (L0|L1|L2)",
+  })
+  .transform((v) => {
+    const resolved = resolveControlledToolAccessAndLevel(v);
+    return {
+      ...v,
+      access: resolved.access,
+      level: resolved.level,
+    };
+  });
+
+export type ControlledToolSpec = {
+  name: string;
+  description: string;
+  level: PermissionLevel;
+  access?: ControlledToolAccess;
+  allowSessionCache?: boolean;
+  group?: McpToolGroup;
+  inputSchema: Record<string, unknown>;
+};
+
+export type ControlledToolSpecInput =
+  | (Omit<ControlledToolSpec, "level"> & { level: PermissionLevel })
+  | (Omit<ControlledToolSpec, "level" | "access"> & { access: ControlledToolAccess; level?: PermissionLevel });
 
 export const CronScheduleModeSchema = z.enum(["recurring", "once"]);
 export type CronScheduleMode = z.infer<typeof CronScheduleModeSchema>;

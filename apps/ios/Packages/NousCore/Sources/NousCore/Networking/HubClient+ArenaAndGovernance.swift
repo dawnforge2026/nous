@@ -458,10 +458,10 @@ public extension MultiHubStore {
         }
     }
 
-    /// Populates deterministic Arena, Approval Grants & Hub Maintenance fixtures in `#if DEBUG` showcase mode.
+    /// Populates deterministic Arena & Hub Maintenance fixtures in `#if DEBUG` showcase mode.
     func loadArenaAndGovernanceShowcaseFixtures(
         races: [SessionRaceRecord],
-        approvalGrants: [ApprovalGrantRecord],
+        approvalGrants: [ApprovalGrantRecord] = [],
         hubDrainStatus: HubDrainStatus?,
         hubLifecycleStatus: HubLifecycleStatusResponse? = nil
     ) {

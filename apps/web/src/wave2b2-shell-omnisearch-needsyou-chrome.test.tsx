@@ -419,20 +419,20 @@ describe("Wave 2B-2: PC Sidebar Slimming, Unified Omni-Search, Deduplicated Need
       denyAllowSession: true,
       commandPreview: "kubectl apply -f prod.yaml",
     });
-    const hardDestructiveCmd = makeApproval({
+    const hardRedline = makeApproval({
       approvalId: "appr_hard_3",
-      riskTier: "soft_l2",
-      denyAllowSession: false,
-      commandPreview: "git push --force origin main",
+      denyAllowSession: true,
+      matchedRule: "nous_channel_send",
+      commandPreview: "nous_channel_send",
     });
 
-    // HARD SECURITY INVARIANT: Soft L2 batch approve strictly excludes ALL hard_l2 / destructive items
+    // HARD SECURITY INVARIANT: Batch approve strictly excludes ALL non-cacheable (`denyAllowSession === true`) items
     expect(isHardL2ApprovalItem(soft1)).toBe(false);
     expect(isHardL2ApprovalItem(hardExplicit)).toBe(true);
     expect(isHardL2ApprovalItem(hardDenyFlag)).toBe(true);
-    expect(isHardL2ApprovalItem(hardDestructiveCmd)).toBe(true);
+    expect(isHardL2ApprovalItem(hardRedline)).toBe(true);
 
-    const all = [soft1, hardExplicit, soft2, hardDenyFlag, hardDestructiveCmd];
+    const all = [soft1, hardExplicit, soft2, hardDenyFlag, hardRedline];
     const batchEligible = filterSoftL2BatchApprovals(all);
     expect(batchEligible.map((a) => a.approvalId)).toEqual(["appr_soft_1", "appr_soft_2"]);
 
@@ -528,7 +528,7 @@ describe("Wave 2B-2: PC Sidebar Slimming, Unified Omni-Search, Deduplicated Need
     );
     expect(fullViewHtml).toContain('data-testid="needs-you-triage-engine"');
     expect(fullViewHtml).toContain('data-testid="needs-you-batch-approve-soft-l2-btn"');
-    expect(fullViewHtml).toContain("已自动排除 1 项高危必审 (Hard L2)");
+    expect(fullViewHtml).toContain("已自动排除 1 项单次确认红线");
     expect(fullViewHtml).toContain("nous-triage-card nous-triage-rail-danger");
     expect(fullViewHtml).toContain("nous-triage-card nous-triage-rail-warn");
     expect(fullViewHtml).toContain('data-testid="approval-risk-summary"');

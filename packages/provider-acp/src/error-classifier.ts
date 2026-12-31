@@ -247,6 +247,33 @@ function buildSummary(rawMessage: string, fallbackLabel: string): string {
   return base.length <= MAX_SUMMARY_CHARS ? base : `${base.slice(0, MAX_SUMMARY_CHARS - 1)}…`;
 }
 
+const AGY_VERIFICATION_SENTINEL_HEADER_RE = /^⚠\s*Verification Required\b/i;
+const AGY_VERIFICATION_BOILERPLATE_LINE_RE =
+  /^(?:verify\s+your\s+account(?:\s+to\s+continue)?\.?|please\s+verify\s+your\s+account.*|verification\s+required.*|https?:\/\/\S+|http\s*403\b.*|error\s*403\b.*|continue\b.*)$/i;
+
+/**
+ * Detects `agy-acp`'s swallowed-HTTP-403 sentinel output (`"\n⚠ Verification Required\n"` and
+ * optional short verification boilerplate without a substantive assistant response body).
+ * Returns `false` when the assistant produced a substantive answer after or around the banner.
+ */
+export function isAgyVerificationRequiredSentinel(finalText: string | undefined | null): boolean {
+  if (typeof finalText !== "string") return false;
+  const trimmed = finalText.trim();
+  if (!trimmed || !AGY_VERIFICATION_SENTINEL_HEADER_RE.test(trimmed)) {
+    return false;
+  }
+  const rest = trimmed.replace(AGY_VERIFICATION_SENTINEL_HEADER_RE, "").replace(/^[\s:：—–-]+/, "").trim();
+  if (!rest) return true;
+  // Reject if substantive content (code fences, long prose, or >3 non-boilerplate lines) follows
+  if (rest.includes("```") || rest.length > 240) return false;
+  const lines = rest
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length > 3) return false;
+  return lines.every((line) => AGY_VERIFICATION_BOILERPLATE_LINE_RE.test(line));
+}
+
 /**
  * Pure, deterministic provider/ACP error classifier mapping HTTP status codes,
  * ACP JSON-RPC error codes, stderr/error text patterns, and abort/permission signals
@@ -332,10 +359,10 @@ export function classifyProviderError(
     return finalize("quota_exhausted", "Provider quota exhausted");
   }
 
-  // 5. Auth expired / unauthenticated (HTTP 401 or explicit expired token / login required)
+  // 5. Auth expired / unauthenticated (HTTP 401 or explicit expired token / login or account verification required)
   const hasAuthExpiredSignal =
     httpStatus === 401 ||
-    /\b(?:auth[_\s-]?expired|authentication[_\s-]?(?:error|required)|invalid[_\s-]?api[_\s-]?key|api\s+key\s+(?:expired|invalid|revoked)|token[_\s-]?expired|oauth[_\s-]?(?:expired|invalid|revoked)|credentials?\s+(?:expired|invalid)|reauth[_\s-]?required|re-?authenticate|unauthenticated|unauthorized|not\s+(?:logged\s+in|authenticated)|login\s+required|sign\s+in\s+required|session\s+expired)\b/i.test(
+    /\b(?:auth[_\s-]?expired|authentication[_\s-]?(?:error|required)|invalid[_\s-]?api[_\s-]?key|api\s+key\s+(?:expired|invalid|revoked)|token[_\s-]?expired|oauth[_\s-]?(?:expired|invalid|revoked)|credentials?\s+(?:expired|invalid)|reauth[_\s-]?required|re-?authenticate|unauthenticated|unauthorized|not\s+(?:logged\s+in|authenticated)|login\s+required|sign\s+in\s+required|session\s+expired|verification[_\s-]?required|verify\s+your\s+account(?:\s+to\s+continue)?|agy_verification_required)\b/i.test(
       combinedText,
     );
   if (hasAuthExpiredSignal) {

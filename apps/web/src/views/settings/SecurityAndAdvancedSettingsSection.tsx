@@ -379,7 +379,7 @@ export function AdvancedSettingsSection({
           </section>
         )}
 
-        {/* L2 Security Center: Global Active Approval Grants Manager & Live Policy Simulator */}
+        {/* Security Redlines Overview (3 active Hub redlines + quick jump to Lifecycle Hooks Studio) */}
         <SecurityGovernancePanel hubUrl={hubUrl} bots={bots} />
 
         {/* Hub Lifecycle Hooks Studio (Create/Edit/Delete + Dry-Run Tester + Filterable Audit Explorer) */}

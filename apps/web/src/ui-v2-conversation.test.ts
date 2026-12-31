@@ -648,7 +648,11 @@ describe("@nous/web UI v2: Core Conversation, Markdown 2.0, Timelines, Plan Tray
     expect(html).toContain("claude-sonnet-4");
     expect(html).toContain("high");
     expect(html).toContain('data-testid="composer-permission-trigger"');
-    expect(html).toContain("L1 自动");
+    expect(html).toContain('data-testid="session-permission-mode-select"');
+    expect(html).toContain("Full Access");
+    expect(html).toContain("Auto Edit");
+    expect(html).toContain("Ask");
+    expect(html).toContain("Read Only");
     // Bottom Git branch chip removed (ConversationHeaderGitPill renders live branch/dirty/PR status in header)
     expect(html).not.toContain('data-testid="composer-context-chip"');
     // Voice button sits in the right action group after permission trigger and before send button

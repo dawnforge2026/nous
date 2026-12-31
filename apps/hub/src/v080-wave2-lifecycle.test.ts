@@ -405,50 +405,18 @@ describe("@nous/hub v0.8.0 Wave 2 — Self-Lifecycle API, L2 MCP Guard & Post-Re
     });
     expect((await restartAgain).text).toContain("L2_APPROVAL_REJECTED");
 
-    // Settle the simulated MCP-only `maintSess` turn back to idle before testing another session's
-    // `allow_l1` upgrade override (so the active-sibling-session guard doesn't block `autoUpgradeSess`).
+    // Settle the simulated MCP-only `maintSess` turn back to idle.
     hub.coreDb.db.prepare("UPDATE sessions SET status = 'idle' WHERE id = ?").run(maintSess.id);
 
-    // 2e. Opted-in Bot with `ruleOverrides: { "hub_tool:nous_lifecycle_manage": "allow_l1" }` executes directly at L1!
-    const autoUpgradeBot = hub.orchestrator.createBot({
-      name: "MaintAutoUpgradeBot",
-      defaultNodeId: "node-1",
-      defaultProvider: "codex-acp",
-      defaultModel: "gpt-5",
-      homeDir: dir,
-      permissionPolicy: "L1",
-      toolGroups: ["core", "lifecycle"],
-      approvalRules: {
-        ruleOverrides: {
-          "hub_tool:nous_lifecycle_manage": "allow_l1",
-        },
-      },
-    });
-    const autoUpgradeSess = hub.orchestrator.createSession({ botId: autoUpgradeBot.id });
-    const autoUpgradeOutcome = await callMcpTool(baseUrl, hub, autoUpgradeSess.id, "nous_lifecycle_manage", {
-      action: "upgrade",
-      fromRelease: "v0.9.1",
-      target: "all",
-    });
-    expect(autoUpgradeOutcome.isError).toBe(false);
-    expect(hub.orchestrator.listPendingApprovals(10)).toHaveLength(0);
-    expect(launched).toHaveLength(3);
-    expect(launched[2]?.fromRelease).toBe("v0.9.1");
-
-    // L0 session MUST STILL be hard-blocked even if its Bot has `ruleOverrides["hub_tool:nous_lifecycle_manage"] = "allow_l1"`!
+    // L0 / read_only session MUST STILL be hard-blocked even if opted into lifecycle tools!
     const l0AutoBot = hub.orchestrator.createBot({
       name: "MaintL0AutoBot",
       defaultNodeId: "node-1",
       defaultProvider: "codex-acp",
       defaultModel: "gpt-5",
       homeDir: dir,
-      permissionPolicy: "L0",
-      toolGroups: ["core", "lifecycle"],
-      approvalRules: {
-        ruleOverrides: {
-          "hub_tool:nous_lifecycle_manage": "allow_l1",
-        },
-      },
+      permissionMode: "read_only",
+      allowLifecycleTools: true,
     });
     const l0AutoSess = hub.orchestrator.createSession({ botId: l0AutoBot.id });
     const l0AutoRes = await callMcpTool(baseUrl, hub, l0AutoSess.id, "nous_lifecycle_manage", {

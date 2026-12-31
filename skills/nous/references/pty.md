@@ -7,7 +7,7 @@ Use `nous pty` (instead of `nous exec`) whenever a process must stay alive acros
 # List active persistent terminals, backend, and default OS shell/cwd on a node
 nous pty list --node <nodeId> --json
 
-# Launch a named persistent terminal (--cwd and --cmd default to node allowedRoot & OS shell)
+# Launch a named persistent terminal (--cwd and --cmd default to node workspaceRoot/homeDir & OS shell)
 nous pty run --node <nodeId> --name dev-server [--cwd <absPath>] [--cmd pnpm --args dev] [--mode auto|interactive|herdr] --json
 
 # Read recent scrollback lines

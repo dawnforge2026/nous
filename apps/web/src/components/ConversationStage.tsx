@@ -239,7 +239,6 @@ function ConversationStageInner({
   );
   const handleOpenRenameTitle = useCallback(() => actions.setEditingTitle(true), [actions.setEditingTitle]);
   const handleCloseCaptureModal = useCallback(() => setCapturePrefill(null), []);
-  const handleOpenActiveGrants = useCallback(() => onOpenInspector("info"), [onOpenInspector]);
 
   const sharedTurnProps = useMemo(() => ({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
@@ -423,7 +422,7 @@ function ConversationStageInner({
         pendingDecisions={pendingDecisions} pendingTakeovers={pendingTakeovers} pendingDrafts={pendingDrafts}
         excludeInlineKeys={renderedInlineDockKeys} showInlineJumpBar={stream.showScrollBottomBtn}
         onJumpToInlineCard={handleJumpToInlineCard} onInspectChildSession={handleInspectChildSession}
-        onViewActiveGrants={handleOpenActiveGrants} isFocusedPane={isFocusedPane}
+        isFocusedPane={isFocusedPane}
         onOpenSession={onOpenSession} onOpenBrowserTakeover={onOpenBrowserTakeover} onRefresh={onRefresh}
       />
 
@@ -451,7 +450,9 @@ function ConversationStageInner({
           slashActiveIdx={actions.slashActiveIdx} setSlashActiveIdx={actions.setSlashActiveIdx}
           executeSlashCommand={actions.executeSlashCommand} modelGroups={actions.modelGroups}
           customModelInput={actions.customModelInput} setCustomModelInput={actions.setCustomModelInput}
-          onSwitchModel={actions.handleSwitchModel} onModelMenuOpen={actions.refreshProviderCatalog} permissionLevel={actions.permissionLevel}
+          onSwitchModel={actions.handleSwitchModel} onModelMenuOpen={actions.refreshProviderCatalog}
+          permissionMode={actions.permissionMode} onChangePermissionMode={actions.handleChangePermissionMode}
+          isNonOwnerLocked={actions.isNonOwnerLocked} permissionLevel={actions.permissionLevel}
           setPermissionLevel={actions.setPermissionLevel} botPermissionCeiling={actions.botPermissionCeiling}
           botPermissionBadgeShortLabel={actions.botPermissionBadge.shortLabel}
           pasteShortcutLabel={actions.pasteShortcutLabel} rollbackEdit={actions.rollbackEdit}

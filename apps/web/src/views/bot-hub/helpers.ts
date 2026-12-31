@@ -1,18 +1,15 @@
 import {
-  DEFAULT_PROTECTED_BRANCH_PATTERNS,
   formatCompactNumber,
-  normalizePermissionCapability,
+  resolveBotPermissionMode,
+  SESSION_PERMISSION_MODE_META,
   utf8ByteLength,
-  type ApprovalRuleOverrideMode,
-  type ApprovalRulesConfig,
   type BotSummary,
   type CronJobRecord,
   type FailoverPolicy,
   type FallbackProviderTarget,
-  type McpToolGroup,
   type NodeSummary,
-  type PermissionCapability,
   type ProjectSummary,
+  type SessionPermissionMode,
   type SessionSummary,
 } from "../../lib/api.js";
 
@@ -229,9 +226,11 @@ export function sourceBadgeLabel(source?: string | null): string {
   return source;
 }
 
-export const PERMISSION_HELP: Record<PermissionCapability, string> = {
-  L0: "只读模式：仅允许读取与检索，硬拒绝一切写文件、命令执行及外部写操作（优先级高于本地免审策略）。",
-  L1: "可读写模式：允许本地读写开发、建工作树与多 Bot 委派；遇到关键高危命令或外部写操作一律强制弹主人审批。",
+export const PERMISSION_MODE_HELP: Record<SessionPermissionMode, string> = {
+  full_access: SESSION_PERMISSION_MODE_META.full_access.description,
+  auto_edit: SESSION_PERMISSION_MODE_META.auto_edit.description,
+  ask: SESSION_PERMISSION_MODE_META.ask.description,
+  read_only: SESSION_PERMISSION_MODE_META.read_only.description,
 };
 
 export const SKILL_SCOPE_LABELS: Record<SkillCatalogItem["scope"], string> = {
@@ -239,66 +238,6 @@ export const SKILL_SCOPE_LABELS: Record<SkillCatalogItem["scope"], string> = {
   global: "全局",
   external: "外部",
 };
-
-export const CONFIGURABLE_SOFT_L2_RULES: ReadonlyArray<{
-  id: string;
-  label: string;
-  techTag: string;
-  description: string;
-}> = [
-  {
-    id: "git_push_feature",
-    label: "特性分支代码推送",
-    techTag: "git_push_feature",
-    description: "非强推且目标分支不在受保护清单内的常规 git push（如 feat/*、fix/*）",
-  },
-  {
-    id: "rm_recursive_force",
-    label: "递归强制删除目录",
-    techTag: "rm_recursive_force",
-    description: "安全清理目录之外的 rm -rf 递归删除操作",
-  },
-  {
-    id: "powershell_remove_item_force",
-    label: "PowerShell 递归强删",
-    techTag: "powershell_remove_item_force",
-    description: "安全清理目录之外的 Remove-Item -Recurse -Force 操作",
-  },
-  {
-    id: "windows_rmdir_s",
-    label: "Windows 目录强删",
-    techTag: "windows_rmdir_s",
-    description: "安全清理目录之外的 rmdir /s 删除操作",
-  },
-];
-
-export const APPROVAL_RULE_OVERRIDE_OPTIONS: ReadonlyArray<{
-  value: "" | ApprovalRuleOverrideMode;
-  label: string;
-  techTag?: string;
-}> = [
-  { value: "", label: "沿用系统默认" },
-  { value: "allow_l1", label: "免审自动放行", techTag: "allow_l1" },
-  { value: "ask_tree", label: "同任务树记住授权", techTag: "ask_tree" },
-  { value: "ask_session", label: "同会话记住授权", techTag: "ask_session" },
-  { value: "ask_once", label: "每次执行单独确认", techTag: "ask_once" },
-  { value: "hard_l2", label: "升级为关键高危审批", techTag: "hard_l2" },
-];
-
-export function parseMultilineOrCsvList(raw: string): string[] {
-  return normalizeStringList(raw.split(/[\r\n,，]+/));
-}
-
-export function normalizeRuleOverridesRecord(
-  raw?: Record<string, ApprovalRuleOverrideMode>,
-): Record<string, ApprovalRuleOverrideMode> {
-  const out: Record<string, ApprovalRuleOverrideMode> = {};
-  for (const key of Object.keys(raw ?? {}).sort()) {
-    const val = raw?.[key];
-    if (val) out[key] = val;
-  }
-  return out;
-}
 
 export type FallbackEffortLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type EditableFallbackProviderTarget = Omit<FallbackProviderTarget, "effort"> & {
@@ -314,15 +253,11 @@ export interface BotConfigDraft {
   defaultModel: string;
   customModelMode: boolean;
   defaultEffort: string;
-  permissionPolicy: PermissionCapability;
-  acpPermissionPolicy: "auto_l1" | "strict_ask" | "bypass";
-  safeCleanRootsText: string;
-  protectedBranchesText: string;
-  softRuleOverrides: Record<string, ApprovalRuleOverrideMode>;
+  permissionMode: SessionPermissionMode;
+  allowLifecycleTools: boolean;
   homeDir: string;
   enabledSkillsList: string[];
   skillPacksList: string[];
-  toolGroupsList: McpToolGroup[];
   skillInputDraft: string;
   packInputDraft: string;
   maxDelegationDepth: string;
@@ -337,6 +272,14 @@ export interface BotConfigDraft {
   newFallbackEffort: "" | FallbackEffortLevel;
 }
 
+export function resolveBotAllowLifecycleTools(
+  targetBot?: Pick<BotSummary, "allowLifecycleTools" | "toolGroups"> | null,
+): boolean {
+  return Boolean(
+    targetBot?.allowLifecycleTools === true || targetBot?.toolGroups?.includes("lifecycle"),
+  );
+}
+
 export function createBotConfigDraft(targetBot: BotSummary): BotConfigDraft {
   return {
     name: targetBot.name,
@@ -347,20 +290,11 @@ export function createBotConfigDraft(targetBot: BotSummary): BotConfigDraft {
     defaultModel: targetBot.defaultModel,
     customModelMode: false,
     defaultEffort: targetBot.defaultEffort,
-    permissionPolicy: normalizePermissionCapability(targetBot.permissionPolicy),
-    acpPermissionPolicy: targetBot.acpPermissionPolicy ?? "auto_l1",
-    safeCleanRootsText: (targetBot.approvalRules?.safeCleanRoots ?? []).join("\n"),
-    protectedBranchesText: (
-      targetBot.approvalRules?.protectedBranchPatterns &&
-      targetBot.approvalRules.protectedBranchPatterns.length > 0
-        ? targetBot.approvalRules.protectedBranchPatterns
-        : [...DEFAULT_PROTECTED_BRANCH_PATTERNS]
-    ).join(", "),
-    softRuleOverrides: normalizeRuleOverridesRecord(targetBot.approvalRules?.ruleOverrides),
+    permissionMode: resolveBotPermissionMode(targetBot),
+    allowLifecycleTools: resolveBotAllowLifecycleTools(targetBot),
     homeDir: targetBot.homeDir,
     enabledSkillsList: normalizeStringList(targetBot.enabledSkills ?? []),
     skillPacksList: normalizeStringList(targetBot.skillPacks ?? []),
-    toolGroupsList: [...(targetBot.toolGroups ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     skillInputDraft: "",
     packInputDraft: "",
     maxDelegationDepth: String(targetBot.maxDelegationDepth ?? 3),
@@ -387,13 +321,11 @@ export function isBotConfigDirty(bot: BotSummary, draft: BotConfigDraft): boolea
   const baseProv = bot.defaultProvider.trim();
   const baseModel = bot.defaultModel.trim();
   const baseEffort = bot.defaultEffort;
-  const basePerm = normalizePermissionCapability(bot.permissionPolicy);
-  const baseAcpPerm = bot.acpPermissionPolicy ?? "auto_l1";
+  const basePermMode = resolveBotPermissionMode(bot);
+  const baseAllowLifecycle = resolveBotAllowLifecycleTools(bot);
   const baseHome = bot.homeDir.trim();
   const baseSkills = normalizeStringList(bot.enabledSkills ?? []);
   const basePacks = normalizeStringList(bot.skillPacks ?? []);
-  const baseToolGroups = [...(bot.toolGroups ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const curToolGroups = [...draft.toolGroupsList].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const baseDepth = parseMaxDelegationDepth(bot.maxDelegationDepth ?? 3, 3);
   const baseBudget =
     bot.tokenBudgetPerRoot !== undefined && bot.tokenBudgetPerRoot !== null
@@ -432,27 +364,6 @@ export function isBotConfigDirty(bot: BotSummary, draft: BotConfigDraft): boolea
     Number(draft.failoverCooldownSec) !== baseFailoverCooldownSec ||
     curFallbacksSig !== baseFallbacksSig;
 
-  const baseSafeCleanRoots = normalizeStringList(bot.approvalRules?.safeCleanRoots ?? []);
-  const curSafeCleanRoots = parseMultilineOrCsvList(draft.safeCleanRootsText);
-  const baseProtectedBranches = normalizeStringList(
-    bot.approvalRules?.protectedBranchPatterns &&
-      bot.approvalRules.protectedBranchPatterns.length > 0
-      ? bot.approvalRules.protectedBranchPatterns
-      : [...DEFAULT_PROTECTED_BRANCH_PATTERNS],
-  );
-  const curProtectedBranches = parseMultilineOrCsvList(draft.protectedBranchesText);
-  const baseOverridesSig = JSON.stringify(
-    normalizeRuleOverridesRecord(bot.approvalRules?.ruleOverrides),
-  );
-  const curOverridesSig = JSON.stringify(normalizeRuleOverridesRecord(draft.softRuleOverrides));
-  const approvalRulesChanged =
-    !stringListsEqual(curSafeCleanRoots, baseSafeCleanRoots) ||
-    !stringListsEqual(
-      curProtectedBranches.length > 0 ? curProtectedBranches : [...DEFAULT_PROTECTED_BRANCH_PATTERNS],
-      baseProtectedBranches,
-    ) ||
-    curOverridesSig !== baseOverridesSig;
-
   return (
     (draft.name.trim() || baseName) !== baseName ||
     draft.description.trim() !== baseDesc ||
@@ -461,16 +372,14 @@ export function isBotConfigDirty(bot: BotSummary, draft: BotConfigDraft): boolea
     draft.defaultProvider.trim() !== baseProv ||
     draft.defaultModel.trim() !== baseModel ||
     draft.defaultEffort !== baseEffort ||
-    draft.permissionPolicy !== basePerm ||
-    draft.acpPermissionPolicy !== baseAcpPerm ||
+    draft.permissionMode !== basePermMode ||
+    draft.allowLifecycleTools !== baseAllowLifecycle ||
     draft.homeDir.trim() !== baseHome ||
     !stringListsEqual(draft.enabledSkillsList, baseSkills) ||
     !stringListsEqual(draft.skillPacksList, basePacks) ||
-    !stringListsEqual(curToolGroups, baseToolGroups) ||
     curDepth !== baseDepth ||
     budgetChanged ||
-    failoverChanged ||
-    approvalRulesChanged
+    failoverChanged
   );
 }
 
@@ -481,9 +390,6 @@ export function buildBotSettingsPatchPayload(
 ): Record<string, unknown> {
   const enabledSkills = normalizeStringList(draft.enabledSkillsList);
   const skillPacks = normalizeStringList(draft.skillPacksList);
-  const normalizedToolGroups = [...new Set(draft.toolGroupsList)].sort((a, b) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  );
   const parsedDepth = parseMaxDelegationDepth(draft.maxDelegationDepth, 3);
   const parsedMaxFailovers = Math.max(0, Math.min(4, Math.trunc(Number(draft.failoverMaxAttempts) || 0)));
   const parsedThreshold = Math.max(1, Math.min(10, Math.trunc(Number(draft.failoverFailureThreshold) || 3)));
@@ -505,17 +411,6 @@ export function buildBotSettingsPatchPayload(
     failureThreshold: parsedThreshold,
     cooldownMs: parsedCooldownMs,
   };
-  const parsedSafeCleanRoots = parseMultilineOrCsvList(draft.safeCleanRootsText);
-  const parsedProtectedBranches = parseMultilineOrCsvList(draft.protectedBranchesText);
-  const normalizedOverrides = normalizeRuleOverridesRecord(draft.softRuleOverrides);
-  const nextApprovalRules: ApprovalRulesConfig = {
-    safeCleanRoots: parsedSafeCleanRoots,
-    protectedBranchPatterns:
-      parsedProtectedBranches.length > 0
-        ? parsedProtectedBranches
-        : [...DEFAULT_PROTECTED_BRANCH_PATTERNS],
-    ruleOverrides: normalizedOverrides,
-  };
 
   return {
     name: draft.name.trim() || bot.name,
@@ -525,13 +420,11 @@ export function buildBotSettingsPatchPayload(
     defaultProvider: draft.defaultProvider.trim(),
     defaultModel: draft.defaultModel.trim(),
     defaultEffort: draft.defaultEffort,
-    permissionPolicy: draft.permissionPolicy,
-    acpPermissionPolicy: draft.acpPermissionPolicy,
-    approvalRules: nextApprovalRules,
+    permissionMode: draft.permissionMode,
+    allowLifecycleTools: draft.allowLifecycleTools,
     homeDir: draft.homeDir.trim(),
     enabledSkills,
     skillPacks,
-    toolGroups: normalizedToolGroups.length > 0 ? normalizedToolGroups : null,
     maxDelegationDepth: parsedDepth,
     ...(parsedBudget !== undefined ? { tokenBudgetPerRoot: parsedBudget } : {}),
     fallbackProviders: normalizedFallbacks.length > 0 ? normalizedFallbacks : null,

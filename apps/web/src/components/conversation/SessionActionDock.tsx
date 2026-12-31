@@ -409,8 +409,6 @@ function toTurnApprovalItem(appr: PendingApprovalRecord): TurnApprovalItem {
     ...(appr.matchedRule ? { matchedRule: appr.matchedRule } : {}),
     ...(appr.matchedSnippet ? { matchedSnippet: appr.matchedSnippet } : {}),
     ...(appr.denyAllowSession !== undefined ? { denyAllowSession: appr.denyAllowSession } : {}),
-    ...(appr.riskTier ? { riskTier: appr.riskTier } : {}),
-    ...(appr.grantScopeHint ? { grantScopeHint: appr.grantScopeHint } : {}),
     level: appr.level || "L2",
     createdAt: appr.createdAt,
   };
@@ -471,12 +469,10 @@ export async function dispatchDockResolveApproval({
     });
     toast.success(
       decision === "reject"
-        ? "已拒绝该 L2 操作"
-        : decision === "allow_tree"
-          ? "已批准（本任务树生效）"
-          : decision === "allow_session"
-            ? "已批准（本会话生效）"
-            : "已批准（仅本次）",
+        ? "已拒绝该操作"
+        : decision === "allow_session"
+          ? "已批准（本会话生效）"
+          : "已批准（仅本次）",
     );
     onRefresh?.();
   } catch (err) {
@@ -601,8 +597,8 @@ export async function dispatchDockReviewDraft(args: {
 
 /**
  * HARD SECURITY INVARIANT:
- * Filters pending dock items to ONLY Soft L2 approvals eligible for 1-click batch approval.
- * Strictly excludes ALL Hard L2 / destructive approvals (`denyAllowSession === true` or `riskTier === "hard_l2"`),
+ * Filters pending dock items to ONLY cacheable approvals eligible for 1-click batch approval.
+ * Strictly excludes ALL non-cacheable Hub redline approvals (`denyAllowSession === true`),
  * which MUST ALWAYS require individual explicit confirmation.
  */
 export function filterBatchApprovableSoftL2(
@@ -610,9 +606,7 @@ export function filterBatchApprovableSoftL2(
 ): Array<Extract<SessionDockItem, { kind: "approval" }>> {
   return items.filter(
     (item): item is Extract<SessionDockItem, { kind: "approval" }> =>
-      item.kind === "approval" &&
-      item.approval.denyAllowSession !== true &&
-      item.approval.riskTier !== "hard_l2",
+      item.kind === "approval" && item.approval.denyAllowSession !== true,
   );
 }
 
@@ -653,10 +647,8 @@ export function classifyCommanderHitlShortcut(
     if (lower === "y") return { kind: "approve_once" };
     if (lower === "n") return { kind: "reject" };
     if (lower === "a") {
-      const isHardL2 =
-        ctx.activeItem.approval.denyAllowSession === true ||
-        ctx.activeItem.approval.riskTier === "hard_l2";
-      return isHardL2 ? { kind: "blocked_hard_l2_always" } : { kind: "approve_session" };
+      const isNonCacheable = ctx.activeItem.approval.denyAllowSession === true;
+      return isNonCacheable ? { kind: "blocked_hard_l2_always" } : { kind: "approve_session" };
     }
   }
 
@@ -712,7 +704,6 @@ export interface SessionActionDockProps {
   defaultCollapsed?: boolean;
   initialActiveKey?: string | null;
   onInspectChildSession?: (childSessionId: string, focusBotId?: string) => void;
-  onViewActiveGrants?: () => void;
   isFocusedPane?: boolean;
   onOpenSession?: (sessionId: string) => void;
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
@@ -761,7 +752,6 @@ export const SessionActionDock = memo(function SessionActionDock({
   defaultCollapsed = false,
   initialActiveKey = null,
   onInspectChildSession,
-  onViewActiveGrants,
   isFocusedPane = true,
   onOpenSession,
   onOpenBrowserTakeover,
@@ -836,9 +826,7 @@ export const SessionActionDock = memo(function SessionActionDock({
   const hardL2DockCount = useMemo(
     () =>
       items.filter(
-        (i) =>
-          i.kind === "approval" &&
-          (i.approval.denyAllowSession === true || i.approval.riskTier === "hard_l2"),
+        (i) => i.kind === "approval" && i.approval.denyAllowSession === true,
       ).length,
     [items],
   );
@@ -897,8 +885,8 @@ export const SessionActionDock = memo(function SessionActionDock({
     let approvedCount = 0;
     try {
       for (const item of safeSoftItems) {
-        // Double-check Hard L2 security invariant right before each dispatch
-        if (item.approval.denyAllowSession === true || item.approval.riskTier === "hard_l2") {
+        // Double-check non-cacheable redline security invariant right before each dispatch
+        if (item.approval.denyAllowSession === true) {
           continue;
         }
         await dispatchDockResolveApproval({
@@ -1561,7 +1549,6 @@ export const SessionActionDock = memo(function SessionActionDock({
                 key={activeItem.key}
                 approval={toTurnApprovalItem(activeItem.approval)}
                 isCancelled={false}
-                onViewActiveGrants={onViewActiveGrants}
                 onResolve={(id, decision) =>
                   void handleResolveApproval(
                     activeItem.key,

@@ -66,10 +66,10 @@ struct OnboardingView: View {
                             featureRow(
                                 icon: "faceid",
                                 tint: NousTheme.danger,
-                                title: L10n.t("Biometric L2 Approvals", "生物识别 L2 高危审批"),
+                                title: L10n.t("Biometric Security Redlines", "生物识别安全红线"),
                                 subtitle: L10n.t(
-                                    "Inspect full command diffs and authorize Hard L2 actions with Face ID.",
-                                    "完整预览高危命令上下文，使用面容 ID 精准授权单次执行。"
+                                    "Inspect full command diffs and authorize security redline actions with Face ID.",
+                                    "完整预览操作上下文，使用面容 ID 精准授权单次安全红线执行。"
                                 )
                             )
                             Divider().overlay(NousTheme.hairline)

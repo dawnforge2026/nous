@@ -1500,6 +1500,38 @@
   white-space: nowrap;
 }
 
+.nous-composer-permission-select {
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.2;
+  padding: 0 2px;
+  margin: 0;
+  width: auto;
+  min-width: 0;
+  cursor: pointer;
+  outline: none;
+}
+
+.nous-composer-permission-select:disabled {
+  cursor: not-allowed;
+}
+
+.nous-composer-permission-select option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.nous-composer-permission-locked {
+  cursor: default;
+  color: var(--status-warn);
+  background: color-mix(in srgb, var(--status-warn) 10%, var(--bg-subtle));
+  border-color: color-mix(in srgb, var(--status-warn) 28%, transparent);
+}
+
 /* Progressive narrow-container degradation: hide effort first, then compact permission text & padding
  * so model label stays legible with zero overlap or double-dot collapse even in narrow Split View. */
 @container composer (max-width: 640px) {

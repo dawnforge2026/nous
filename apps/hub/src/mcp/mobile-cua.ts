@@ -1,6 +1,5 @@
 import { KnowledgeGuardError } from "@nous/knowledge";
 import {
-  formatApprovalGrantScopeHint,
   MobileCuaActionNameSchema,
   MobileCuaActionParamsSchema,
   MobileCuaActionResultSchema,
@@ -192,8 +191,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
           : deviceProtected
             ? "mobile_protected_device"
             : "mobile_sensitive_app";
-      const scopeKey = `mobile:${nodeId}:${scopeDevice}`;
-
       const approvalRes = await ctx.tools.requestDirectL2Approval({
         sessionId: opts.sessionId,
         toolName: opts.toolName,
@@ -211,7 +208,6 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
         matchedSnippet: `${opts.operation}:${scopeDevice}`,
         denyAllowSession: true,
         riskTier: "hard_l2",
-        grantScopeHint: formatApprovalGrantScopeHint(matchedRule, scopeKey),
         rawInput: { deviceId: scopeDevice, operation: opts.operation },
       });
       if (approvalRes.decision === "reject") {

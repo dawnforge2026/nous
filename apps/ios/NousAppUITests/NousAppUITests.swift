@@ -80,14 +80,18 @@ final class NousAppUITests: XCTestCase {
             "Hard L2 card must render the command preview box"
         )
 
-        // STRICT SECURITY INVARIANT: Hard L2 MUST NEVER expose allow_session or allow_tree buttons
+        // STRICT SECURITY INVARIANT: Non-cacheable redline MUST NEVER expose allow_session or allow_tree buttons
         XCTAssertFalse(
             app.buttons["approval-allow-session-appr_hard_01"].exists,
-            "Hard L2 approval MUST NEVER display an Allow Session button"
+            "Non-cacheable redline confirmation MUST NEVER display an Allow This Session button"
         )
         XCTAssertFalse(
             app.buttons["approval-allow-tree-appr_hard_01"].exists,
-            "Hard L2 approval MUST NEVER display an Allow Task Tree button"
+            "Non-cacheable redline confirmation MUST NEVER display an Allow Task Tree button"
+        )
+        XCTAssertFalse(
+            app.buttons["approval-allow-tree-appr_soft_02"].exists,
+            "Simplified approval card MUST NEVER display an obsolete Allow Task Tree button"
         )
 
         // Scroll down to Decision Card on the same Needs You list
@@ -794,9 +798,9 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(statusBanner, timeout: 4), "Winner selected confirmation banner should appear")
     }
 
-    // MARK: - 13. Active L2 Approval Grants Manager & Hub Drain Ribbon / Maintenance Controls
+    // MARK: - 13. Security Redlines Settings, Permission Mode Inspector & Hub Drain Maintenance Controls
 
-    func testActiveApprovalGrantsAndHubDrainMaintenanceControls() {
+    func testSecurityRedlinesSettingsAndHubDrainMaintenanceControls() {
         // Part A: Hub Drain Ribbon on Root Cockpit -> Settings Hub Maintenance + 409 Active Sessions Blocking Card
         let app = launchShowcase(route: "hubMaintenance", theme: "dark", locale: "zh-Hans")
 
@@ -830,27 +834,33 @@ final class NousAppUITests: XCTestCase {
         }
         XCTAssertTrue(ensureExists(blockingCard, timeout: 4), "409 ACTIVE_SESSIONS_RUNNING blocking sessions card should render")
 
-        // Part B: Verify Active L2 Approval Grants inside Session Inspector & Revoke confirmation
+        // Part B: Verify Security & Redlines Settings shows Biometric Guard + 3 Hub Redlines and NO Approval Grants link
         app.terminate()
-        let inspectorApp = launchShowcase(route: "sessionInspector", theme: "light", locale: "en")
+        let settingsApp = launchShowcase(route: "settings", theme: "light", locale: "en")
+        let securityRow = settingsApp.buttons["settings-security-approvals-row"]
+        XCTAssertTrue(ensureExists(securityRow, timeout: 6), "Security & Redlines row should appear in Settings")
+        securityRow.tap()
 
-        let grantRow = inspectorApp.descendants(matching: .any)["approval-grant-row-grant_showcase_lane_01"]
-        for _ in 0..<6 where !grantRow.exists || !grantRow.isHittable {
+        let faceIdToggle = settingsApp.switches["settings-faceid-redlines-toggle"]
+        XCTAssertTrue(ensureExists(faceIdToggle, timeout: 4), "Face ID biometric toggle should appear in Security & Redlines")
+        let redlinesSection = settingsApp.descendants(matching: .any)["settings-security-redlines-section"]
+        XCTAssertTrue(ensureExists(redlinesSection, timeout: 4), "Hub Security Redlines summary section should appear")
+        XCTAssertFalse(
+            settingsApp.buttons["settings-approval-grants-row"].exists,
+            "Obsolete Approval Grants link must be removed from Settings"
+        )
+
+        // Part C: Verify Session Inspector shows Permission Mode badge and NO Approval Grants section
+        settingsApp.terminate()
+        let inspectorApp = launchShowcase(route: "sessionInspector", theme: "light", locale: "en")
+        let permBadge = inspectorApp.descendants(matching: .any)["inspector-permission-mode-badge"]
+        for _ in 0..<4 where !permBadge.exists {
             scrollDown(inspectorApp)
         }
-        XCTAssertTrue(ensureExists(grantRow, timeout: 4), "Standing L2 Approval Grant should render inside Session Inspector")
-
-        let revokeButton = inspectorApp.buttons["approval-grant-revoke-grant_showcase_lane_01"]
-        XCTAssertTrue(ensureExists(revokeButton, timeout: 3), "1-tap Revoke button should appear on approval grant row")
-        revokeButton.tap()
-
-        let confirmRevoke = inspectorApp.buttons["Revoke Grant"]
-        XCTAssertTrue(ensureExists(confirmRevoke, timeout: 4), "Revoke confirmation dialog should appear")
-        confirmRevoke.tap()
-
-        XCTAssertTrue(
-            grantRow.waitForNonExistence(timeout: 4),
-            "Revoking an L2 approval grant should remove it from the active list"
+        XCTAssertTrue(ensureExists(permBadge, timeout: 4), "Session Inspector should display canonical Permission Mode badge")
+        XCTAssertFalse(
+            inspectorApp.descendants(matching: .any)["inspector-approval-grants-header"].exists,
+            "Obsolete Approval Grants section must be removed from Session Inspector"
         )
     }
 

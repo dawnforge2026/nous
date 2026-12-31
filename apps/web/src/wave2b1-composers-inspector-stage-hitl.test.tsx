@@ -562,20 +562,19 @@ describe("Wave 2B-1: Reading-First Stage, Inline Mini-Diff, Commander HITL & Vis
       approvalId: "appr_h1",
       toolName: "run_shell",
       commandPreview: "rm -rf /tmp/prod",
-      riskTier: "soft_l2",
       denyAllowSession: true,
     });
-    const hardByTier = makeApproval({
+    const hardByRedline = makeApproval({
       approvalId: "appr_h2",
-      toolName: "git_push_force",
-      riskTier: "hard_l2",
-      denyAllowSession: false,
+      toolName: "nous_channel_send",
+      matchedRule: "nous_channel_send",
+      denyAllowSession: true,
     });
     const decision = makeDecision();
 
     const dockItems = collectSessionDockItems({
       session: makeSession(),
-      pendingApprovals: [soft1, soft2, hardByFlag, hardByTier],
+      pendingApprovals: [soft1, soft2, hardByFlag, hardByRedline],
       pendingDecisions: [decision],
     });
 
@@ -648,20 +647,20 @@ describe("Wave 2B-1: Reading-First Stage, Inline Mini-Diff, Commander HITL & Vis
       ),
     ).toEqual({ kind: "cycle_next" });
 
-    // Dock renders 1-click Soft L2 batch approve button explicitly excluding Hard L2 count
+    // Dock renders 1-click batch approve button explicitly excluding non-cacheable count
     const dockHtml = renderToStaticMarkup(
       createElement(SessionActionDock, {
         hubUrl: "http://127.0.0.1:8787",
         session: makeSession(),
-        pendingApprovals: [soft1, soft2, hardByFlag, hardByTier],
+        pendingApprovals: [soft1, soft2, hardByFlag, hardByRedline],
         pendingDecisions: [decision],
-        onViewActiveGrants: () => undefined,
       }),
     );
     expect(dockHtml).toContain('data-testid="action-dock-batch-approve-soft-l2-btn"');
     expect(dockHtml).toContain("一键批准 2 项常规审批");
     expect(dockHtml).toContain("不含 2 项高危");
-    expect(dockHtml).toContain('data-testid="approval-view-grants-btn"');
+    expect(dockHtml).not.toContain('data-testid="approval-view-grants-btn"');
+    expect(dockHtml).not.toContain('data-testid="approval-allow-tree-btn"');
 
     // StructuredApprovalCard & DecisionCard use Craft 3.0 left accent rail framing
     const hardCardHtml = renderToStaticMarkup(

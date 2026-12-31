@@ -35,7 +35,6 @@ struct SessionInspectorSheetView: View {
     @State private var switchingConfigId: String? = nil
     @State private var showDiffDestination = false
     @State private var showFilesDestination = false
-    @State private var approvalGrants: [ApprovalGrantRecord] = []
 
     private var session: SessionSummary? {
         store.snapshot.sessions.first(where: { $0.id == sessionId })
@@ -46,8 +45,12 @@ struct SessionInspectorSheetView: View {
         return store.nativeCapabilities(for: s)
     }
 
-    private var isL0ReadOnly: Bool {
-        bot?.permissionPolicy?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "L0"
+    private var effectivePermissionMode: SessionPermissionMode {
+        session?.effectivePermissionMode(bot: bot) ?? bot?.effectivePermissionMode ?? .fullAccess
+    }
+
+    private var isReadOnlyMode: Bool {
+        effectivePermissionMode == .readOnly
     }
 
     private var isCompacting: Bool {
@@ -166,14 +169,6 @@ struct SessionInspectorSheetView: View {
                         }
                         provenanceSection(session: s)
                         quickActionsSection(session: s)
-                        if !approvalGrants.isEmpty {
-                            ActiveApprovalGrantsSectionView(
-                                store: store,
-                                sessionId: s.id,
-                                botId: s.botId,
-                                grants: $approvalGrants
-                            )
-                        }
                     }
                     .listStyle(.insetGrouped)
                     .nousGroupedFormStyle()
@@ -269,8 +264,6 @@ struct SessionInspectorSheetView: View {
         }
         .task(id: sessionId) {
             await loadPushMuteState()
-            let fetched = await store.fetchApprovalGrants(sessionId: sessionId, botId: session?.botId)
-            approvalGrants = fetched.filter { !$0.isExpired() }
             _ = await store.fetchSessionNativeCapabilities(sessionId: sessionId)
         }
         .accessibilityElement(children: .contain)
@@ -584,9 +577,9 @@ struct SessionInspectorSheetView: View {
 
                     ForEach(caps.customWorkflowModes) { mode in
                         let isSelected = caps.currentMode?.id == mode.id
-                        let blockedByL0 = isL0ReadOnly && mode.requiresWritePermission
+                        let blockedByReadOnly = isReadOnlyMode && mode.requiresWritePermission
                         Button {
-                            guard !blockedByL0, !isSwitchingMode else { return }
+                            guard !blockedByReadOnly, !isSwitchingMode else { return }
                             let nextId = isSelected ? caps.defaultFallbackModeId : mode.id
                             Haptics.selection()
                             isSwitchingMode = true
@@ -599,9 +592,9 @@ struct SessionInspectorSheetView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(mode.name)
                                         .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                        .foregroundStyle(blockedByL0 ? NousTheme.inkTertiary : NousTheme.inkPrimary)
-                                    if blockedByL0 {
-                                        Text(L10n.t("Restricted by L0 read-only policy", "受 L0 只读策略限制"))
+                                        .foregroundStyle(blockedByReadOnly ? NousTheme.inkTertiary : NousTheme.inkPrimary)
+                                    if blockedByReadOnly {
+                                        Text(L10n.t("Restricted by Read Only mode", "受只读权限模式限制"))
                                             .font(.caption2)
                                             .foregroundStyle(NousTheme.warn)
                                     } else if let desc = mode.description, !desc.isEmpty {
@@ -621,7 +614,7 @@ struct SessionInspectorSheetView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(blockedByL0 || isSwitchingMode)
+                        .disabled(blockedByReadOnly || isSwitchingMode)
                         .accessibilityIdentifier("inspector-custom-mode-option-\(mode.id)")
                     }
                 }
@@ -733,6 +726,34 @@ struct SessionInspectorSheetView: View {
                     value: session.effort.flatMap { $0.isEmpty ? nil : "\(session.model) · \($0)" } ?? session.model,
                     monospaced: true
                 )
+
+                // Session Permission Mode
+                HStack(spacing: 8) {
+                    Image(systemName: session.ownerLockedReadonly == true ? "lock.fill" : "shield.lefthalf.filled")
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkTertiary)
+                        .frame(width: 18)
+                    Text(L10n.t("Permission", "权限模式"))
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 4) {
+                        if session.ownerLockedReadonly == true {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        Text(L10n.permissionMode(effectivePermissionMode))
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(effectivePermissionMode == .readOnly ? NousTheme.inkSecondary : NousTheme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        effectivePermissionMode == .readOnly ? NousTheme.surfaceSubtle : NousTheme.accentSoft,
+                        in: Capsule()
+                    )
+                    .accessibilityIdentifier("inspector-permission-mode-badge")
+                }
 
                 // Branch Badge
                 if let branch = session.branchName, !branch.isEmpty {

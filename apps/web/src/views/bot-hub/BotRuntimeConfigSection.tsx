@@ -14,13 +14,9 @@ import {
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import {
   DEFAULT_MCP_TOOL_GROUPS,
-  MCP_TOOL_GROUP_META,
-  MCP_TOOL_GROUP_PRESETS,
-  MCP_TOOL_GROUPS,
   formatNodeDisplay,
   resetProviderCircuit,
   type BotSummary,
-  type McpToolGroup,
   type NodeSummary,
   type ProjectSummary,
   type ProviderCatalogEntry,
@@ -29,7 +25,6 @@ import {
 import { toast } from "sonner";
 import {
   SKILL_SCOPE_LABELS,
-  stringListsEqual,
   type EditableFallbackProviderTarget,
   type SkillCatalogItem,
 } from "./helpers.js";
@@ -83,11 +78,10 @@ export interface BotRuntimeConfigSectionProps {
   packInputDraft: string;
   onPackInputDraftChange: (v: string) => void;
   filteredPackSuggestions: string[];
-  // Tool groups
+  // Built-in MCP tool groups (10 standard enabled by default + single opt-in lifecycle toggle)
   toolGroupsTestId?: string;
-  toolGroupsList: McpToolGroup[];
-  onToggleToolGroup: (group: McpToolGroup) => void;
-  onApplyToolGroupPreset: (preset: keyof typeof MCP_TOOL_GROUP_PRESETS | "default") => void;
+  allowLifecycleTools: boolean;
+  onAllowLifecycleToolsChange: (next: boolean) => void;
   // External MCP servers slot (allows BotHubView to render <BotMcpServersCard key={bot.id} ... />)
   mcpServersSlot?: React.ReactNode;
   // Auto-Failover & Circuit Health
@@ -153,9 +147,8 @@ export function BotRuntimeConfigSection({
   onPackInputDraftChange,
   filteredPackSuggestions,
   toolGroupsTestId = "bot-tool-groups-section",
-  toolGroupsList,
-  onToggleToolGroup,
-  onApplyToolGroupPreset,
+  allowLifecycleTools,
+  onAllowLifecycleToolsChange,
   mcpServersSlot,
   failoverEnabled,
   onFailoverEnabledChange,
@@ -739,101 +732,70 @@ export function BotRuntimeConfigSection({
         </div>
       </section>
 
-      {/* Card 5: Tool Capability Groups (de-jargonized from Cache-Safe MCP Tool Groups) */}
+      {/* Card 5: Built-in MCP Tools (All 10 standard groups enabled by default + single opt-in lifecycle toggle) */}
       <section data-testid={toolGroupsTestId} className="nous-studio-card">
         <div className="nous-studio-section-head">
           <div>
             <div className="nous-studio-section-title">
-              <span>工具能力分组</span>
-              <span className="nous-field-tech-tag">MCP · toolGroups</span>
+              <span>内置 MCP 工具能力</span>
+              <span className="nous-field-tech-tag">MCP · allowLifecycleTools</span>
             </div>
             <div className="nous-studio-section-desc">
-              按需裁剪该 Bot 可调用的内置工具集合，减少上下文开销并稳定缓存命中率；调整仅对新会话生效。
+              All 10 standard MCP tool groups enabled by default（所有 10 个标准工具组默认全部启用，按节点能力自动适配）。
             </div>
           </div>
-          <span className="ui-badge mono">
-            {toolGroupsList.length === 0 ? "默认 (自动检测)" : `已选 ${toolGroupsList.length} 组`}
+          <span className="ui-badge ui-badge-ok mono">
+            {allowLifecycleTools ? "10 标准组 + Lifecycle" : "10 标准组默认启用"}
           </span>
         </div>
 
-        {/* Preset chips — Craft 3.0 .ui-btn-selected / .ui-btn-subtle */}
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-          <button
-            type="button"
-            className={`ui-btn ui-btn-xs ${toolGroupsList.length === 0 ? "ui-btn-selected" : "ui-btn-subtle"}`}
-            onClick={() => onApplyToolGroupPreset("default")}
-          >
-            默认 (自动)
-          </button>
-          {(Object.keys(MCP_TOOL_GROUP_PRESETS) as Array<keyof typeof MCP_TOOL_GROUP_PRESETS>).map(
-            (presetKey) => {
-              const preset = MCP_TOOL_GROUP_PRESETS[presetKey];
-              const sortedPreset = [...preset.groups].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-              const isActive =
-                toolGroupsList.length > 0 && stringListsEqual(toolGroupsList, sortedPreset);
-              return (
-                <button
-                  key={presetKey}
-                  type="button"
-                  className={`ui-btn ui-btn-xs ${isActive ? "ui-btn-selected" : "ui-btn-subtle"}`}
-                  onClick={() => onApplyToolGroupPreset(presetKey)}
-                >
-                  {preset.label}
-                </button>
-              );
-            },
-          )}
+          {DEFAULT_MCP_TOOL_GROUPS.map((grp) => (
+            <span key={grp} className="ui-badge mono" style={{ fontSize: 11 }}>
+              {grp}
+            </span>
+          ))}
         </div>
 
-        {/* Toggleable group chips */}
         <div
           style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
-            gap: 8,
+            borderTop: "1px solid var(--border-hairline)",
+            paddingTop: 10,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
           }}
         >
-          {MCP_TOOL_GROUPS.map((grp) => {
-            const meta = MCP_TOOL_GROUP_META[grp];
-            const isDefaultAuto = toolGroupsList.length === 0;
-            const enabled = isDefaultAuto
-              ? DEFAULT_MCP_TOOL_GROUPS.includes(grp)
-              : toolGroupsList.includes(grp);
-            const lockedCore = !isDefaultAuto && grp === "core";
-            return (
-              <button
-                key={grp}
-                type="button"
-                data-testid={`tool-group-chip-${grp}`}
-                disabled={lockedCore}
-                onClick={() => onToggleToolGroup(grp)}
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "flex-start",
-                  gap: 3,
-                  padding: "8px 10px",
-                  borderRadius: "var(--radius-sm)",
-                  border: `1px solid ${enabled ? "var(--accent-primary)" : "var(--border-hairline)"}`,
-                  background: enabled ? "var(--accent-soft)" : "var(--bg-subtle)",
-                  color: "var(--text-primary)",
-                  textAlign: "left",
-                  cursor: lockedCore ? "default" : "pointer",
-                  opacity: enabled ? 1 : 0.7,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 6 }}>
-                  <span className="mono" style={{ fontSize: 12, fontWeight: 650 }}>
-                    {grp}
-                  </span>
-                  {enabled && <Check size={12} color="var(--accent-primary)" />}
-                </div>
-                <span style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.35 }}>
-                  {meta.description}
-                </span>
-              </button>
-            );
-          })}
+          <div style={{ minWidth: 0, flex: "1 1 240px" }}>
+            <div className="nous-field-label-row" style={{ fontSize: 12.5, fontWeight: 600 }}>
+              <span>允许生命周期管理工具</span>
+              <span className="nous-field-tech-tag">nous_lifecycle_manage</span>
+            </div>
+            <div className="nous-field-hint" style={{ marginTop: 2 }}>
+              仅按需为运维 / 维护 Bot 开启，允许执行 Hub 自更新、排空与服务重启控制（默认关闭）。
+            </div>
+          </div>
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12.5,
+              fontWeight: 600,
+              cursor: "pointer",
+              flexShrink: 0,
+            }}
+          >
+            <input
+              type="checkbox"
+              data-testid="bot-allow-lifecycle-toggle"
+              checked={allowLifecycleTools}
+              onChange={(e) => onAllowLifecycleToolsChange(e.target.checked)}
+            />
+            <span>{allowLifecycleTools ? "已开启" : "已关闭（默认）"}</span>
+          </label>
         </div>
       </section>
 

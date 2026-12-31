@@ -12,7 +12,6 @@ import {
   searchKnowledgeIndex,
 } from "@nous/knowledge";
 import {
-  ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
   BulkSessionsRequestSchema,
   detectBlockedNativeSlashPrompt,
@@ -3061,45 +3060,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
   });
 
   app.get("/api/v1/approval-grants", (c) => {
-    const sessionId = c.req.query("sessionId")?.trim() || undefined;
-    const rawBotId = c.req.query("botId")?.trim() || undefined;
-    const botId = rawBotId
-      ? (ctx.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
-      : undefined;
-    const rawScopeKind = c.req.query("scopeKind")?.trim() || undefined;
-    const scopeKind = rawScopeKind
-      ? ApprovalGrantScopeKindSchema.safeParse(rawScopeKind)
-      : null;
-    if (scopeKind && !scopeKind.success) {
-      return c.json(
-        { error: "VALIDATION_ERROR", message: `Invalid scopeKind: ${rawScopeKind}` },
-        400,
-      );
-    }
-    const scopeId = c.req.query("scopeId")?.trim() || undefined;
-    const includeExpired =
-      c.req.query("includeExpired") === "true" || c.req.query("includeExpired") === "1";
-
-    const grants = ctx.orchestrator.listApprovalGrants({
-      ...(sessionId ? { sessionId } : {}),
-      ...(botId ? { botId } : {}),
-      ...(scopeKind?.success ? { scopeKind: scopeKind.data } : {}),
-      ...(scopeId ? { scopeId } : {}),
-      includeExpired,
-    });
-    return c.json({ grants });
+    return c.json({ grants: [], deprecated: true });
   });
 
   app.delete("/api/v1/approval-grants/:id", (c) => {
     const grantId = c.req.param("id");
-    const revoked = ctx.orchestrator.revokeApprovalGrant(grantId);
-    if (!revoked) {
-      return c.json(
-        { error: "APPROVAL_GRANT_NOT_FOUND", message: `Unknown approval grant: ${grantId}` },
-        404,
-      );
-    }
-    return c.json({ ok: true, id: grantId, revoked: true });
+    return c.json({ ok: true, id: grantId, deprecated: true });
   });
 
   // ---------- Phase 3: Turn Diff & Edit-from-Here Time Machine ----------

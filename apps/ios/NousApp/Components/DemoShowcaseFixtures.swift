@@ -416,11 +416,11 @@ enum DemoShowcaseFixtures {
                 rm -rf /var/lib/nous-relay/expired-rooms/*
                 systemctl reload nous-relay.service
                 """,
-                matchedRule: "destructive_rm_rf",
+                matchedRule: "nous_channel_send",
                 matchedSnippet: "rm -rf /var/lib/nous-relay/expired-rooms/*",
                 denyAllowSession: true,
                 riskTier: .hardL2,
-                grantScopeHint: "Hard L2 actions always require single-use Face ID confirmation.",
+                grantScopeHint: "Security redline confirmations always require single-use Face ID confirmation.",
                 level: "L2",
                 createdAt: nowMs - 32_000
             ),
@@ -1965,33 +1965,6 @@ enum DemoShowcaseFixtures {
             ]
             : []
 
-        let showcaseGrants: [ApprovalGrantRecord] = [
-            ApprovalGrantRecord(
-                id: "grant_showcase_lane_01",
-                scopeKind: .lane,
-                scopeId: showcaseSessionId,
-                botId: "bot_architect",
-                matchedRule: "git_push_feature",
-                targetScope: "feat/ios-*",
-                grantedBy: "owner",
-                createdAt: nowMs - 600_000,
-                expiresAt: nowMs + 2_400_000,
-                usageCount: 3
-            ),
-            ApprovalGrantRecord(
-                id: "grant_showcase_tree_02",
-                scopeKind: .tree,
-                scopeId: showcaseSessionId,
-                botId: "bot_architect",
-                matchedRule: "pnpm_test_targeted",
-                targetScope: "apps/ios/**",
-                grantedBy: "owner",
-                createdAt: nowMs - 1_200_000,
-                expiresAt: nowMs + 5_400_000,
-                usageCount: 5
-            ),
-        ]
-
         let showcaseDrainStatus: HubDrainStatus = (route == .hubMaintenance)
             ? HubDrainStatus(
                 ok: true,
@@ -2031,7 +2004,6 @@ enum DemoShowcaseFixtures {
 
         store.loadArenaAndGovernanceShowcaseFixtures(
             races: showcaseRaces,
-            approvalGrants: showcaseGrants,
             hubDrainStatus: showcaseDrainStatus,
             hubLifecycleStatus: showcaseLifecycleStatus
         )

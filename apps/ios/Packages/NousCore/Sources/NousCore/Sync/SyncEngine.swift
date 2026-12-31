@@ -410,6 +410,7 @@ public actor SyncEngine {
         title: String? = nil,
         pinned: Bool? = nil,
         archived: Bool? = nil,
+        permissionMode: String? = nil,
         includeSubtree: Bool? = nil,
         cancelPendingWakeups: Bool? = nil
     ) async throws -> SessionSummary {
@@ -417,6 +418,7 @@ public actor SyncEngine {
             let title: String?
             let pinned: Bool?
             let archived: Bool?
+            let permissionMode: String?
             let includeSubtree: Bool?
             let cancelPendingWakeups: Bool?
         }
@@ -431,6 +433,7 @@ public actor SyncEngine {
                     title: title,
                     pinned: pinned,
                     archived: archived,
+                    permissionMode: permissionMode,
                     includeSubtree: includeSubtree,
                     cancelPendingWakeups: cancelPendingWakeups
                 ),
@@ -640,12 +643,12 @@ public actor SyncEngine {
         idempotencyKey: String? = nil
     ) async throws {
         var effectiveDecision = decision
-        if approval.isHardL2 && (decision == .allowSession || decision == .allowTree) {
+        if approval.isNonCacheableRedline && decision == .allowSession {
             effectiveDecision = .allowOnce
         }
-        if approval.isHardL2 && effectiveDecision != .reject && requireBiometricsForHardL2 {
+        if approval.isNonCacheableRedline && effectiveDecision != .reject && requireBiometricsForHardL2 {
             let auth = await biometricGuard.authorizeHardL2Approval(
-                reason: "Authorize Hard L2 action: \(approval.matchedRule ?? approval.toolName)"
+                reason: "Authorize security redline action: \(approval.matchedRule ?? approval.toolName)"
             )
             switch auth {
             case .authenticated, .unavailableFallbackAllowed:

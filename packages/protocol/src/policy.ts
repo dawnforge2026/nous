@@ -168,206 +168,44 @@ export const MatchedInvariantGuardSchema = z.object({
 export type MatchedInvariantGuard = z.infer<typeof MatchedInvariantGuardSchema>;
 
 /**
- * Immutable Hard L2 rules (`denyAllowSession: true`, MUST confirm every time).
- * `ruleOverrides` can NEVER downgrade any rule in this set (strictly monotonic).
+ * Non-bypassable Hub redline rule IDs that can NEVER be cached via `allow_session`
+ * (even under `full_access`):
+ * 1. Outbound IM channel sends (`nous_channel_send`)
+ * 2. CUA personal `protectedDevices` / sensitive credential apps (`mobile_protected_device`, `mobile_sensitive_app`)
+ * 3. Explicit Hub Lifecycle Guard Hooks (`hub_hook:*`)
  */
-export const HARD_L2_RULE_IDS = [
-  "privilege_escalation",
-  "git_push_dangerous",
-  "git_reset_hard",
-  "git_clean_force",
-  "remote_script_pipe_shell",
-  "remote_script_process_sub",
-  "remote_script_eval",
-  "system_destructive_cmd",
-  "chmod_recursive_777",
-  "sql_destructive_ddl",
-  "ifs_obfuscated_high_risk_cmd",
-  "rm_unquoted_expansion",
+const NON_CACHEABLE_HUB_REDLINE_SET: ReadonlySet<string> = new Set([
   "nous_channel_send",
   "hub_tool:nous_channel_send",
   "mobile_protected_device",
   "mobile_sensitive_app",
-] as const;
-
-const HARD_L2_RULE_SET: ReadonlySet<string> = new Set(HARD_L2_RULE_IDS);
+]);
 
 /**
- * Configurable Soft L2 rules (support scoped `allow_session` / `allow_tree` grants
- * and declarative Node/Bot `ruleOverrides`).
+ * Returns `true` when `matchedRule` belongs to one of the immutable non-cacheable Hub redlines
+ * (always requires single-use Owner confirmation).
  */
-export const SOFT_L2_RULE_IDS = [
-  "git_push_feature",
-  "rm_recursive_force",
-  "powershell_remove_item_force",
-  "windows_rmdir_s",
-  "unclosed_shell_quote",
-  "nous_lifecycle_manage",
-  "hub_tool:nous_lifecycle_manage",
-  "hub_tool:nous_computer_launch_app",
-  "hub_tool:nous_worktree_remove",
-  "hub_tool:nous_browser_act:upload",
-  "mobile_device_read",
-  "mobile_device_write",
-] as const;
-
-export const DEFAULT_PROTECTED_BRANCH_PATTERNS = [
-  "main",
-  "master",
-  "dev",
-  "develop",
-  "release/*",
-  "online*",
-] as const;
-
-/**
- * Returns `true` when `matchedRule` belongs to the immutable Hard L2 tier
- * (never cacheable via `allow_session`/`allow_tree`, never downgradable via `ruleOverrides`).
- */
-export function isHardL2Rule(matchedRule: string | undefined | null): boolean {
+export function isNonCacheableHubRedline(matchedRule: string | undefined | null): boolean {
   const norm = matchedRule?.trim();
   if (!norm) return false;
-  if (HARD_L2_RULE_SET.has(norm)) return true;
-  if (
-    norm.startsWith("hub_tool:nous_channel_send:") ||
-    norm.startsWith("hub_hook:") ||
-    norm.startsWith("invariant_guard:")
-  ) {
+  if (NON_CACHEABLE_HUB_REDLINE_SET.has(norm)) return true;
+  if (norm.startsWith("hub_tool:nous_channel_send:") || norm.startsWith("hub_hook:")) {
     return true;
   }
   return false;
 }
 
-/**
- * Parses a structured `grantScopeHint` (e.g. `rule:git_push_feature:fix/foo` or `rule:rm_recursive_force`)
- * into its `targetScope` string (defaults to `"*"` when unscoped).
- */
-export function parseApprovalTargetScope(
-  matchedRule: string | undefined | null,
-  grantScopeHint: string | undefined | null,
-): string {
-  const hint = grantScopeHint?.trim();
-  const rule = matchedRule?.trim();
-  if (!hint) return "*";
-  if (rule) {
-    const prefix = `rule:${rule}:`;
-    if (hint.startsWith(prefix)) {
-      const rest = hint.slice(prefix.length).trim();
-      return rest.length > 0 ? rest : "*";
-    }
-    if (hint === `rule:${rule}`) {
-      return "*";
-    }
-  }
-  if (hint.startsWith("rule:")) {
-    const afterRule = hint.slice("rule:".length);
-    const colonIdx = afterRule.indexOf(":");
-    if (colonIdx >= 0) {
-      const rest = afterRule.slice(colonIdx + 1).trim();
-      return rest.length > 0 ? rest : "*";
-    }
-    return "*";
-  }
-  return hint;
-}
+/** @deprecated Alias kept for backward compatibility; use `isNonCacheableHubRedline`. */
+export const isHardL2Rule = isNonCacheableHubRedline;
 
-/**
- * Formats a canonical `grantScopeHint` string from `matchedRule` and optional `targetScope`.
- */
-export function formatApprovalGrantScopeHint(
-  matchedRule: string,
-  targetScope?: string | null,
-): string {
-  const cleanRule = matchedRule.trim();
-  const cleanTarget = targetScope?.trim();
-  if (!cleanTarget || cleanTarget === "*") {
-    return `rule:${cleanRule}`;
-  }
-  return `rule:${cleanRule}:${cleanTarget}`;
-}
-
+/** @deprecated Retained for backward-compatible parsing of legacy Bot/Node configs. */
 export const ApprovalRulesConfigSchema = z.object({
   safeCleanRoots: z.array(z.string().min(1)).default([]),
-  protectedBranchPatterns: z
-    .array(z.string().min(1))
-    .default([...DEFAULT_PROTECTED_BRANCH_PATTERNS]),
+  protectedBranchPatterns: z.array(z.string().min(1)).default([]),
   ruleOverrides: z.record(z.string().min(1), ApprovalRuleOverrideSchema).default({}),
 });
 export type ApprovalRulesConfig = z.infer<typeof ApprovalRulesConfigSchema>;
 export type ApprovalRulesConfigInput = z.input<typeof ApprovalRulesConfigSchema>;
-
-/**
- * Monotonic sanitizer for `ruleOverrides`: Hard L2 rules can NEVER be downgraded
- * below `"hard_l2"`. Returns sanitized overrides plus any rejected Hard L2 rule IDs.
- */
-export function inspectApprovalRuleOverrides(
-  overrides: Record<string, ApprovalRuleOverride> | undefined,
-): {
-  sanitized: Record<string, ApprovalRuleOverride>;
-  blockedHardL2Downgrades: string[];
-} {
-  const sanitized: Record<string, ApprovalRuleOverride> = {};
-  const blockedHardL2Downgrades: string[] = [];
-  for (const [rawRule, mode] of Object.entries(overrides ?? {})) {
-    const rule = rawRule.trim();
-    if (!rule) continue;
-    if (isHardL2Rule(rule) && mode !== "hard_l2") {
-      blockedHardL2Downgrades.push(rule);
-      sanitized[rule] = "hard_l2";
-      continue;
-    }
-    sanitized[rule] = mode;
-  }
-  return { sanitized, blockedHardL2Downgrades };
-}
-
-/**
- * Merges Node-level and Bot-level `ApprovalRulesConfig` with strict monotonic protection:
- * - `safeCleanRoots`: deduplicated union (Node + Bot)
- * - `protectedBranchPatterns`: deduplicated union (defaults + Node + Bot, so Bot can only add or keep protection)
- * - `ruleOverrides`: Bot overrides Soft L2 defaults from Node; Hard L2 rules remain immutable `"hard_l2"`.
- */
-export function mergeApprovalRulesConfig(
-  nodeRules?: ApprovalRulesConfig | null,
-  botRules?: ApprovalRulesConfig | null,
-): ApprovalRulesConfig {
-  const safeCleanRoots = [
-    ...new Set(
-      [...(nodeRules?.safeCleanRoots ?? []), ...(botRules?.safeCleanRoots ?? [])]
-        .map((r) => r.trim())
-        .filter(Boolean),
-    ),
-  ];
-
-  const basePatterns =
-    nodeRules?.protectedBranchPatterns && nodeRules.protectedBranchPatterns.length > 0
-      ? nodeRules.protectedBranchPatterns
-      : [...DEFAULT_PROTECTED_BRANCH_PATTERNS];
-  const botPatterns =
-    botRules?.protectedBranchPatterns && botRules.protectedBranchPatterns.length > 0
-      ? botRules.protectedBranchPatterns
-      : [];
-  const protectedBranchPatterns = [
-    ...new Set(
-      [...basePatterns, ...botPatterns].map((p) => p.trim()).filter(Boolean),
-    ),
-  ];
-
-  const mergedRawOverrides: Record<string, ApprovalRuleOverride> = {
-    ...(nodeRules?.ruleOverrides ?? {}),
-    ...(botRules?.ruleOverrides ?? {}),
-  };
-  const { sanitized } = inspectApprovalRuleOverrides(mergedRawOverrides);
-
-  return {
-    safeCleanRoots,
-    protectedBranchPatterns:
-      protectedBranchPatterns.length > 0
-        ? protectedBranchPatterns
-        : [...DEFAULT_PROTECTED_BRANCH_PATTERNS],
-    ruleOverrides: sanitized,
-  };
-}
 
 export const ApprovalGrantRecordSchema = z.object({
   id: z.string().min(1),

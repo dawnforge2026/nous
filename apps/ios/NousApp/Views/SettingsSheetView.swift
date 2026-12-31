@@ -167,10 +167,6 @@ struct SettingsSheetView: View {
         return me.scopes.contains("admin")
     }
 
-    private var activeGrantsCount: Int {
-        store.activeApprovalGrants.filter { !$0.isExpired() }.count
-    }
-
     var body: some View {
         NavigationStack(path: $navPath) {
             Form {
@@ -221,10 +217,8 @@ struct SettingsSheetView: View {
                         settingsCategoryRow(
                             icon: "checkmark.shield.fill",
                             tint: NousTheme.delegation,
-                            title: L10n.t("Security & Approvals", "安全与授权管理"),
-                            subtitle: securityRowSubtitle,
-                            badgeText: activeGrantsCount > 0 ? "\(activeGrantsCount)" : nil,
-                            badgeTint: NousTheme.warn
+                            title: L10n.t("Security & Redlines", "安全与红线保护"),
+                            subtitle: securityRowSubtitle
                         )
                     }
                     .listRowBackground(NousTheme.cardBackground)
@@ -856,17 +850,65 @@ struct SettingsSheetView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    // MARK: - Sub-View 3: Security & Approvals
+    // MARK: - Sub-View 3: Security & Redlines
 
     private var securityAndApprovalsSubView: some View {
         Form {
-            Section(L10n.t("Biometric Guard & Approvals", "生物识别与授权")) {
-                Toggle(L10n.t("Require Face ID for Hard L2 Approvals", "高危 L2 审批要求面容 ID 验证"), isOn: $store.requireFaceIdForHardL2)
-                if store.activeHub != nil {
-                    SettingsApprovalGrantsLinkRow(store: store)
-                }
+            Section {
+                Toggle(
+                    L10n.t("Require Face ID for Security Redlines", "安全红线操作要求面容 ID 验证"),
+                    isOn: $store.requireFaceIdForHardL2
+                )
+                .accessibilityIdentifier("settings-faceid-redlines-toggle")
+            } header: {
+                Text(L10n.t("Biometric Guard", "生物识别保护"))
+            } footer: {
+                Text(L10n.t(
+                    "Protects single-use non-cacheable redline confirmations and destructive Hub maintenance.",
+                    "为不可缓存的安全红线单次确认与高危 Hub 维护操作提供面容 ID 门禁。"
+                ))
             }
             .listRowBackground(NousTheme.cardBackground)
+
+            Section {
+                securityRedlineSummaryRow(
+                    icon: "paperplane.fill",
+                    tint: NousTheme.danger,
+                    title: L10n.t("Outbound Channel Confirmation", "外发消息通道单次确认"),
+                    subtitle: L10n.t(
+                        "Sending external IM messages (nous_channel_send) always requires single-use confirmation.",
+                        "通过 nous_channel_send 向外部 IM 通道发送消息始终需要逐次确认，不可会话缓存。"
+                    )
+                )
+                securityRedlineSummaryRow(
+                    icon: "lock.shield.fill",
+                    tint: NousTheme.warn,
+                    title: L10n.t("Protected Devices & Credential Denylist", "个人受保护设备与凭据应用黑名单"),
+                    subtitle: L10n.t(
+                        "Personal protectedDevices and credential/password-manager apps remain enforced on Hub & Node.",
+                        "个人受保护设备（protectedDevices）与密码管理器/凭据应用黑名单在 Hub 与节点侧强制生效。"
+                    )
+                )
+                securityRedlineSummaryRow(
+                    icon: "bolt.shield.fill",
+                    tint: NousTheme.delegation,
+                    title: L10n.t("Lifecycle Guard Hooks", "生命周期守卫钩子"),
+                    subtitle: L10n.t(
+                        "Explicit Hub Lifecycle Guard Hooks (hub_hook:*) always require single-use owner confirmation.",
+                        "显式配置的 Hub 生命周期守卫钩子（hub_hook:*）始终要求所有者逐次确认。"
+                    )
+                )
+            } header: {
+                Text(L10n.t("Hub Security Redlines", "Hub 三条不可绕过红线"))
+            } footer: {
+                Text(L10n.t(
+                    "Active across all session permission modes (Full Access, Auto Edit, Ask, Read Only).",
+                    "在全部会话权限模式（完全访问 / 自动编辑 / 每次询问 / 只读）下始终生效。"
+                ))
+            }
+            .listRowBackground(NousTheme.cardBackground)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("settings-security-redlines-section")
 
             if !store.pairedDevices.isEmpty {
                 Section {
@@ -886,8 +928,33 @@ struct SettingsSheetView: View {
             }
         }
         .nousGroupedFormStyle()
-        .navigationTitle(L10n.t("Security & Approvals", "安全与授权管理"))
+        .navigationTitle(L10n.t("Security & Redlines", "安全与红线保护"))
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func securityRedlineSummaryRow(
+        icon: String,
+        tint: Color,
+        title: String,
+        subtitle: String
+    ) -> some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+                .frame(width: 26, height: 26)
+                .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     // MARK: - Sub-View 4: Preferences, Local Storage & Connection Diagnostics
@@ -1862,7 +1929,7 @@ private struct BarkPushSettingsView: View {
                             .accessibilityIdentifier("settings-quiet-hours-end")
 
                             Toggle(
-                                L10n.t("Allow Hard L2 Approvals to Bypass DND", "高危 L2 审批允许穿透免打扰"),
+                                L10n.t("Allow Security Redline Alerts to Bypass DND", "安全红线确认允许穿透免打扰"),
                                 isOn: $form.quietBypassHardL2
                             )
                             .font(.footnote)

@@ -30,7 +30,6 @@ import { getSessionDerivedStateMeta } from "../../lib/rollover-chains.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { useOptionalConfirm } from "../ConfirmDialog.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
-import { ActiveApprovalGrantsCard } from "./ActiveApprovalGrantsCard.js";
 
 export interface InspectorInfoPaneProps {
   active: boolean;
@@ -385,14 +384,6 @@ export function InspectorInfoPane({
             </div>
           )}
         </div>
-      )}
-
-      {session && (
-        <ActiveApprovalGrantsCard
-          active={active}
-          hubUrl={hubUrl}
-          sessionId={session.id}
-        />
       )}
 
       {project && !session && (

@@ -109,59 +109,18 @@ export const MCP_TOOL_GROUP_META: Record<McpToolGroup, { label: string; descript
   browser: { label: "Browser", description: "远端浏览器操控与人工接管" },
   computer: { label: "Computer", description: "原生桌面 CUA 操控（需集群节点可用）" },
   mobile: { label: "Mobile", description: "移动设备 CUA 操控（Android / iOS / HarmonyOS 模拟器与真机）" },
-  channel: { label: "Channel", description: "IM 外部通道消息外发（L2 审批）" },
+  channel: { label: "Channel", description: "IM 外部通道消息外发（单次确认红线）" },
   scheduling: { label: "Scheduling", description: "一次性延迟自唤醒定时器" },
   decisions: { label: "Decisions", description: "结构化人工决策卡片 (nous_ask_decision)" },
   lifecycle: {
     label: "Lifecycle (Opt-In)",
-    description: "特权自升级/自重启 (nous_lifecycle_manage，默认关闭，默认 Soft L2 审批)",
+    description: "特权自升级/自重启 (nous_lifecycle_manage，默认关闭，需显式开启)",
   },
 };
 
-export const MCP_TOOL_GROUP_PRESETS: Record<
-  "all" | "coordinator" | "coder" | "ops-cua" | "readonly",
-  { label: string; groups: readonly McpToolGroup[] }
-> = {
-  all: { label: "全部 (All)", groups: DEFAULT_MCP_TOOL_GROUPS },
-  coordinator: {
-    label: "Coordinator",
-    groups: ["core", "delegation", "workstream", "channel", "scheduling", "decisions"],
-  },
-  coder: {
-    label: "Coder",
-    groups: ["core", "workstream", "git", "scheduling", "decisions"],
-  },
-  "ops-cua": {
-    label: "Ops / CUA",
-    groups: ["core", "browser", "computer", "mobile", "channel", "scheduling", "decisions"],
-  },
-  readonly: { label: "Read-only", groups: ["core"] },
-};
-
-export type ApprovalDecision = "allow_once" | "allow_session" | "allow_tree" | "reject";
+export type ApprovalDecision = "allow_once" | "allow_session" | "reject";
 export type ApprovalRiskTier = "hard_l2" | "soft_l2";
-export type ApprovalRuleOverrideMode =
-  | "allow_l1"
-  | "ask_once"
-  | "ask_session"
-  | "ask_tree"
-  | "hard_l2";
 export type ApprovalGrantScopeKind = "lane" | "tree" | "bot";
-
-export const DEFAULT_PROTECTED_BRANCH_PATTERNS: readonly string[] = [
-  "main",
-  "master",
-  "dev",
-  "develop",
-  "release/*",
-  "online*",
-];
-
-export interface ApprovalRulesConfig {
-  safeCleanRoots: string[];
-  protectedBranchPatterns: string[];
-  ruleOverrides: Record<string, ApprovalRuleOverrideMode>;
-}
 
 export interface ApprovalGrantRecord {
   id: string;
@@ -241,12 +200,106 @@ export interface CronRunsResponse {
 
 export type SessionPermissionMode = "full_access" | "auto_edit" | "ask" | "read_only";
 
+export const SESSION_PERMISSION_MODES: readonly SessionPermissionMode[] = [
+  "full_access",
+  "auto_edit",
+  "ask",
+  "read_only",
+];
+
 export const SESSION_PERMISSION_MODE_RANK: Readonly<Record<SessionPermissionMode, number>> = {
   read_only: 0,
   ask: 1,
   auto_edit: 2,
   full_access: 3,
 };
+
+export const SESSION_PERMISSION_MODE_META: Readonly<
+  Record<SessionPermissionMode, { shortLabel: string; label: string; description: string }>
+> = {
+  full_access: {
+    shortLabel: "Full Access",
+    label: "Full Access · 完全访问",
+    description: "Owner 默认模式：本地编辑与命令直接交由原生 Harness 放行，Hub 3 条硬红线仍强制确认。",
+  },
+  auto_edit: {
+    shortLabel: "Auto Edit",
+    label: "Auto Edit · 自动编辑",
+    description: "自动允许文件读取与代码编辑；执行 Shell 命令时弹出人工确认。",
+  },
+  ask: {
+    shortLabel: "Ask",
+    label: "Ask · 每次确认",
+    description: "自动允许只读检索；文件写入编辑与 Shell 命令执行均需人工确认。",
+  },
+  read_only: {
+    shortLabel: "Read Only",
+    label: "Read Only · 只读",
+    description: "严格只读模式：仅允许读取与检索，硬拒绝一切文件写入、命令执行及外部写操作。",
+  },
+};
+
+export function resolveBotPermissionMode(
+  bot?: Pick<BotSummary, "permissionMode" | "permissionPolicy" | "acpPermissionPolicy"> | null,
+): SessionPermissionMode {
+  if (bot?.permissionPolicy?.trim().toUpperCase() === "L0") {
+    return "read_only";
+  }
+  const rawMode = bot?.permissionMode;
+  if (
+    rawMode === "full_access" ||
+    rawMode === "auto_edit" ||
+    rawMode === "ask" ||
+    rawMode === "read_only"
+  ) {
+    return rawMode;
+  }
+  if (bot?.acpPermissionPolicy === "strict_ask") {
+    return "ask";
+  }
+  return "full_access";
+}
+
+export function isSessionNonOwnerLocked(
+  session?: Pick<SessionSummary, "ownerLockedReadonly" | "source"> | null,
+): boolean {
+  if (!session) return false;
+  if (session.ownerLockedReadonly) return true;
+  if (
+    typeof session.source === "string" &&
+    /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(session.source)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveSessionEffectivePermissionMode(
+  session?: Pick<SessionSummary, "permissionMode" | "ownerLockedReadonly" | "source"> | null,
+  bot?: Pick<BotSummary, "permissionMode" | "permissionPolicy" | "acpPermissionPolicy"> | null,
+): SessionPermissionMode {
+  if (isSessionNonOwnerLocked(session)) return "read_only";
+  const raw = session?.permissionMode;
+  if (raw === "full_access" || raw === "auto_edit" || raw === "ask" || raw === "read_only") {
+    return raw;
+  }
+  return resolveBotPermissionMode(bot);
+}
+
+export function formatPermissionModeBadge(mode: SessionPermissionMode): {
+  mode: SessionPermissionMode;
+  shortLabel: string;
+  fullLabel: string;
+  badgeClass: string;
+} {
+  const meta = SESSION_PERMISSION_MODE_META[mode];
+  return {
+    mode,
+    shortLabel: meta.shortLabel,
+    fullLabel: `${meta.label} — ${meta.description}`,
+    badgeClass: mode === "read_only" ? "ui-badge-warn" : "",
+  };
+}
 
 export interface BotSummary {
   id: string;
@@ -261,7 +314,6 @@ export interface BotSummary {
   permissionPolicy: string;
   permissionMode?: SessionPermissionMode;
   acpPermissionPolicy?: "auto_l1" | "strict_ask" | "bypass";
-  approvalRules?: ApprovalRulesConfig;
   maxDelegationDepth?: number;
   tokenBudgetPerRoot?: number;
   homeDir: string;
@@ -5675,113 +5727,19 @@ export async function revokeClientDevice(
   );
 }
 
-// ---------- Wave A1: Approval Engine Grants & Fine-Grained Rules ----------
+// ---------- Session Permission Mode & Hub Maintenance / Drain Lifecycle ----------
 
-export async function fetchApprovalGrants(
+export async function updateSessionPermissionMode(
   hubUrl: string,
-  filter?: {
-    sessionId?: string;
-    botId?: string;
-    scopeKind?: ApprovalGrantScopeKind;
-    scopeId?: string;
-    includeExpired?: boolean;
-    signal?: AbortSignal;
-  },
-): Promise<{ grants: ApprovalGrantRecord[] }> {
-  const qs = new URLSearchParams();
-  if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
-  if (filter?.botId) qs.set("botId", filter.botId);
-  if (filter?.scopeKind) qs.set("scopeKind", filter.scopeKind);
-  if (filter?.scopeId) qs.set("scopeId", filter.scopeId);
-  if (filter?.includeExpired) qs.set("includeExpired", "true");
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  return await hubFetch<{ grants: ApprovalGrantRecord[] }>(
+  sessionId: string,
+  permissionMode: SessionPermissionMode | null,
+): Promise<{ session: SessionSummary }> {
+  return await hubFetch<{ session: SessionSummary }>(
     hubUrl,
-    `/api/v1/approval-grants${suffix}`,
-    filter?.signal ? { signal: filter.signal } : undefined,
-  );
-}
-
-export async function revokeApprovalGrant(
-  hubUrl: string,
-  grantId: string,
-): Promise<{ ok: boolean; id: string; revoked: boolean }> {
-  return await hubFetch<{ ok: boolean; id: string; revoked: boolean }>(
-    hubUrl,
-    `/api/v1/approval-grants/${encodeURIComponent(grantId)}`,
-    { method: "DELETE" },
-  );
-}
-
-export async function updateBotApprovalRules(
-  hubUrl: string,
-  botId: string,
-  approvalRules: ApprovalRulesConfig | null,
-): Promise<{ ok: boolean; botId: string; approvalRules: ApprovalRulesConfig; bot: BotSummary }> {
-  return await hubFetch<{
-    ok: boolean;
-    botId: string;
-    approvalRules: ApprovalRulesConfig;
-    bot: BotSummary;
-  }>(hubUrl, `/api/v1/bots/${encodeURIComponent(botId)}/approval-rules`, {
-    method: "POST",
-    body: JSON.stringify({ approvalRules }),
-  });
-}
-
-// ---------- L2 Policy Simulator & Hub Maintenance / Drain Lifecycle ----------
-
-export interface PolicySimulationRequest {
-  toolName: string;
-  input?: Record<string, unknown>;
-  command?: string;
-  filePath?: string;
-  sessionId?: string;
-  permissionLevel?: "L0" | "L1" | "L2";
-}
-
-export interface PolicySimulationMatchedRule {
-  layer:
-    | "permission_policy"
-    | "tool_group"
-    | "invariant_guard"
-    | "lifecycle_hook"
-    | "approval_grant"
-    | "approval_rules"
-    | "acp_policy"
-    | "hub_controlled_tool";
-  ruleId: string;
-  action: "allow" | "ask_l2" | "deny" | "observe";
-  detail: string;
-  riskTier?: ApprovalRiskTier;
-}
-
-export interface PolicySimulationResult {
-  ok: true;
-  botId: string;
-  botName: string;
-  toolName: string;
-  verdict: "allow" | "ask_l2" | "deny";
-  effectiveLevel: "L0" | "L1" | "L2";
-  winningLayer: PolicySimulationMatchedRule["layer"];
-  reason: string;
-  matchedGrant?: ApprovalGrantRecord;
-  matchedRules: PolicySimulationMatchedRule[];
-}
-
-export async function simulateBotPolicy(
-  hubUrl: string,
-  botId: string,
-  req: PolicySimulationRequest,
-  signal?: AbortSignal,
-): Promise<PolicySimulationResult> {
-  return await hubFetch<PolicySimulationResult>(
-    hubUrl,
-    `/api/v1/bots/${encodeURIComponent(botId)}/policy/simulate`,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
     {
-      method: "POST",
-      body: JSON.stringify(req),
-      ...(signal ? { signal } : {}),
+      method: "PATCH",
+      body: JSON.stringify({ permissionMode }),
     },
   );
 }

@@ -820,7 +820,9 @@ public struct BotSummary: Codable, Sendable, Equatable, Identifiable {
     public let defaultProvider: String
     public let defaultModel: String
     public let defaultEffort: String?
+    public let permissionMode: String?
     public let permissionPolicy: String?
+    public let acpPermissionPolicy: String?
     public let homeDir: String?
     public let updatedAt: Int64?
 
@@ -834,7 +836,9 @@ public struct BotSummary: Codable, Sendable, Equatable, Identifiable {
         defaultProvider: String = "",
         defaultModel: String = "",
         defaultEffort: String? = nil,
+        permissionMode: String? = nil,
         permissionPolicy: String? = nil,
+        acpPermissionPolicy: String? = nil,
         homeDir: String? = nil,
         updatedAt: Int64? = nil
     ) {
@@ -847,9 +851,55 @@ public struct BotSummary: Codable, Sendable, Equatable, Identifiable {
         self.defaultProvider = defaultProvider
         self.defaultModel = defaultModel
         self.defaultEffort = defaultEffort
+        self.permissionMode = permissionMode
         self.permissionPolicy = permissionPolicy
+        self.acpPermissionPolicy = acpPermissionPolicy
         self.homeDir = homeDir
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, slug, description, defaultProjectId, defaultNodeId
+        case defaultProvider, defaultModel, defaultEffort
+        case permissionMode, permissionPolicy, acpPermissionPolicy
+        case homeDir, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.slug = try c.decode(String.self, forKey: .slug)
+        self.description = try c.decodeIfPresent(String.self, forKey: .description)
+        self.defaultProjectId = try c.decodeIfPresent(String.self, forKey: .defaultProjectId)
+        self.defaultNodeId = try c.decodeIfPresent(String.self, forKey: .defaultNodeId) ?? ""
+        self.defaultProvider = try c.decodeIfPresent(String.self, forKey: .defaultProvider) ?? ""
+        self.defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
+        self.defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
+        let rawMode = try c.decodeIfPresent(String.self, forKey: .permissionMode)
+        let rawPolicy = try c.decodeIfPresent(String.self, forKey: .permissionPolicy)
+        let rawAcp = try c.decodeIfPresent(String.self, forKey: .acpPermissionPolicy)
+        self.permissionPolicy = rawPolicy
+        self.acpPermissionPolicy = rawAcp
+        self.permissionMode = SessionPermissionMode.resolve(
+            permissionMode: rawMode,
+            permissionPolicy: rawPolicy,
+            acpPermissionPolicy: rawAcp,
+            fallback: .fullAccess
+        ).rawValue
+        self.homeDir = try c.decodeIfPresent(String.self, forKey: .homeDir)
+        self.updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt)
+    }
+
+    /// Canonical effective `SessionPermissionMode`, with backward-compatible derivation
+    /// from legacy `permissionPolicy` / `acpPermissionPolicy` (defaulting to `.fullAccess`).
+    public var effectivePermissionMode: SessionPermissionMode {
+        SessionPermissionMode.resolve(
+            permissionMode: permissionMode,
+            permissionPolicy: permissionPolicy,
+            acpPermissionPolicy: acpPermissionPolicy,
+            fallback: .fullAccess
+        )
     }
 }
 
@@ -964,6 +1014,8 @@ public enum SessionPermissionMode: String, Codable, Sendable, Equatable, CaseIte
     case ask = "ask"
     case readOnly = "read_only"
 
+    public static let defaultOwnerMode: SessionPermissionMode = .fullAccess
+
     public var rank: Int {
         switch self {
         case .fullAccess: return 3
@@ -974,8 +1026,39 @@ public enum SessionPermissionMode: String, Codable, Sendable, Equatable, CaseIte
     }
 
     public static func from(_ raw: String?, fallback: SessionPermissionMode = .fullAccess) -> SessionPermissionMode {
-        guard let raw else { return fallback }
-        return SessionPermissionMode(rawValue: raw) ?? fallback
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return fallback
+        }
+        return SessionPermissionMode(rawValue: normalized) ?? fallback
+    }
+
+    /// Backward-compatible derivation of canonical `SessionPermissionMode` from legacy
+    /// `permissionPolicy` / `permissionLevel` (`L0`/`L1`/`L2`) + `acpPermissionPolicy`
+    /// (`auto_l1`/`strict_ask`/`bypass`), matching `@nous/protocol`'s `resolveLegacyPermissionMode`.
+    public static func resolve(
+        permissionMode: String? = nil,
+        permissionPolicy: String? = nil,
+        acpPermissionPolicy: String? = nil,
+        ownerLockedReadonly: Bool? = nil,
+        fallback: SessionPermissionMode = .fullAccess
+    ) -> SessionPermissionMode {
+        if ownerLockedReadonly == true {
+            return .readOnly
+        }
+        let normalizedPolicy = permissionPolicy?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if normalizedPolicy == "L0" {
+            return .readOnly
+        }
+        if let normalizedMode = permissionMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let parsed = SessionPermissionMode(rawValue: normalizedMode) {
+            return parsed
+        }
+        let normalizedAcp = acpPermissionPolicy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedAcp == "strict_ask" {
+            return .ask
+        }
+        return fallback
     }
 }
 
@@ -1131,6 +1214,108 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         self.activeTurnStartedAt = activeTurnStartedAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, botId, nodeId, parentSessionId, rootSessionId, edgeKind
+        case logicalLaneId, delegationDepth, title, projectId, workstreamId
+        case worktreePath, branchName, provider, model, effort, currentModeId
+        case permissionMode, ownerLockedReadonly, extraConfigOptions
+        case contextWindowTokens, lastTurnInputTokens, lastTurnContextTokens, peakContextTokens
+        case generation, status, derivedState
+        case pendingWakeupsCount, nextWakeupAt, activeDelegationsCount, pendingAttentionCount
+        case turnCount, stepCount, totalInputTokens, totalCachedTokens, totalOutputTokens
+        case rolledOverTo, latestPlan, planSummary, archived, pinned
+        case firstUserPreview, lastMessagePreview, activeTurnStartedAt, createdAt, updatedAt
+    }
+
+    private enum LegacyPermissionKeys: String, CodingKey {
+        case permissionPolicy
+        case permissionLevel
+        case acpPermissionPolicy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        self.id = id
+        self.botId = try c.decode(String.self, forKey: .botId)
+        self.nodeId = try c.decode(String.self, forKey: .nodeId)
+        self.parentSessionId = try c.decodeIfPresent(String.self, forKey: .parentSessionId)
+        self.rootSessionId = try c.decodeIfPresent(String.self, forKey: .rootSessionId) ?? id
+        self.edgeKind = try c.decodeIfPresent(String.self, forKey: .edgeKind)
+        self.logicalLaneId = try c.decodeIfPresent(String.self, forKey: .logicalLaneId)
+        self.delegationDepth = try c.decodeIfPresent(Int.self, forKey: .delegationDepth)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        self.workstreamId = try c.decodeIfPresent(String.self, forKey: .workstreamId)
+        self.worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
+        self.branchName = try c.decodeIfPresent(String.self, forKey: .branchName)
+        self.provider = try c.decode(String.self, forKey: .provider)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        self.currentModeId = try c.decodeIfPresent(String.self, forKey: .currentModeId)
+        let ownerLocked = try c.decodeIfPresent(Bool.self, forKey: .ownerLockedReadonly)
+        self.ownerLockedReadonly = ownerLocked
+        let decodedMode = try c.decodeIfPresent(String.self, forKey: .permissionMode)
+        if ownerLocked == true {
+            self.permissionMode = SessionPermissionMode.readOnly.rawValue
+        } else if let decodedMode, SessionPermissionMode(rawValue: decodedMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) != nil {
+            self.permissionMode = decodedMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyPermissionKeys.self)
+            let legacyPolicy = (try? legacy.decodeIfPresent(String.self, forKey: .permissionLevel))
+                ?? (try? legacy.decodeIfPresent(String.self, forKey: .permissionPolicy))
+            let legacyAcp = try? legacy.decodeIfPresent(String.self, forKey: .acpPermissionPolicy)
+            if legacyPolicy != nil || legacyAcp != nil {
+                self.permissionMode = SessionPermissionMode.resolve(
+                    permissionMode: nil,
+                    permissionPolicy: legacyPolicy,
+                    acpPermissionPolicy: legacyAcp,
+                    ownerLockedReadonly: ownerLocked,
+                    fallback: .fullAccess
+                ).rawValue
+            } else {
+                self.permissionMode = nil
+            }
+        }
+        self.extraConfigOptions = try c.decodeIfPresent([String: String].self, forKey: .extraConfigOptions)
+        self.contextWindowTokens = try c.decodeIfPresent(Int.self, forKey: .contextWindowTokens)
+        self.lastTurnInputTokens = try c.decodeIfPresent(Int.self, forKey: .lastTurnInputTokens)
+        self.lastTurnContextTokens = try c.decodeIfPresent(Int.self, forKey: .lastTurnContextTokens)
+        self.peakContextTokens = try c.decodeIfPresent(Int.self, forKey: .peakContextTokens)
+        self.generation = try c.decodeIfPresent(Int.self, forKey: .generation) ?? 1
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "idle"
+        self.derivedState = try c.decodeIfPresent(SessionDerivedState.self, forKey: .derivedState)
+        self.pendingWakeupsCount = try c.decodeIfPresent(Int.self, forKey: .pendingWakeupsCount)
+        self.nextWakeupAt = try c.decodeIfPresent(Int64.self, forKey: .nextWakeupAt)
+        self.activeDelegationsCount = try c.decodeIfPresent(Int.self, forKey: .activeDelegationsCount)
+        self.pendingAttentionCount = try c.decodeIfPresent(Int.self, forKey: .pendingAttentionCount)
+        self.turnCount = try c.decodeIfPresent(Int.self, forKey: .turnCount) ?? 0
+        self.stepCount = try c.decodeIfPresent(Int.self, forKey: .stepCount) ?? 0
+        self.totalInputTokens = try c.decodeIfPresent(Int.self, forKey: .totalInputTokens) ?? 0
+        self.totalCachedTokens = try c.decodeIfPresent(Int.self, forKey: .totalCachedTokens) ?? 0
+        self.totalOutputTokens = try c.decodeIfPresent(Int.self, forKey: .totalOutputTokens) ?? 0
+        self.rolledOverTo = try c.decodeIfPresent(String.self, forKey: .rolledOverTo)
+        self.latestPlan = try c.decodeIfPresent(SessionPlanSnapshot.self, forKey: .latestPlan)
+        self.planSummary = try c.decodeIfPresent(MobilePlanSummary.self, forKey: .planSummary)
+        self.archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        self.pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        self.firstUserPreview = try c.decodeIfPresent(String.self, forKey: .firstUserPreview)
+        self.lastMessagePreview = try c.decodeIfPresent(String.self, forKey: .lastMessagePreview)
+        self.activeTurnStartedAt = try c.decodeIfPresent(Int64.self, forKey: .activeTurnStartedAt)
+        self.createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt) ?? 0
+        self.updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+    }
+
+    /// Canonical effective permission mode for this session, respecting non-owner read-only locks
+    /// and falling back to the Bot's effective permission mode (or `.fullAccess` owner default).
+    public func effectivePermissionMode(bot: BotSummary? = nil) -> SessionPermissionMode {
+        if ownerLockedReadonly == true {
+            return .readOnly
+        }
+        let fallback = bot?.effectivePermissionMode ?? .fullAccess
+        return SessionPermissionMode.from(permissionMode, fallback: fallback)
     }
 
     public var effectiveDerivedState: SessionDerivedState {
@@ -1586,11 +1771,31 @@ public enum ApprovalRiskTier: String, Codable, Sendable, Equatable {
     }
 }
 
-public enum ApprovalDecision: String, Codable, Sendable, Equatable {
+public enum ApprovalDecision: String, Codable, Sendable, Equatable, CaseIterable {
     case allowOnce = "allow_once"
     case allowSession = "allow_session"
-    case allowTree = "allow_tree"
     case reject = "reject"
+
+    /// Legacy alias coerced to `.allowSession` for backward compatibility.
+    public static let allowTree: ApprovalDecision = .allowSession
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try container.decode(String.self))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if raw == "allow_tree" {
+            self = .allowSession
+            return
+        }
+        guard let parsed = ApprovalDecision(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid ApprovalDecision value: \(raw)"
+            )
+        }
+        self = parsed
+    }
 }
 
 public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
@@ -1657,8 +1862,14 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
         self.expiresAt = expiresAt
     }
 
+    /// True when this confirmation is a non-cacheable Hub security redline (`denyAllowSession == true`
+    /// or legacy `riskTier == .hardL2`), requiring single-use Owner confirmation (and Face ID when enabled).
+    public var isNonCacheableRedline: Bool {
+        denyAllowSession == true || riskTier == .hardL2
+    }
+
     public var isHardL2: Bool {
-        riskTier == .hardL2 || denyAllowSession == true
+        isNonCacheableRedline
     }
 
     public var isSidechat: Bool {

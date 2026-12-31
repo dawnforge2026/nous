@@ -122,11 +122,32 @@ enum L10n {
         }
     }
 
+    static func permissionMode(_ mode: SessionPermissionMode) -> String {
+        switch mode {
+        case .fullAccess: return t("Full Access", "完全访问")
+        case .autoEdit: return t("Auto Edit", "自动编辑")
+        case .ask: return t("Ask", "每次询问")
+        case .readOnly: return t("Read Only", "只读")
+        }
+    }
+
+    static func permissionModeDescription(_ mode: SessionPermissionMode) -> String {
+        switch mode {
+        case .fullAccess:
+            return t("Default · Full harness access with Hub redlines", "默认 · 完整代理权限，仅保留 Hub 红线")
+        case .autoEdit:
+            return t("Auto-allow reads & edits; ask on shell exec", "自动允许读写文件，执行命令时询问")
+        case .ask:
+            return t("Allow reads; ask on edits & shell exec", "自动允许只读检查，编辑与执行时询问")
+        case .readOnly:
+            return t("Strict read-only inspection only", "严格只读，禁止修改文件与执行写入")
+        }
+    }
+
     static func approvalDecision(_ raw: String) -> String {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "allow_once": return t("Allowed Once", "已单次允许")
-        case "allow_session": return t("Allowed for Session", "已本会话允许")
-        case "allow_tree": return t("Allowed for Task Tree", "已任务树允许")
+        case "allow_once": return t("Confirmed Once", "已单次确认")
+        case "allow_session", "allow_tree": return t("Allowed for Session", "已本会话放行")
         case "reject", "rejected", "deny", "denied": return t("Rejected", "已拒绝")
         case "expired", "timeout": return t("Expired", "已过期")
         default: return raw

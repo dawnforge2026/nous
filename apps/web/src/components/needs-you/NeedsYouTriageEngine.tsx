@@ -51,10 +51,7 @@ import {
   type QuickKnowledgeCapturePrefill,
 } from "../QuickKnowledgeCaptureModal.js";
 import { BrowserTakeoverCard } from "../conversation/BrowserTakeoverCard.js";
-import {
-  shouldShowGrantScopeHint,
-  StructuredApprovalCard,
-} from "../conversation/StructuredApprovalCard.js";
+import { StructuredApprovalCard } from "../conversation/StructuredApprovalCard.js";
 import {
   buildVisibleNeedsYouFilterTabs,
   describeApprovalRiskSummary,
@@ -746,18 +743,18 @@ export function NeedsYouTriageEngine({
               >
                 <div style={{ fontSize: 12.5, fontWeight: 650, display: "flex", alignItems: "center", gap: 6 }}>
                   <ShieldAlert size={14} color="var(--status-warn)" />
-                  <span>L2 人工审批 ({approvals.length})</span>
+                  <span>人工确认 ({approvals.length})</span>
                 </div>
               </div>
 
-              {/* 1-click Soft L2 Batch Approve Bar (HARD INVARIANT: strictly excludes ALL Hard L2 items) */}
+              {/* 1-click Batch Approve Bar (HARD INVARIANT: strictly excludes ALL non-cacheable Hub redlines) */}
               {softApprovals.length > 0 && (
                 <div className="nous-triage-batch-bar" data-testid="needs-you-batch-approve-bar">
                   <div style={{ fontSize: 12, color: "var(--text-secondary)", minWidth: 0, flex: "1 1 200px" }}>
-                    <strong>{softApprovals.length} 项常规审批 (Soft L2)</strong> 支持一键批量放行
+                    <strong>{softApprovals.length} 项可批量确认</strong> 支持一键批量放行
                     {hardApprovals.length > 0 && (
                       <span style={{ color: "var(--status-danger)", marginLeft: 6 }}>
-                        · 已自动排除 {hardApprovals.length} 项高危必审 (Hard L2)
+                        · 已自动排除 {hardApprovals.length} 项单次确认红线
                       </span>
                     )}
                   </div>
@@ -776,7 +773,7 @@ export function NeedsYouTriageEngine({
                     <span>
                       {actions.batchApprovingSoftL2
                         ? "批量放行中..."
-                        : `一键放行 ${softApprovals.length} 项常规审批`}
+                        : `一键放行 ${softApprovals.length} 项`}
                     </span>
                   </button>
                 </div>
@@ -865,7 +862,7 @@ export function NeedsYouTriageEngine({
                     data-triage-card="true"
                     data-triage-key={tKey}
                     data-triage-focused={focusedCardKey === tKey ? "true" : "false"}
-                    data-risk-tier={risk.isHardL2 ? "hard_l2" : "soft_l2"}
+                    data-non-cacheable={risk.isHardL2 ? "true" : "false"}
                     className={`nous-triage-card ${risk.isHardL2 ? "nous-triage-rail-danger" : "nous-triage-rail-warn"}`}
                   >
                     <div
@@ -879,12 +876,6 @@ export function NeedsYouTriageEngine({
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <strong style={{ fontSize: 13.5 }}>{item.toolName}</strong>
-                        <span
-                          className={`ui-badge ${risk.isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`}
-                          data-testid="approval-risk-tier"
-                        >
-                          {risk.isHardL2 ? "高危必审" : "常规审批"}
-                        </span>
                         <span className="ui-badge">{botLabel}</span>
                         {item.edgeKind === "sidechat" && (
                           <span className="ui-badge ui-badge-accent" data-testid="needs-you-sidechat-badge">
@@ -895,14 +886,9 @@ export function NeedsYouTriageEngine({
                           <span
                             className="ui-badge ui-badge-danger mono"
                             data-testid="approval-matched-rule"
-                            title={`触发安全策略规则：${item.matchedRule}`}
+                            title={`触发策略规则：${item.matchedRule}`}
                           >
                             规则: {item.matchedRule}
-                          </span>
-                        )}
-                        {shouldShowGrantScopeHint(item.matchedRule, item.grantScopeHint) && (
-                          <span className="ui-badge mono" data-testid="approval-scope-hint" title="授权作用域提示">
-                            {item.grantScopeHint}
                           </span>
                         )}
                         <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
@@ -992,6 +978,7 @@ export function NeedsYouTriageEngine({
                       <button
                         type="button"
                         className="ui-btn ui-btn-primary ui-btn-sm"
+                        data-testid="approval-allow-once-btn"
                         disabled={isBusy}
                         onClick={() =>
                           void actions.handleResolveApproval(item.approvalId, item.sessionId, "allow_once", item)
@@ -1000,44 +987,27 @@ export function NeedsYouTriageEngine({
                         仅本次允许 <kbd className="nous-kbd" style={{ marginLeft: 4 }}>Y</kbd>
                       </button>
                       {!risk.isHardL2 && (
-                        <>
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-sm"
-                            data-testid="approval-allow-session-btn"
-                            disabled={isBusy}
-                            onClick={() =>
-                              void actions.handleResolveApproval(
-                                item.approvalId,
-                                item.sessionId,
-                                "allow_session",
-                                item,
-                              )
-                            }
-                          >
-                            {item.matchedRule ? `本会话允许同类（${item.matchedRule}）` : "本会话允许同类"}
-                          </button>
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-sm"
-                            data-testid="approval-allow-tree-btn"
-                            disabled={isBusy}
-                            onClick={() =>
-                              void actions.handleResolveApproval(
-                                item.approvalId,
-                                item.sessionId,
-                                "allow_tree",
-                                item,
-                              )
-                            }
-                          >
-                            本任务树允许
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-sm"
+                          data-testid="approval-allow-session-btn"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void actions.handleResolveApproval(
+                              item.approvalId,
+                              item.sessionId,
+                              "allow_session",
+                              item,
+                            )
+                          }
+                        >
+                          {item.matchedRule ? `本会话允许同类（${item.matchedRule}）` : "本会话允许同类"}
+                        </button>
                       )}
                       <button
                         type="button"
                         className="ui-btn ui-btn-danger ui-btn-sm"
+                        data-testid="approval-deny-btn"
                         disabled={isBusy}
                         onClick={() =>
                           void actions.handleResolveApproval(item.approvalId, item.sessionId, "reject", item)
@@ -1059,7 +1029,7 @@ export function NeedsYouTriageEngine({
                       </button>
                       {risk.isHardL2 && (
                         <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          高危操作仅支持单次确认
+                          仅支持单次确认，不可跨次缓存
                         </span>
                       )}
                     </div>

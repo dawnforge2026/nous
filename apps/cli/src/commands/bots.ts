@@ -1,13 +1,17 @@
-import type {
-  ApprovalRuleOverride,
-  EffortLevel,
-  FailoverErrorClass,
-  FallbackProviderTarget,
-  McpHttpHeader,
-  McpServerConfig,
-  McpServerProbeResult,
+import { Command } from "commander";
+import {
+  DEFAULT_OWNER_PERMISSION_MODE,
+  SessionPermissionModeSchema,
+  type EffortLevel,
+  type FailoverErrorClass,
+  type FallbackProviderTarget,
+  type McpHttpHeader,
+  type McpServerConfig,
+  type McpServerProbeResult,
+  type SessionPermissionMode,
 } from "@nous/protocol";
 import {
+  CliError,
   parseBoundedIntOption,
   parseSoftRolloverStepsOption,
   parseTokenBudgetOption,
@@ -237,8 +241,15 @@ export function registerBotsCommands(ctx: CliContext): void {
       "Comma-separated MCP tool groups or presets (all|coordinator|coder|ops-cua|readonly; core,delegation,workstream,git,browser,computer,channel,scheduling,decisions)",
     )
     .option("--effort <effort>", "off|minimal|low|medium|high|xhigh|max", "medium")
-    .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)", "L1")
-    .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass (local ACP only; never overrides L0 or Hub L2)")
+    .option(
+      "--permission-mode <mode>",
+      "Session permission mode: full_access|auto_edit|ask|read_only",
+      DEFAULT_OWNER_PERMISSION_MODE,
+    )
+    .option("--allow-lifecycle", "Opt this Bot into Hub self-lifecycle MCP tools (nous_lifecycle_manage)")
+    .option("--no-allow-lifecycle", "Disable Hub self-lifecycle MCP tools for this Bot")
+    .option("--policy <level>", "Legacy alias: L0 (read_only) | L1 (full_access/write)")
+    .option("--acp-policy <policy>", "Legacy alias: auto_l1|strict_ask|bypass (prefer --permission-mode)")
     .option(
       "--token-budget <n>",
       "Cache-weighted effective root-tree token budget (default 10000000; 0 = unlimited; cached tokens billed at 0.1x)",
@@ -255,8 +266,28 @@ export function registerBotsCommands(ctx: CliContext): void {
     .option("--failover-max-attempts <n>", "Max same-turn failover retries when mutatingToolCalls === 0 (0..4)")
     .option("--failover-cooldown-ms <ms>", "Circuit breaker cooldown duration in ms (5000..3600000)")
     .option("--failover-threshold <n>", "Consecutive retryable failures before opening circuit (1..10)")
-    .action(async (opts) => {
+    .action(async (opts, cmd: Command) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const explicitPermMode = cmd.getOptionValueSource("permissionMode") === "cli";
+      const explicitPolicy = cmd.getOptionValueSource("policy") === "cli";
+      const explicitAcpPolicy = cmd.getOptionValueSource("acpPolicy") === "cli";
+      const explicitAllowLifecycle =
+        cmd.getOptionValueSource("allowLifecycle") === "cli"
+          ? Boolean(opts.allowLifecycle)
+          : undefined;
+      let validatedPermissionMode: SessionPermissionMode | undefined;
+      if (explicitPermMode) {
+        const parsedMode = SessionPermissionModeSchema.safeParse(String(opts.permissionMode).trim());
+        if (!parsedMode.success) {
+          throw new CliError(
+            `Invalid --permission-mode "${String(opts.permissionMode)}". Expected one of: ${SessionPermissionModeSchema.options.join(", ")}.`,
+            { code: "CLI_USAGE_ERROR", exitCode: 2 },
+          );
+        }
+        validatedPermissionMode = parsedMode.data;
+      } else if (!explicitPolicy && !explicitAcpPolicy) {
+        validatedPermissionMode = DEFAULT_OWNER_PERMISSION_MODE;
+      }
       const tokenBudgetPerRoot =
         opts.tokenBudget !== undefined ? parseTokenBudgetOption(String(opts.tokenBudget)) : undefined;
       const softRolloverSteps =
@@ -329,8 +360,10 @@ export function registerBotsCommands(ctx: CliContext): void {
           defaultProvider: opts.provider,
           defaultModel: opts.model,
           defaultEffort: opts.effort,
-          permissionPolicy: opts.policy,
-          ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
+          ...(validatedPermissionMode !== undefined ? { permissionMode: validatedPermissionMode } : {}),
+          ...(explicitAllowLifecycle !== undefined ? { allowLifecycleTools: explicitAllowLifecycle } : {}),
+          ...(explicitPolicy ? { permissionPolicy: opts.policy } : {}),
+          ...(explicitAcpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
           ...(tokenBudgetPerRoot !== undefined ? { tokenBudgetPerRoot } : {}),
           ...(softRolloverSteps !== undefined ? { softRolloverSteps } : {}),
           ...(toolGroups && toolGroups.length > 0 ? { toolGroups } : {}),
@@ -354,8 +387,11 @@ export function registerBotsCommands(ctx: CliContext): void {
     .option("--provider <provider>")
     .option("--model <model>")
     .option("--effort <effort>", "off|minimal|low|medium|high|xhigh|max")
-    .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)")
-    .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass|clear (local ACP only; never overrides L0 or Hub L2)")
+    .option("--permission-mode <mode>", "Session permission mode: full_access|auto_edit|ask|read_only")
+    .option("--allow-lifecycle", "Enable Hub self-lifecycle MCP tools (nous_lifecycle_manage)")
+    .option("--no-allow-lifecycle", "Disable Hub self-lifecycle MCP tools")
+    .option("--policy <level>", "Legacy alias: L0 (read_only) | L1 (full_access/write)")
+    .option("--acp-policy <policy>", "Legacy alias: auto_l1|strict_ask|bypass|clear (prefer --permission-mode)")
     .option("--home <dir>")
     .option("--skills <csv>", "Comma-separated enabled skill names (empty string clears)")
     .option("--skill-packs <csv>", "Comma-separated enabled skill pack names (empty string clears)")
@@ -381,7 +417,7 @@ export function registerBotsCommands(ctx: CliContext): void {
     .option("--failover-max-attempts <n>", "Max same-turn failover retries (0..4)")
     .option("--failover-cooldown-ms <ms>", "Circuit breaker cooldown in ms (5000..3600000)")
     .option("--failover-threshold <n>", "Consecutive failures before opening circuit (1..10)")
-    .action(async (idOrName: string, opts) => {
+    .action(async (idOrName: string, opts, cmd: Command) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const patch: Record<string, unknown> = {};
       if (opts.name !== undefined) patch.name = opts.name;
@@ -397,6 +433,19 @@ export function registerBotsCommands(ctx: CliContext): void {
       if (opts.provider !== undefined) patch.defaultProvider = opts.provider;
       if (opts.model !== undefined) patch.defaultModel = opts.model;
       if (opts.effort !== undefined) patch.defaultEffort = opts.effort;
+      if (opts.permissionMode !== undefined) {
+        const parsedMode = SessionPermissionModeSchema.safeParse(String(opts.permissionMode).trim());
+        if (!parsedMode.success) {
+          throw new CliError(
+            `Invalid --permission-mode "${String(opts.permissionMode)}". Expected one of: ${SessionPermissionModeSchema.options.join(", ")}.`,
+            { code: "CLI_USAGE_ERROR", exitCode: 2 },
+          );
+        }
+        patch.permissionMode = parsedMode.data;
+      }
+      if (cmd.getOptionValueSource("allowLifecycle") === "cli") {
+        patch.allowLifecycleTools = Boolean(opts.allowLifecycle);
+      }
       if (opts.policy !== undefined) patch.permissionPolicy = opts.policy;
       if (opts.acpPolicy !== undefined) {
         patch.acpPermissionPolicy =
@@ -569,11 +618,11 @@ export function registerBotsCommands(ctx: CliContext): void {
     });
   botsCmd
     .command("approval-rules <idOrName>")
-    .description("Inspect or configure a Bot's fine-grained approvalRules (safeCleanRoots, protectedBranchPatterns, Soft L2 ruleOverrides)")
-    .option("--safe-clean-roots <csv>", "Comma-separated safeCleanRoots directories (empty string clears)")
-    .option("--protected-branches <csv>", "Comma-separated protectedBranchPatterns globs")
-    .option("--rule-override <csv>", "Comma-separated Soft L2 rule overrides (`rule=allow_l1|ask_once|ask_session|ask_tree|hard_l2`)")
-    .option("--clear", "Reset Bot approvalRules back to defaults", false)
+    .description("[DEPRECATED] Per-bot approval-rules has been removed; configure --permission-mode on `nous bots update` instead")
+    .option("--safe-clean-roots <csv>", "[Deprecated] Legacy safeCleanRoots option")
+    .option("--protected-branches <csv>", "[Deprecated] Legacy protectedBranchPatterns option")
+    .option("--rule-override <csv>", "[Deprecated] Legacy Soft L2 rule overrides option")
+    .option("--clear", "[Deprecated] Legacy reset option", false)
     .action(async (idOrName: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const hasMutation =
@@ -581,69 +630,51 @@ export function registerBotsCommands(ctx: CliContext): void {
         opts.safeCleanRoots !== undefined ||
         opts.protectedBranches !== undefined ||
         opts.ruleOverride !== undefined;
-      if (!hasMutation) {
-        printOut(await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`), g.json);
-        return;
-      }
-      if (opts.clear) {
-        printOut(
-          await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`, {
-            method: "POST",
-            body: JSON.stringify({ approvalRules: null }),
-          }),
-          g.json,
+      const replacement = `nous bots update ${idOrName} --permission-mode full_access|auto_edit|ask|read_only`;
+      try {
+        const res = await hubApi(
+          `/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`,
+          hasMutation ? { method: "POST", body: JSON.stringify({}) } : undefined,
         );
-        return;
-      }
-      const { ApprovalRuleOverrideSchema, DEFAULT_PROTECTED_BRANCH_PATTERNS } = await import(
-        "@nous/protocol"
-      );
-      const existing = (await hubApi(
-        `/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`,
-      )) as {
-        approvalRules?: {
-          safeCleanRoots?: string[];
-          protectedBranchPatterns?: string[];
-          ruleOverrides?: Record<string, ApprovalRuleOverride>;
-        };
-      };
-      const nextSafeCleanRoots =
-        opts.safeCleanRoots !== undefined
-          ? (splitCsv(String(opts.safeCleanRoots)) ?? [])
-          : (existing.approvalRules?.safeCleanRoots ?? []);
-      const nextProtected =
-        opts.protectedBranches !== undefined
-          ? (splitCsv(String(opts.protectedBranches)) ?? [...DEFAULT_PROTECTED_BRANCH_PATTERNS])
-          : (existing.approvalRules?.protectedBranchPatterns ?? [...DEFAULT_PROTECTED_BRANCH_PATTERNS]);
-      const nextOverrides: Record<string, ApprovalRuleOverride> = {
-        ...(existing.approvalRules?.ruleOverrides ?? {}),
-      };
-      if (opts.ruleOverride !== undefined) {
-        for (const item of splitCsv(String(opts.ruleOverride)) ?? []) {
-          const eqIdx = item.indexOf("=");
-          if (eqIdx <= 0) {
-            throw new Error(`Invalid --rule-override entry "${item}": expected rule=mode`);
-          }
-          const rule = item.slice(0, eqIdx).trim();
-          const mode = item.slice(eqIdx + 1).trim();
-          if (!mode || mode === "default" || mode === "clear") {
-            delete nextOverrides[rule];
-          } else {
-            nextOverrides[rule] = ApprovalRuleOverrideSchema.parse(mode);
-          }
+        const obj =
+          res && typeof res === "object" && !Array.isArray(res)
+            ? (res as Record<string, unknown>)
+            : { result: res };
+        if (g.json) {
+          printOut({ ...obj, deprecated: true, replacement }, true);
+        } else {
+          printOut(
+            `[DEPRECATED] Per-bot approval-rules is deprecated. Use: ${replacement}\n${JSON.stringify(obj, null, 2)}`,
+            false,
+          );
         }
+      } catch (err) {
+        if (err instanceof CliError && err.status === 410) {
+          const details =
+            err.details && typeof err.details === "object" && !Array.isArray(err.details)
+              ? (err.details as Record<string, unknown>)
+              : undefined;
+          const message =
+            typeof details?.message === "string" && details.message.trim()
+              ? details.message.trim()
+              : "Per-bot approval-rules has been removed. Configure bot permissionMode (full_access | auto_edit | ask | read_only) via `nous bots update` instead.";
+          const payload = {
+            ok: false,
+            deprecated: true,
+            error: "DEPRECATED_ENDPOINT",
+            botRef: idOrName,
+            message,
+            replacement,
+          };
+          if (g.json) {
+            printOut(payload, true);
+          } else {
+            printOut(`[DEPRECATED] ${message}\nReplacement: ${replacement}`, false);
+          }
+          return;
+        }
+        throw err;
       }
-      printOut(
-        await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`, {
-          method: "POST",
-          body: JSON.stringify({
-            safeCleanRoots: nextSafeCleanRoots,
-            protectedBranchPatterns: nextProtected,
-            ruleOverrides: nextOverrides,
-          }),
-        }),
-        g.json,
-      );
     });
   const mcpCmd = botsCmd
     .command("mcp")
@@ -861,13 +892,13 @@ export function registerBotsCommands(ctx: CliContext): void {
 
   botsCmd
     .command("simulate-policy <idOrName>")
-    .description("Pure read-only dry-run evaluation of Bot permission policy, INVARIANTS guards, Lifecycle Hooks, approval rules & active grants")
-    .requiredOption("--tool <name>", "Tool name to evaluate (e.g. run_command, write_file, nous_channel_send)")
-    .option("--command <cmd>", "Optional shell command string")
-    .option("--path <filePath>", "Optional target file path")
-    .option("--input <json>", "Optional raw JSON object input for the tool")
-    .option("--session <sessionId>", "Optional Session ID to include session permission & active lane/tree grants")
-    .option("--permission-level <level>", "Optional what-if permission level override (L0|L1|L2)")
+    .description("[DEPRECATED] Policy simulator has been removed; sessions use canonical 4-mode SessionPermissionMode plus the 3 Hub redlines")
+    .option("--tool <name>", "[Deprecated] Legacy tool name argument")
+    .option("--command <cmd>", "[Deprecated] Legacy shell command argument")
+    .option("--path <filePath>", "[Deprecated] Legacy target file path argument")
+    .option("--input <json>", "[Deprecated] Legacy raw JSON object input argument")
+    .option("--session <sessionId>", "[Deprecated] Legacy Session ID argument")
+    .option("--permission-level <level>", "[Deprecated] Legacy permission level override")
     .action(async (idOrName: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       let parsedInput: Record<string, unknown> | undefined;
@@ -886,7 +917,7 @@ export function registerBotsCommands(ctx: CliContext): void {
         parsedInput = rawParsed as Record<string, unknown>;
       }
       const body: Record<string, unknown> = {
-        toolName: String(opts.tool).trim(),
+        toolName: opts.tool ? String(opts.tool).trim() : "unknown",
         ...(parsedInput ? { input: parsedInput } : {}),
         ...(opts.command !== undefined ? { command: String(opts.command) } : {}),
         ...(opts.path !== undefined ? { filePath: String(opts.path) } : {}),
@@ -895,42 +926,51 @@ export function registerBotsCommands(ctx: CliContext): void {
           ? { permissionLevel: String(opts.permissionLevel).trim().toUpperCase() }
           : {}),
       };
-      const res = (await hubApi(
-        `/api/v1/bots/${encodeURIComponent(idOrName)}/policy/simulate`,
-        {
-          method: "POST",
-          body: JSON.stringify(body),
-        },
-      )) as {
-        botName?: string;
-        toolName?: string;
-        verdict: string;
-        effectiveLevel: string;
-        winningLayer: string;
-        reason: string;
-        matchedGrant?: { id: string; scopeKind: string; matchedRule: string; targetScope: string };
-        matchedRules?: Array<{ layer: string; ruleId: string; action: string; detail: string }>;
-      };
-      if (g.json) {
-        printOut(res, true);
-        return;
-      }
-      const lines = [
-        `[${res.verdict.toUpperCase()}] bot=${res.botName ?? idOrName} tool=${res.toolName ?? opts.tool} level=${res.effectiveLevel} layer=${res.winningLayer}`,
-        `Reason: ${res.reason}`,
-      ];
-      if (res.matchedGrant) {
-        lines.push(
-          `Matched Grant: ${res.matchedGrant.id} (${res.matchedGrant.scopeKind}, rule=${res.matchedGrant.matchedRule}, scope=${res.matchedGrant.targetScope})`,
-        );
-      }
-      if (Array.isArray(res.matchedRules) && res.matchedRules.length > 0) {
-        lines.push("Matched Rules:");
-        for (const r of res.matchedRules) {
-          lines.push(`  - [${r.layer}/${r.action}] ${r.ruleId}: ${r.detail}`);
+      const replacement = "Configure Bot/Session --permission-mode (full_access|auto_edit|ask|read_only)";
+      try {
+        const res = (await hubApi(
+          `/api/v1/bots/${encodeURIComponent(idOrName)}/policy/simulate`,
+          {
+            method: "POST",
+            body: JSON.stringify(body),
+          },
+        )) as Record<string, unknown>;
+        if (g.json) {
+          printOut({ ...res, deprecated: true, replacement }, true);
+        } else {
+          printOut(
+            `[DEPRECATED] Policy simulator is deprecated. ${replacement}\n${JSON.stringify(res, null, 2)}`,
+            false,
+          );
         }
+      } catch (err) {
+        if (err instanceof CliError && err.status === 410) {
+          const details =
+            err.details && typeof err.details === "object" && !Array.isArray(err.details)
+              ? (err.details as Record<string, unknown>)
+              : undefined;
+          const message =
+            typeof details?.message === "string" && details.message.trim()
+              ? details.message.trim()
+              : "Policy simulator has been removed. Sessions use canonical 4-mode SessionPermissionMode (full_access | auto_edit | ask | read_only) plus the 3 Hub redlines.";
+          const payload = {
+            ok: false,
+            deprecated: true,
+            error: "DEPRECATED_ENDPOINT",
+            botRef: idOrName,
+            ...(opts.tool ? { toolName: String(opts.tool).trim() } : {}),
+            message,
+            replacement,
+          };
+          if (g.json) {
+            printOut(payload, true);
+          } else {
+            printOut(`[DEPRECATED] ${message}\nReplacement: ${replacement}`, false);
+          }
+          return;
+        }
+        throw err;
       }
-      printOut(lines.join("\n"), false);
     });
 
   botsCmd

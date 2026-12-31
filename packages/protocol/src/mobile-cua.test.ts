@@ -8,10 +8,9 @@ import {
   classifyToolCategory,
   DEFAULT_MCP_TOOL_GROUPS,
   DESKTOP_CUA_JSONRPC_ERROR_CODES,
-  HARD_L2_RULE_IDS,
-  inspectApprovalRuleOverrides,
   isHardL2Rule,
   isLoopbackMobileHost,
+  isNonCacheableHubRedline,
   isToolCallMutating,
   MCP_TOOL_GROUPS,
   MOBILE_CUA_EPHEMERAL_REF_REGEX,
@@ -43,7 +42,6 @@ import {
   MobileCuaStreamStopParamsSchema,
   NousProfileConfigSchema,
   RpcMethodSchemas,
-  SOFT_L2_RULE_IDS,
 } from "./index.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -497,27 +495,12 @@ describe("Mobile CUA PR-1 Protocol Contracts", () => {
       "unknown",
     ]);
 
-    // Hard vs Soft L2 rule invariants
-    expect(HARD_L2_RULE_IDS).toContain("mobile_protected_device");
-    expect(HARD_L2_RULE_IDS).toContain("mobile_sensitive_app");
-    expect(SOFT_L2_RULE_IDS).toContain("mobile_device_read");
-    expect(SOFT_L2_RULE_IDS).toContain("mobile_device_write");
+    // Non-cacheable Hub redlines for protected mobile devices & sensitive apps
+    expect(isNonCacheableHubRedline("mobile_protected_device")).toBe(true);
+    expect(isNonCacheableHubRedline("mobile_sensitive_app")).toBe(true);
     expect(isHardL2Rule("mobile_protected_device")).toBe(true);
     expect(isHardL2Rule("mobile_sensitive_app")).toBe(true);
-    expect(isHardL2Rule("mobile_device_write")).toBe(false);
-
-    const inspected = inspectApprovalRuleOverrides({
-      mobile_protected_device: "allow_l1",
-      mobile_sensitive_app: "ask_session",
-      mobile_device_write: "ask_session",
-    });
-    expect(inspected.blockedHardL2Downgrades.sort()).toEqual([
-      "mobile_protected_device",
-      "mobile_sensitive_app",
-    ]);
-    expect(inspected.sanitized.mobile_protected_device).toBe("hard_l2");
-    expect(inspected.sanitized.mobile_sensitive_app).toBe("hard_l2");
-    expect(inspected.sanitized.mobile_device_write).toBe("ask_session");
+    expect(isNonCacheableHubRedline("mobile_device_write")).toBe(false);
 
     // protectedDevices rejects wildcards and allowReadL1: true, and coerces legacy "require_l2" -> "confirm"
     expect(

@@ -1035,7 +1035,7 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
         return json.approvals[0] ?? null;
       }, 15_000, `L2 approval for ${command}`);
 
-      expect(approval.matchedRule).toBe("rm_recursive_force");
+      expect(approval.matchedRule).toBe("mode_auto_edit_shell");
       expect(approval.matchedSnippet).toBe(command);
 
       const resolveRes = await fetch(
@@ -1103,8 +1103,8 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
       return json.approvals[0] ?? null;
     }, 15_000, "ghost session L2 approval");
 
-    expect(ghostApproval.matchedRule).toBe("rm_recursive_force");
-    expect(ghostApproval.matchedSnippet).toBe("rm -rf ./target-dir");
+    expect(ghostApproval.matchedRule).toBe("mode_auto_edit_shell");
+    expect(ghostApproval.matchedSnippet).toBe("echo starting cleanup");
 
     const inboxBeforeDelete = (await (
       await fetch(`${hubInfo.baseUrl}/api/v1/inbox`, { headers })
@@ -1121,8 +1121,8 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
       (a) => a.approvalId === ghostApproval.approvalId,
     );
     expect(inboxMatch).toBeTruthy();
-    expect(inboxMatch?.matchedRule).toBe("rm_recursive_force");
-    expect(inboxMatch?.matchedSnippet).toBe("rm -rf ./target-dir");
+    expect(inboxMatch?.matchedRule).toBe("mode_auto_edit_shell");
+    expect(inboxMatch?.matchedSnippet).toBe("echo starting cleanup");
 
     const sessionDeletedPromise = ui.waitForFrame(
       (f) =>

@@ -47,7 +47,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Nous connects to your local Nous Hub over your LAN or VPN to pair devices and sync agent sessions.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Nous uses Face ID to authorize high-risk Hard L2 approvals before execution.</string>
+	<string>Nous uses Face ID to authorize non-cacheable security redline confirmations and maintenance actions.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Nous uses the microphone for on-device voice-to-task dispatch.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

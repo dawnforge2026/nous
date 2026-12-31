@@ -68,9 +68,9 @@ nous profile use --clear --json         # Clear default profile pointer
 nous profile validate --profiles work,home --json
 
 # Start Hub / Node / All-in-One directly or render verified 3-OS daemon configs (Linux systemd --user, macOS LaunchAgent Aqua, Windows InteractiveToken)
-nous hub start --profile work --web-dist apps/web/dist
+nous hub start --profile work --web-dist apps/web/dist [--allow-public-insecure-cua-transport]
 nous node start --profile work [--handover-takeover]   # or NOUS_HANDOVER_TAKEOVER=1 for zero-downtime dual-generation handover
-nous all-in-one --profile home --web-dist apps/web/dist
+nous all-in-one --profile home --web-dist apps/web/dist [--allow-public-insecure-cua-transport]
 nous web-bundle refresh --json                         # Rescan web-dist manifest from disk & broadcast web_bundle_updated without Hub restart
 nous deploy render --profile work --os linux --role hub
 nous deploy render --profile home --os macos --role all-in-one
@@ -107,8 +107,8 @@ nous nodes handover-drain <nodeId> [--reason "upgrade"] [--drain-timeout-ms 3000
 nous nodes handover-status <nodeId> --json
 nous node start --profile work --handover-takeover
 
-# Opt a dedicated maintenance Bot into the L2-approved `nous_lifecycle_manage` MCP tool (regular bots never see it!)
-nous bots update maintenance-bot --tool-groups all,lifecycle --json
+# Opt a dedicated maintenance Bot into the Owner-approved `nous_lifecycle_manage` MCP tool (regular bots never see it!)
+nous bots update maintenance-bot --allow-lifecycle --json
 ```
 
 ## Authentication, Live Steer, Bots, Sessions, Knowledge Drafts & Cron
@@ -135,14 +135,16 @@ nous providers health [--node <nodeId>] [--provider <name>] [--model <model>] [-
 nous providers quota [--node <nodeId>] [--provider <name>] [--refresh] --json
 nous updates latest [--force] [--endpoint <http(s)Url>] --json
 
-# Plan B Permissions: Bot capability is two-state (`L0` hard read-only vs `L1` read/write with mandatory Owner approval on L2; legacy `L2` maps to `L1`).
-# `--acp-policy bypass` relaxes local ACP prompts only — it NEVER overrides `L0` read-only limits or Hub `L2` tools, and delegation narrows permissions monotonically.
+# Canonical 4-Mode `SessionPermissionMode`: `full_access` (Owner default) | `auto_edit` | `ask` | `read_only` (irreversible for non-owner IM guests), strictly orthogonal to `/plan`.
+# Delegations & SideChats clamp monotonically (`rank(child) <= rank(parent)`). Nodes default to unrestricted local file access (`allowedRoots: []`) + `workspaceRoots` + sensitive path denylist.
+# 3 non-bypassable Hub redlines (never cached via `allow_session`): (1) `nous_channel_send`, (2) personal `protectedDevices` & credential/2FA/Keychain/upload denylists, (3) explicit MCP-only Lifecycle Guard Hooks (`hub_hook:*`).
+# Legacy `--policy L0|L1` and `--acp-policy auto_l1|strict_ask|bypass` remain supported as backward-compatible aliases.
 # Root Token Budget: `--token-budget <n>` defaults to `10000000` (`0 = unlimited`) using cache-weighted effective token billing where cached tokens count at `0.1x`.
-# Cache-Safe MCP Tool Groups: `--tool-groups <csv|preset|clear>` (presets: all|coordinator|coder|ops-cua|readonly)
-# Frozen at session creation time with deterministic ASCII ordering & listChanged: false to preserve LLM KV Prefix Cache.
+# Cache-Safe MCP Tool Pruning: `--tool-groups <csv|preset|clear>` (presets: all|coordinator|coder|ops-cua|readonly) + `--allow-lifecycle` / `--no-allow-lifecycle`
+# Deterministic ASCII ordering & listChanged: false preserve LLM KV Prefix Cache.
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> \
-  --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --soft-rollover-steps 180 --tool-groups coder --json
-nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --soft-rollover-steps <50..500|clear> --tool-groups core,git,scheduling,decisions --json
+  --description "Backend specialist" --default-project <projectId> --permission-mode full_access --no-allow-lifecycle --token-budget 10000000 --soft-rollover-steps 180 --tool-groups coder --json
+nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --permission-mode auto_edit --token-budget 0 --soft-rollover-steps <50..500|clear> --tool-groups core,git,scheduling,decisions --json
 nous bots failover dev --enable --fallback-providers codex-acp:gpt-5.4:high --max-attempts 2 --json
 nous bots mcp list --bot dev --json
 nous bots mcp add --bot dev --name docs-mcp --type http --url https://mcp.example.com --header "Authorization=Bearer ..." --probe --json
@@ -151,7 +153,7 @@ nous bots mcp remove --bot dev --name docs-mcp --json
 nous bots delete <botId> --json
 
 nous session list --active [--bot <botId>] [--workstream <workstreamId>] [--include-sidechats] --json
-nous session create --bot <botId> [--provider <id>] [--model <id>] [--effort off|minimal|low|medium|high|xhigh|max] [--title "<title>"] --json
+nous session create --bot <botId> [--provider <id>] [--model <id>] [--effort off|minimal|low|medium|high|xhigh|max] [--permission-mode full_access|auto_edit|ask|read_only] [--title "<title>"] --json
 nous session get --session <sessionId> --json
 nous session hydrate <sessionId> [--tail 200] [--turns-limit 10] [--max-events 500] --json   # Single-RTT non-blocking hydration bundle (GET /api/v1/sessions/:id/hydrate)
 nous session retry <sessionId> [--cwd <absPath>] [--sandbox|--no-sandbox] --json
@@ -162,7 +164,7 @@ nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
 nous session tail <sessionId> [--follow|-f] [--tail 20] [--show-thinking] [--json]
 nous artifacts upload <filePath> [--session <sessionId>] [--mime <type>] [--ttl-ms <ms>] --json
 nous artifacts sign <artifactId> [--ttl-ms <ms>] --json
-nous session update --session <sessionId> --title "Release readiness review" --pin --json
+nous session update --session <sessionId> --title "Release readiness review" --pin [--permission-mode auto_edit|inherit|clear] --json
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
 nous session clear-plan <sessionId> --json
@@ -175,11 +177,11 @@ nous bookmarks add --session <sessionId> --turn <n> [--note "<text>"] --json
 nous bookmarks remove --session <sessionId> --turn <n> --json
 # Unified ACP Native Slash Commands, Modes, Extra ConfigOptions & Compact–Rollover Synergy
 nous session commands <sessionId> --json                          # GET /api/v1/sessions/:id/native-capabilities
-nous session mode <sessionId> <modeId> --json                     # POST /api/v1/sessions/:id/mode (403 on L0 write modes)
+nous session mode <sessionId> <modeId> --json                     # POST /api/v1/sessions/:id/mode (orthogonal to SessionPermissionMode; 403 on read_only write modes)
 nous session config-option <sessionId> <configId> <value> --json  # POST /api/v1/sessions/:id/config-option
 nous session compact <sessionId> --json                           # POST /api/v1/sessions/:id/compact (202; syncs occupancy with rollover)
-# Recover from `ROOT_TOKEN_BUDGET_EXCEEDED`, apply per-turn `--effort`/`--fast`, or wait/stream turns (optional --cwd, positional <sessionId> or --session)
-nous session send <sessionId> [--cwd <absPath>] --prompt "Continue in fresh root" [--effort off|minimal|low|medium|high|xhigh|max] [--fast] [--client-message-id <id>] --allow-new-root --wait --request-id req_new_root --json
+# Recover from `ROOT_TOKEN_BUDGET_EXCEEDED`, apply per-turn `--effort`/`--fast`/`--permission-mode`, or wait/stream turns (optional --cwd, positional <sessionId> or --session)
+nous session send <sessionId> [--cwd <absPath>] --prompt "Continue in fresh root" [--effort off|minimal|low|medium|high|xhigh|max] [--fast] [--permission-mode full_access|auto_edit|ask|read_only] [--client-message-id <id>] --allow-new-root --wait --request-id req_new_root --json
 nous session send <sessionId> --prompt-file ./prompt.txt --stream
 # Non-interrupting Session Follow-Up Prompt Queue (up to 20 FIFO staged turns; auto-dispatches on clean completion, safely pauses on error/cancel/budget)
 nous session send <sessionId> --prompt "Run full test suite next" --queue --json
@@ -203,11 +205,11 @@ nous races winner <raceId> <laneId> [--no-archive-losers] [--no-cleanup-worktree
 # Mid-session Fork-to-Race from Turn N into isolated CoW/Git worktree lanes without mutating the source session
 nous session fork-race --session <sessionId> --at-turn <n> --target <bot>:claude:claude-opus-4-6:high --target <bot>:codex:gpt-5.4:high --prompt "Try lock-free variant" --json
 
-# Non-intrusive contextual Side Chat (旁聊) attached to a parent session (unlisted by default, read-only L0 unless --can-run)
+# Non-intrusive contextual Side Chat (旁聊) attached to a parent session (unlisted by default; dynamically inherits parent SessionPermissionMode clamped monotonically)
 nous sidechat list <parentSessionId> --json
-nous sidechat create <parentSessionId> [--title "..."] [--provider <id>] [--model <id>] [--effort medium|high] [--can-run] --json
-nous sidechat update <sidechatId> [--title "..."] [--can-run|--read-only] [--close|--reopen] --json
-nous sidechat ask <parentSessionId> "<question>" [--sidechat <id>] [--model <id>] [--can-run] [--wait] --json
+nous sidechat create <parentSessionId> [--title "..."] [--provider <id>] [--model <id>] [--effort medium|high] [--permission-mode inherit|full_access|auto_edit|ask|read_only] --json
+nous sidechat update <sidechatId> [--title "..."] [--permission-mode inherit|full_access|auto_edit|ask|read_only] [--close|--reopen] --json
+nous sidechat ask <parentSessionId> "<question>" [--sidechat <id>] [--model <id>] [--permission-mode inherit|full_access|auto_edit|ask|read_only] [--wait] --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--strategy auto|interrupt|followup] [--steer-id <steerId>] [--artifact <artId>] --json
 nous search "query" [--types all|sessions|messages|workstreams|docs] [--bot <botId>] [--workstream <workstreamId>] [--no-archived] [--limit <n>] --json
 
@@ -218,11 +220,12 @@ nous decisions list [--status pending|answered|dismissed|superseded|all] [--sess
 nous decisions answer <decisionId> --option opt_1 [--option opt_2] [--text "Extra note"] --json
 nous decisions dismiss <decisionId> --json
 nous approvals list [--session <sessionId>] --json
-nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|allow_tree|reject --json
-nous approval-grants list [--session <sessionId>] [--bot <botId>] [--scope-kind lane|tree|bot] --json
+nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json   # legacy allow_tree maps to allow_session
+# [deprecated] Legacy governance commands (replaced by canonical 4-mode SessionPermissionMode + 3 Hub redlines; return deprecated: true)
+nous approval-grants list --json
 nous approval-grants revoke <grantId> --json
-nous bots approval-rules <botIdOrName> [--safe-clean-roots <csv>] [--protected-branches <csv>] [--rule-override rule=mode] --json
-nous bots simulate-policy <botIdOrSlug> --tool <name> [--command <cmd>] [--path <filePath>] [--input <json>] [--session <id>] --json
+nous bots approval-rules <botIdOrName> --json
+nous bots simulate-policy <botIdOrSlug> --json
 nous jobs retry <jobId> --json
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json

@@ -5,18 +5,14 @@ import {
   classifyToolCategory,
   CLIENT_MESSAGE_ID_MAX_CHARS,
   deriveSidechatTitle,
-  isHardL2Rule,
   isToolCallMutating,
   MAX_ERROR_PARTIAL_TEXT_CHARS,
-  parseApprovalTargetScope,
   parseSubagentCallId,
   permissionModeToLegacyAcpPolicy,
   permissionModeToLegacyLevel,
   resolveLegacyPermissionMode,
   type AcpExtensionEventPayload,
-  type ActiveApprovalGrant,
   type ApprovalDecision,
-  type ApprovalGrantRecord,
   type ApprovalRequest,
   type ApprovalRiskTier,
   type ArtifactRef,
@@ -97,16 +93,6 @@ export interface TurnServiceDeps {
     newRootSessionId?: string;
   };
   submitTurn(params: SubmitTurnParams): SubmitTurnResult;
-  upsertApprovalGrantInTx?(params: {
-    scopeKind: "lane" | "tree" | "bot";
-    scopeId: string;
-    botId?: string | null;
-    matchedRule: string;
-    targetScope?: string;
-    grantedBy: string;
-    expiresAt?: number | null;
-    now?: number;
-  }): ApprovalGrantRecord;
   registerSessionCompletionCallbackInTx?(params: {
     sessionId: string;
     url: string;
@@ -1959,12 +1945,13 @@ export class TurnService {
     resolvedBy: string;
     reason?: string;
     dispatchToNode?: boolean;
-  }): { generation: number; nodeId: string; grant?: ApprovalGrantRecord } {
+  }): { generation: number; nodeId: string } {
     const sess = this.deps.getSession(params.sessionId);
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
     const now = Date.now();
+    const canonicalDecision: ApprovalDecision =
+      params.decision === "allow_tree" ? "allow_session" : params.decision;
     let published: DurableEventBroadcast | null = null;
-    let persistedGrant: ApprovalGrantRecord | undefined;
 
     this.ctx.coreDb.transaction(() => {
       this.ctx.coreDb.db
@@ -1979,62 +1966,14 @@ export class TurnService {
         )
         .run(now, params.approvalId);
 
-      const originalReq = this.findApprovalRequestPayloadInTx(sess.id, params.approvalId);
-      const matchedRule = originalReq?.matchedRule?.trim();
-      const isHardL2 = Boolean(
-        originalReq?.denyAllowSession === true ||
-          originalReq?.riskTier === "hard_l2" ||
-          (matchedRule ? isHardL2Rule(matchedRule) : false),
-      );
-
-      let wireGrant: ActiveApprovalGrant | undefined;
-      if (
-        !isHardL2 &&
-        matchedRule &&
-        (params.decision === "allow_session" || params.decision === "allow_tree") &&
-        this.deps.upsertApprovalGrantInTx
-      ) {
-        const targetScope = parseApprovalTargetScope(matchedRule, originalReq?.grantScopeHint);
-        const scopeKind = params.decision === "allow_tree" ? "tree" : "lane";
-        const scopeId =
-          scopeKind === "tree" ? sess.rootSessionId : sess.logicalLaneId || sess.id;
-        const grantTtlMs =
-          typeof originalReq?.grantTtlMs === "number" &&
-          Number.isFinite(originalReq.grantTtlMs) &&
-          originalReq.grantTtlMs > 0
-            ? Math.trunc(originalReq.grantTtlMs)
-            : undefined;
-        persistedGrant = this.deps.upsertApprovalGrantInTx({
-          scopeKind,
-          scopeId,
-          botId: sess.botId,
-          matchedRule,
-          targetScope,
-          grantedBy: params.resolvedBy,
-          ...(grantTtlMs !== undefined ? { expiresAt: now + grantTtlMs } : {}),
-          now,
-        });
-        wireGrant = {
-          id: persistedGrant.id,
-          scopeKind: persistedGrant.scopeKind,
-          scopeId: persistedGrant.scopeId,
-          matchedRule: persistedGrant.matchedRule,
-          targetScope: persistedGrant.targetScope,
-          ...(persistedGrant.expiresAt !== undefined && persistedGrant.expiresAt !== null
-            ? { expiresAt: persistedGrant.expiresAt }
-            : {}),
-        };
-      }
-
       const resolution = {
         approvalId: params.approvalId,
         sessionId: sess.id,
         generation: sess.generation,
-        decision: params.decision,
+        decision: canonicalDecision,
         resolvedBy: params.resolvedBy,
         reason: params.reason,
         resolvedAt: now,
-        ...(wireGrant ? { grant: wireGrant } : {}),
         logicalLaneId: sess.logicalLaneId || sess.id,
         rootSessionId: sess.rootSessionId,
       };
@@ -2065,7 +2004,6 @@ export class TurnService {
     return {
       generation: sess.generation,
       nodeId: sess.nodeId,
-      ...(persistedGrant ? { grant: persistedGrant } : {}),
     };
   }
 

@@ -1153,7 +1153,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     this.toolCallNamesBySession.delete(sessionId);
     this.ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(sessionId);
     this.ctx.services.failover.clearSessionFailoverState(sessionId);
-    this.ctx.tools.clearSessionState(sessionId, opts);
+    this.ctx.tools.clearSessionState(sessionId);
     this.ctx.services.browser.reclaimSessionBrowserLeases(sessionId);
     this.ctx.services.browser.cleanupSessionTakeoverRuntimeState(sessionId, {
       unpauseOnNode: false,

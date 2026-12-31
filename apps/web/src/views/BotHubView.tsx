@@ -16,15 +16,13 @@ import "../styles/views-v2.css";
 import "../styles/studios-craft3.css";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import {
-  DEFAULT_MCP_TOOL_GROUPS,
-  MCP_TOOL_GROUP_PRESETS,
   formatNodeDisplay,
-  formatPermissionBadge,
+  formatPermissionModeBadge,
   getSessionDisplayTitle,
   hubFetch,
+  resolveBotPermissionMode,
   type BotSummary,
   type KnowledgeTreeResponse,
-  type McpToolGroup,
   type ProviderCatalogEntry,
   type ProviderHealthEntry,
   type SessionSummary,
@@ -138,7 +136,6 @@ export function BotHubView({
   const [copiedPrompt, setCopiedPrompt] = useState(false);
 
   const [draft, setDraft] = useState<BotConfigDraft>(() => createBotConfigDraft(bot));
-  const [approvalRulesOpen, setApprovalRulesOpen] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [deletingBot, setDeletingBot] = useState(false);
   const [providerHealthEntries, setProviderHealthEntries] = useState<ProviderHealthEntry[]>([]);
@@ -621,35 +618,6 @@ export function BotHubView({
     }));
   }
 
-  function toggleToolGroup(group: McpToolGroup) {
-    setDraft((prev) => {
-      if (prev.toolGroupsList.length === 0) {
-        const next = new Set<McpToolGroup>(DEFAULT_MCP_TOOL_GROUPS);
-        if (next.has(group)) {
-          if (group !== "core") next.delete(group);
-        } else {
-          next.add(group);
-        }
-        return { ...prev, toolGroupsList: [...next].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) };
-      }
-      if (group === "core") return prev;
-      const next = new Set<McpToolGroup>(prev.toolGroupsList);
-      next.add("core");
-      if (next.has(group)) next.delete(group);
-      else next.add(group);
-      return { ...prev, toolGroupsList: [...next].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) };
-    });
-  }
-
-  function applyToolGroupPreset(preset: keyof typeof MCP_TOOL_GROUP_PRESETS | "default") {
-    patchDraft(
-      "toolGroupsList",
-      preset === "default"
-        ? []
-        : [...MCP_TOOL_GROUP_PRESETS[preset].groups].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
-    );
-  }
-
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
     if (!isConfigDirty) return;
@@ -828,13 +796,18 @@ export function BotHubView({
             <span className={`status-dot ${botNode?.status === "online" ? "online" : "offline"}`} />
             <span>{botNode ? formatNodeDisplay(botNode) : bot.defaultNodeId}</span>
           </span>
-          <span
-            className={`ui-badge mono ${formatPermissionBadge(bot.permissionPolicy).level === "L0" ? "ui-badge-warn" : ""} nous-topbar-secondary-badge`}
-            style={{ flexShrink: 0 }}
-            title={formatPermissionBadge(bot.permissionPolicy).fullLabel}
-          >
-            {formatPermissionBadge(bot.permissionPolicy).shortLabel}
-          </span>
+          {(() => {
+            const permBadge = formatPermissionModeBadge(resolveBotPermissionMode(bot));
+            return (
+              <span
+                className={`ui-badge mono ${permBadge.badgeClass} nous-topbar-secondary-badge`}
+                style={{ flexShrink: 0 }}
+                title={permBadge.fullLabel}
+              >
+                {permBadge.shortLabel}
+              </span>
+            );
+          })()}
           <span
             className="mono nous-topbar-secondary-badge"
             title={`${bot.defaultProvider} / ${bot.defaultModel} · ${bot.defaultEffort}`}
@@ -883,12 +856,17 @@ export function BotHubView({
           <span className={`status-dot ${botNode?.status === "online" ? "online" : "offline"}`} />
           <span>{botNode ? formatNodeDisplay(botNode) : bot.defaultNodeId}</span>
         </span>
-        <span
-          className={`ui-badge mono ${formatPermissionBadge(bot.permissionPolicy).level === "L0" ? "ui-badge-warn" : ""}`}
-          title={formatPermissionBadge(bot.permissionPolicy).fullLabel}
-        >
-          {formatPermissionBadge(bot.permissionPolicy).shortLabel}
-        </span>
+        {(() => {
+          const permBadge = formatPermissionModeBadge(resolveBotPermissionMode(bot));
+          return (
+            <span
+              className={`ui-badge mono ${permBadge.badgeClass}`}
+              title={permBadge.fullLabel}
+            >
+              {permBadge.shortLabel}
+            </span>
+          );
+        })()}
         <span className="ui-badge mono" title={`${bot.defaultProvider} / ${bot.defaultModel} · ${bot.defaultEffort}`}>
           {bot.defaultProvider}/{bot.defaultModel}
         </span>
@@ -1050,29 +1028,13 @@ export function BotHubView({
               permissionsSection={
                 <BotPermissionsGuardrailsSection
                   bot={bot}
-                  permissionPolicy={draft.permissionPolicy}
-                  onPermissionPolicyChange={(v) => patchDraft("permissionPolicy", v)}
-                  acpPermissionPolicy={draft.acpPermissionPolicy}
-                  onAcpPermissionPolicyChange={(v) => patchDraft("acpPermissionPolicy", v)}
+                  permissionMode={draft.permissionMode}
+                  onPermissionModeChange={(v) => patchDraft("permissionMode", v)}
                   maxDelegationDepth={draft.maxDelegationDepth}
                   onMaxDelegationDepthChange={(v) => patchDraft("maxDelegationDepth", v)}
                   tokenBudgetPerRoot={draft.tokenBudgetPerRoot}
                   onTokenBudgetPerRootChange={(v) => patchDraft("tokenBudgetPerRoot", v)}
                   budgetPreview={budgetPreview}
-                  approvalRulesOpen={approvalRulesOpen}
-                  onToggleApprovalRulesOpen={() => setApprovalRulesOpen((v) => !v)}
-                  safeCleanRootsText={draft.safeCleanRootsText}
-                  onSafeCleanRootsTextChange={(v) => patchDraft("safeCleanRootsText", v)}
-                  protectedBranchesText={draft.protectedBranchesText}
-                  onProtectedBranchesTextChange={(v) => patchDraft("protectedBranchesText", v)}
-                  softRuleOverrides={draft.softRuleOverrides}
-                  onSoftRuleOverridesChange={(updater) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      softRuleOverrides:
-                        typeof updater === "function" ? updater(prev.softRuleOverrides) : updater,
-                    }))
-                  }
                 />
               }
               availableSkills={availableSkills}
@@ -1092,9 +1054,8 @@ export function BotHubView({
               onPackInputDraftChange={(v) => patchDraft("packInputDraft", v)}
               filteredPackSuggestions={filteredPackSuggestions}
               toolGroupsTestId="bot-tool-groups-section"
-              toolGroupsList={draft.toolGroupsList}
-              onToggleToolGroup={toggleToolGroup}
-              onApplyToolGroupPreset={applyToolGroupPreset}
+              allowLifecycleTools={draft.allowLifecycleTools}
+              onAllowLifecycleToolsChange={(v) => patchDraft("allowLifecycleTools", v)}
               mcpServersSlot={<BotMcpServersCard key={bot.id} hubUrl={hubUrl} bot={bot} onRefresh={onRefresh} />}
               failoverEnabled={draft.failoverEnabled}
               onFailoverEnabledChange={(v) => patchDraft("failoverEnabled", v)}

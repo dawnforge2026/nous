@@ -13,8 +13,12 @@ export function registerRuntimeCommands(ctx: CliContext): void {
     .option("--port <port>", "Bind port")
     .option("--public-base-url <url>", "Reachable public/LAN Hub base URL (e.g. http://192.168.1.10:8787)")
     .option(
+      "--allow-public-insecure-cua-transport",
+      "Explicitly allow Desktop/Mobile CUA RPC over non-loopback public cleartext ws:// links (use wss:// or Tailscale/WireGuard instead)",
+    )
+    .option(
       "--allow-insecure-desktop-cua-transport",
-      "Explicitly allow Desktop CUA (computer.*) RPC over non-loopback cleartext ws:// links (trusted private LAN only)",
+      "Legacy alias for --allow-public-insecure-cua-transport",
     )
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
@@ -30,6 +34,10 @@ export function registerRuntimeCommands(ctx: CliContext): void {
         host: opts.host,
         port,
         publicBaseUrl: opts.publicBaseUrl,
+        allowPublicInsecureCuaTransport:
+          opts.allowPublicInsecureCuaTransport || opts.allowInsecureDesktopCuaTransport
+            ? true
+            : undefined,
         allowInsecureDesktopCuaTransport: opts.allowInsecureDesktopCuaTransport ? true : undefined,
         dbPath: opts.db,
         webDistDir: opts.webDist,
@@ -106,8 +114,12 @@ export function registerRuntimeCommands(ctx: CliContext): void {
     .option("--port <port>", "Bind port")
     .option("--public-base-url <url>", "Reachable public/LAN Hub base URL (e.g. http://192.168.1.10:8787)")
     .option(
+      "--allow-public-insecure-cua-transport",
+      "Explicitly allow Desktop/Mobile CUA RPC over non-loopback public cleartext ws:// links (use wss:// or Tailscale/WireGuard instead)",
+    )
+    .option(
       "--allow-insecure-desktop-cua-transport",
-      "Explicitly allow Desktop CUA (computer.*) RPC over non-loopback cleartext ws:// links (trusted private LAN only)",
+      "Legacy alias for --allow-public-insecure-cua-transport",
     )
     .option("--node-id <id>", "Local node id")
     .option("--db <path>", "SQLite WAL database path")
@@ -124,6 +136,10 @@ export function registerRuntimeCommands(ctx: CliContext): void {
         host: opts.host,
         port,
         publicBaseUrl: opts.publicBaseUrl,
+        allowPublicInsecureCuaTransport:
+          opts.allowPublicInsecureCuaTransport || opts.allowInsecureDesktopCuaTransport
+            ? true
+            : undefined,
         allowInsecureDesktopCuaTransport: opts.allowInsecureDesktopCuaTransport ? true : undefined,
         nodeId: opts.nodeId,
         dbPath: opts.db,

@@ -767,7 +767,7 @@ describe("@nous/cli P0/P1 regressions, startup cleanliness, validation & Rule 6 
     // in BOTH `CLI_SKILLS_MANUAL` and `skills/nous/**`!
     const rootSkill = readBundledSkill("nous");
     expect(rootSkill).not.toBeNull();
-    expect(rootSkill!.markdown).toContain("allow_tree");
+    expect(rootSkill!.markdown).toContain("allow_once|allow_session|reject");
     expect(rootSkill!.markdown.split(/\r?\n/).length).toBeLessThanOrEqual(45);
 
     const nousSkillEntry = listBundledSkills().find((s) => s.name === "nous");

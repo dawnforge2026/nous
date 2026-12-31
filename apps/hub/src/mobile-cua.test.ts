@@ -1097,24 +1097,6 @@ describe("Mobile CUA PR-1 Hub MCP, Preflight Cache, Transport Guard & REST Route
       },
     });
 
-    // Bot attempting to downgrade immutable Hard L2 mobile rules via ruleOverrides MUST be rejected fail-closed!
-    expect(() =>
-      hub.orchestrator.createBot({
-        name: "BadOverrideBot",
-        defaultNodeId: "node-fleet-a",
-        defaultProvider: "mock-acp",
-        defaultModel: "mock-model",
-        homeDir: dir,
-        permissionPolicy: "L1",
-        approvalRules: {
-          ruleOverrides: {
-            mobile_protected_device: "allow_l1",
-            mobile_sensitive_app: "allow_l1",
-          },
-        },
-      }),
-    ).toThrow(/Cannot downgrade immutable Hard L2 rule/);
-
     const bot = hub.orchestrator.createBot({
       name: "FleetMobileBot",
       defaultNodeId: "node-fleet-a",
