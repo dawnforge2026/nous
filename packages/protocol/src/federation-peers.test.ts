@@ -236,4 +236,106 @@ describe("@nous/protocol: FederationPeer schemas & unidirectional isolation chec
       }).success,
     ).toBe(false);
   });
+
+  it("validates Relay-backed FederationPeerConfigSchema and enforces CloudPort boundary isolation", () => {
+    const samplePubKey = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAexample\n-----END PUBLIC KEY-----";
+
+    // Relay-only peer (no hubUrl) succeeds over wss://
+    const parsedRelayPeer = FederationPeerConfigSchema.parse({
+      id: "corp-vm",
+      label: "Intranet VM Hub",
+      relay: {
+        relayUrl: "wss://relay.example.com/ws",
+        hubPublicKeyPem: samplePubKey,
+        proxyUrl: "http://127.0.0.1:7897",
+      },
+    });
+    expect(parsedRelayPeer.hubUrl).toBeUndefined();
+    expect(parsedRelayPeer.relay?.relayUrl).toBe("wss://relay.example.com/ws");
+    expect(parsedRelayPeer.relay?.allowLocalInsecureWs).toBe(false);
+
+    // Neither hubUrl nor relay -> rejected
+    expect(
+      FederationPeerConfigSchema.safeParse({
+        id: "empty-peer",
+        label: "Empty Peer",
+      }).success,
+    ).toBe(false);
+
+    // Cleartext non-loopback ws:// rejected
+    expect(
+      FederationPeerConfigSchema.safeParse({
+        id: "bad-ws",
+        label: "Bad WS",
+        relay: {
+          relayUrl: "ws://relay.example.com/ws",
+          hubPublicKeyPem: samplePubKey,
+          allowLocalInsecureWs: true,
+        },
+      }).success,
+    ).toBe(false);
+
+    // Missing hubPublicKeyPem & hubPublicKeyFile rejected
+    expect(
+      FederationPeerConfigSchema.safeParse({
+        id: "missing-key",
+        label: "Missing Key",
+        relay: {
+          relayUrl: "wss://relay.example.com/ws",
+        },
+      }).success,
+    ).toBe(false);
+
+    // Isolation check: intranet_only profile MUST NOT configure a relay-backed federation peer
+    const workIntranet = buildDefaultProfileConfig("work", {
+      baseDir: "/tmp/nous-fed-relay-1",
+      port: 19787,
+    });
+    const workWithRelayPeer = NousProfileConfigSchema.parse({
+      ...workIntranet,
+      hub: {
+        ...workIntranet.hub,
+        federationPeers: [
+          {
+            id: "home-over-relay",
+            label: "Home Hub",
+            relay: {
+              relayUrl: "wss://relay.example.com/ws",
+              hubPublicKeyPem: samplePubKey,
+            },
+          },
+        ],
+      },
+    });
+    const forbiddenReport = assertProfilesPhysicallyIsolated([workWithRelayPeer]);
+    expect(forbiddenReport.isolated).toBe(false);
+    expect(
+      forbiddenReport.violations.some((v) => v.includes("CLOUD_PORT_FORBIDDEN_BY_BOUNDARY")),
+    ).toBe(true);
+
+    // Home profile with relay-backed federation peer is isolated & allowed
+    const home = buildDefaultProfileConfig("home", {
+      baseDir: "/tmp/nous-fed-relay-1",
+      port: 19788,
+    });
+    const homeWithRelayPeer = NousProfileConfigSchema.parse({
+      ...home,
+      hub: {
+        ...home.hub,
+        federationPeers: [
+          {
+            id: "corp-vm",
+            label: "Intranet VM Hub",
+            relay: {
+              relayUrl: "wss://relay.example.com/ws",
+              hubPublicKeyPem: samplePubKey,
+            },
+          },
+        ],
+      },
+    });
+    const homeOkReport = assertProfilesPhysicallyIsolated([homeWithRelayPeer]);
+    expect(homeOkReport.isolated).toBe(true);
+    expect(homeOkReport.violations).toEqual([]);
+  });
 });

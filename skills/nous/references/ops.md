@@ -282,8 +282,11 @@ nous hooks delete <hookId> --json
 nous hooks runs [--event before_tool_call] [--kind guard|observer] [--hook <hookId>] [--bot <botId>] [--tool <toolName>] [--outcome deny] [--limit 50] [--offset 0] --json
 nous hooks test --event before_tool_call --tool run_command --prompt "rm -rf /tmp/demo" --json
 nous relay status --json
+nous relay identity [--profile home] [--key-path ~/.nous-profiles/home/keys/hub-relay-ed25519.pem] --json
 nous relay peers [--status all|active|revoked] --json
+nous relay pair-peer --label remote-hub --pubkey-file ./remote-hub-pub.pem --json
 nous relay revoke <peerId> --json
+nous relay proxy --relay-url wss://relay.example.com/ws --hub-pubkey-file ./remote-hub-pub.pem --profile home --port 18787
 nous relay server --port 9090 --host 127.0.0.1
 
 # Executable Polymorphic Workflow Recipes v2 (Knowledge Git `recipes/<slug>.json`, bot|shell|cua_flow|federation|race stages, typed JSON outputs, shared worktree, bounded loopBack, MCP tools `nous_recipe_{list,run,status,cancel}`)

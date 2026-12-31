@@ -405,9 +405,11 @@ export const FederationDashboardPanel = memo(function FederationDashboardPanel({
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
                   }}
-                  title={peer.hubUrl}
+                  title={peer.hubUrl ?? peer.relayUrl ?? undefined}
                 >
-                  {peer.hubUrl}
+                  {peer.transport === "relay" && peer.relayUrl
+                    ? `E2EE Relay · ${peer.relayUrl}`
+                    : (peer.hubUrl ?? "")}
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 11.5 }}>

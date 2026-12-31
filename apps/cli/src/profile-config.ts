@@ -388,12 +388,12 @@ export function validateProfilesIsolation(
 
       const aPointsToB = (a.hub.federationPeers ?? []).some(
         (p) =>
-          isUrlMatchingProfileHub(p.hubUrl, b) ||
+          (p.hubUrl ? isUrlMatchingProfileHub(p.hubUrl, b) : false) ||
           (p.targetProfile && p.targetProfile.trim().toLowerCase() === b.profile.toLowerCase()),
       );
       const bPointsToA = (b.hub.federationPeers ?? []).some(
         (p) =>
-          isUrlMatchingProfileHub(p.hubUrl, a) ||
+          (p.hubUrl ? isUrlMatchingProfileHub(p.hubUrl, a) : false) ||
           (p.targetProfile && p.targetProfile.trim().toLowerCase() === a.profile.toLowerCase()),
       );
       if (

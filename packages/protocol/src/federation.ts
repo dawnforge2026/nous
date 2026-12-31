@@ -246,16 +246,21 @@ export const SessionCompletionCallbackInputSchema = z.object({
 });
 export type SessionCompletionCallbackInput = z.infer<typeof SessionCompletionCallbackInputSchema>;
 
+export const FederationPeerTransportSchema = z.enum(["http", "relay"]);
+export type FederationPeerTransport = z.infer<typeof FederationPeerTransportSchema>;
+
 /**
  * Sanitized read-only metadata returned by `GET /api/v1/federation/peers` and
  * `nous_federation_list_peers`. Strictly excludes tokenEnv, tokenFile, tokens,
- * and DLP blockPatterns.
+ * relay key paths/PEMs/proxies, and DLP blockPatterns.
  */
 export const FederationPeerSummarySchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
   targetProfile: z.string().min(1).nullable().optional(),
-  hubUrl: FederationHttpUrlSchema,
+  transport: FederationPeerTransportSchema.optional(),
+  hubUrl: FederationHttpUrlSchema.nullable().optional(),
+  relayUrl: z.string().min(1).nullable().optional(),
   allowedBots: z.array(z.string().min(1)),
   allowedCallerBots: z.array(z.string().min(1)),
   dlpEnabled: z.boolean(),
