@@ -176,12 +176,40 @@ export const CloudPortStatusSchema = z.object({
 });
 export type CloudPortStatus = z.infer<typeof CloudPortStatusSchema>;
 
+export const RelayParticipantRoleSchema = z.enum(["hub", "peer"]);
+export type RelayParticipantRoleProtocol = z.infer<typeof RelayParticipantRoleSchema>;
+
+export const RelayHandshakeHelloSchema = z.object({
+  type: z.literal("handshake_hello"),
+  role: RelayParticipantRoleSchema,
+  roomId: z.string().min(1).max(128),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/, "Expected 64-character lowercase SHA-256 hex"),
+  expectedPeerFingerprint: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/, "Expected 64-character lowercase SHA-256 hex"),
+  ephemeralPublicKeyB64: z.string().min(1).max(256),
+  nonceB64: z.string().min(1).max(256),
+  signatureB64: z.string().min(1).max(256),
+  /** Opt-in ephemeral pairing bootstrap flag (strictly boolean `true` when requesting pairing-only tunnel). */
+  pairing: z.boolean().optional(),
+  /** Self-presented Ed25519 SPKI PEM public key (required when `pairing === true`, bound to `fingerprint`). */
+  publicKeyPem: z.string().min(1).max(4096).optional(),
+});
+export type RelayHandshakeHello = z.infer<typeof RelayHandshakeHelloSchema>;
+
 export interface CloudPortEnvelope {
   type: string;
   id?: string;
   payload: unknown;
   timestamp: number;
 }
+
+export type PairingTunnelReplyFn = (envelope: CloudPortEnvelope) => Promise<boolean>;
+export type PairingTunnelMessageHandler = (
+  fingerprint: string,
+  envelope: CloudPortEnvelope,
+  reply: PairingTunnelReplyFn,
+) => void | Promise<void>;
 
 /**
  * Hexagonal Port interface for optional outbound E2EE blind-relay connectivity.
@@ -202,4 +230,5 @@ export interface CloudPort {
   disconnectPeer(peerId: string, reason?: string): void;
   onPeerMessage(handler: (peerId: string, envelope: CloudPortEnvelope) => void): () => void;
   onPeerTunnelReset(handler: (peerId: string, reason: string) => void): () => void;
+  onPairingMessage?(handler: PairingTunnelMessageHandler): () => void;
 }

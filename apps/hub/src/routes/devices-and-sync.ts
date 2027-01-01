@@ -19,6 +19,7 @@ import { timingSafeTokenEqual } from "../auth.js";
 import type { ControlAuthResult, HubContext } from "../context.js";
 import {
   INTERNAL_RELAY_DEVICE_HEADER,
+  INTERNAL_RELAY_PAIRING_FINGERPRINT_HEADER,
   INTERNAL_RELAY_PEER_HEADER,
   INTERNAL_RELAY_SECRET_HEADER,
 } from "../services/relay-tunnel.js";
@@ -187,6 +188,11 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     }
   }
 
+  ctx.setActivePairingTicketsChecker(() => {
+    pruneExpiredTickets();
+    return pairingTickets.size > 0;
+  });
+
   // 1. Issue 60s single-use pairing ticket + QR payload (admin-only)
   app.post("/api/v1/devices/pairing-tickets", async (c) => {
     const auth = readAuthFromContext(ctx, c.req);
@@ -268,9 +274,13 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
 
   // 2. Pre-auth device pairing (strictly authenticated by single-use ticket + Ed25519 signature)
   app.post("/api/v1/devices/pair", async (c) => {
-    const clientIp = getRequestClientIp(c);
-    const failCheck = pairFailureLimiter.check(clientIp);
-    const totalCheck = pairTotalLimiter.check(clientIp);
+    const relayPairingFp = ctx.resolveTrustedRelayPairingFingerprint({
+      internalRelaySecret: c.req.header(INTERNAL_RELAY_SECRET_HEADER),
+      internalRelayPairingFingerprint: c.req.header(INTERNAL_RELAY_PAIRING_FINGERPRINT_HEADER),
+    });
+    const rateLimitKey = relayPairingFp ? `relay:${relayPairingFp}` : getRequestClientIp(c);
+    const failCheck = pairFailureLimiter.check(rateLimitKey);
+    const totalCheck = pairTotalLimiter.check(rateLimitKey);
     if (!failCheck.allowed || !totalCheck.allowed) {
       const retryAfter = Math.max(failCheck.retryAfterSec, totalCheck.retryAfterSec, 1);
       c.header("Retry-After", String(retryAfter));
@@ -282,16 +292,16 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
         429,
       );
     }
-    pairTotalLimiter.record(clientIp);
+    pairTotalLimiter.record(rateLimitKey);
 
     const parsedBody = await parseJsonObjectBody(c);
     if (!parsedBody.ok) {
-      pairFailureLimiter.record(clientIp);
+      pairFailureLimiter.record(rateLimitKey);
       return parsedBody.response;
     }
     const parsedInput = PairDeviceInputSchema.safeParse(parsedBody.value);
     if (!parsedInput.success) {
-      pairFailureLimiter.record(clientIp);
+      pairFailureLimiter.record(rateLimitKey);
       return c.json(
         {
           error: "VALIDATION_ERROR",
@@ -309,7 +319,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     const ticketKey = sha256Utf8(input.ticket);
     const entry = pairingTickets.get(ticketKey);
     if (!entry || !timingSafeTokenEqual(input.ticket, entry.ticket)) {
-      pairFailureLimiter.record(clientIp);
+      pairFailureLimiter.record(rateLimitKey);
       return c.json(
         { error: "INVALID_OR_EXPIRED_TICKET", message: "Pairing ticket is unknown or already used" },
         401,
@@ -317,7 +327,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     }
     if (entry.expiresAt <= now) {
       pairingTickets.delete(ticketKey);
-      pairFailureLimiter.record(clientIp);
+      pairFailureLimiter.record(rateLimitKey);
       return c.json(
         { error: "PAIRING_TICKET_EXPIRED", message: "Pairing ticket has expired" },
         401,
@@ -336,7 +346,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       if (entry.failedAttempts >= MAX_PAIRING_TICKET_FAILED_ATTEMPTS) {
         pairingTickets.delete(ticketKey);
       }
-      pairFailureLimiter.record(clientIp);
+      pairFailureLimiter.record(rateLimitKey);
       return c.json(
         {
           error: verified.reason,
@@ -346,9 +356,25 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       );
     }
 
+    // Cryptographically bind the relay pairing tunnel peer identity to the device public key being paired
+    if (relayPairingFp && verified.fingerprint !== relayPairingFp) {
+      entry.failedAttempts += 1;
+      if (entry.failedAttempts >= MAX_PAIRING_TICKET_FAILED_ATTEMPTS) {
+        pairingTickets.delete(ticketKey);
+      }
+      pairFailureLimiter.record(rateLimitKey);
+      return c.json(
+        {
+          error: "PAIRING_FINGERPRINT_MISMATCH",
+          message: "Device public key fingerprint does not match the E2EE relay pairing peer",
+        },
+        401,
+      );
+    }
+
     // Atomically consume & invalidate single-use ticket synchronously before persistence
     if (!pairingTickets.delete(ticketKey)) {
-      pairFailureLimiter.record(clientIp);
+      pairFailureLimiter.record(rateLimitKey);
       return c.json(
         { error: "INVALID_OR_EXPIRED_TICKET", message: "Pairing ticket was already consumed" },
         401,

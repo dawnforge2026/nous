@@ -10,6 +10,8 @@ public struct HandshakeHelloMessage: Codable, Sendable, Equatable {
     public let ephemeralPublicKeyB64: String
     public let nonceB64: String
     public let signatureB64: String
+    public let pairing: Bool?
+    public let publicKeyPem: String?
 
     public init(
         type: String = "handshake_hello",
@@ -19,7 +21,9 @@ public struct HandshakeHelloMessage: Codable, Sendable, Equatable {
         expectedPeerFingerprint: String,
         ephemeralPublicKeyB64: String,
         nonceB64: String,
-        signatureB64: String
+        signatureB64: String,
+        pairing: Bool? = nil,
+        publicKeyPem: String? = nil
     ) {
         self.type = type
         self.role = role
@@ -29,6 +33,8 @@ public struct HandshakeHelloMessage: Codable, Sendable, Equatable {
         self.ephemeralPublicKeyB64 = ephemeralPublicKeyB64
         self.nonceB64 = nonceB64
         self.signatureB64 = signatureB64
+        self.pairing = pairing
+        self.publicKeyPem = publicKeyPem
     }
 }
 
@@ -82,7 +88,8 @@ public enum E2eeHandshake {
         roomId: String,
         expectedPeerFingerprint: String,
         ephemeralPrivateKeyRaw: Data? = nil,
-        nonce: Data? = nil
+        nonce: Data? = nil,
+        pairing: Bool = false
     ) throws -> LocalHandshakeState {
         let ephPriv: Curve25519.KeyAgreement.PrivateKey
         if let raw = ephemeralPrivateKeyRaw {
@@ -126,7 +133,9 @@ public enum E2eeHandshake {
             expectedPeerFingerprint: expectedPeerFingerprint,
             ephemeralPublicKeyB64: ephPubB64,
             nonceB64: nonceB64,
-            signatureB64: sigB64
+            signatureB64: sigB64,
+            pairing: pairing ? true : nil,
+            publicKeyPem: pairing ? identity.publicKeyPem : nil
         )
         return LocalHandshakeState(
             hello: hello,

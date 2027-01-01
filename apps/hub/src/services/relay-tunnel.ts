@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type { Hono } from "hono";
+import { PAIRING_TUNNEL_ALLOWED_PATH } from "@nous/cloud-relay";
 import {
   RELAY_TUNNEL_ACCEPT_ENCODING_HEADER,
   RelayTunnelBlobChunkPayloadSchema,
@@ -11,6 +12,7 @@ import {
   RelayTunnelWsFramePayloadSchema,
   RelayTunnelWsOpenPayloadSchema,
   type CloudPortEnvelope,
+  type PairingTunnelReplyFn,
   type RelayTunnelBodyEncoding,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
@@ -80,6 +82,7 @@ export const PENDING_BLOB_SWEEP_INTERVAL_MS = 60_000;
 export const INTERNAL_RELAY_SECRET_HEADER = "x-nous-internal-relay-secret";
 export const INTERNAL_RELAY_PEER_HEADER = "x-nous-internal-relay-peer";
 export const INTERNAL_RELAY_DEVICE_HEADER = "x-nous-internal-relay-device";
+export const INTERNAL_RELAY_PAIRING_FINGERPRINT_HEADER = "x-nous-internal-relay-pairing-fp";
 
 interface ActiveVirtualWsEntry {
   peerId: string;
@@ -124,6 +127,7 @@ export class RelayTunnelService {
   private readonly maxHttpResponseBytes: number;
   private unsubscribeCloudPort: (() => void) | null = null;
   private unsubscribePeerReset: (() => void) | null = null;
+  private unsubscribePairingMessage: (() => void) | null = null;
   private blobSweepTimer: NodeJS.Timeout | null = null;
 
   constructor(
@@ -152,6 +156,17 @@ export class RelayTunnelService {
         this.purgePeerChannelsLocal(peerId);
       }
     });
+    if (this.ctx.cloudPortAllowed && typeof this.ctx.cloudPort.onPairingMessage === "function") {
+      this.unsubscribePairingMessage = this.ctx.cloudPort.onPairingMessage(
+        (fingerprint, envelope, reply) =>
+          this.handlePairingEnvelope(fingerprint, envelope, reply).catch((err) => {
+            console.error(
+              "[nous hub] RelayTunnelService pairing envelope error:",
+              err instanceof Error ? err.message : "unknown_error",
+            );
+          }),
+      );
+    }
     this.blobSweepTimer = setInterval(() => {
       this.sweepAbandonedBlobs();
     }, PENDING_BLOB_SWEEP_INTERVAL_MS);
@@ -201,6 +216,10 @@ export class RelayTunnelService {
       clearInterval(this.blobSweepTimer);
       this.blobSweepTimer = null;
     }
+    if (this.unsubscribePairingMessage) {
+      this.unsubscribePairingMessage();
+      this.unsubscribePairingMessage = null;
+    }
     if (this.unsubscribePeerReset) {
       this.unsubscribePeerReset();
       this.unsubscribePeerReset = null;
@@ -234,6 +253,155 @@ export class RelayTunnelService {
       fingerprint: peer.fingerprint,
       ...(device ? { deviceId: device.deviceId } : {}),
     };
+  }
+
+  private async handlePairingEnvelope(
+    fingerprint: string,
+    envelope: CloudPortEnvelope,
+    reply: PairingTunnelReplyFn,
+  ): Promise<void> {
+    const reqId = envelope.id ?? "";
+    // Defense-in-depth: strictly allow only POST /api/v1/devices/pair on allowed Hubs
+    if (!this.ctx.cloudPortAllowed || envelope.type !== "http_req") {
+      await reply({
+        type: "http_res",
+        id: reqId,
+        payload: {
+          status: 403,
+          headers: { "content-type": "application/json" },
+          bodyB64: Buffer.from(
+            JSON.stringify({
+              error: "PAIRING_ROUTE_FORBIDDEN",
+              message: `Ephemeral pairing tunnel only permits POST ${PAIRING_TUNNEL_ALLOWED_PATH}`,
+            }),
+            "utf8",
+          ).toString("base64"),
+          chunked: false,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const parsed = RelayTunnelHttpReqPayloadSchema.safeParse(envelope.payload);
+    if (
+      !parsed.success ||
+      parsed.data.method !== "POST" ||
+      parsed.data.path !== PAIRING_TUNNEL_ALLOWED_PATH
+    ) {
+      await reply({
+        type: "http_res",
+        id: reqId,
+        payload: {
+          status: 403,
+          headers: { "content-type": "application/json" },
+          bodyB64: Buffer.from(
+            JSON.stringify({
+              error: "PAIRING_ROUTE_FORBIDDEN",
+              message: `Ephemeral pairing tunnel only permits POST ${PAIRING_TUNNEL_ALLOWED_PATH}`,
+            }),
+            "utf8",
+          ).toString("base64"),
+          chunked: false,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const { headers: rawHeaders, bodyB64 } = parsed.data;
+    const clientAcceptsGzip = acceptsRelayTunnelGzip(rawHeaders);
+    const reqHeaders = new Headers();
+    if (rawHeaders) {
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        const lower = k.toLowerCase();
+        // Strip internal, auth, proxy, and hop-by-hop headers before dispatching to pre-auth pair route
+        if (
+          lower.startsWith("x-nous-internal-") ||
+          lower === RELAY_TUNNEL_ACCEPT_ENCODING_HEADER ||
+          lower === "authorization" ||
+          lower === "cookie" ||
+          lower === "x-forwarded-for" ||
+          lower === "host" ||
+          lower === "connection" ||
+          lower === "content-length"
+        ) {
+          continue;
+        }
+        reqHeaders.set(k, v);
+      }
+    }
+    // Pass trusted pairing fingerprint for rate-limiting & key binding WITHOUT granting paired peer auth
+    reqHeaders.set(INTERNAL_RELAY_SECRET_HEADER, this.internalRelaySecret);
+    reqHeaders.set(INTERNAL_RELAY_PAIRING_FINGERPRINT_HEADER, fingerprint);
+
+    const hasBody = typeof bodyB64 === "string" && bodyB64.length > 0;
+    const request = new Request(`http://127.0.0.1${PAIRING_TUNNEL_ALLOWED_PATH}`, {
+      method: "POST",
+      headers: reqHeaders,
+      ...(hasBody ? { body: new Uint8Array(Buffer.from(bodyB64, "base64")) } : {}),
+    });
+
+    const response = await this.getApp().request(request);
+    const bodyRead = await this.readResponseBodyWithLimit(response, "POST");
+    if (!bodyRead.ok) {
+      const errBody = Buffer.from(
+        JSON.stringify({
+          error: "RELAY_RESPONSE_TOO_LARGE",
+          message: "Pairing response exceeded tunnel limit",
+        }),
+        "utf8",
+      );
+      await reply({
+        type: "http_res",
+        id: reqId,
+        payload: {
+          status: 502,
+          headers: { "content-type": "application/json" },
+          bodyB64: errBody.toString("base64"),
+          chunked: false,
+          totalBytes: errBody.byteLength,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const resBuf = bodyRead.buffer;
+    const resHeaders: Record<string, string> = {};
+    response.headers.forEach((v, k) => {
+      resHeaders[k] = v;
+    });
+
+    let wireBuf = resBuf;
+    let bodyEncoding: RelayTunnelBodyEncoding | undefined;
+    const existingContentEncoding = response.headers.get("content-encoding")?.trim();
+    if (
+      clientAcceptsGzip &&
+      resBuf.byteLength > RELAY_TUNNEL_HTTP_GZIP_MIN_BYTES &&
+      !existingContentEncoding &&
+      isCompressibleRelayTunnelContentType(response.headers.get("content-type"))
+    ) {
+      const compressed = gzipSync(resBuf, { level: RELAY_TUNNEL_HTTP_GZIP_LEVEL });
+      if (compressed.byteLength < Math.floor(resBuf.byteLength * 0.9)) {
+        wireBuf = compressed;
+        bodyEncoding = "gzip";
+      }
+    }
+
+    await reply({
+      type: "http_res",
+      id: reqId,
+      payload: {
+        status: response.status,
+        headers: resHeaders,
+        bodyB64: wireBuf.toString("base64"),
+        ...(bodyEncoding ? { bodyEncoding } : {}),
+        chunked: false,
+        totalBytes: wireBuf.byteLength,
+      },
+      timestamp: Date.now(),
+    });
   }
 
   private async handlePeerEnvelope(peerId: string, envelope: CloudPortEnvelope): Promise<void> {
