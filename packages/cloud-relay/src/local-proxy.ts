@@ -23,6 +23,64 @@ const TRUSTED_DESKTOP_ORIGINS = new Set<string>([
 const ALLOWED_CORS_METHODS = "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS";
 const ALLOWED_CORS_HEADERS =
   "content-type,authorization,idempotency-key,x-caller-id,x-session-id,x-filename,range";
+const IDEMPOTENT_HTTP_METHODS = new Set<string>(["GET", "HEAD", "OPTIONS"]);
+
+export function isIdempotentHttpMethod(method: string): boolean {
+  return IDEMPOTENT_HTTP_METHODS.has(method.trim().toUpperCase());
+}
+
+export function isPerRequestTimeoutError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.startsWith("TUNNEL_HTTP_TIMEOUT:") ||
+    msg.startsWith("VIRTUAL_WS_OPEN_TIMEOUT:")
+  );
+}
+
+export function isTransportDisconnectError(err: unknown): boolean {
+  if (isPerRequestTimeoutError(err)) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg === "RELAY_PROXY_STOPPED") return false;
+  if (
+    msg === "E2EE_PEER_NOT_CONNECTED" ||
+    msg === "RELAY_SOCKET_CLOSED" ||
+    msg.includes("WebSocket is not open")
+  ) {
+    return true;
+  }
+  if (msg.startsWith("TUNNEL_DISCONNECTED:")) {
+    const reason = msg.slice("TUNNEL_DISCONNECTED:".length);
+    if (reason === "PEER_REVOKED" || reason === "PEER_CLOSED") {
+      return false;
+    }
+    return true;
+  }
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ENOTCONN" ||
+    code === "ECONNABORTED"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizeForwardedHttpPath(
+  rawPath: string,
+  parsedUrl: URL,
+  stripLocalTokenQuery: boolean,
+): string {
+  if (!stripLocalTokenQuery || !parsedUrl.searchParams.has("token")) {
+    return rawPath;
+  }
+  const sanitizedParams = new URLSearchParams(parsedUrl.searchParams);
+  sanitizedParams.delete("token");
+  const sanitizedQuery = sanitizedParams.toString();
+  const sanitizedSearch = sanitizedQuery ? `?${sanitizedQuery}` : "";
+  return `${parsedUrl.pathname}${sanitizedSearch}`;
+}
 
 export interface LocalRelayProxyOptions {
   relayUrl: string;
@@ -39,7 +97,7 @@ export interface LocalRelayProxyOptions {
   allowNonLoopback?: boolean;
   /** Per-request HTTP and virtual WS open timeout in milliseconds (default `30000`). */
   timeoutMs?: number;
-  /** Relay keepalive ping interval in milliseconds (default `60000`; `0` disables). */
+  /** Relay keepalive ping interval in milliseconds (default `20000`; `0` disables). */
   keepaliveIntervalMs?: number;
   /** Additional trusted browser origins permitted by the proxy CORS & WS Origin guard. */
   allowedOrigins?: string[];
@@ -437,10 +495,18 @@ export function createLocalRelayProxyServer(
       const prev = activeClient;
       activeClient = null;
       try {
-        prev.close();
+        void prev.close().catch(() => {
+          // ignore
+        });
       } catch {
         // ignore
       }
+    }
+  };
+
+  const resetActiveClientIfMatch = (target: E2eeRelayPeerClient): void => {
+    if (activeClient === target) {
+      resetActiveClient();
     }
   };
 
@@ -482,6 +548,7 @@ export function createLocalRelayProxyServer(
   };
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    let corsHeaders: Record<string, string> = {};
     try {
       const hostHeader = typeof req.headers.host === "string" ? req.headers.host : undefined;
       if (!isAllowedLocalProxyHost(hostHeader, listenHost, boundPort)) {
@@ -522,7 +589,7 @@ export function createLocalRelayProxyServer(
         return;
       }
 
-      const corsHeaders: Record<string, string> = allowedOrigin
+      corsHeaders = allowedOrigin
         ? {
             "access-control-allow-origin": allowedOrigin,
             "access-control-allow-credentials": "true",
@@ -616,9 +683,13 @@ export function createLocalRelayProxyServer(
         else if (Array.isArray(v)) reqHeaders[lower] = v.join(", ");
       }
 
+      const forwardPath = sanitizeForwardedHttpPath(rawPath, parsedUrl, Boolean(localToken));
+
+      let usedClient: E2eeRelayPeerClient | null = null;
       const runReq = async () => {
         const client = await getConnectedClient();
-        return client.requestHttp(method, rawPath, {
+        usedClient = client;
+        return client.requestHttp(method, forwardPath, {
           headers: reqHeaders,
           ...(bodyBuf ? { body: bodyBuf } : {}),
           timeoutMs,
@@ -628,9 +699,22 @@ export function createLocalRelayProxyServer(
       let relayRes;
       try {
         relayRes = await runReq();
-      } catch {
-        resetActiveClient();
-        relayRes = await runReq();
+      } catch (err) {
+        if (isTransportDisconnectError(err)) {
+          if (usedClient) {
+            resetActiveClientIfMatch(usedClient);
+          } else if (activeBridgedWs.size === 0) {
+            resetActiveClient();
+          }
+          if (isIdempotentHttpMethod(method) && !stopped) {
+            usedClient = null;
+            relayRes = await runReq();
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
       }
 
       const resHeaders: Record<string, string> = {};
@@ -656,21 +740,50 @@ export function createLocalRelayProxyServer(
       res.writeHead(relayRes.status, resHeaders);
       res.end(relayRes.body);
     } catch (err) {
+      if (res.headersSent || res.writableEnded) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      writeJsonResponse(res, 502, { error: "RELAY_PROXY_ERROR", message: msg });
+      if (isPerRequestTimeoutError(err)) {
+        writeJsonResponse(res, 504, { error: "GATEWAY_TIMEOUT", message: msg }, corsHeaders);
+        return;
+      }
+      writeJsonResponse(res, 502, { error: "RELAY_PROXY_ERROR", message: msg }, corsHeaders);
     }
   };
 
   const openVirtualWsWithRetry = async (path: string): Promise<RelayVirtualWsChannel> => {
+    let usedClient: E2eeRelayPeerClient | null = null;
     const attempt = async () => {
       const client = await getConnectedClient();
+      usedClient = client;
       return client.openVirtualWs(path, { timeoutMs });
     };
     try {
       return await attempt();
-    } catch {
-      resetActiveClient();
-      return attempt();
+    } catch (err) {
+      if (stopped) {
+        throw err;
+      }
+      if (isTransportDisconnectError(err)) {
+        if (usedClient) {
+          resetActiveClientIfMatch(usedClient);
+        } else if (activeBridgedWs.size === 0) {
+          resetActiveClient();
+        }
+        usedClient = null;
+        return attempt();
+      }
+      if (isPerRequestTimeoutError(err) && activeBridgedWs.size === 0) {
+        if (usedClient) {
+          resetActiveClientIfMatch(usedClient);
+        } else {
+          resetActiveClient();
+        }
+        usedClient = null;
+        return attempt();
+      }
+      throw err;
     }
   };
 
@@ -730,7 +843,11 @@ export function createLocalRelayProxyServer(
       socket.off("close", onPreUpgradeClose);
       if (!socket.destroyed) {
         const msg = err instanceof Error ? err.message : String(err);
-        rejectRawUpgrade(socket, 502, "Bad Gateway", `RELAY_WS_UNAVAILABLE: ${msg}`);
+        if (isPerRequestTimeoutError(err)) {
+          rejectRawUpgrade(socket, 504, "Gateway Timeout", `RELAY_WS_TIMEOUT: ${msg}`);
+        } else {
+          rejectRawUpgrade(socket, 502, "Bad Gateway", `RELAY_WS_UNAVAILABLE: ${msg}`);
+        }
       }
       return;
     }

@@ -533,6 +533,13 @@ describe("@nous/hub + @nous/cloud-relay LocalRelayProxy E2E (HTTP + /ws/ui + Ant
     });
     expect(bearerRes.status).toBe(200);
 
+    // Query token authenticates HTTP API while stripping ?token= before forwarding to Hub
+    const queryHttpRes = await fetch(
+      `${proxyInfo.listenUrl}/api/v1/bots?token=${encodeURIComponent(localToken)}&other=1`,
+    );
+    expect(queryHttpRes.status).toBe(200);
+    expect(((await queryHttpRes.json()) as { bots: unknown[] }).bots).toEqual([]);
+
     // Query token works for /ws/ui
     const queryWs = await connectWsAndCollect(
       `${proxyInfo.wsUiUrl}?token=${encodeURIComponent(localToken)}`,
