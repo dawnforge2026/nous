@@ -10,6 +10,8 @@ import type { NodeTransportBridge } from "./node-bridge.js";
 
 export const MOBILE_WS_PING_INTERVAL_MS = 30_000;
 export const MOBILE_WS_MAX_BUFFERED_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MOBILE_WS_MAX_EARLY_FRAMES = 16;
+export const MOBILE_WS_MAX_EARLY_FRAME_BYTES = MOBILE_WS_MAX_BUFFERED_BYTES; // 2 MiB
 export const MAX_MOBILE_VIEWERS_PER_DEVICE = 8;
 
 interface MobileViewerEntry {
@@ -24,6 +26,7 @@ interface MobileViewerEntry {
   format: "jpeg" | "png";
   helloSent: boolean;
   earlyFrames: MobileCuaStreamFrameEvent[];
+  earlyFrameBytes: number;
   earlyClosed?: MobileCuaStreamClosedEvent;
   connectedAt: number;
 }
@@ -137,7 +140,25 @@ export class MobileStreamProxy {
     const viewer = this.viewersByStreamId.get(frame.streamId);
     if (!viewer || viewer.nodeId !== nodeId) return;
     if (!viewer.helloSent) {
+      const frameBytes = Buffer.byteLength(frame.dataBase64, "utf8");
+      const nextCount = viewer.earlyFrames.length + 1;
+      const nextBytes = viewer.earlyFrameBytes + frameBytes;
+      if (
+        nextCount > MOBILE_WS_MAX_EARLY_FRAMES ||
+        nextBytes > MOBILE_WS_MAX_EARLY_FRAME_BYTES
+      ) {
+        // Never drop frames silently under real-ack pacing and NEVER fabricate synthetic acks.
+        viewer.earlyFrames.length = 0;
+        viewer.earlyFrameBytes = 0;
+        try {
+          viewer.ws.close(1008, "backpressure_timeout");
+        } catch {
+          // ignore
+        }
+        return;
+      }
       viewer.earlyFrames.push(frame);
+      viewer.earlyFrameBytes = nextBytes;
       return;
     }
     this.deliverFrameToViewer(viewer, frame);
@@ -257,6 +278,7 @@ export class MobileStreamProxy {
       format: opts.format,
       helloSent: false,
       earlyFrames: [],
+      earlyFrameBytes: 0,
       connectedAt: Date.now(),
     };
     this.viewerAlive.set(ws, true);
@@ -293,6 +315,8 @@ export class MobileStreamProxy {
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      viewer.earlyFrames.length = 0;
+      viewer.earlyFrameBytes = 0;
       this.viewersByStreamId.delete(streamId);
       const set = this.viewersByDevice.get(key);
       if (set) {
@@ -369,6 +393,7 @@ export class MobileStreamProxy {
       );
       viewer.helloSent = true;
 
+      viewer.earlyFrameBytes = 0;
       for (const queuedFrame of viewer.earlyFrames.splice(0)) {
         this.deliverFrameToViewer(viewer, queuedFrame);
       }

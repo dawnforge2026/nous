@@ -139,6 +139,7 @@ export class OutboxService {
       // Never auto-retry side-effecting node.run_turn if dispatch failed ambiguously unless explicitly retryable
       if (!retryable || row.attempts >= maxAttempts) {
         deadLettered = true;
+        this.ctx.clearMutatingToolCallsForRun(row.run_id);
         this.ctx.coreDb.db
           .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE id = ?")
           .run(error, now, effectId);
@@ -356,6 +357,7 @@ export class OutboxService {
       for (const row of orphans) {
         if (row.attempts >= maxAttempts) {
           const deadMsg = "Orphaned inflight effect exceeded maxAttempts across Hub restart";
+          this.ctx.clearMutatingToolCallsForRun(row.run_id);
           this.ctx.coreDb.db
             .prepare(
               "UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE id = ?",

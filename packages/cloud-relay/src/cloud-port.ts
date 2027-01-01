@@ -464,14 +464,16 @@ export class E2eeRelayCloudPort implements CloudPort {
 
       const handshakeTimer = setTimeout(() => {
         if (!settled) {
-          this.state = "error";
-          this.lastError = "RELAY_HANDSHAKE_TIMEOUT";
+          if (this.ws === ws) {
+            this.state = "error";
+            this.lastError = "RELAY_HANDSHAKE_TIMEOUT";
+          }
+          finishErr(new Error("RELAY_HANDSHAKE_TIMEOUT"));
           try {
             ws.terminate();
           } catch {
             // Best effort
           }
-          finishErr(new Error("RELAY_HANDSHAKE_TIMEOUT"));
         }
       }, this.handshakeTimeoutMs);
       handshakeTimer.unref?.();
@@ -499,6 +501,7 @@ export class E2eeRelayCloudPort implements CloudPort {
 
       // Attach message listener immediately to never miss server's immediate `challenge` frame
       ws.on("message", (raw) => {
+        if (this.ws !== ws) return;
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(raw.toString()) as Record<string, unknown>;
@@ -557,23 +560,24 @@ export class E2eeRelayCloudPort implements CloudPort {
       });
 
       ws.on("error", (err) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        finishErr(error);
+        if (this.ws !== ws) return;
         this.state = "error";
-        this.lastError = err instanceof Error ? err.message : String(err);
-        finishErr(err instanceof Error ? err : new Error(String(err)));
+        this.lastError = error.message;
       });
 
       ws.on("close", () => {
-        if (this.ws === ws) {
-          this.ws = null;
-          this.stopKeepalive();
+        if (!settled) {
+          finishErr(new Error("Relay connection closed before registration completed"));
         }
+        if (this.ws !== ws) return;
+        this.ws = null;
+        this.stopKeepalive();
         this.clearAllTunnels("RELAY_SOCKET_CLOSED");
         if (!this.stopped) {
           this.state = "disconnected";
           this.scheduleReconnect();
-        }
-        if (!settled) {
-          finishErr(new Error("Relay connection closed before registration completed"));
         }
       });
     });
@@ -986,6 +990,7 @@ export class E2eeRelayPeerClient {
 
       // Attach message listener immediately to never miss server's immediate `challenge` frame
       ws.on("message", (raw) => {
+        if (this.ws !== ws) return;
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(raw.toString()) as Record<string, unknown>;
@@ -1126,13 +1131,14 @@ export class E2eeRelayPeerClient {
 
       ws.on("error", (err) => {
         finishErr(err instanceof Error ? err : new Error(String(err)));
+        if (this.ws !== ws) return;
       });
       ws.on("close", () => {
-        if (this.ws === ws) {
-          this.stopKeepalive();
-        }
-        this.failAllPendingRequests("RELAY_SOCKET_CLOSED");
         finishErr(new Error("RELAY_SOCKET_CLOSED"));
+        if (this.ws !== ws) return;
+        this.ws = null;
+        this.stopKeepalive();
+        this.failAllPendingRequests("RELAY_SOCKET_CLOSED");
       });
     });
   }

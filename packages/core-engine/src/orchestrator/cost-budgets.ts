@@ -93,6 +93,39 @@ export class CostBudgetService {
     }
   }
 
+  /**
+   * Prunes expired UTC daily (`YYYY-MM-DD`) and monthly (`YYYY-MM`) dedup keys so
+   * `alertedWindowKeys` remains bounded to active windows over long-running Hub lifetimes.
+   */
+  public pruneExpiredAlertedWindowKeys(now = Date.now()): number {
+    if (this.alertedWindowKeys.size === 0) return 0;
+    const currentDailyKey = getUtcWindowBounds("daily", now).windowKey;
+    const currentMonthlyKey = getUtcWindowBounds("monthly", now).windowKey;
+    let pruned = 0;
+    for (const key of this.alertedWindowKeys) {
+      const firstSep = key.indexOf("::");
+      const lastSep = key.lastIndexOf("::");
+      if (firstSep < 0 || lastSep <= firstSep) {
+        this.alertedWindowKeys.delete(key);
+        pruned += 1;
+        continue;
+      }
+      const windowKey = key.slice(firstSep + 2, lastSep);
+      const isExpiredDaily = windowKey.length === 10 && windowKey < currentDailyKey;
+      const isExpiredMonthly = windowKey.length === 7 && windowKey < currentMonthlyKey;
+      const isMalformedWindow = windowKey.length !== 10 && windowKey.length !== 7;
+      if (isExpiredDaily || isExpiredMonthly || isMalformedWindow) {
+        this.alertedWindowKeys.delete(key);
+        pruned += 1;
+      }
+    }
+    return pruned;
+  }
+
+  public getAlertedWindowKeyCount(): number {
+    return this.alertedWindowKeys.size;
+  }
+
   public createCostBudget(raw: CostBudgetCreateInput): CostBudgetRecord {
     const parsed = CostBudgetCreateInputSchema.parse(raw);
     let resolvedScopeId: string | null = null;
@@ -416,6 +449,7 @@ export class CostBudgetService {
     now?: number;
   }): TurnBudgetEvaluation {
     const now = params.now ?? Date.now();
+    this.pruneExpiredAlertedWindowKeys(now);
     const rows = this.ctx.coreDb.db
       .prepare(
         `SELECT * FROM cost_budgets

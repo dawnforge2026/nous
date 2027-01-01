@@ -36,6 +36,7 @@ import {
   deriveAutoSessionTitle,
   formatSessionPreviewText,
   narrowPermissionLevel,
+  normalizeComparableWorkspacePath,
   sha256Json,
 } from "./helpers.js";
 import {
@@ -46,6 +47,7 @@ import {
   type BotRecord,
   type JobsAutoDismissedNotification,
   type LiveStepUsage,
+  type NodeRecord,
   type PendingApprovalSummary,
   type PendingSteerRecoveryRecord,
   type PendingSteerRecoveryStatus,
@@ -60,6 +62,7 @@ import {
 export interface TurnServiceDeps {
   assessRollover(sessionId: string): RolloverAssessment;
   getBot(botId: string): BotRecord | null;
+  getNode?(nodeId: string): NodeRecord | null;
   getRootTreeTokenUsage(rootSessionId: string): number;
   getSession(sessionId: string): SessionRecord | null;
   isNonOwnerLockedSession?(sessionId: string): boolean;
@@ -1542,11 +1545,14 @@ export class TurnService {
               ? this.resolveActiveParentSessionId(locked.parentSessionId)
               : null;
             const parent = activeParentId ? this.deps.getSession(activeParentId) : null;
+            const nodePlatform =
+              this.deps.getNode?.(locked.nodeId)?.platform ??
+              (parent ? this.deps.getNode?.(parent.nodeId)?.platform : undefined);
             const normSidechatPath = checkpointWorktreePath
-              ? this.normalizeComparableWorktreePath(checkpointWorktreePath)
+              ? normalizeComparableWorkspacePath(checkpointWorktreePath, nodePlatform)
               : null;
             const normParentPath = parent?.worktreePath
-              ? this.normalizeComparableWorktreePath(parent.worktreePath)
+              ? normalizeComparableWorkspacePath(parent.worktreePath, nodePlatform)
               : null;
             const sharesPath = Boolean(
               normSidechatPath && normParentPath && normSidechatPath === normParentPath,
@@ -1946,25 +1952,67 @@ export class TurnService {
     reason?: string;
     dispatchToNode?: boolean;
   }): { generation: number; nodeId: string } {
-    const sess = this.deps.getSession(params.sessionId);
-    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
     const now = Date.now();
     const canonicalDecision: ApprovalDecision =
       params.decision === "allow_tree" ? "allow_session" : params.decision;
     let published: DurableEventBroadcast | null = null;
+    let resolvedGeneration = 0;
+    let resolvedNodeId = "";
 
     this.ctx.coreDb.transaction(() => {
+      const sess = this.deps.getSession(params.sessionId);
+      if (!sess) {
+        throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
+      }
+
+      const upd = this.ctx.coreDb.db
+        .prepare(
+          `UPDATE approval_requests
+           SET status = 'resolved', resolved_at = ?
+           WHERE approval_id = ? AND session_id = ? AND status = 'pending' AND generation >= ?`,
+        )
+        .run(now, params.approvalId, sess.id, sess.generation);
+
+      if (Number(upd.changes) === 0) {
+        const existing = this.ctx.coreDb.db
+          .prepare("SELECT session_id, status, generation FROM approval_requests WHERE approval_id = ?")
+          .get(params.approvalId) as
+          | { session_id: string; status: string; generation: number }
+          | undefined;
+        if (!existing) {
+          throw new GuardrailError(
+            "APPROVAL_NOT_FOUND",
+            `Unknown approval request: ${params.approvalId}`,
+          );
+        }
+        if (existing.session_id !== sess.id) {
+          throw new GuardrailError(
+            "APPROVAL_SESSION_MISMATCH",
+            `Approval request ${params.approvalId} does not belong to session ${sess.id}`,
+          );
+        }
+        if (existing.status !== "pending") {
+          throw new GuardrailError(
+            "APPROVAL_ALREADY_RESOLVED",
+            `Approval request ${params.approvalId} is not pending (status: ${existing.status})`,
+          );
+        }
+        throw new GuardrailError(
+          "APPROVAL_STALE_GENERATION",
+          `Approval request ${params.approvalId} belongs to stale generation ${existing.generation} (current: ${sess.generation})`,
+        );
+      }
+
       this.ctx.coreDb.db
-        .prepare("UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ? AND status = 'awaiting_approval'")
-        .run(now, sess.id);
-      this.ctx.coreDb.db
-        .prepare("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE session_id = ? AND state = 'waiting_approval'")
+        .prepare(
+          "UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ? AND status = 'awaiting_approval'",
+        )
         .run(now, sess.id);
       this.ctx.coreDb.db
         .prepare(
-          "UPDATE approval_requests SET status = 'resolved', resolved_at = ? WHERE approval_id = ?",
+          "UPDATE jobs SET state = 'running', last_activity_at = ? WHERE session_id = ? AND state = 'waiting_approval'",
         )
-        .run(now, params.approvalId);
+        .run(now, sess.id);
 
       const resolution = {
         approvalId: params.approvalId,
@@ -1995,6 +2043,9 @@ export class TurnService {
           )
           .run(effId, sess.id, sess.generation, sess.nodeId, JSON.stringify(resolution), now, now);
       }
+
+      resolvedGeneration = sess.generation;
+      resolvedNodeId = sess.nodeId;
     });
 
     if (published) this.ctx.eventBus.emitDurable(published);
@@ -2002,8 +2053,8 @@ export class TurnService {
       this.ctx.notifyOutboxEnqueued("control");
     }
     return {
-      generation: sess.generation,
-      nodeId: sess.nodeId,
+      generation: resolvedGeneration,
+      nodeId: resolvedNodeId,
     };
   }
 
@@ -2699,13 +2750,6 @@ export class TurnService {
       this.ctx.eventBus.emitDurable(published);
     }
     return published;
-  }
-
-  private normalizeComparableWorktreePath(raw: string): string {
-    const normalized = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-    return process.platform === "win32" || process.platform === "darwin"
-      ? normalized.toLowerCase()
-      : normalized;
   }
 
   private resolveActiveParentSessionId(parentSessionId: string): string {

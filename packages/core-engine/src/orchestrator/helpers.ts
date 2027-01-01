@@ -30,6 +30,22 @@ export function narrowPermissionLevel(
 }
 
 /**
+ * Normalizes a workspace or worktree path for equality comparison using the target execution
+ * node's OS platform (never the Hub host's `process.platform`).
+ * Case-folds only when the target execution node runs on `"win32"` or `"darwin"`.
+ */
+export function normalizeComparableWorkspacePath(
+  raw: string,
+  platform?: string | null,
+): string {
+  const normalized = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const normalizedPlatform = typeof platform === "string" ? platform.trim().toLowerCase() : "";
+  return normalizedPlatform === "win32" || normalizedPlatform === "darwin"
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+/**
  * Strips protocol/bridge wrappers, `<card ...>` tags, HTML comments (`<!-- ... -->`), routing tags
  * (`[TIER:*]`, `[turn:...]`, `[CHILD_REPORT ...]`), execution notes, and markdown syntax to produce
  * a clean human-readable preview.

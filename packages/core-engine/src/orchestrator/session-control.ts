@@ -517,6 +517,7 @@ export class SessionControlService {
           sess.id,
         );
       this.ctx.clearLiveStepState(sess.id);
+      this.ctx.clearMutatingToolCallsForSessionInTx(sess.id);
 
       const trimmedRefName = params.refName?.trim();
       published = this.ctx.appendEventInTx(
@@ -609,6 +610,7 @@ export class SessionControlService {
           )
           .run(nextGen, now, s.id);
         this.ctx.clearLiveStepState(s.id);
+        this.ctx.clearMutatingToolCallsForSessionInTx(s.id);
 
         this.ctx.coreDb.db
           .prepare(
