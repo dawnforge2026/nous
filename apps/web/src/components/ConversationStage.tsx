@@ -15,6 +15,7 @@ import {
 import "../styles/conversation-v2.css";
 import { ConversationHeader } from "./conversation/ConversationHeader.js";
 import { ConversationStreamList } from "./conversation/ConversationStreamList.js";
+import { FederationLiveProgressBar } from "./conversation/FederationLiveProgressBar.js";
 import { QueuedTurnsTray } from "./conversation/QueuedTurnsTray.js";
 import { enrichRolloverDividerMeta } from "./conversation/RolloverChapterDivider.js";
 import { collectInlineRenderedDockKeys, scrollToInlineDockCard, SessionActionDock, type SessionDockItem } from "./conversation/SessionActionDock.js";
@@ -285,31 +286,13 @@ function ConversationStageInner({
 
   return (
     <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        minWidth: 0,
-        background: "var(--bg-canvas)",
-        position: "relative",
-      }}
+      style={{ display: "flex", flexDirection: "column", height: "100%", minWidth: 0, background: "var(--bg-canvas)", position: "relative" }}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes("Files")) {
-          e.preventDefault();
-          e.stopPropagation();
-          actions.setDragHoverActive(true);
-        }
+        if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); e.stopPropagation(); actions.setDragHoverActive(true); }
       }}
-      onDragLeave={(e) => {
-        if (e.currentTarget === e.target) actions.setDragHoverActive(false);
-      }}
+      onDragLeave={(e) => { if (e.currentTarget === e.target) actions.setDragHoverActive(false); }}
       onDrop={(e) => {
-        if (e.dataTransfer?.files?.length) {
-          e.preventDefault();
-          e.stopPropagation();
-          actions.setDragHoverActive(false);
-          void actions.handleUploadFiles(e.dataTransfer.files);
-        }
+        if (e.dataTransfer?.files?.length) { e.preventDefault(); e.stopPropagation(); actions.setDragHoverActive(false); void actions.handleUploadFiles(e.dataTransfer.files); }
       }}
     >
       {/* Drag-and-Drop Overlay (P0-05) */}
@@ -415,6 +398,13 @@ function ConversationStageInner({
         priorCompletedCount={rolloverPriorPlanProgress.count} priorCompletedSummaries={rolloverPriorPlanProgress.summaries} wakeupActionBusy={actions.wakeupActionBusy}
         planDismissBusy={actions.planDismissBusy} onDismissPlan={actions.handleDismissPlan} onTriggerWakeupNow={actions.handleTriggerWakeupNow}
         onCancelWakeup={actions.handleCancelWakeup} onOpenScheduleInspector={handleOpenScheduleInspector} onOpenCollaborationInspector={handleOpenCollaborationInspector}
+      />
+
+      {/* Compact Cross-Hub Federation Live Progress Bar directly above Action Dock & Composer */}
+      <FederationLiveProgressBar
+        hubUrl={hubUrl} session={session} activeStreamSessionId={stream.activeStreamSessionId}
+        rolloverSegmentIds={stream.rolloverChainInfo.segments.map((s) => s.id)}
+        reconnectTick={reconnectTick} onOpenCollaborationInspector={handleOpenCollaborationInspector}
       />
 
       {/* Sticky In-Session Action Dock directly above Composer (delegated children + drafts + non-inline fallback; never duplicates inline cards) */}

@@ -11,6 +11,20 @@ import {
   type SafeSubprocessResult,
 } from "../mobile-hot-driver.js";
 
+async function waitUntil(
+  predicate: () => boolean,
+  timeoutMs = 3_000,
+  intervalMs = 15,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  if (predicate()) return;
+  throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+}
+
 function createMockChild(pid: number): {
   child: ChildProcess;
   markClosed: () => void;
@@ -61,7 +75,7 @@ describe("IosCoreDeviceKeepAlive, Loopback Forwarders & devicectlListApps", () =
     const ka = new IosCoreDeviceKeepAlive({
       platform: "darwin",
       xcrunBin: "/usr/bin/xcrun",
-      idleTtlMs: 90,
+      idleTtlMs: 250,
       spawnProcess: (cmd, args) => {
         const pid = nextPid++;
         spawned.push({ cmd, args: [...args], pid });
@@ -96,13 +110,18 @@ describe("IosCoreDeviceKeepAlive, Loopback Forwarders & devicectlListApps", () =
     expect(spawned).toHaveLength(2);
 
     // Explicit stop terminates only the requested UDID via killProcessTree
+    // Refresh the first UDID's TTL before asserting so slow CI runners cannot prematurely evict it
+    expect(ka.touch("00008130-001122334455")).toBe(true);
     await ka.stop("00008130-AABBCCDD");
     expect(killedPids).toContain(40_001);
     expect(ka.isActive("00008130-AABBCCDD")).toBe(false);
     expect(ka.isActive("00008130-001122334455")).toBe(true);
 
-    // Idle TTL evicts the remaining observer automatically
-    await new Promise((r) => setTimeout(r, 140));
+    // Idle TTL evicts the remaining observer automatically (condition-based wait for slow macOS runners)
+    await waitUntil(
+      () => killedPids.includes(40_000) && !ka.isActive("00008130-001122334455"),
+      3_000,
+    );
     expect(killedPids).toContain(40_000);
     expect(ka.isActive("00008130-001122334455")).toBe(false);
   });
@@ -133,7 +152,7 @@ describe("IosCoreDeviceKeepAlive, Loopback Forwarders & devicectlListApps", () =
     const ac = new AbortController();
     expect(darwinKa.touch("REAL-UDID-ABORT", { signal: ac.signal })).toBe(true);
     ac.abort();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitUntil(() => killed.includes(50_001) && !darwinKa.isActive("REAL-UDID-ABORT"), 3_000);
     expect(killed).toContain(50_001);
     expect(darwinKa.isActive("REAL-UDID-ABORT")).toBe(false);
   });

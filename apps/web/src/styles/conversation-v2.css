@@ -683,6 +683,185 @@
 }
 
 /* =========================================================================
+ * Cross-Hub Federation Live Progress Bar (above Composer, Light & Dark)
+ * ========================================================================= */
+
+.nous-federation-live-bar {
+  border: 1px solid color-mix(in srgb, #6366f1 30%, var(--border-hairline));
+  border-radius: 12px;
+  background: color-mix(in srgb, #6366f1 6%, var(--bg-surface));
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+[data-theme="dark"] .nous-federation-live-bar {
+  border-color: color-mix(in srgb, #818cf8 34%, var(--border-hairline));
+  background: color-mix(in srgb, #818cf8 10%, var(--bg-surface));
+}
+
+.nous-federation-accent {
+  color: #4f46e5;
+}
+
+[data-theme="dark"] .nous-federation-accent {
+  color: #a5b4fc;
+}
+
+.nous-federation-live-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 10px 4px 11px;
+}
+
+.nous-federation-live-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+}
+
+.nous-federation-badge {
+  font-weight: 650;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.nous-federation-target {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nous-federation-title {
+  color: var(--text-primary);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+  flex-shrink: 1;
+}
+
+.nous-federation-steps {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--bg-subtle) 85%, transparent);
+  border: 1px solid var(--border-hairline);
+  border-radius: 999px;
+  padding: 0 6px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.nous-federation-summary {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.nous-federation-live-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.nous-federation-elapsed {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.nous-federation-rows {
+  border-top: 1px solid color-mix(in srgb, var(--border-hairline) 85%, transparent);
+  max-height: 168px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.nous-federation-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  font-size: 11.5px;
+  border-top: 1px solid color-mix(in srgb, var(--border-hairline) 55%, transparent);
+  min-width: 0;
+}
+
+.nous-federation-row:first-child {
+  border-top: none;
+}
+
+.nous-federation-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.nous-federation-status-dot.is-running {
+  background: #6366f1;
+}
+
+[data-theme="dark"] .nous-federation-status-dot.is-running {
+  background: #818cf8;
+}
+
+.nous-federation-status-dot.is-pending {
+  background: var(--text-muted);
+}
+
+.nous-federation-row-target {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nous-federation-row-title {
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 200px;
+  flex-shrink: 1;
+}
+
+.nous-federation-row-summary {
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+/* =========================================================================
  * Composer 2.0 — Calm Precision Card, Focus Ring, 68x68 Image & 116x68 Video Cards
  * ========================================================================= */
 

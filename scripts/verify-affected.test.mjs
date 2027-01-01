@@ -434,7 +434,10 @@ describe("verify-affected graph & affected planning", () => {
     assert.equal(ciWorkflowPlan.ciShards.nodeAgent.run, true);
     assert.deepEqual(ciWorkflowPlan.ciShards.apps.testOrder, ["@nous/hub", "@nous/web"]);
     assert.deepEqual(ciWorkflowPlan.ciShards.nodeAgent.testOrder, ["@nous/node-agent"]);
-    assert.deepEqual(ciWorkflowPlan.scriptTests, ["scripts/verify-affected.test.mjs"]);
+    assert.deepEqual(ciWorkflowPlan.scriptTests, [
+      "scripts/run-workspace-tests-collect-all.test.mjs",
+      "scripts/verify-affected.test.mjs",
+    ]);
 
     // 6. Script triggers: verify-affected, check-web-bundle-budget, cli-conformance
     const verifyScriptPlan = computeAffectedPlan({

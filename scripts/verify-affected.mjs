@@ -23,6 +23,11 @@ const SCRIPT_TEST_TRIGGERS = [
     includeOnFull: true,
   },
   {
+    pattern: /^scripts\/run-workspace-tests-collect-all(?:\.test)?\.mjs$/,
+    testFile: "scripts/run-workspace-tests-collect-all.test.mjs",
+    includeOnFull: true,
+  },
+  {
     pattern:
       /^(?:scripts\/cli-conformance(?:-[^/]+)?(?:\.test)?\.mjs|apps\/node-agent\/src\/acp-permission-policy\.ts|packages\/provider-acp\/src\/(?:acp-adapter|launchers)\.ts|apps\/hub\/src\/routes\/sessions\.ts)$/,
     testFile: "scripts/cli-conformance.test.mjs",
