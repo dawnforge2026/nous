@@ -8,8 +8,10 @@
 
 import { isMacOS, isWindowsOS } from "./platform.js";
 import type {
+  BrowserLaunchMode,
   BrowserStreamMode,
   BrowserTabOwner,
+  BrowserTakeoverHandoffKind,
   BrowserTakeoverStatus,
 } from "./api.js";
 
@@ -35,6 +37,21 @@ export interface BrowserTakeoverRouteParams {
 
 /** DOM attribute placed on the hidden browser takeover IME `<input>` element. */
 export const BROWSER_TAKEOVER_INPUT_ATTR = "data-browser-takeover-input";
+
+/**
+ * 16ms (~60Hz) throttle interval for `mouseMoved` forwarding over `/ws/browser/...`
+ * so hover menus, tooltips, and drag gestures feel fluid without flooding CDP.
+ * End-to-end frame `ack` remains strictly gated on `<canvas>` `drawImage()` completion.
+ */
+export const BROWSER_MOUSE_MOVE_THROTTLE_MS = 16;
+
+export function shouldForwardThrottledMouseMove(
+  lastMouseMoveAtMs: number,
+  nowMs: number,
+  throttleMs: number = BROWSER_MOUSE_MOVE_THROTTLE_MS,
+): boolean {
+  return nowMs - lastMouseMoveAtMs >= throttleMs;
+}
 
 export const CDP_MODIFIER_ALT = 1;
 export const CDP_MODIFIER_CTRL = 2;
@@ -555,6 +572,52 @@ export function getTakeoverStatusMeta(status: BrowserTakeoverStatus | string): {
     default:
       return { label: status || "未知", badgeClass: "", isOpen: false };
   }
+}
+
+export function normalizeBrowserLaunchMode(raw: unknown): BrowserLaunchMode | undefined {
+  if (raw === "headless" || raw === "headed" || raw === "attach") {
+    return raw;
+  }
+  return undefined;
+}
+
+export function normalizeBrowserTakeoverHandoffKind(
+  raw: unknown,
+): BrowserTakeoverHandoffKind | undefined {
+  if (raw === "canvas_stream" || raw === "native_window") {
+    return raw;
+  }
+  return undefined;
+}
+
+/**
+ * Concise Chinese badge metadata for browser launch modes (`headless` / `headed` / `attach`).
+ */
+export function getBrowserLaunchModeMeta(
+  mode: BrowserLaunchMode | null | undefined,
+): { mode: BrowserLaunchMode; label: string; badgeClass: string } | null {
+  switch (mode) {
+    case "headless":
+      return { mode: "headless", label: "无头", badgeClass: "" };
+    case "headed":
+      return { mode: "headed", label: "有头窗口", badgeClass: "ui-badge-accent" };
+    case "attach":
+      return { mode: "attach", label: "系统浏览器", badgeClass: "ui-badge-ok" };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Formats browser mode escalation errors into clean user-facing guidance,
+ * highlighting `BROWSER_HEADED_UNAVAILABLE` when a node lacks a graphical desktop.
+ */
+export function formatBrowserEscalateError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  if (raw.includes("BROWSER_HEADED_UNAVAILABLE")) {
+    return "当前节点无图形桌面环境（BROWSER_HEADED_UNAVAILABLE），无法切换有头窗口，请改用远程画面接管。";
+  }
+  return raw.trim() || "切换有头真窗口失败";
 }
 
 /**

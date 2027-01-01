@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import {
+  BrowserLaunchModeSchema,
   BrowserProfileMetaUpsertSchema,
   BrowserSsoStatusSchema,
+  BrowserTakeoverHandoffKindSchema,
   BrowserTakeoverOriginSchema,
   BrowserTakeoverStatusSchema,
+  type BrowserLaunchMode,
   type BrowserProfileMeta,
   type BrowserProfileMetaUpsert,
   type BrowserSsoStatus,
+  type BrowserTakeoverHandoffKind,
   type BrowserTakeoverRecord,
   type BrowserTakeoverStatus,
 } from "@nous/protocol";
@@ -21,6 +25,7 @@ import {
   type ResolveBrowserTakeoverParams,
   type ResolveBrowserTakeoverResult,
   type SessionRecord,
+  type UpdateBrowserTakeoverHandoffParams,
 } from "./types.js";
 
 export interface BrowserTakeoverServiceDeps {
@@ -71,6 +76,15 @@ export class BrowserTakeoverService {
       const checkUrl = params.checkUrl?.trim() || null;
       const loginUrlPattern = params.loginUrlPattern?.trim() || null;
       const screenshotArtifactId = params.screenshotArtifactId?.trim() || null;
+      const handoffKind: BrowserTakeoverHandoffKind =
+        params.handoffKind !== undefined
+          ? BrowserTakeoverHandoffKindSchema.parse(params.handoffKind)
+          : "canvas_stream";
+      const launchMode: BrowserLaunchMode | null =
+        params.launchMode !== undefined && params.launchMode !== null
+          ? BrowserLaunchModeSchema.parse(params.launchMode)
+          : null;
+      const autoResumeOnClear = params.autoResumeOnClear === true ? 1 : 0;
       const requestedGeneration = sess.generation;
       const turnIndex =
         params.turnIndex !== undefined && Number.isFinite(params.turnIndex)
@@ -88,8 +102,9 @@ export class BrowserTakeoverService {
              id, session_id, bot_id, node_id, profile_id, lease_id, tab_label,
              origin, status, reason, hint_url, check_url, login_url_pattern,
              screenshot_artifact_id, requested_generation, turn_index,
-             created_at, updated_at, expires_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             created_at, updated_at, expires_at,
+             handoff_kind, launch_mode, auto_resume_on_clear
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -111,6 +126,9 @@ export class BrowserTakeoverService {
           now,
           now,
           expiresAt,
+          handoffKind,
+          launchMode,
+          autoResumeOnClear,
         );
 
       published = this.ctx.appendEventInTx(
@@ -131,6 +149,9 @@ export class BrowserTakeoverService {
           ...(checkUrl ? { checkUrl } : {}),
           ...(loginUrlPattern ? { loginUrlPattern } : {}),
           ...(screenshotArtifactId ? { screenshotArtifactId } : {}),
+          handoffKind,
+          ...(launchMode ? { launchMode } : {}),
+          ...(autoResumeOnClear === 1 ? { autoResumeOnClear: true } : {}),
           requestedGeneration,
           expiresAt,
         },
@@ -157,6 +178,43 @@ export class BrowserTakeoverService {
            WHERE id = ? AND status = 'waiting_human'`,
         )
         .run(now, takeoverId);
+      return this.getBrowserTakeover(takeoverId);
+    });
+  }
+
+  public updateBrowserTakeoverHandoff(
+    takeoverId: string,
+    patch: UpdateBrowserTakeoverHandoffParams,
+  ): BrowserTakeoverRecord | null {
+    return this.ctx.coreDb.transaction(() => {
+      const existing = this.getBrowserTakeover(takeoverId);
+      if (!existing) return null;
+      const nextHandoffKind: BrowserTakeoverHandoffKind =
+        patch.handoffKind !== undefined
+          ? BrowserTakeoverHandoffKindSchema.parse(patch.handoffKind)
+          : (existing.handoffKind ?? "canvas_stream");
+      const nextLaunchMode: BrowserLaunchMode | null =
+        patch.launchMode !== undefined
+          ? patch.launchMode === null
+            ? null
+            : BrowserLaunchModeSchema.parse(patch.launchMode)
+          : (existing.launchMode ?? null);
+      const nextAutoResume =
+        patch.autoResumeOnClear !== undefined
+          ? patch.autoResumeOnClear
+            ? 1
+            : 0
+          : existing.autoResumeOnClear
+            ? 1
+            : 0;
+      const now = Date.now();
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE browser_takeovers
+           SET handoff_kind = ?, launch_mode = ?, auto_resume_on_clear = ?, updated_at = ?
+           WHERE id = ? AND status IN ('waiting_human', 'in_progress')`,
+        )
+        .run(nextHandoffKind, nextLaunchMode, nextAutoResume, now, takeoverId);
       return this.getBrowserTakeover(takeoverId);
     });
   }
@@ -577,6 +635,14 @@ export class BrowserTakeoverService {
       typeof row.sso_status === "string"
         ? BrowserSsoStatusSchema.safeParse(row.sso_status)
         : null;
+    const handoffParsed =
+      typeof row.handoff_kind === "string"
+        ? BrowserTakeoverHandoffKindSchema.safeParse(row.handoff_kind)
+        : null;
+    const launchModeParsed =
+      typeof row.launch_mode === "string"
+        ? BrowserLaunchModeSchema.safeParse(row.launch_mode)
+        : null;
 
     return {
       id: String(row.id),
@@ -613,6 +679,9 @@ export class BrowserTakeoverService {
       updatedAt: Number(row.updated_at),
       expiresAt:
         row.expires_at !== null && row.expires_at !== undefined ? Number(row.expires_at) : null,
+      handoffKind: handoffParsed && handoffParsed.success ? handoffParsed.data : "canvas_stream",
+      launchMode: launchModeParsed && launchModeParsed.success ? launchModeParsed.data : null,
+      autoResumeOnClear: Boolean(row.auto_resume_on_clear),
     };
   }
 

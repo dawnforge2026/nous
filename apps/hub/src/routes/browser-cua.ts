@@ -9,12 +9,17 @@ import {
 } from "@nous/knowledge";
 import {
   BrowserActionParamsSchema,
+  BrowserChallengeInfoSchema,
   BrowserCloseTabParamsSchema,
+  BrowserEscalateModeParamsSchema,
   BrowserFlowCompileParamsSchema,
   BrowserFlowHealParamsSchema,
   BrowserFlowRunParamsSchema,
   BrowserFlowSchema,
   BrowserFocusTabParamsSchema,
+  BrowserFocusWindowParamsSchema,
+  BrowserInputModeSchema,
+  BrowserLaunchModeSchema,
   BrowserLeaseRequestSchema,
   BrowserListProfilesParamsSchema,
   BrowserListTabsParamsSchema,
@@ -156,6 +161,12 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
         ? (sanitizeTakeoverUrl(body.checkUrl) ?? body.checkUrl)
         : undefined;
       const reason = redactSecrets(body.reason?.trim() || "Human initiated browser takeover");
+      const effectiveLaunchMode = body.launchMode ?? trackedLease?.launchMode;
+      const effectiveHandoffKind =
+        body.handoffKind ??
+        (effectiveLaunchMode === "headed" || effectiveLaunchMode === "attach"
+          ? "native_window"
+          : "canvas_stream");
 
       const takeover = ctx.orchestrator.createBrowserTakeover({
         sessionId: body.sessionId,
@@ -169,6 +180,11 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
         ...(redactedHintUrl ? { hintUrl: redactedHintUrl } : {}),
         ...(safeCheckUrl ? { checkUrl: safeCheckUrl } : {}),
         ...(body.loginUrlPattern ? { loginUrlPattern: body.loginUrlPattern } : {}),
+        handoffKind: effectiveHandoffKind,
+        ...(effectiveLaunchMode ? { launchMode: effectiveLaunchMode } : {}),
+        ...(body.autoResumeOnClear !== undefined
+          ? { autoResumeOnClear: body.autoResumeOnClear }
+          : {}),
       });
 
       if (effectiveLeaseId) {
@@ -219,6 +235,9 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
       }
 
       ctx.services.browser.broadcastBrowserTakeoversUpdated("created", takeover);
+      if (takeover.autoResumeOnClear) {
+        ctx.services.browser.startTakeoverAutoClearPoller(takeover);
+      }
       return c.json({ takeover: ctx.services.browser.enrichBrowserTakeover(takeover) }, 201);
     } catch (err) {
       if (err instanceof GuardrailError) {
@@ -467,6 +486,118 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  const EscalateBodySchema = BrowserEscalateModeParamsSchema.omit({ profileId: true });
+  app.post("/api/v1/nodes/:nodeId/browser/profiles/:profileId/escalate", async (c) => {
+    try {
+      const nodeId = c.req.param("nodeId");
+      const profileId = c.req.param("profileId");
+      const rawText = await c.req.text();
+      let rawBody: unknown = {};
+      if (rawText.trim().length > 0) {
+        try {
+          rawBody = JSON.parse(rawText);
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+      }
+      const parsedBody = EscalateBodySchema.safeParse(rawBody);
+      if (!parsedBody.success) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parsedBody.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const fullParams = BrowserEscalateModeParamsSchema.safeParse({
+        ...parsedBody.data,
+        profileId,
+      });
+      if (!fullParams.success) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: fullParams.error.issues
+              .map((issue) => `${issue.path.join(".") || "profileId"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const res = await ctx.services.browser.escalateBrowserProfileMode(nodeId, fullParams.data);
+      return c.json(res);
+    } catch (err) {
+      const mapped = classifyBrowserRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  const FocusWindowBodySchema = BrowserFocusWindowParamsSchema.omit({ profileId: true });
+  app.post("/api/v1/nodes/:nodeId/browser/profiles/:profileId/focus-window", async (c) => {
+    try {
+      const nodeId = c.req.param("nodeId");
+      const profileId = c.req.param("profileId");
+      const rawText = await c.req.text();
+      let rawBody: unknown = {};
+      if (rawText.trim().length > 0) {
+        try {
+          rawBody = JSON.parse(rawText);
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+      }
+      const parsedBody = FocusWindowBodySchema.safeParse(rawBody);
+      if (!parsedBody.success) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parsedBody.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const fullParams = BrowserFocusWindowParamsSchema.safeParse({
+        ...parsedBody.data,
+        profileId,
+      });
+      if (!fullParams.success) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: fullParams.error.issues
+              .map((issue) => `${issue.path.join(".") || "profileId"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const res = await ctx.services.browser.focusBrowserWindow(nodeId, fullParams.data);
+      return c.json(res);
+    } catch (err) {
+      const mapped = classifyBrowserRpcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
   app.post("/api/v1/nodes/:nodeId/browser/tabs/focus", async (c) => {
     try {
       const nodeId = c.req.param("nodeId");
@@ -543,6 +674,7 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
         timeoutMs: 20_000,
       });
       if (typeof res?.releasedLeaseId === "string" && res.releasedLeaseId.trim().length > 0) {
+        ctx.services.browser.stopAutoClearPollersForLease(res.releasedLeaseId);
         ctx.browserLeases.delete(res.releasedLeaseId);
         ctx.pausedLeases.delete(res.releasedLeaseId);
       }
@@ -639,6 +771,20 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
       );
       const lease = unwrapAcquiredBrowserLease(res);
       if (lease) {
+        const summaryObj =
+          res?.stateSummary && typeof res.stateSummary === "object" && !Array.isArray(res.stateSummary)
+            ? (res.stateSummary as Record<string, unknown>)
+            : undefined;
+        const summaryLaunch = BrowserLaunchModeSchema.safeParse(summaryObj?.launchMode);
+        const summaryInput = BrowserInputModeSchema.safeParse(summaryObj?.inputMode);
+        const summaryChallenge = BrowserChallengeInfoSchema.safeParse(summaryObj?.challenge);
+        const effectiveLaunchMode =
+          lease.launchMode ?? (summaryLaunch.success ? summaryLaunch.data : body.launchMode);
+        const effectiveInputMode =
+          lease.inputMode ?? (summaryInput.success ? summaryInput.data : body.inputMode);
+        const effectiveChallenge =
+          lease.challenge ?? (summaryChallenge.success ? summaryChallenge.data : undefined);
+
         ctx.browserLeases.register({
           leaseId: lease.leaseId,
           nodeId,
@@ -651,6 +797,9 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
           tabIndex: lease.tabIndex,
           targetId: lease.targetId,
           url: lease.url ?? body.initialUrl,
+          ...(effectiveLaunchMode ? { launchMode: effectiveLaunchMode } : {}),
+          ...(effectiveInputMode ? { inputMode: effectiveInputMode } : {}),
+          ...(effectiveChallenge ? { challenge: effectiveChallenge } : {}),
         });
       }
       return c.json(res, 201);
@@ -717,12 +866,17 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
         body,
         { timeoutMs: rpcTimeoutMs },
       );
-      const summaryUrl =
+      const summaryObj =
         rawRes?.stateSummary &&
         typeof rawRes.stateSummary === "object" &&
-        typeof (rawRes.stateSummary as { currentUrl?: unknown }).currentUrl === "string"
-          ? (rawRes.stateSummary as { currentUrl: string }).currentUrl
+        !Array.isArray(rawRes.stateSummary)
+          ? (rawRes.stateSummary as Record<string, unknown>)
           : undefined;
+      const summaryUrl =
+        typeof summaryObj?.currentUrl === "string" ? summaryObj.currentUrl : undefined;
+      const summaryLaunch = BrowserLaunchModeSchema.safeParse(summaryObj?.launchMode);
+      const summaryInput = BrowserInputModeSchema.safeParse(summaryObj?.inputMode);
+      const summaryChallenge = BrowserChallengeInfoSchema.safeParse(summaryObj?.challenge);
       const navigatedUrl =
         body.action === "open"
           ? typeof body.target === "string"
@@ -731,10 +885,16 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
               ? body.value
               : undefined
           : summaryUrl;
-      const tracked = ctx.browserLeases.touch(
-        body.leaseId,
-        navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
-      );
+      const tracked = ctx.browserLeases.touch(body.leaseId, {
+        ...(navigatedUrl !== undefined ? { url: navigatedUrl } : {}),
+        ...(summaryLaunch.success ? { launchMode: summaryLaunch.data } : {}),
+        ...(summaryInput.success ? { inputMode: summaryInput.data } : {}),
+        ...(summaryChallenge.success
+          ? { challenge: summaryChallenge.data }
+          : summaryObj && "challenge" in summaryObj && summaryObj.challenge === undefined
+            ? { challenge: null }
+            : {}),
+      });
       const reqBaseUrl = ctx.resolveRequestBaseUrl({
         host: c.req.header("host"),
         xForwardedProto: c.req.header("x-forwarded-proto"),
@@ -755,6 +915,7 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
     try {
       const nodeId = c.req.param("nodeId");
       const leaseId = c.req.param("leaseId");
+      ctx.services.browser.stopAutoClearPollersForLease(leaseId);
       ctx.browserLeases.delete(leaseId);
       ctx.pausedLeases.delete(leaseId);
       const res = await ctx.nodeBridge.callNodeRpc(
@@ -894,6 +1055,9 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
         tabIndex: acquired.tabIndex,
         targetId: acquired.targetId,
         url: acquired.url,
+        ...(acquired.launchMode ? { launchMode: acquired.launchMode } : {}),
+        ...(acquired.inputMode ? { inputMode: acquired.inputMode } : {}),
+        ...(acquired.challenge ? { challenge: acquired.challenge } : {}),
       });
     }
 

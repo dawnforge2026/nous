@@ -5,11 +5,14 @@ import {
   closeNodeBrowserTab,
   completeBrowserTakeover,
   createBrowserTakeover,
+  escalateBrowserProfileMode,
   fetchBrowserTakeovers,
   fetchNodeBrowserProfiles,
   fetchNodeBrowserTabs,
+  focusBrowserWindow,
   focusNodeBrowserTab,
   navigateNodeBrowser,
+  type BrowserLaunchMode,
   type BrowserProfileSummary,
   type BrowserSsoHealth,
   type BrowserStreamMode,
@@ -18,6 +21,7 @@ import {
   type NodeSummary,
 } from "../../lib/api.js";
 import {
+  formatBrowserEscalateError,
   normalizeBrowserNavigateUrl,
   resolveDefaultStreamModeForTab,
   type ActiveBrowserLeaseRef,
@@ -76,6 +80,7 @@ export interface UseBrowserActionsArgs {
   ) => Promise<void>;
   onRefreshInbox?: () => void;
   onRefreshSessions?: () => void;
+  onLaunchModeChanged?: (nextMode: BrowserLaunchMode) => void;
 }
 
 export function useBrowserActions(args: UseBrowserActionsArgs) {
@@ -113,6 +118,7 @@ export function useBrowserActions(args: UseBrowserActionsArgs) {
     handleOpenProfile,
     onRefreshInbox,
     onRefreshSessions,
+    onLaunchModeChanged,
   } = args;
 
   const confirm = useConfirm();
@@ -120,6 +126,7 @@ export function useBrowserActions(args: UseBrowserActionsArgs) {
   const [navBusy, setNavBusy] = useState(false);
   const [resolvingTakeover, setResolvingTakeover] = useState<"complete" | "cancel" | null>(null);
   const [interruptingBot, setInterruptingBot] = useState(false);
+  const [modeActionBusy, setModeActionBusy] = useState<"focus" | "escalate" | null>(null);
 
   const refreshTakeovers = useCallback(
     async (signal?: AbortSignal) => {
@@ -486,12 +493,69 @@ export function useBrowserActions(args: UseBrowserActionsArgs) {
     }
   }
 
+  async function handleFocusBrowserWindow() {
+    const cleanProfile = profileId.trim();
+    if (!nodeId || !cleanProfile || modeActionBusy) return;
+    setModeActionBusy("focus");
+    try {
+      const res = await focusBrowserWindow(
+        hubUrl,
+        nodeId,
+        cleanProfile,
+        leaseId ? { leaseId } : {},
+      );
+      if (res.focused) {
+        toast.success("已将真实浏览器窗口置前");
+        setStatusMsg("已将真实浏览器窗口置前。");
+      } else {
+        const msg = res.detail || "未能自动置前窗口，请手动切换到本机浏览器窗口。";
+        toast.info(msg);
+        setStatusMsg(msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "置前真窗口失败";
+      toast.error(msg);
+      setStatusMsg(msg);
+    } finally {
+      setModeActionBusy(null);
+    }
+  }
+
+  async function handleEscalateHeadedMode() {
+    const cleanProfile = profileId.trim();
+    if (!nodeId || !cleanProfile || modeActionBusy) return;
+    setModeActionBusy("escalate");
+    try {
+      const res = await escalateBrowserProfileMode(hubUrl, nodeId, cleanProfile, {
+        ...(leaseId ? { leaseId } : {}),
+        targetMode: "headed",
+        inputMode: "human",
+        focusWindow: true,
+      });
+      onLaunchModeChanged?.(res.launchMode || "headed");
+      const msg = res.focused
+        ? "已切换为有头真窗口并置前显示。"
+        : res.detail || "已切换为有头真窗口模式。";
+      toast.success(res.focused ? "已切换为有头真窗口并置前" : "已切换为有头真窗口模式");
+      setStatusMsg(msg);
+      void refreshProfiles(nodeId);
+      void refreshTabs(nodeId, cleanProfile);
+    } catch (err) {
+      const msg = formatBrowserEscalateError(err);
+      toast.error(msg);
+      setStatusMsg(msg);
+    } finally {
+      setModeActionBusy(null);
+    }
+  }
+
   return {
     tabsBusy,
     setTabsBusy,
     navBusy,
     resolvingTakeover,
     interruptingBot,
+    modeActionBusy,
     refreshTakeovers,
     refreshProfiles,
     refreshTabs,
@@ -502,5 +566,7 @@ export function useBrowserActions(args: UseBrowserActionsArgs) {
     handleUrlSubmit,
     handleFocusTab,
     handleCloseTab,
+    handleFocusBrowserWindow,
+    handleEscalateHeadedMode,
   };
 }

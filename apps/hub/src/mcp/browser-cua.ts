@@ -3,17 +3,23 @@ import { assertNoSecrets, redactSecrets, redactUnknownPayload } from "@nous/know
 import {
   BrowserActionNameSchema,
   BrowserActionParamsSchema,
+  BrowserChallengeInfoSchema,
   BrowserFlowCompileParamsSchema,
   BrowserFlowHealParamsSchema,
   BrowserFlowRunParamsSchema,
   BrowserFlowSchema,
+  BrowserInputModeSchema,
+  BrowserLaunchModeSchema,
   BrowserLeaseRequestSchema,
   BrowserSsoProbeParamsSchema,
   BrowserTakeoverRequestInputSchema,
   type ArtifactRef,
   type BrowserActionParams,
+  type BrowserChallengeInfo,
   type BrowserFlow,
   type BrowserFlowRunResult,
+  type BrowserLaunchMode,
+  type BrowserTakeoverHandoffKind,
 } from "@nous/protocol";
 import {
   BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
@@ -87,6 +93,26 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             description:
               "When true, use an isolated non-persistent session with strict native domain containment",
           },
+          launchMode: {
+            type: "string",
+            enum: ["headless", "headed", "attach"],
+            description:
+              "Browser launch mode: 'headless' (default), 'headed' (visible native desktop window), or 'attach' (attach to an existing loopback CDP browser)",
+          },
+          inputMode: {
+            type: "string",
+            enum: ["instant", "smooth", "human"],
+            description: "Pointer/typing pacing mode: 'instant' (default), 'smooth', or 'human'",
+          },
+          autoEscalateHeaded: {
+            type: "boolean",
+            description:
+              "When true, automatically escalate from headless to headed if a bot challenge/WAF/CAPTCHA is detected on a GUI-capable node",
+          },
+          cdpUrl: {
+            type: "string",
+            description: "Loopback CDP WebSocket/HTTP URL for launchMode='attach'",
+          },
         },
         required: ["profileId", "url"],
       },
@@ -110,6 +136,9 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
       if (args.ephemeral !== undefined && typeof args.ephemeral !== "boolean") {
         throw new Error("INVALID_ARGUMENT: `ephemeral` must be a boolean");
       }
+      if (args.autoEscalateHeaded !== undefined && typeof args.autoEscalateHeaded !== "boolean") {
+        throw new Error("INVALID_ARGUMENT: `autoEscalateHeaded` must be a boolean");
+      }
       const allowedDomains = normalizeBrowserAllowedDomains(
         args.allowedDomains as string[] | undefined,
       );
@@ -120,6 +149,14 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         initialUrl: rawUrl,
         allowedDomains,
         ...(ephemeral ? { ephemeral: true } : {}),
+        ...(args.launchMode !== undefined ? { launchMode: args.launchMode } : {}),
+        ...(args.inputMode !== undefined ? { inputMode: args.inputMode } : {}),
+        ...(args.autoEscalateHeaded !== undefined
+          ? { autoEscalateHeaded: args.autoEscalateHeaded }
+          : {}),
+        ...(typeof args.cdpUrl === "string" && args.cdpUrl.trim().length > 0
+          ? { cdpUrl: args.cdpUrl.trim() }
+          : {}),
         includeInitialSnapshot: true,
       });
       const targetNodeId = resolveBrowserNodeId(args, toolCtx.sessionId);
@@ -131,6 +168,16 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         allowedDomains,
         ephemeral,
       });
+      if (
+        activeLease &&
+        (leaseReq.cdpUrl !== undefined ||
+          (leaseReq.launchMode === "attach" && activeLease.launchMode !== "attach") ||
+          (leaseReq.launchMode === "headless" &&
+            activeLease.launchMode !== undefined &&
+            activeLease.launchMode !== "headless"))
+      ) {
+        activeLease = undefined;
+      }
 
       if (activeLease) {
         const pausedEntry = ctx.pausedLeases.get(activeLease.leaseId);
@@ -158,9 +205,22 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
       let reused = false;
       let mergedInitialSnapshot: string | undefined;
       let stateSummary: Record<string, unknown> | undefined;
+      let detectedChallenge: BrowserChallengeInfo | undefined;
 
       if (activeLease) {
         try {
+          if (
+            !ephemeral &&
+            leaseReq.launchMode === "headed" &&
+            (activeLease.launchMode ?? "headless") === "headless"
+          ) {
+            await ctx.services.browser.escalateBrowserProfileMode(targetNodeId, {
+              profileId: leaseReq.profileId,
+              leaseId: activeLease.leaseId,
+              targetMode: "headed",
+              ...(leaseReq.inputMode ? { inputMode: leaseReq.inputMode } : {}),
+            });
+          }
           const openParams = BrowserActionParamsSchema.parse({
             leaseId: activeLease.leaseId,
             action: "open",
@@ -175,11 +235,23 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           if (openRaw?.stateSummary && typeof openRaw.stateSummary === "object") {
             stateSummary = openRaw.stateSummary;
           }
-          ctx.browserLeases.touch(activeLease.leaseId, { url: rawUrl });
+          const summaryLaunch = BrowserLaunchModeSchema.safeParse(stateSummary?.launchMode);
+          const summaryInput = BrowserInputModeSchema.safeParse(stateSummary?.inputMode);
+          const summaryChallenge = BrowserChallengeInfoSchema.safeParse(stateSummary?.challenge);
+          if (summaryChallenge.success && summaryChallenge.data.detected) {
+            detectedChallenge = summaryChallenge.data;
+          }
+          ctx.browserLeases.touch(activeLease.leaseId, {
+            url: rawUrl,
+            ...(summaryLaunch.success ? { launchMode: summaryLaunch.data } : {}),
+            ...(summaryInput.success ? { inputMode: summaryInput.data } : {}),
+            challenge: detectedChallenge ?? null,
+          });
           reused = true;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (STALE_BROWSER_LEASE_RE.test(msg)) {
+            ctx.services.browser.stopAutoClearPollersForLease(activeLease.leaseId);
             ctx.browserLeases.delete(activeLease.leaseId);
             ctx.pausedLeases.delete(activeLease.leaseId);
             activeLease = undefined;
@@ -219,6 +291,18 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             stateSummary = rec.stateSummary as Record<string, unknown>;
           }
         }
+        const summaryLaunch = BrowserLaunchModeSchema.safeParse(stateSummary?.launchMode);
+        const summaryInput = BrowserInputModeSchema.safeParse(stateSummary?.inputMode);
+        const summaryChallenge = BrowserChallengeInfoSchema.safeParse(stateSummary?.challenge);
+        const effectiveLaunchMode =
+          acquired.launchMode ?? (summaryLaunch.success ? summaryLaunch.data : leaseReq.launchMode);
+        const effectiveInputMode =
+          acquired.inputMode ?? (summaryInput.success ? summaryInput.data : leaseReq.inputMode);
+        const effectiveChallenge =
+          acquired.challenge ?? (summaryChallenge.success ? summaryChallenge.data : undefined);
+        if (effectiveChallenge?.detected) {
+          detectedChallenge = effectiveChallenge;
+        }
         activeLease = ctx.browserLeases.register({
           leaseId: acquired.leaseId,
           nodeId: targetNodeId,
@@ -231,6 +315,9 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           tabIndex: acquired.tabIndex,
           targetId: acquired.targetId,
           url: acquired.url ?? rawUrl,
+          ...(effectiveLaunchMode ? { launchMode: effectiveLaunchMode } : {}),
+          ...(effectiveInputMode ? { inputMode: effectiveInputMode } : {}),
+          ...(effectiveChallenge ? { challenge: effectiveChallenge } : {}),
         });
       }
 
@@ -251,8 +338,28 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         if (!stateSummary && snapRaw?.stateSummary && typeof snapRaw.stateSummary === "object") {
           stateSummary = snapRaw.stateSummary;
         }
-        ctx.browserLeases.touch(activeLease.leaseId);
+        const snapChallenge = BrowserChallengeInfoSchema.safeParse(
+          snapRaw?.stateSummary?.challenge,
+        );
+        if (!detectedChallenge && snapChallenge.success && snapChallenge.data.detected) {
+          detectedChallenge = snapChallenge.data;
+        }
+        ctx.browserLeases.touch(
+          activeLease.leaseId,
+          detectedChallenge ? { challenge: detectedChallenge } : undefined,
+        );
         snapshot = typeof snapRaw?.output === "string" ? redactSecrets(snapRaw.output) : "";
+      }
+
+      const effectiveMode = activeLease.launchMode ?? "headless";
+      let challengeGuidance: string | undefined;
+      if (detectedChallenge?.detected) {
+        const recommendedHandoff = detectedChallenge.recommendedHandoffKind ?? "native_window";
+        if (effectiveMode === "headless") {
+          challengeGuidance = `Bot verification / challenge detected (${detectedChallenge.kind ?? "unknown"}) while running in headless mode. Retry with launchMode: "headed" (or autoEscalateHeaded: true), or call nous_browser_request_takeover with handoffKind: "${recommendedHandoff}" (and autoResumeOnClear: true) so the human can clear it.`;
+        } else {
+          challengeGuidance = `Bot verification / challenge detected (${detectedChallenge.kind ?? "unknown"}) in ${effectiveMode} mode. Call nous_browser_request_takeover with handoffKind: "${recommendedHandoff}" and autoResumeOnClear: true so the human can clear it in the browser window.`;
+        }
       }
 
       return {
@@ -261,8 +368,12 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         profileId: activeLease.profileId,
         url: activeLease.url ?? rawUrl,
         reused,
+        ...(activeLease.launchMode ? { launchMode: activeLease.launchMode } : {}),
+        ...(activeLease.inputMode ? { inputMode: activeLease.inputMode } : {}),
         snapshot,
         ...(stateSummary ? { stateSummary } : {}),
+        ...(detectedChallenge?.detected ? { challenge: detectedChallenge } : {}),
+        ...(challengeGuidance ? { challengeGuidance } : {}),
       };
     },
   );
@@ -508,12 +619,17 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         params,
         { timeoutMs: rpcTimeoutMs },
       );
-      const summaryUrl =
+      const summaryObj =
         rawRes?.stateSummary &&
         typeof rawRes.stateSummary === "object" &&
-        typeof (rawRes.stateSummary as { currentUrl?: unknown }).currentUrl === "string"
-          ? ((rawRes.stateSummary as { currentUrl: string }).currentUrl)
+        !Array.isArray(rawRes.stateSummary)
+          ? (rawRes.stateSummary as Record<string, unknown>)
           : undefined;
+      const summaryUrl =
+        typeof summaryObj?.currentUrl === "string" ? summaryObj.currentUrl : undefined;
+      const summaryLaunch = BrowserLaunchModeSchema.safeParse(summaryObj?.launchMode);
+      const summaryInput = BrowserInputModeSchema.safeParse(summaryObj?.inputMode);
+      const summaryChallenge = BrowserChallengeInfoSchema.safeParse(summaryObj?.challenge);
       const navigatedUrl =
         params.action === "open"
           ? typeof params.target === "string"
@@ -522,10 +638,16 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
               ? params.value
               : undefined
           : summaryUrl;
-      ctx.browserLeases.touch(
-        lease.leaseId,
-        navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
-      );
+      ctx.browserLeases.touch(lease.leaseId, {
+        ...(navigatedUrl !== undefined ? { url: navigatedUrl } : {}),
+        ...(summaryLaunch.success ? { launchMode: summaryLaunch.data } : {}),
+        ...(summaryInput.success ? { inputMode: summaryInput.data } : {}),
+        ...(summaryChallenge.success
+          ? { challenge: summaryChallenge.data }
+          : summaryObj && "challenge" in summaryObj && summaryObj.challenge === undefined
+            ? { challenge: null }
+            : {}),
+      });
       const materialized = ctx.services.browser.materializeBrowserActionResult(rawRes, {
         sessionId: toolCtx.sessionId,
       });
@@ -962,6 +1084,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         const owned = ctx.browserLeases.deleteBySession(toolCtx.sessionId);
         const releasedLeaseIds: string[] = [];
         for (const lease of owned) {
+          ctx.services.browser.stopAutoClearPollersForLease(lease.leaseId);
           ctx.pausedLeases.delete(lease.leaseId);
           if (ctx.nodeBridge.isNodeConnected(lease.nodeId)) {
             await ctx.nodeBridge
@@ -987,6 +1110,7 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           ? args.leaseId.trim()
           : undefined;
       const lease = ctx.browserLeases.resolveForSession(toolCtx.sessionId, explicitLeaseId);
+      ctx.services.browser.stopAutoClearPollersForLease(lease.leaseId);
       ctx.browserLeases.delete(lease.leaseId);
       ctx.pausedLeases.delete(lease.leaseId);
       const res = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
@@ -1040,6 +1164,17 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             type: "string",
             description: "Optional URL substring/pattern indicating unauthenticated login page",
           },
+          handoffKind: {
+            type: "string",
+            enum: ["native_window", "canvas_stream"],
+            description:
+              "Takeover surface: 'native_window' (real desktop browser window, default when lease is headed/attach) or 'canvas_stream' (in-app interactive stream)",
+          },
+          autoResumeOnClear: {
+            type: "boolean",
+            description:
+              "When true on a native_window takeover, Hub safely polls for challenge/login completion and automatically resumes the session once cleared",
+          },
         },
         required: ["profileId", "reason"],
       },
@@ -1067,6 +1202,60 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         lease = ctx.browserLeases
           .listBySession(toolCtx.sessionId)
           .find((l) => l.nodeId === targetNodeId && l.profileId === input.profileId);
+      }
+
+      const initialLaunchMode: BrowserLaunchMode = lease?.launchMode ?? input.launchMode ?? "headless";
+      let effectiveLaunchMode: BrowserLaunchMode = initialLaunchMode;
+      let effectiveHandoffKind: BrowserTakeoverHandoffKind =
+        input.handoffKind ??
+        (initialLaunchMode === "headed" || initialLaunchMode === "attach"
+          ? "native_window"
+          : "canvas_stream");
+      let escalatedToHeaded = false;
+      let focusedWindow = false;
+      let handoffFallbackNote: string | undefined;
+
+      const node = ctx.orchestrator.getNode(targetNodeId);
+      const nodeHasGraphicalDesktop = Boolean(
+        node?.capabilities.hasGraphicalDesktop === true ||
+          node?.capabilities.desktopCua?.available === true,
+      );
+
+      if (effectiveHandoffKind === "native_window") {
+        if (effectiveLaunchMode === "headless") {
+          if (nodeHasGraphicalDesktop && ctx.nodeBridge.isNodeConnected(targetNodeId)) {
+            try {
+              const escRes = await ctx.services.browser.escalateBrowserProfileMode(targetNodeId, {
+                profileId: input.profileId,
+                ...(lease ? { leaseId: lease.leaseId } : {}),
+                targetMode: "headed",
+                inputMode: "human",
+                focusWindow: true,
+              });
+              effectiveLaunchMode = escRes.launchMode;
+              escalatedToHeaded = escRes.escalated;
+              focusedWindow = escRes.focused === true;
+            } catch (err) {
+              const errMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              effectiveHandoffKind = "canvas_stream";
+              handoffFallbackNote = `Headed native-window escalation unavailable (${errMsg}); fell back to canvas_stream takeover.`;
+            }
+          } else {
+            effectiveHandoffKind = "canvas_stream";
+            handoffFallbackNote =
+              "Target node does not advertise a graphical desktop session; fell back to canvas_stream takeover.";
+          }
+        } else if (ctx.nodeBridge.isNodeConnected(targetNodeId)) {
+          try {
+            const focusRes = await ctx.services.browser.focusBrowserWindow(targetNodeId, {
+              profileId: input.profileId,
+              ...(lease ? { leaseId: lease.leaseId } : {}),
+            });
+            focusedWindow = focusRes.focused === true;
+          } catch {
+            // Best-effort foreground activation; never block takeover
+          }
+        }
       }
 
       // Best-effort redacted JPEG thumbnail before pausing (non-fatal if no lease or capture fails)
@@ -1129,6 +1318,11 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         ...(safeCheckUrl ? { checkUrl: safeCheckUrl } : {}),
         ...(input.loginUrlPattern ? { loginUrlPattern: input.loginUrlPattern } : {}),
         ...(screenshotArtifactId ? { screenshotArtifactId } : {}),
+        handoffKind: effectiveHandoffKind,
+        launchMode: effectiveLaunchMode,
+        ...(input.autoResumeOnClear !== undefined
+          ? { autoResumeOnClear: input.autoResumeOnClear }
+          : {}),
       });
 
       if (lease) {
@@ -1166,6 +1360,9 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
 
       ctx.services.browser.broadcastBrowserTakeoversUpdated("created", takeover);
       ctx.services.browser.pushBrowserTakeoverCardToBoundChannels(takeover);
+      if (takeover.autoResumeOnClear && takeover.handoffKind === "native_window") {
+        ctx.services.browser.startTakeoverAutoClearPoller(takeover);
+      }
 
       return {
         takeoverId: takeover.id,
@@ -1173,6 +1370,12 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         leaseId: takeover.leaseId ?? null,
         nodeId: takeover.nodeId,
         profileId: takeover.profileId,
+        handoffKind: takeover.handoffKind ?? effectiveHandoffKind,
+        ...(takeover.launchMode ? { launchMode: takeover.launchMode } : {}),
+        ...(takeover.autoResumeOnClear ? { autoResumeOnClear: true } : {}),
+        ...(escalatedToHeaded ? { escalatedToHeaded: true } : {}),
+        ...(focusedWindow ? { focusedWindow: true } : {}),
+        ...(handoffFallbackNote ? { handoffFallbackNote } : {}),
         mode: "async_handoff",
         ...(takeover.screenshotArtifactId
           ? { screenshotArtifactId: takeover.screenshotArtifactId }
@@ -1379,6 +1582,9 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
               tabIndex: acquired.tabIndex,
               targetId: acquired.targetId,
               url: acquired.url,
+              ...(acquired.launchMode ? { launchMode: acquired.launchMode } : {}),
+              ...(acquired.inputMode ? { inputMode: acquired.inputMode } : {}),
+              ...(acquired.challenge ? { challenge: acquired.challenge } : {}),
             });
           }
         } else {

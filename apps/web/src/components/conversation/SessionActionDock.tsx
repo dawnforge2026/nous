@@ -429,6 +429,9 @@ function toTurnTakeoverItem(tk: BrowserTakeoverRecord): TurnTakeoverItem {
     ...(tk.loginUrlPattern ? { loginUrlPattern: tk.loginUrlPattern } : {}),
     ...(tk.screenshotArtifactId ? { screenshotArtifactId: tk.screenshotArtifactId } : {}),
     ...(tk.screenshotUrl ? { screenshotUrl: tk.screenshotUrl } : {}),
+    ...(tk.handoffKind ? { handoffKind: tk.handoffKind } : {}),
+    ...(tk.launchMode ? { launchMode: tk.launchMode } : {}),
+    ...(tk.autoResumeOnClear !== undefined ? { autoResumeOnClear: tk.autoResumeOnClear } : {}),
     createdAt: tk.createdAt,
   };
 }
@@ -1574,6 +1577,7 @@ export const SessionActionDock = memo(function SessionActionDock({
                 key={activeItem.key}
                 hubUrl={hubUrl}
                 takeover={toTurnTakeoverItem(activeItem.takeover)}
+                liveTakeover={activeItem.takeover}
                 nodeLabel={(() => {
                   const targetNode = nodeById.get(activeItem.takeover.nodeId);
                   return (

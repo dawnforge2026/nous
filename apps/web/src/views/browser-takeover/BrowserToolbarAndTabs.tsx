@@ -3,7 +3,10 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  ExternalLink,
   Globe,
+  Loader2,
+  Monitor,
   PanelLeft,
   Plus,
   RotateCw,
@@ -12,10 +15,12 @@ import {
 } from "lucide-react";
 import {
   formatNodeDisplay,
+  type BrowserLaunchMode,
   type BrowserStreamMode,
   type BrowserTabInfo,
   type NodeSummary,
 } from "../../lib/api.js";
+import { getBrowserLaunchModeMeta } from "../../lib/browser-takeover-ux.js";
 import { formatTabTitle } from "./helpers.js";
 
 export interface BrowserTopbarProps {
@@ -176,6 +181,11 @@ export interface BrowserChromeToolbarProps {
   onUrlBlur: () => void;
   onUrlChange: (value: string) => void;
   onUrlEscape: () => void;
+  launchMode?: BrowserLaunchMode | null;
+  hasGraphicalDesktop?: boolean;
+  modeActionBusy?: "focus" | "escalate" | null;
+  onFocusWindow?: () => Promise<void>;
+  onEscalateHeaded?: () => Promise<void>;
   connectionControls: ReactNode;
 }
 
@@ -199,8 +209,17 @@ export function BrowserChromeToolbar({
   onUrlBlur,
   onUrlChange,
   onUrlEscape,
+  launchMode,
+  hasGraphicalDesktop,
+  modeActionBusy = null,
+  onFocusWindow,
+  onEscalateHeaded,
   connectionControls,
 }: BrowserChromeToolbarProps) {
+  const effectiveLaunchMode: BrowserLaunchMode = launchMode ?? "headless";
+  const launchModeMeta = getBrowserLaunchModeMeta(effectiveLaunchMode)!;
+  const isNativeWindowMode =
+    effectiveLaunchMode === "headed" || effectiveLaunchMode === "attach";
   return (
     <>
       {/* Tab Strip */}
@@ -352,6 +371,62 @@ export function BrowserChromeToolbar({
             }
           }}
         />
+
+        <span
+          data-testid="browser-launch-mode-badge"
+          data-launch-mode={effectiveLaunchMode}
+          className={`ui-badge ${launchModeMeta.badgeClass}`.trim()}
+          style={{ flexShrink: 0 }}
+          title={`当前浏览器运行模式：${launchModeMeta.label}`}
+        >
+          {launchModeMeta.label}
+        </span>
+
+        {isNativeWindowMode ? (
+          <button
+            type="button"
+            data-testid="browser-toolbar-focus-window"
+            className="ui-btn ui-btn-subtle ui-btn-sm"
+            style={{ flexShrink: 0 }}
+            disabled={!nodeOnline || !browserCapable || !profileId.trim() || modeActionBusy !== null}
+            onClick={() => void onFocusWindow?.()}
+            title="将本机或远端真实浏览器窗口置前"
+          >
+            {modeActionBusy === "focus" ? (
+              <Loader2 size={12} className="nous-spin" />
+            ) : (
+              <ExternalLink size={12} />
+            )}
+            <span>置前真窗口</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            data-testid="browser-toolbar-escalate-headed"
+            className="ui-btn ui-btn-subtle ui-btn-sm"
+            style={{ flexShrink: 0 }}
+            disabled={
+              !nodeOnline ||
+              !browserCapable ||
+              !profileId.trim() ||
+              modeActionBusy !== null ||
+              hasGraphicalDesktop === false
+            }
+            onClick={() => void onEscalateHeaded?.()}
+            title={
+              hasGraphicalDesktop === false
+                ? "当前节点无图形桌面环境，无法切换有头模式"
+                : "将当前浏览器档案升级为有头真窗口并置前显示"
+            }
+          >
+            {modeActionBusy === "escalate" ? (
+              <Loader2 size={12} className="nous-spin" />
+            ) : (
+              <Monitor size={12} />
+            )}
+            <span>切有头模式</span>
+          </button>
+        )}
 
         {connectionControls}
       </form>

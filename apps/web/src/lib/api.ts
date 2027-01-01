@@ -11,8 +11,16 @@ import type {
   ApprovalRiskTier,
   ApprovalSource,
   Arch,
+  BrowserChallengeInfo,
+  BrowserChallengeKind,
+  BrowserEscalateModeParams,
+  BrowserEscalateModeResult,
   BrowserFlowRunResult,
   BrowserFlowRunStatus,
+  BrowserFocusWindowParams,
+  BrowserFocusWindowResult,
+  BrowserInputMode,
+  BrowserLaunchMode,
   BrowserProfileMeta,
   BrowserProfileMetaUpsert,
   BrowserSsoHealth,
@@ -20,6 +28,7 @@ import type {
   BrowserStreamMode,
   BrowserTabLease,
   BrowserTabOwner,
+  BrowserTakeoverHandoffKind,
   BrowserTakeoverOrigin,
   BrowserTakeoverStatus,
   BulkSessionSkipReason,
@@ -174,8 +183,16 @@ export type {
   ApprovalRiskTier,
   ApprovalSource,
   Arch,
+  BrowserChallengeInfo,
+  BrowserChallengeKind,
+  BrowserEscalateModeParams,
+  BrowserEscalateModeResult,
   BrowserFlowRunResult,
   BrowserFlowRunStatus,
+  BrowserFocusWindowParams,
+  BrowserFocusWindowResult,
+  BrowserInputMode,
+  BrowserLaunchMode,
   BrowserProfileMeta,
   BrowserProfileMetaUpsert,
   BrowserSsoHealth,
@@ -183,6 +200,7 @@ export type {
   BrowserStreamMode,
   BrowserTabLease,
   BrowserTabOwner,
+  BrowserTakeoverHandoffKind,
   BrowserTakeoverOrigin,
   BrowserTakeoverStatus,
   BulkSessionSkipReason,
@@ -1321,6 +1339,8 @@ export interface BrowserProfileSummary {
   lastSsoHealth?: BrowserSsoHealth | null;
   meta?: BrowserProfileMeta | null;
   leases?: BrowserTabLease[];
+  launchMode?: BrowserLaunchMode;
+  hasGraphicalDesktop?: boolean;
 }
 
 export interface BrowserTabInfo {
@@ -1365,6 +1385,9 @@ export interface BrowserTakeoverRecord {
   createdAt: number;
   updatedAt: number;
   expiresAt?: number | null;
+  handoffKind?: BrowserTakeoverHandoffKind;
+  launchMode?: BrowserLaunchMode | null;
+  autoResumeOnClear?: boolean;
 }
 
 export type BrowserStreamEvent =
@@ -4242,6 +4265,45 @@ export async function upsertNodeBrowserProfileMeta(
     {
       method: "PUT",
       body: JSON.stringify(meta),
+    },
+  );
+}
+
+export async function escalateBrowserProfileMode(
+  hubUrl: string,
+  nodeId: string,
+  profileId: string,
+  body?: {
+    leaseId?: string;
+    targetMode?: "headed";
+    inputMode?: BrowserInputMode;
+    focusWindow?: boolean;
+  },
+): Promise<BrowserEscalateModeResult> {
+  return await hubFetch<BrowserEscalateModeResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(profileId)}/escalate`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+export async function focusBrowserWindow(
+  hubUrl: string,
+  nodeId: string,
+  profileId: string,
+  body?: {
+    leaseId?: string;
+  },
+): Promise<BrowserFocusWindowResult> {
+  return await hubFetch<BrowserFocusWindowResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(profileId)}/focus-window`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
     },
   );
 }

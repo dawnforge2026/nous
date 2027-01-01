@@ -1,6 +1,11 @@
 import { GuardrailError } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
-import type { BrowserTabLease } from "@nous/protocol";
+import type {
+  BrowserChallengeInfo,
+  BrowserInputMode,
+  BrowserLaunchMode,
+  BrowserTabLease,
+} from "@nous/protocol";
 import { NodeRpcError } from "../desktop-cua-helpers.js";
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
 
@@ -33,6 +38,9 @@ export interface TrackedBrowserLease {
   tabIndex?: number;
   targetId?: string;
   url?: string;
+  launchMode?: BrowserLaunchMode;
+  inputMode?: BrowserInputMode;
+  challenge?: BrowserChallengeInfo;
 }
 
 export function normalizeBrowserAllowedDomains(domains?: string[]): string[] {
@@ -140,14 +148,101 @@ export class BrowserLeaseRegistry {
     return latest;
   }
 
-  public touch(leaseId: string, patch?: { url?: string; now?: number }): TrackedBrowserLease | undefined {
+  public touch(
+    leaseId: string,
+    patch?: {
+      url?: string;
+      now?: number;
+      launchMode?: BrowserLaunchMode;
+      inputMode?: BrowserInputMode;
+      challenge?: BrowserChallengeInfo | null;
+      targetId?: string;
+    },
+  ): TrackedBrowserLease | undefined {
     const lease = this.leases.get(leaseId);
     if (!lease) return undefined;
     lease.lastUsedAt = patch?.now ?? Date.now();
     if (patch?.url !== undefined) {
       lease.url = patch.url;
     }
+    if (patch?.launchMode !== undefined) {
+      lease.launchMode = patch.launchMode;
+    }
+    if (patch?.inputMode !== undefined) {
+      lease.inputMode = patch.inputMode;
+    }
+    if (patch?.targetId !== undefined) {
+      lease.targetId = patch.targetId;
+    }
+    if (patch?.challenge === null) {
+      delete lease.challenge;
+    } else if (patch?.challenge !== undefined) {
+      lease.challenge = patch.challenge;
+    }
     return lease;
+  }
+
+  public updateProfileMode(
+    nodeId: string,
+    profileId: string,
+    patch: {
+      launchMode: BrowserLaunchMode;
+      inputMode?: BrowserInputMode;
+      leaseIds?: readonly string[];
+      leases?: readonly BrowserTabLease[];
+    },
+  ): TrackedBrowserLease[] {
+    const updated: TrackedBrowserLease[] = [];
+    const seen = new Set<string>();
+    const now = Date.now();
+
+    if (patch.leases) {
+      for (const reported of patch.leases) {
+        const existing = this.leases.get(reported.leaseId);
+        if (!existing) continue;
+        seen.add(existing.leaseId);
+        existing.launchMode = reported.launchMode ?? patch.launchMode;
+        if (reported.inputMode ?? patch.inputMode) {
+          existing.inputMode = reported.inputMode ?? patch.inputMode;
+        }
+        if (reported.url !== undefined) existing.url = reported.url;
+        if (reported.targetId !== undefined) existing.targetId = reported.targetId;
+        if (reported.challenge) existing.challenge = reported.challenge;
+        existing.lastUsedAt = Math.max(existing.lastUsedAt, reported.lastUsedAt ?? now);
+        updated.push(existing);
+      }
+    }
+
+    if (patch.leaseIds) {
+      for (const leaseId of patch.leaseIds) {
+        if (seen.has(leaseId)) continue;
+        const existing = this.leases.get(leaseId);
+        if (!existing) continue;
+        seen.add(existing.leaseId);
+        existing.launchMode = patch.launchMode;
+        if (patch.inputMode !== undefined) {
+          existing.inputMode = patch.inputMode;
+        }
+        existing.lastUsedAt = now;
+        updated.push(existing);
+      }
+    }
+
+    for (const existing of this.leases.values()) {
+      if (seen.has(existing.leaseId)) continue;
+      if (existing.nodeId !== nodeId || existing.profileId !== profileId || existing.ephemeral) {
+        continue;
+      }
+      seen.add(existing.leaseId);
+      existing.launchMode = patch.launchMode;
+      if (patch.inputMode !== undefined) {
+        existing.inputMode = patch.inputMode;
+      }
+      existing.lastUsedAt = now;
+      updated.push(existing);
+    }
+
+    return updated;
   }
 
   public delete(leaseId: string): TrackedBrowserLease | undefined {
@@ -210,6 +305,12 @@ export function classifyBrowserRpcError(
     }
     if (/\bBROWSER_SCHEME_BLOCKED\b/.test(msg)) {
       return { status: 400, body: { error: "BROWSER_SCHEME_BLOCKED", message: safeMsg } };
+    }
+    if (/\bBROWSER_HEADED_UNAVAILABLE\b/.test(msg)) {
+      return { status: 422, body: { error: "BROWSER_HEADED_UNAVAILABLE", message: safeMsg } };
+    }
+    if (/\bBROWSER_ATTACH_UNSUPPORTED\b/.test(msg)) {
+      return { status: 400, body: { error: "BROWSER_ATTACH_UNSUPPORTED", message: safeMsg } };
     }
     if (/\bBROWSER_FLOW_INVALID_INPUT\b/.test(msg)) {
       return { status: 400, body: { error: "BROWSER_FLOW_INVALID_INPUT", message: safeMsg } };

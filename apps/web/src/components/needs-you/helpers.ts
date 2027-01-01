@@ -579,6 +579,9 @@ export function toTakeoverCardItem(tk: BrowserTakeoverRecord): TurnTakeoverItem 
     ...(tk.loginUrlPattern ? { loginUrlPattern: tk.loginUrlPattern } : {}),
     ...(tk.screenshotArtifactId ? { screenshotArtifactId: tk.screenshotArtifactId } : {}),
     ...(tk.screenshotUrl ? { screenshotUrl: tk.screenshotUrl } : {}),
+    ...(tk.handoffKind ? { handoffKind: tk.handoffKind } : {}),
+    ...(tk.launchMode ? { launchMode: tk.launchMode } : {}),
+    ...(tk.autoResumeOnClear !== undefined ? { autoResumeOnClear: tk.autoResumeOnClear } : {}),
     createdAt: tk.createdAt,
   };
 }

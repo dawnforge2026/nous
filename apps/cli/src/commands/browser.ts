@@ -29,8 +29,41 @@ const BROWSER_TAKEOVER_STATUS_FILTERS = [
 ] as const;
 
 const BROWSER_NAVIGATE_ACTIONS_DESC = "open|back|forward|reload";
+const BROWSER_LAUNCH_MODES_DESC = "headless|headed|attach";
+const BROWSER_INPUT_MODES_DESC = "instant|smooth|human";
+const BROWSER_HANDOFF_KINDS_DESC = "canvas_stream|native_window";
 const BROWSER_ACTION_NAMES_DESC =
   "open|back|forward|reload|get_url|snapshot|get_text|screenshot|errors|console|network|click|dblclick|hover|fill|insert_text|press|select|scroll|upload|wait|frame|dialog|script|extract";
+
+function assertLoopbackCdpUrlOption(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("Invalid --cdp-url: must be a non-empty loopback http:// or ws:// URL.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      `Invalid --cdp-url "${rawUrl}": must be a valid loopback http:// or ws:// URL.`,
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "ws:") {
+    throw new Error(
+      `Invalid --cdp-url "${rawUrl}": disallowed protocol "${parsed.protocol}"; only loopback http:// or ws:// is permitted.`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Invalid --cdp-url: embedded credentials are not permitted.");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+    throw new Error(
+      `Invalid --cdp-url "${rawUrl}": non-loopback host "${parsed.hostname}" is not permitted; only localhost, 127.0.0.1, or ::1 is allowed.`,
+    );
+  }
+  return trimmed;
+}
 
 export function registerBrowserCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -44,7 +77,95 @@ export function registerBrowserCommands(ctx: CliContext): void {
   const browserTakeoversCmd = browserCmd
     .command("takeovers")
     .alias("takeover")
-    .description("List, complete, or cancel async human browser takeover requests");
+    .description("List, request, complete, or cancel async human browser takeover requests");
+  browserTakeoversCmd
+    .command("request")
+    .description("Request an async human browser takeover (canvas_stream or native_window handoff)")
+    .requiredOption("--session <sessionId>", "Target session ID")
+    .requiredOption("--profile <profileId>", "Browser profile ID")
+    .requiredOption("--reason <text>", "Reason for requesting human takeover")
+    .option("--node <nodeId>", "Optional target node ID")
+    .option("--lease <leaseId>", "Optional active browser lease ID")
+    .option("--hint-url <url>", "Optional http(s) URL hint for the human operator")
+    .option("--check-url <url>", "Optional http(s) URL to probe when verifying resolution")
+    .option("--login-pattern <regex>", "Optional URL substring/regex indicating expired login")
+    .option("--handoff-kind <kind>", `Takeover handoff kind: ${BROWSER_HANDOFF_KINDS_DESC}`)
+    .option("--launch-mode <mode>", `Browser launch mode: ${BROWSER_LAUNCH_MODES_DESC}`)
+    .option(
+      "--auto-resume-on-clear",
+      "Automatically resume when challenge/login clears without manual hand-back",
+      false,
+    )
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const sessionId = String(opts.session ?? "").trim();
+      if (!sessionId) {
+        throw new Error("Invalid browser takeover request options: --session must be non-empty.");
+      }
+      const {
+        BrowserLaunchModeSchema,
+        BrowserTakeoverHandoffKindSchema,
+        BrowserTakeoverRequestInputSchema,
+      } = await import("@nous/protocol");
+      let handoffKind: "canvas_stream" | "native_window" | undefined;
+      if (opts.handoffKind !== undefined) {
+        const parsedHandoff = BrowserTakeoverHandoffKindSchema.safeParse(
+          String(opts.handoffKind).trim(),
+        );
+        if (!parsedHandoff.success) {
+          throw new Error(
+            `Invalid --handoff-kind "${opts.handoffKind}": must be one of ${BrowserTakeoverHandoffKindSchema.options.join(", ")}.`,
+          );
+        }
+        handoffKind = parsedHandoff.data;
+      }
+      let launchMode: "headless" | "headed" | "attach" | undefined;
+      if (opts.launchMode !== undefined) {
+        const parsedLaunch = BrowserLaunchModeSchema.safeParse(String(opts.launchMode).trim());
+        if (!parsedLaunch.success) {
+          throw new Error(
+            `Invalid --launch-mode "${opts.launchMode}": must be one of ${BrowserLaunchModeSchema.options.join(", ")}.`,
+          );
+        }
+        launchMode = parsedLaunch.data;
+      }
+      const rawPayload: Record<string, unknown> = {
+        profileId: String(opts.profile).trim(),
+        reason: String(opts.reason),
+        ...(opts.node !== undefined ? { nodeId: String(opts.node).trim() } : {}),
+        ...(opts.lease !== undefined ? { leaseId: String(opts.lease).trim() } : {}),
+        ...(opts.hintUrl !== undefined ? { hintUrl: String(opts.hintUrl).trim() } : {}),
+        ...(opts.checkUrl !== undefined ? { checkUrl: String(opts.checkUrl).trim() } : {}),
+        ...(opts.loginPattern !== undefined ? { loginUrlPattern: String(opts.loginPattern) } : {}),
+        ...(handoffKind !== undefined ? { handoffKind } : {}),
+        ...(launchMode !== undefined ? { launchMode } : {}),
+        ...(opts.autoResumeOnClear ? { autoResumeOnClear: true } : {}),
+      };
+      const parsed = BrowserTakeoverRequestInputSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser takeover request options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      if (parsed.data.hintUrl) {
+        assertHttpOrHttpsUrl(parsed.data.hintUrl, "browser takeover request --hint-url");
+      }
+      if (parsed.data.checkUrl) {
+        assertHttpOrHttpsUrl(parsed.data.checkUrl, "browser takeover request --check-url");
+      }
+      printOut(
+        await hubApi("/api/v1/browser/takeovers", {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId,
+            ...parsed.data,
+          }),
+        }),
+        g.json,
+      );
+    });
   browserTakeoversCmd
     .command("list")
     .description("List browser human-takeover requests (defaults to open takeovers)")
@@ -286,6 +407,95 @@ export function registerBrowserCommands(ctx: CliContext): void {
       );
     });
   browserCmd
+    .command("escalate")
+    .description("Hot-escalate a browser profile to headed mode while preserving cookies/tabs and optional window focus")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .requiredOption("--profile <profileId>", "Browser profile ID")
+    .option("--lease <leaseId>", "Optional active lease ID to focus/preserve")
+    .option("--input-mode <mode>", `Optional input pacing mode: ${BROWSER_INPUT_MODES_DESC}`)
+    .option("--focus-window", "Bring the escalated native browser window to the foreground", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const { BrowserEscalateModeParamsSchema, BrowserInputModeSchema } = await import(
+        "@nous/protocol"
+      );
+      let inputMode: "instant" | "smooth" | "human" | undefined;
+      if (opts.inputMode !== undefined) {
+        const parsedInput = BrowserInputModeSchema.safeParse(String(opts.inputMode).trim());
+        if (!parsedInput.success) {
+          throw new Error(
+            `Invalid --input-mode "${opts.inputMode}": must be one of ${BrowserInputModeSchema.options.join(", ")}.`,
+          );
+        }
+        inputMode = parsedInput.data;
+      }
+      const profileId = String(opts.profile).trim();
+      const bodyPayload: Record<string, unknown> = {
+        targetMode: "headed",
+        ...(opts.lease !== undefined ? { leaseId: String(opts.lease).trim() } : {}),
+        ...(inputMode !== undefined ? { inputMode } : {}),
+        ...(opts.focusWindow ? { focusWindow: true } : {}),
+      };
+      const parsed = BrowserEscalateModeParamsSchema.safeParse({
+        profileId,
+        ...bodyPayload,
+      });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser escalate options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(parsed.data.profileId)}/escalate`,
+          {
+            method: "POST",
+            body: JSON.stringify(bodyPayload),
+          },
+        ),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("focus-window")
+    .description("Bring the native headed or attached browser window (and optional leased tab) to the foreground")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .requiredOption("--profile <profileId>", "Browser profile ID")
+    .option("--lease <leaseId>", "Optional active lease ID whose tab should also be brought to front")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const { BrowserFocusWindowParamsSchema } = await import("@nous/protocol");
+      const profileId = String(opts.profile).trim();
+      const bodyPayload: Record<string, unknown> = {
+        ...(opts.lease !== undefined ? { leaseId: String(opts.lease).trim() } : {}),
+      };
+      const parsed = BrowserFocusWindowParamsSchema.safeParse({
+        profileId,
+        ...bodyPayload,
+      });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser focus-window options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(parsed.data.profileId)}/focus-window`,
+          {
+            method: "POST",
+            body: JSON.stringify(bodyPayload),
+          },
+        ),
+        g.json,
+      );
+    });
+  browserCmd
     .command("lease")
     .description("Acquire a persistent profile tab lease or stateless --ephemeral domain-contained browser session")
     .requiredOption("--node <nodeId>")
@@ -303,8 +513,51 @@ export function registerBrowserCommands(ctx: CliContext): void {
       "Return initial interactive accessibility snapshot (`snapshot -i`) alongside the lease in 1 RPC",
       false,
     )
+    .option("--launch-mode <mode>", `Browser launch mode: ${BROWSER_LAUNCH_MODES_DESC}`)
+    .option("--input-mode <mode>", `Browser input pacing mode: ${BROWSER_INPUT_MODES_DESC}`)
+    .option(
+      "--auto-escalate-headed",
+      "Automatically escalate headless profile to headed when an anti-bot challenge is detected",
+      false,
+    )
+    .option(
+      "--cdp-url <url>",
+      "Optional loopback CDP URL (http:// or ws:// on localhost/127.0.0.1/::1) for --launch-mode attach",
+    )
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const {
+        BrowserInputModeSchema,
+        BrowserLaunchModeSchema,
+        BrowserLeaseRequestSchema,
+      } = await import("@nous/protocol");
+      let launchMode: "headless" | "headed" | "attach" | undefined;
+      if (opts.launchMode !== undefined) {
+        const parsedLaunch = BrowserLaunchModeSchema.safeParse(String(opts.launchMode).trim());
+        if (!parsedLaunch.success) {
+          throw new Error(
+            `Invalid --launch-mode "${opts.launchMode}": must be one of ${BrowserLaunchModeSchema.options.join(", ")}.`,
+          );
+        }
+        launchMode = parsedLaunch.data;
+      }
+      let inputMode: "instant" | "smooth" | "human" | undefined;
+      if (opts.inputMode !== undefined) {
+        const parsedInput = BrowserInputModeSchema.safeParse(String(opts.inputMode).trim());
+        if (!parsedInput.success) {
+          throw new Error(
+            `Invalid --input-mode "${opts.inputMode}": must be one of ${BrowserInputModeSchema.options.join(", ")}.`,
+          );
+        }
+        inputMode = parsedInput.data;
+      }
+      const cdpUrl =
+        opts.cdpUrl !== undefined ? assertLoopbackCdpUrlOption(String(opts.cdpUrl)) : undefined;
+      if (launchMode === "attach" && opts.ephemeral) {
+        throw new Error(
+          "Invalid browser lease options: cannot combine --launch-mode attach with --ephemeral.",
+        );
+      }
       const allowedDomains = Array.isArray(opts.allowedDomains)
         ? opts.allowedDomains
             .flatMap((d: string) => d.split(","))
@@ -318,7 +571,19 @@ export function registerBrowserCommands(ctx: CliContext): void {
         allowedDomains,
         ...(opts.ephemeral ? { ephemeral: true } : {}),
         ...(opts.includeInitialSnapshot ? { includeInitialSnapshot: true } : {}),
+        ...(launchMode !== undefined ? { launchMode } : {}),
+        ...(inputMode !== undefined ? { inputMode } : {}),
+        ...(opts.autoEscalateHeaded ? { autoEscalateHeaded: true } : {}),
+        ...(cdpUrl !== undefined ? { cdpUrl } : {}),
       };
+      const parsed = BrowserLeaseRequestSchema.safeParse(payload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser lease options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease`, {
           method: "POST",

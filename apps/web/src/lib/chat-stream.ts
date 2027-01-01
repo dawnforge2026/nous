@@ -1,7 +1,9 @@
 import type {
   AcpAuthStatusState,
   AcpExtensionKind,
+  BrowserLaunchMode,
   BrowserSsoStatus,
+  BrowserTakeoverHandoffKind,
   BrowserTakeoverOrigin,
   BrowserTakeoverStatus,
   DecisionOption,
@@ -707,6 +709,9 @@ export interface TurnTakeoverItem {
   loginUrlPattern?: string;
   screenshotArtifactId?: string;
   screenshotUrl?: string;
+  handoffKind?: BrowserTakeoverHandoffKind;
+  launchMode?: BrowserLaunchMode | null;
+  autoResumeOnClear?: boolean;
   resolvedBy?: string;
   resolvedUrl?: string;
   ssoStatus?: BrowserSsoStatus;
@@ -3046,6 +3051,16 @@ export function buildConversationTimeline(
           p.status,
           origin === "human_interrupt" ? "in_progress" : "waiting_human",
         );
+        const handoffKind: BrowserTakeoverHandoffKind | undefined =
+          p.handoffKind === "canvas_stream" || p.handoffKind === "native_window"
+            ? p.handoffKind
+            : undefined;
+        const launchMode: BrowserLaunchMode | undefined =
+          p.launchMode === "headless" || p.launchMode === "headed" || p.launchMode === "attach"
+            ? p.launchMode
+            : undefined;
+        const autoResumeOnClear =
+          typeof p.autoResumeOnClear === "boolean" ? p.autoResumeOnClear : undefined;
         const item: TurnTakeoverItem = {
           takeoverId,
           nodeId: String(p.nodeId ?? ""),
@@ -3066,6 +3081,9 @@ export function buildConversationTimeline(
           ...(typeof p.screenshotUrl === "string" && p.screenshotUrl.trim()
             ? { screenshotUrl: p.screenshotUrl.trim() }
             : {}),
+          ...(handoffKind ? { handoffKind } : {}),
+          ...(launchMode ? { launchMode } : {}),
+          ...(autoResumeOnClear !== undefined ? { autoResumeOnClear } : {}),
           ...(resolved?.resolvedBy ? { resolvedBy: resolved.resolvedBy } : {}),
           ...(resolved?.resolvedUrl ? { resolvedUrl: resolved.resolvedUrl } : {}),
           ...(resolved?.ssoStatus ? { ssoStatus: resolved.ssoStatus } : {}),

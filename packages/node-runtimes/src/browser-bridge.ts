@@ -14,6 +14,9 @@ import {
   BrowserScreenshotFormatSchema,
   type BrowserAcquireResult,
   type BrowserActionParams,
+  type BrowserChallengeInfo,
+  type BrowserEscalateModeParams,
+  type BrowserEscalateModeResult,
   type BrowserExtractField,
   type BrowserExtractSpec,
   type BrowserFinalObserve,
@@ -22,7 +25,11 @@ import {
   type BrowserFlowRunParamsInput,
   type BrowserFlowRunResult,
   type BrowserFlowStep,
+  type BrowserFocusWindowParams,
+  type BrowserFocusWindowResult,
   type BrowserInputEvent,
+  type BrowserInputMode,
+  type BrowserLaunchMode,
   type BrowserLeaseRequest,
   type BrowserListProfilesResult,
   type BrowserListTabsResult,
@@ -42,6 +49,7 @@ import {
   type BrowserTabOwner,
 } from "@nous/protocol";
 import {
+  assertLoopbackAttachCdpUrl,
   assertLoopbackCdpUrl,
   BrowserCdpHotChannelPool,
   CdpFallbackError,
@@ -74,7 +82,14 @@ import {
   runSandboxedBrowserScript,
   type BrowserScriptOpName,
 } from "./browser-script-runner.js";
+import { detectBrowserChallenge } from "./browser-challenge.js";
 import { resolveAgentBrowserBinary } from "./doctor.js";
+import {
+  focusNativeBrowserWindow,
+  hasGraphicalDesktopSession,
+  type FocusNativeBrowserWindowOptions,
+  type FocusNativeBrowserWindowResult,
+} from "./platform/browser-window.js";
 import {
   killProcessTree,
   sanitizeSubprocessEnv,
@@ -136,7 +151,9 @@ const OBSERVATION_DOMAIN_CHECK_ACTIONS = new Set<BrowserActionParams["action"]>(
 export type BrowserGuardErrorCode =
   | "BROWSER_DOMAIN_BLOCKED"
   | "BROWSER_SCHEME_BLOCKED"
-  | "BROWSER_LEASE_GONE";
+  | "BROWSER_LEASE_GONE"
+  | "BROWSER_HEADED_UNAVAILABLE"
+  | "BROWSER_ATTACH_UNSUPPORTED";
 
 export class BrowserGuardError extends Error {
   constructor(
@@ -184,6 +201,12 @@ export interface BrowserBridgeOptions {
   cdpIdleTimeoutMs?: number;
   /** Optional observability hook invoked whenever a CLI subprocess / executor call is launched. */
   onCliSpawn?: (args: string[]) => void;
+  /** Optional graphical desktop availability probe override (for deterministic testing). */
+  hasGraphicalDesktop?: () => boolean;
+  /** Optional native OS window foreground activation override (for deterministic testing). */
+  focusNativeWindow?: (
+    opts?: FocusNativeBrowserWindowOptions,
+  ) => Promise<FocusNativeBrowserWindowResult>;
 }
 
 export interface BrowserScreenshotPayload {
@@ -267,6 +290,18 @@ interface InternalLease extends BrowserTabLease {
   owner: BrowserTabOwner;
   lastUsedAt: number;
   inSubframe?: boolean;
+  launchMode: BrowserLaunchMode;
+  inputMode: BrowserInputMode;
+  cdpUrl?: string;
+  autoEscalateHeaded?: boolean;
+  autoEscalated?: boolean;
+  challenge?: BrowserChallengeInfo;
+}
+
+interface ProfileRuntimeMode {
+  launchMode: BrowserLaunchMode;
+  inputMode: BrowserInputMode;
+  cdpUrl?: string;
 }
 
 interface ActiveStream {
@@ -853,10 +888,15 @@ export class BrowserBridge {
   private readonly cdpHotChannelEnabled: boolean;
   private readonly cdpPool: BrowserCdpHotChannelPool;
   private readonly onCliSpawn?: (args: string[]) => void;
+  private readonly hasGraphicalDesktopFn: () => boolean;
+  private readonly focusNativeWindowFn: (
+    opts?: FocusNativeBrowserWindowOptions,
+  ) => Promise<FocusNativeBrowserWindowResult>;
 
   private readonly leases = new Map<string, InternalLease>();
   private readonly deadLeases = new Set<string>();
   private readonly profileLeases = new Map<string, Set<string>>();
+  private readonly profileModes = new Map<string, ProfileRuntimeMode>();
   private readonly touchedProfiles = new Set<string>();
   private readonly profileTabCounters = new Map<string, number>();
   private readonly profileGate = new BrowserConcurrencyGate();
@@ -893,6 +933,8 @@ export class BrowserBridge {
       ...(opts.cdpIdleTimeoutMs !== undefined ? { idleTimeoutMs: opts.cdpIdleTimeoutMs } : {}),
     });
     this.onCliSpawn = opts.onCliSpawn;
+    this.hasGraphicalDesktopFn = opts.hasGraphicalDesktop ?? (() => hasGraphicalDesktopSession());
+    this.focusNativeWindowFn = opts.focusNativeWindow ?? focusNativeBrowserWindow;
 
     if (opts.executor) {
       this.executor = opts.executor;
@@ -907,6 +949,10 @@ export class BrowserBridge {
     if (this.binaryPath) return true;
     if (this.explicitBinaryPath !== undefined) return false;
     return Boolean(this.refreshBinaryPath());
+  }
+
+  public hasGraphicalDesktop(): boolean {
+    return this.hasGraphicalDesktopFn();
   }
 
   /**
@@ -1758,7 +1804,7 @@ export class BrowserBridge {
                 handle.sessionId,
                 targetLocs,
                 "click",
-                cdpOpts,
+                { ...cdpOpts, inputMode: lease.inputMode },
               );
               return finishHot({ output: "OK", matchedLocator: clicked.matchedLocator });
             }
@@ -1770,7 +1816,7 @@ export class BrowserBridge {
                 handle.sessionId,
                 step.locators ?? [],
                 step.op,
-                cdpOpts,
+                { ...cdpOpts, inputMode: lease.inputMode },
               );
               return finishHot({ output: "OK", matchedLocator: clicked.matchedLocator });
             }
@@ -2312,6 +2358,7 @@ export class BrowserBridge {
         sizeBytes = 0;
       }
 
+      const profileMode = this.profileModes.get(profileId);
       profiles.push({
         profileId,
         activeLeaseCount: activeLeases.length,
@@ -2320,6 +2367,8 @@ export class BrowserBridge {
         lastUsedAt,
         lastSsoHealth: sso,
         leases: activeLeases,
+        launchMode: profileMode?.launchMode ?? activeLeases[0]?.launchMode ?? "headless",
+        hasGraphicalDesktop: this.hasGraphicalDesktop(),
       });
     }
 
@@ -2570,6 +2619,27 @@ export class BrowserBridge {
 
     const ephemeral = req.ephemeral === true;
     const includeInitialSnapshot = req.includeInitialSnapshot === true;
+    const requestedLaunchMode = req.launchMode;
+    const requestedInputMode = req.inputMode;
+    const autoEscalateHeaded = req.autoEscalateHeaded === true;
+    const validatedCdpUrl =
+      req.cdpUrl !== undefined && req.cdpUrl.trim().length > 0
+        ? assertLoopbackAttachCdpUrl(req.cdpUrl)
+        : undefined;
+
+    if (requestedLaunchMode === "attach" && ephemeral) {
+      throw new BrowserGuardError(
+        "BROWSER_ATTACH_UNSUPPORTED",
+        'launchMode="attach" cannot be combined with ephemeral=true',
+      );
+    }
+    if (requestedLaunchMode === "headed" && !this.hasGraphicalDesktop()) {
+      throw new BrowserGuardError(
+        "BROWSER_HEADED_UNAVAILABLE",
+        "Headed browser mode requires an active graphical desktop session (DISPLAY/WAYLAND_DISPLAY on Linux)",
+      );
+    }
+
     const leaseId = `lease_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const lockKey = ephemeral ? leaseId : profileKey;
 
@@ -2580,9 +2650,26 @@ export class BrowserBridge {
       this.profileTabCounters.set(profileKey, tabIndex + 1);
       const now = Date.now();
 
+      const existingMode = !ephemeral ? this.profileModes.get(profileKey) : undefined;
+      let effectiveLaunchMode: BrowserLaunchMode =
+        requestedLaunchMode ?? existingMode?.launchMode ?? "headless";
+      let effectiveInputMode: BrowserInputMode =
+        requestedInputMode ?? existingMode?.inputMode ?? "instant";
+      const effectiveCdpUrl =
+        validatedCdpUrl ??
+        (effectiveLaunchMode === "attach" ? existingMode?.cdpUrl : undefined);
+
+      if (effectiveLaunchMode === "headed" && !this.hasGraphicalDesktop()) {
+        throw new BrowserGuardError(
+          "BROWSER_HEADED_UNAVAILABLE",
+          "Headed browser mode requires an active graphical desktop session (DISPLAY/WAYLAND_DISPLAY on Linux)",
+        );
+      }
+
       let targetId: string | undefined;
       let tabCount: number | undefined;
       let resolvedUrl = startUrl;
+      let resolvedTitle: string | undefined;
       let initialSnapshot: string | undefined;
       let sessionName: string;
 
@@ -2691,7 +2778,11 @@ export class BrowserBridge {
           resolvedUrl = currentUrl;
         }
         if (postTabs) {
-          targetId = postTabs.find((t) => t.label === label)?.targetId;
+          const matchedTab = postTabs.find((t) => t.label === label);
+          targetId = matchedTab?.targetId;
+          if (typeof matchedTab?.title === "string" && matchedTab.title.trim()) {
+            resolvedTitle = matchedTab.title.trim();
+          }
           tabCount = postTabs.length;
         }
         if (includeInitialSnapshot) {
@@ -2708,11 +2799,15 @@ export class BrowserBridge {
       if (ephemeral) {
         sessionName = `nous_${this.instanceHash}_eph_${leaseId.replace(/^lease_/, "")}`;
         this.activeTabBySession.delete(sessionName);
+        const ephMode: ProfileRuntimeMode = {
+          launchMode: effectiveLaunchMode,
+          inputMode: effectiveInputMode,
+        };
 
         let batchedDone = false;
         if (!this.isCustomExecutor) {
           const ephRunner = (args: string[], runOpts?: BrowserCliRunOptions) =>
-            this.runForEphemeral(sessionName, allowedDomains, args, runOpts);
+            this.runForEphemeral(sessionName, allowedDomains, args, runOpts, ephMode);
           const initRows = await this.runAcquireBatch(ephRunner, [
             ["open", "--", "about:blank"],
             ["tab", "list", "--json"],
@@ -2728,41 +2823,53 @@ export class BrowserBridge {
           }
         }
         if (!batchedDone) {
-          await this.runForEphemeral(sessionName, allowedDomains, ["open", "--", "about:blank"]);
+          await this.runForEphemeral(
+            sessionName,
+            allowedDomains,
+            ["open", "--", "about:blank"],
+            undefined,
+            ephMode,
+          );
           const initialTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
           const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
           const blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
 
-          await this.runForEphemeral(sessionName, allowedDomains, [
-            "tab",
-            "new",
-            "--label",
-            label,
-            "--",
-            startUrl,
-          ]);
+          await this.runForEphemeral(
+            sessionName,
+            allowedDomains,
+            ["tab", "new", "--label", label, "--", startUrl],
+            undefined,
+            ephMode,
+          );
           if (blankTabHandle) {
-            await this.runForEphemeral(sessionName, allowedDomains, [
-              "tab",
-              "close",
-              blankTabHandle,
-            ]).catch(() => undefined);
+            await this.runForEphemeral(
+              sessionName,
+              allowedDomains,
+              ["tab", "close", blankTabHandle],
+              undefined,
+              ephMode,
+            ).catch(() => undefined);
           }
-          await this.runForEphemeral(sessionName, allowedDomains, ["tab", label]);
+          await this.runForEphemeral(sessionName, allowedDomains, ["tab", label], undefined, ephMode);
           this.activeTabBySession.set(sessionName, label);
           let observedUrl: string | null = null;
           if (startUrl !== "about:blank") {
             observedUrl = await this.waitForInitialTabNavigation(
               () =>
-                this.runForEphemeral(sessionName, allowedDomains, ["get", "url"], {
-                  timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
-                }),
+                this.runForEphemeral(
+                  sessionName,
+                  allowedDomains,
+                  ["get", "url"],
+                  { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                  ephMode,
+                ),
               () =>
                 this.runForEphemeral(
                   sessionName,
                   allowedDomains,
                   ["eval", "--", "document.readyState"],
                   { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                  ephMode,
                 ),
               () =>
                 this.runForEphemeral(
@@ -2770,6 +2877,7 @@ export class BrowserBridge {
                   allowedDomains,
                   ["wait", "--url", "**://**"],
                   { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                  ephMode,
                 ),
               () =>
                 this.runForEphemeral(
@@ -2777,21 +2885,29 @@ export class BrowserBridge {
                   allowedDomains,
                   ["wait", "--load", "domcontentloaded"],
                   { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+                  ephMode,
                 ),
             );
           }
 
           const postTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
-          targetId = postTabs?.find((t) => t.label === label)?.targetId;
+          const matchedTab = postTabs?.find((t) => t.label === label);
+          targetId = matchedTab?.targetId;
+          if (typeof matchedTab?.title === "string" && matchedTab.title.trim()) {
+            resolvedTitle = matchedTab.title.trim();
+          }
           tabCount = postTabs?.length;
 
           if (observedUrl && looksLikeBrowserUrl(observedUrl)) {
             resolvedUrl = observedUrl;
           } else if (allowedDomains.length > 0 && startUrl !== "about:blank") {
-            const currentUrlRes = await this.runForEphemeral(sessionName, allowedDomains, [
-              "get",
-              "url",
-            ]).catch(() => null);
+            const currentUrlRes = await this.runForEphemeral(
+              sessionName,
+              allowedDomains,
+              ["get", "url"],
+              undefined,
+              ephMode,
+            ).catch(() => null);
             const fetchedUrl = currentUrlRes?.stdout.trim();
             if (fetchedUrl && looksLikeBrowserUrl(fetchedUrl)) {
               resolvedUrl = fetchedUrl;
@@ -2799,10 +2915,13 @@ export class BrowserBridge {
           }
 
           if (includeInitialSnapshot) {
-            const snapRes = await this.runForEphemeral(sessionName, allowedDomains, [
-              "snapshot",
-              "-i",
-            ]);
+            const snapRes = await this.runForEphemeral(
+              sessionName,
+              allowedDomains,
+              ["snapshot", "-i"],
+              undefined,
+              ephMode,
+            );
             initialSnapshot = redactBrowserText(snapRes.stdout);
           }
         }
@@ -2814,7 +2933,13 @@ export class BrowserBridge {
           !isUrlAllowedByDomains(resolvedUrl, allowedDomains)
         ) {
           this.activeTabBySession.delete(sessionName);
-          await this.runForEphemeral(sessionName, allowedDomains, ["close"]).catch(() => undefined);
+          await this.runForEphemeral(
+            sessionName,
+            allowedDomains,
+            ["close"],
+            undefined,
+            ephMode,
+          ).catch(() => undefined);
           throw new BrowserGuardError(
             "BROWSER_DOMAIN_BLOCKED",
             `Initial navigation redirected to "${redactBrowserUrl(resolvedUrl)}" outside allowedDomains [${allowedDomains.join(", ")}]`,
@@ -2824,16 +2949,27 @@ export class BrowserBridge {
         sessionName = this.getSessionName(profileKey);
         this.activeTabBySession.delete(sessionName);
         const profileDir = join(this.profilesDir, profileKey);
-        mkdirSync(profileDir, { recursive: true });
+        if (effectiveLaunchMode !== "attach") {
+          mkdirSync(profileDir, { recursive: true });
+        }
 
-        const daemonState = await this.probeDaemonState(profileKey, profileDir);
+        this.profileModes.set(profileKey, {
+          launchMode: effectiveLaunchMode,
+          inputMode: effectiveInputMode,
+          ...(effectiveCdpUrl ? { cdpUrl: effectiveCdpUrl } : {}),
+        });
+
+        const isAttach = effectiveLaunchMode === "attach";
+        const daemonState = isAttach
+          ? "running"
+          : await this.probeDaemonState(profileKey, profileDir);
         let batchedDone = false;
         if (!this.isCustomExecutor) {
           const profRunner = (args: string[], runOpts?: BrowserCliRunOptions) =>
             this.runForProfile(profileKey, profileDir, args, undefined, runOpts);
           let blankTabHandle: string | null = null;
           let initSupported = true;
-          if (daemonState !== "running") {
+          if (!isAttach && daemonState !== "running") {
             if (daemonState === "stopped") {
               this.evictProfileLeases(profileKey, true);
             }
@@ -2857,7 +2993,7 @@ export class BrowserBridge {
           }
         }
         if (!batchedDone) {
-          if (daemonState !== "running") {
+          if (!isAttach && daemonState !== "running") {
             if (daemonState === "stopped") {
               this.evictProfileLeases(profileKey, true);
             }
@@ -2884,6 +3020,7 @@ export class BrowserBridge {
             await this.runForProfile(profileKey, profileDir, ["tab", label]);
             this.activeTabBySession.set(sessionName, label);
           } else {
+            // Running managed Chrome OR attach mode: NEVER touch or close unrelated user tabs
             await this.runForProfile(profileKey, profileDir, [
               "tab",
               "new",
@@ -2931,7 +3068,11 @@ export class BrowserBridge {
           }
 
           const postTabs = await this.tryListRawTabs(profileKey, profileDir);
-          targetId = postTabs?.find((t) => t.label === label)?.targetId;
+          const matchedTab = postTabs?.find((t) => t.label === label);
+          targetId = matchedTab?.targetId;
+          if (typeof matchedTab?.title === "string" && matchedTab.title.trim()) {
+            resolvedTitle = matchedTab.title.trim();
+          }
           tabCount = postTabs?.length;
 
           if (observedUrl && looksLikeBrowserUrl(observedUrl)) {
@@ -2984,6 +3125,10 @@ export class BrowserBridge {
         allowedDomains,
         ephemeral,
         sessionName,
+        launchMode: effectiveLaunchMode,
+        inputMode: effectiveInputMode,
+        ...(effectiveCdpUrl ? { cdpUrl: effectiveCdpUrl } : {}),
+        ...(autoEscalateHeaded ? { autoEscalateHeaded: true } : {}),
       };
       this.leases.set(leaseId, lease);
       if (!ephemeral) {
@@ -2996,12 +3141,79 @@ export class BrowserBridge {
         await this.cacheSnapshotRefsBestEffort(lease, initialSnapshot);
       }
 
+      let challenge = detectBrowserChallenge({
+        url: resolvedUrl,
+        title: resolvedTitle,
+        snapshot: initialSnapshot,
+        hasGraphicalDesktop: this.hasGraphicalDesktop(),
+        launchMode: lease.launchMode,
+        redactUrl: redactBrowserUrl,
+        redactText: redactBrowserText,
+      });
+      lease.challenge = challenge;
+
+      if (
+        challenge?.detected &&
+        autoEscalateHeaded &&
+        !ephemeral &&
+        lease.launchMode === "headless" &&
+        !lease.autoEscalated &&
+        this.hasGraphicalDesktop()
+      ) {
+        lease.autoEscalated = true;
+        await this.escalateProfileModeLocked(profileKey, {
+          profileId: profileKey,
+          leaseId: lease.leaseId,
+          targetMode: "headed",
+          inputMode: effectiveInputMode === "instant" ? "human" : effectiveInputMode,
+          focusWindow: false,
+        });
+        effectiveLaunchMode = lease.launchMode;
+        effectiveInputMode = lease.inputMode;
+        if (lease.url) {
+          resolvedUrl = lease.url;
+        }
+        const profileDir = join(this.profilesDir, profileKey);
+        const postEscTabs = await this.tryListRawTabs(profileKey, profileDir);
+        const postEscTab = postEscTabs?.find((t) => t.label === lease.label);
+        const postEscTitle =
+          typeof postEscTab?.title === "string" && postEscTab.title.trim()
+            ? postEscTab.title.trim()
+            : undefined;
+        if (postEscTab?.url && looksLikeBrowserUrl(postEscTab.url)) {
+          resolvedUrl = postEscTab.url;
+          lease.url = postEscTab.url;
+        }
+        if (includeInitialSnapshot) {
+          const snapRes = await this.runForProfile(profileKey, profileDir, ["snapshot", "-i"]).catch(
+            () => null,
+          );
+          if (snapRes) {
+            initialSnapshot = redactBrowserText(snapRes.stdout);
+            await this.cacheSnapshotRefsBestEffort(lease, initialSnapshot);
+          }
+        }
+        challenge = detectBrowserChallenge({
+          url: resolvedUrl,
+          title: postEscTitle,
+          snapshot: initialSnapshot,
+          hasGraphicalDesktop: this.hasGraphicalDesktop(),
+          launchMode: lease.launchMode,
+          redactUrl: redactBrowserUrl,
+          redactText: redactBrowserText,
+        });
+        lease.challenge = challenge;
+      }
+
       const stateSummary: BrowserStateSummary = {
         currentUrl: redactBrowserUrl(resolvedUrl),
         ...(tabCount !== undefined ? { tabCount } : {}),
         refsInvalidated: false,
         paused: false,
         durationMs: Math.max(0, Date.now() - startedAt),
+        launchMode: lease.launchMode,
+        inputMode: lease.inputMode,
+        ...(challenge ? { challenge } : {}),
       };
 
       return {
@@ -3504,6 +3716,9 @@ export class BrowserBridge {
               hotChannelOps: 0,
               cliFallbackOps: 1,
               durationMs: Math.max(0, Date.now() - actionStartedAt),
+              launchMode: lease.launchMode,
+              inputMode: lease.inputMode,
+              ...(lease.challenge ? { challenge: lease.challenge } : {}),
               ...(extra ?? {}),
             });
 
@@ -3599,12 +3814,87 @@ export class BrowserBridge {
 
             await this.recordCliActionTrajectory(lease, params, controller.signal);
 
+            let redactedOutput = redactBrowserText(stdout);
+            if (
+              params.action === "open" ||
+              params.action === "back" ||
+              params.action === "forward" ||
+              params.action === "reload" ||
+              params.action === "snapshot" ||
+              params.action === "click" ||
+              params.action === "dblclick"
+            ) {
+              let detectedChallenge = detectBrowserChallenge({
+                url: lease.url,
+                snapshot: params.action === "snapshot" ? redactedOutput : undefined,
+                text: params.action !== "snapshot" ? redactedOutput : undefined,
+                hasGraphicalDesktop: this.hasGraphicalDesktop(),
+                launchMode: lease.launchMode,
+                redactUrl: redactBrowserUrl,
+                redactText: redactBrowserText,
+              });
+              lease.challenge = detectedChallenge;
+
+              if (
+                detectedChallenge?.detected &&
+                lease.autoEscalateHeaded &&
+                !lease.autoEscalated &&
+                lease.launchMode === "headless" &&
+                !lease.ephemeral &&
+                this.hasGraphicalDesktop()
+              ) {
+                lease.autoEscalated = true;
+                await this.escalateProfileModeLocked(lease.profileId, {
+                  profileId: lease.profileId,
+                  leaseId: lease.leaseId,
+                  targetMode: "headed",
+                  inputMode: lease.inputMode === "instant" ? "human" : lease.inputMode,
+                  focusWindow: false,
+                });
+                const profileDir = join(this.profilesDir, lease.profileId);
+                if (params.action === "snapshot") {
+                  const snapAfter = await this.runForProfile(
+                    lease.profileId,
+                    profileDir,
+                    ["snapshot", "-i"],
+                    undefined,
+                    runOpts,
+                  ).catch(() => null);
+                  if (snapAfter) {
+                    redactedOutput = redactBrowserText(snapAfter.stdout);
+                    await this.cacheSnapshotRefsBestEffort(lease, snapAfter.stdout, {
+                      signal: controller.signal,
+                    });
+                  }
+                }
+                const tabsAfter = await this.tryListRawTabs(lease.profileId, profileDir, runOpts);
+                const tabAfter = tabsAfter?.find((t) => t.label === lease.label);
+                if (tabAfter?.url && looksLikeBrowserUrl(tabAfter.url)) {
+                  lease.url = tabAfter.url;
+                }
+                detectedChallenge = detectBrowserChallenge({
+                  url: lease.url,
+                  title: tabAfter?.title,
+                  snapshot: params.action === "snapshot" ? redactedOutput : undefined,
+                  text: params.action !== "snapshot" ? redactedOutput : undefined,
+                  hasGraphicalDesktop: this.hasGraphicalDesktop(),
+                  launchMode: lease.launchMode,
+                  redactUrl: redactBrowserUrl,
+                  redactText: redactBrowserText,
+                });
+                lease.challenge = detectedChallenge;
+              }
+            }
+
             return {
               leaseId: lease.leaseId,
               action: params.action,
-              output: redactBrowserText(stdout),
+              output: redactedOutput,
               stateSummary: buildStateSummary({
                 ...(dialogOpen !== undefined ? { dialogOpen } : {}),
+                launchMode: lease.launchMode,
+                inputMode: lease.inputMode,
+                ...(lease.challenge ? { challenge: lease.challenge } : {}),
               }),
             };
           } catch (err) {
@@ -3684,9 +3974,13 @@ export class BrowserBridge {
       if (lease.ephemeral) {
         this.sessionCdpUrls.delete(lease.sessionName);
         this.cdpPool.closeSession(lease.sessionName, "ephemeral_lease_released");
-        await this.runForEphemeral(lease.sessionName, lease.allowedDomains, ["close"]).catch(
-          () => undefined,
-        );
+        await this.runForEphemeral(
+          lease.sessionName,
+          lease.allowedDomains,
+          ["close"],
+          undefined,
+          { launchMode: lease.launchMode, inputMode: lease.inputMode },
+        ).catch(() => undefined);
         return true;
       }
 
@@ -3698,16 +3992,263 @@ export class BrowserBridge {
         () => undefined,
       );
 
+      const profileMode = this.profileModes.get(lease.profileId)?.launchMode ?? lease.launchMode;
       if (closeProfileIfLast && (!set || set.size === 0)) {
         this.profileLeases.delete(lease.profileId);
         this.activeTabBySession.delete(lease.sessionName);
         this.sessionCdpUrls.delete(lease.sessionName);
         this.cdpPool.closeSession(lease.sessionName, "profile_closed");
         await this.stopStream(lease.profileId);
-        await this.runForProfile(lease.profileId, profileDir, ["close"]).catch(() => undefined);
+        // CRITICAL SAFETY INVARIANT: NEVER close user's attached Chrome browser process!
+        if (profileMode !== "attach") {
+          await this.runForProfile(lease.profileId, profileDir, ["close"]).catch(() => undefined);
+        }
       }
       return true;
     });
+  }
+
+  /**
+   * Escalates a managed profile in-place from `headless` to `headed` (preserving the exact same
+   * persistent `<profilesDir>/<profileId>` directory, cookies/storage, and active lease handles).
+   */
+  public async escalateProfileMode(
+    params: BrowserEscalateModeParams,
+  ): Promise<BrowserEscalateModeResult> {
+    const profileKey = sanitizeSessionToken(params.profileId);
+    if (!this.hasGraphicalDesktop()) {
+      throw new BrowserGuardError(
+        "BROWSER_HEADED_UNAVAILABLE",
+        "Headed browser mode requires an active graphical desktop session (DISPLAY/WAYLAND_DISPLAY on Linux)",
+      );
+    }
+    return this.withProfileLock(profileKey, async () =>
+      this.escalateProfileModeLocked(profileKey, params),
+    );
+  }
+
+  private async escalateProfileModeLocked(
+    profileKey: string,
+    params: BrowserEscalateModeParams,
+  ): Promise<BrowserEscalateModeResult> {
+    const profileDir = join(this.profilesDir, profileKey);
+    const sessionName = this.getSessionName(profileKey);
+    const existingMode = this.profileModes.get(profileKey);
+    const targetInputMode: BrowserInputMode = params.inputMode ?? "human";
+
+    const profileLeases = [...this.leases.values()].filter(
+      (l) => !l.ephemeral && l.profileId === profileKey,
+    );
+
+    if (existingMode?.launchMode === "attach") {
+      let focused = false;
+      if (params.focusWindow) {
+        const focusRes = await this.focusWindowLocked(profileKey, params.leaseId);
+        focused = focusRes.focused;
+      }
+      return {
+        profileId: profileKey,
+        launchMode: "attach",
+        inputMode: existingMode.inputMode,
+        escalated: false,
+        ...(params.focusWindow !== undefined ? { focused } : {}),
+        leaseIds: profileLeases.map((l) => l.leaseId),
+        leases: profileLeases.map((l) => this.toPublicLease(l)),
+        detail: "Profile is already attached to an existing desktop browser",
+      };
+    }
+
+    if (existingMode?.launchMode === "headed") {
+      this.profileModes.set(profileKey, {
+        launchMode: "headed",
+        inputMode: targetInputMode,
+      });
+      for (const lease of profileLeases) {
+        lease.launchMode = "headed";
+        lease.inputMode = targetInputMode;
+      }
+      let focused = false;
+      if (params.focusWindow) {
+        const focusRes = await this.focusWindowLocked(profileKey, params.leaseId);
+        focused = focusRes.focused;
+      }
+      return {
+        profileId: profileKey,
+        launchMode: "headed",
+        inputMode: targetInputMode,
+        escalated: false,
+        ...(params.focusWindow !== undefined ? { focused } : {}),
+        leaseIds: profileLeases.map((l) => l.leaseId),
+        leases: profileLeases.map((l) => this.toPublicLease(l)),
+        detail: "Profile is already running in headed mode",
+      };
+    }
+
+    mkdirSync(profileDir, { recursive: true });
+
+    // Capture current URLs before gracefully stopping headless Chrome (keeping profileDir intact!)
+    const capturedLeases = profileLeases.map((lease) => ({
+      lease,
+      targetUrl:
+        lease.url && looksLikeBrowserUrl(lease.url) ? lease.url : "about:blank",
+    }));
+
+    await this.stopStream(profileKey).catch(() => undefined);
+    this.activeTabBySession.delete(sessionName);
+    this.sessionCdpUrls.delete(sessionName);
+    this.cdpPool.closeSession(sessionName, "escalate_to_headed");
+    await this.runForProfile(profileKey, profileDir, ["close"]).catch(() => undefined);
+
+    // Flip profile mode to headed + human input and relaunch against exact same profileDir
+    this.profileModes.set(profileKey, {
+      launchMode: "headed",
+      inputMode: targetInputMode,
+    });
+
+    await this.runForProfile(profileKey, profileDir, ["open", "--", "about:blank"]);
+    const initialTabs = await this.tryListRawTabs(profileKey, profileDir);
+    const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
+    const blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
+
+    for (const item of capturedLeases) {
+      const safeUrl =
+        item.targetUrl === "about:blank"
+          ? "about:blank"
+          : assertSafeBrowserUrl("escalate lease url", item.targetUrl, {
+              allowAboutBlank: true,
+            });
+      await this.runForProfile(profileKey, profileDir, [
+        "tab",
+        "new",
+        "--label",
+        item.lease.label,
+        "--",
+        safeUrl,
+      ]);
+      item.lease.launchMode = "headed";
+      item.lease.inputMode = targetInputMode;
+      item.lease.autoEscalated = true;
+      item.lease.lastUsedAt = Date.now();
+    }
+
+    if (blankTabHandle && capturedLeases.length > 0) {
+      await this.runForProfile(profileKey, profileDir, ["tab", "close", blankTabHandle]).catch(
+        () => undefined,
+      );
+    }
+
+    const focusLease =
+      (params.leaseId
+        ? capturedLeases.find((c) => c.lease.leaseId === params.leaseId)?.lease
+        : undefined) ?? capturedLeases[0]?.lease;
+    if (focusLease) {
+      await this.runForProfile(profileKey, profileDir, ["tab", focusLease.label]).catch(
+        () => undefined,
+      );
+      this.activeTabBySession.set(sessionName, focusLease.label);
+    }
+
+    const postTabs = await this.tryListRawTabs(profileKey, profileDir);
+    if (postTabs) {
+      for (const item of capturedLeases) {
+        const matched = postTabs.find((t) => t.label === item.lease.label);
+        item.lease.targetId = matched?.targetId;
+        if (matched?.url && looksLikeBrowserUrl(matched.url)) {
+          item.lease.url = matched.url;
+        }
+      }
+    }
+
+    // Refresh CDP URL cache best-effort for subsequent hot-channel ops
+    await this.probeDaemonState(profileKey, profileDir).catch(() => undefined);
+
+    let focused: boolean | undefined;
+    if (params.focusWindow) {
+      const focusRes = await this.focusWindowLocked(profileKey, focusLease?.leaseId);
+      focused = focusRes.focused;
+    }
+
+    return {
+      profileId: profileKey,
+      launchMode: "headed",
+      inputMode: targetInputMode,
+      escalated: true,
+      ...(focused !== undefined ? { focused } : {}),
+      leaseIds: capturedLeases.map((c) => c.lease.leaseId),
+      leases: capturedLeases.map((c) => this.toPublicLease(c.lease)),
+    };
+  }
+
+  /**
+   * Brings a leased browser tab to the foreground via CDP `Page.bringToFront` (or CLI tab focus)
+   * and activates the native OS browser window for human native-window takeover.
+   */
+  public async focusWindow(
+    params: BrowserFocusWindowParams,
+  ): Promise<BrowserFocusWindowResult> {
+    const profileKey = sanitizeSessionToken(params.profileId);
+    return this.withProfileLock(profileKey, async () =>
+      this.focusWindowLocked(profileKey, params.leaseId),
+    );
+  }
+
+  private async focusWindowLocked(
+    profileKey: string,
+    leaseId?: string,
+  ): Promise<BrowserFocusWindowResult> {
+    const profileDir = join(this.profilesDir, profileKey);
+    const sessionName = this.getSessionName(profileKey);
+    const targetLease =
+      (leaseId ? this.leases.get(leaseId) : undefined) ??
+      [...this.leases.values()].find((l) => !l.ephemeral && l.profileId === profileKey);
+
+    let tabBroughtToFront = false;
+    let titleHint: string | undefined;
+
+    if (targetLease) {
+      try {
+        const handle = await this.resolveHotTabHandle(targetLease);
+        await this.cdpPool.bringToFront(handle.conn, handle.sessionId);
+        tabBroughtToFront = true;
+      } catch {
+        // Fallback to CLI tab focus when CDP hot channel is unavailable
+        try {
+          await this.runForProfile(profileKey, profileDir, ["tab", targetLease.label]);
+          this.activeTabBySession.set(sessionName, targetLease.label);
+          tabBroughtToFront = true;
+        } catch {
+          tabBroughtToFront = false;
+        }
+      }
+      const rawTabs = await this.tryListRawTabs(profileKey, profileDir).catch(() => null);
+      const matched = rawTabs?.find(
+        (t) =>
+          t.label === targetLease.label ||
+          (targetLease.targetId !== undefined && t.targetId === targetLease.targetId),
+      );
+      if (typeof matched?.title === "string" && matched.title.trim()) {
+        titleHint = matched.title.trim();
+      }
+    }
+
+    const nativeRes = await this.focusNativeWindowFn({
+      ...(titleHint ? { titleHint } : {}),
+    });
+
+    const method = tabBroughtToFront
+      ? nativeRes.method && nativeRes.method !== "cdp_only"
+        ? `cdp+${nativeRes.method}`
+        : "cdp"
+      : nativeRes.method;
+
+    return {
+      profileId: profileKey,
+      ...(targetLease ? { leaseId: targetLease.leaseId } : {}),
+      focused: nativeRes.focused || tabBroughtToFront,
+      tabBroughtToFront,
+      method,
+      ...(nativeRes.detail ? { detail: nativeRes.detail } : {}),
+    };
   }
 
   /**
@@ -4327,6 +4868,15 @@ export class BrowserBridge {
       await this.stopStream(profileId);
     }
     const profileIds = [...new Set([...this.profileLeases.keys(), ...this.touchedProfiles])];
+    const attachLeasesByProfile = new Map<string, InternalLease[]>();
+    for (const lease of this.leases.values()) {
+      if (!lease.ephemeral && lease.launchMode === "attach") {
+        const list = attachLeasesByProfile.get(lease.profileId) ?? [];
+        list.push(lease);
+        attachLeasesByProfile.set(lease.profileId, list);
+      }
+    }
+    const profileModeSnapshot = new Map(this.profileModes);
     const ephemeralLeases = [...this.leases.values()].filter((l) => l.ephemeral);
     this.leases.clear();
     this.deadLeases.clear();
@@ -4339,12 +4889,29 @@ export class BrowserBridge {
     this.cdpPool.dispose();
     for (const profileId of profileIds) {
       const profileDir = join(this.profilesDir, profileId);
+      const mode = profileModeSnapshot.get(profileId)?.launchMode ?? "headless";
+      if (mode === "attach") {
+        // CRITICAL SAFETY INVARIANT: NEVER close user's attached Chrome on dispose();
+        // close ONLY tabs owned by leases created by this BrowserBridge.
+        const owned = attachLeasesByProfile.get(profileId) ?? [];
+        for (const lease of owned) {
+          await this.runForProfile(profileId, profileDir, ["tab", "close", lease.label]).catch(
+            () => undefined,
+          );
+        }
+        continue;
+      }
       await this.runForProfile(profileId, profileDir, ["close"]).catch(() => undefined);
     }
+    this.profileModes.clear();
     for (const eph of ephemeralLeases) {
-      await this.runForEphemeral(eph.sessionName, eph.allowedDomains, ["close"]).catch(
-        () => undefined,
-      );
+      await this.runForEphemeral(
+        eph.sessionName,
+        eph.allowedDomains,
+        ["close"],
+        undefined,
+        { launchMode: eph.launchMode, inputMode: eph.inputMode },
+      ).catch(() => undefined);
     }
   }
 
@@ -4755,6 +5322,9 @@ export class BrowserBridge {
       owner: lease.owner,
       paused: Boolean(pauseInfo),
       ...(pauseInfo?.takeoverId ? { takeoverId: pauseInfo.takeoverId } : {}),
+      launchMode: lease.launchMode,
+      inputMode: lease.inputMode,
+      ...(lease.challenge ? { challenge: lease.challenge } : {}),
     };
   }
 
@@ -5554,7 +6124,7 @@ export class BrowserBridge {
                 handle.sessionId,
                 safeTarget,
                 params.action,
-                cdpOpts,
+                { ...cdpOpts, inputMode: lease.inputMode },
               )
             : isHotEligibleCssSelector(safeTarget)
               ? await this.cdpPool.pointerAction(
@@ -5562,14 +6132,14 @@ export class BrowserBridge {
                   handle.sessionId,
                   safeTarget,
                   params.action,
-                  cdpOpts,
+                  { ...cdpOpts, inputMode: lease.inputMode },
                 )
               : await this.cdpPool.pointerActionLocators(
                   handle.conn,
                   handle.sessionId,
                   [safeTarget],
                   params.action,
-                  cdpOpts,
+                  { ...cdpOpts, inputMode: lease.inputMode },
                 );
           this.recordLeaseTrajectory(lease.leaseId, {
             op: params.action,
@@ -5784,6 +6354,7 @@ export class BrowserBridge {
       }
 
       // Lightweight post-action CDP observation when observe=true (0 CLI spawns!)
+      let observedChallenge: BrowserChallengeInfo | undefined;
       if (ctx.observe && params.action !== "insert_text" && params.action !== "dialog") {
         const obs = await this.cdpPool
           .observePostAction(handle.conn, handle.sessionId, handle.targetId, cdpOpts)
@@ -5796,6 +6367,51 @@ export class BrowserBridge {
             dialogOpen = obs.dialogOpen;
           }
           output = this.formatPostActionObservation(obs);
+          observedChallenge = detectBrowserChallenge({
+            url: obs.url || lease.url,
+            title: obs.title,
+            interactiveCount: obs.interactiveCount,
+            hasGraphicalDesktop: this.hasGraphicalDesktop(),
+            launchMode: lease.launchMode,
+            redactUrl: redactBrowserUrl,
+            redactText: redactBrowserText,
+          });
+          lease.challenge = observedChallenge;
+
+          if (
+            observedChallenge?.detected &&
+            lease.autoEscalateHeaded &&
+            !lease.autoEscalated &&
+            lease.launchMode === "headless" &&
+            !lease.ephemeral &&
+            this.hasGraphicalDesktop()
+          ) {
+            lease.autoEscalated = true;
+            await this.escalateProfileModeLocked(lease.profileId, {
+              profileId: lease.profileId,
+              leaseId: lease.leaseId,
+              targetMode: "headed",
+              inputMode: lease.inputMode === "instant" ? "human" : lease.inputMode,
+              focusWindow: false,
+            });
+            const profileDir = join(this.profilesDir, lease.profileId);
+            const postTabs = await this.tryListRawTabs(lease.profileId, profileDir).catch(
+              () => null,
+            );
+            const postTab = postTabs?.find((t) => t.label === lease.label);
+            if (postTab?.url && looksLikeBrowserUrl(postTab.url)) {
+              lease.url = postTab.url;
+            }
+            observedChallenge = detectBrowserChallenge({
+              url: lease.url,
+              title: postTab?.title,
+              hasGraphicalDesktop: this.hasGraphicalDesktop(),
+              launchMode: lease.launchMode,
+              redactUrl: redactBrowserUrl,
+              redactText: redactBrowserText,
+            });
+            lease.challenge = observedChallenge;
+          }
         }
       }
 
@@ -5816,6 +6432,9 @@ export class BrowserBridge {
           hotChannelOps: 1,
           cliFallbackOps: 0,
           durationMs: Math.max(0, Date.now() - ctx.startedAt),
+          launchMode: lease.launchMode,
+          inputMode: lease.inputMode,
+          ...(observedChallenge ? { challenge: observedChallenge } : {}),
         },
       };
     } catch (err) {
@@ -7230,7 +7849,7 @@ export class BrowserBridge {
               handle.sessionId,
               safeTarget,
               op,
-              cdpOpts,
+              { ...cdpOpts, inputMode: lease.inputMode },
             )
           : isHotEligibleCssSelector(safeTarget)
             ? await this.cdpPool.pointerAction(
@@ -7238,14 +7857,14 @@ export class BrowserBridge {
                 handle.sessionId,
                 safeTarget,
                 op,
-                cdpOpts,
+                { ...cdpOpts, inputMode: lease.inputMode },
               )
             : await this.cdpPool.pointerActionLocators(
                 handle.conn,
                 handle.sessionId,
                 [safeTarget],
                 op,
-                cdpOpts,
+                { ...cdpOpts, inputMode: lease.inputMode },
               );
         this.recordLeaseTrajectory(lease.leaseId, {
           op,
@@ -7738,10 +8357,23 @@ export class BrowserBridge {
     env?: NodeJS.ProcessEnv,
     runOpts?: BrowserCliRunOptions,
   ): Promise<{ stdout: string; stderr: string }> {
-    // STRICT: NEVER pass --allowed-domains or AGENT_BROWSER_ALLOWED_DOMAINS with --profile!
+    // STRICT: NEVER pass --allowed-domains or AGENT_BROWSER_ALLOWED_DOMAINS with --profile or attach!
     const sessionName = this.getSessionName(profileKey);
+    const runtimeMode = this.profileModes.get(profileKey) ?? {
+      launchMode: "headless" as BrowserLaunchMode,
+      inputMode: "instant" as BrowserInputMode,
+    };
     const isClose = args[0] === "close";
     const isReadOnlyProbe = args[0] === "get" && args[1] === "cdp-url";
+
+    // Defense-in-depth invariant: NEVER execute `close` against an attached user Chrome process!
+    if (isClose && runtimeMode.launchMode === "attach") {
+      this.activeTabBySession.delete(sessionName);
+      this.sessionCdpUrls.delete(sessionName);
+      this.cdpPool.closeSession(sessionName, "attach_detached");
+      return { stdout: "", stderr: "" };
+    }
+
     if (isClose) {
       this.activeTabBySession.delete(sessionName);
       this.sessionCdpUrls.delete(sessionName);
@@ -7750,10 +8382,33 @@ export class BrowserBridge {
     } else if (!isReadOnlyProbe) {
       this.touchedProfiles.add(profileKey);
     }
-    const fullArgs = ["--session", sessionName, "--profile", profileDir, ...args];
+
+    const prefix: string[] = ["--session", sessionName];
+    let mergedEnv = env;
+    if (runtimeMode.launchMode === "attach") {
+      if (runtimeMode.cdpUrl) {
+        prefix.push("--cdp", runtimeMode.cdpUrl);
+      } else {
+        prefix.push("--auto-connect");
+      }
+    } else {
+      prefix.push("--profile", profileDir);
+      if (runtimeMode.launchMode === "headed") {
+        prefix.push("--headed", "--hide-scrollbars", "false");
+        mergedEnv = {
+          ...env,
+          AGENT_BROWSER_NO_XVFB: "1",
+        };
+      }
+    }
+    if (runtimeMode.inputMode === "smooth" || runtimeMode.inputMode === "human") {
+      prefix.push("--input-mode", runtimeMode.inputMode);
+    }
+
+    const fullArgs = [...prefix, ...args];
     this.onCliSpawn?.(fullArgs);
     try {
-      return await this.executor.run(fullArgs, env, runOpts);
+      return await this.executor.run(fullArgs, mergedEnv, runOpts);
     } catch (err) {
       if (isSessionResetError(err)) {
         this.activeTabBySession.delete(sessionName);
@@ -7769,6 +8424,7 @@ export class BrowserBridge {
     allowedDomains: string[],
     args: string[],
     runOpts?: BrowserCliRunOptions,
+    runtimeMode?: ProfileRuntimeMode,
   ): Promise<{ stdout: string; stderr: string }> {
     if (args[0] === "close") {
       this.activeTabBySession.delete(sessionName);
@@ -7776,13 +8432,21 @@ export class BrowserBridge {
       this.cdpPool.closeSession(sessionName, "ephemeral_cli_close");
     }
     const prefix = ["--session", sessionName];
+    let extraEnv: NodeJS.ProcessEnv | undefined;
+    if (runtimeMode?.launchMode === "headed") {
+      prefix.push("--headed", "--hide-scrollbars", "false");
+      extraEnv = { AGENT_BROWSER_NO_XVFB: "1" };
+    }
+    if (runtimeMode?.inputMode === "smooth" || runtimeMode?.inputMode === "human") {
+      prefix.push("--input-mode", runtimeMode.inputMode);
+    }
     if (allowedDomains.length > 0) {
       prefix.push("--allowed-domains", allowedDomains.join(","));
     }
     const fullArgs = [...prefix, ...args];
     this.onCliSpawn?.(fullArgs);
     try {
-      return await this.executor.run(fullArgs, undefined, runOpts);
+      return await this.executor.run(fullArgs, extraEnv, runOpts);
     } catch (err) {
       if (isSessionResetError(err)) {
         this.activeTabBySession.delete(sessionName);
@@ -7799,7 +8463,10 @@ export class BrowserBridge {
     runOpts?: BrowserCliRunOptions,
   ): Promise<{ stdout: string; stderr: string }> {
     if (lease.ephemeral) {
-      return this.runForEphemeral(lease.sessionName, lease.allowedDomains, args, runOpts);
+      return this.runForEphemeral(lease.sessionName, lease.allowedDomains, args, runOpts, {
+        launchMode: lease.launchMode,
+        inputMode: lease.inputMode,
+      });
     }
     const profileDir = join(this.profilesDir, lease.profileId);
     return this.runForProfile(lease.profileId, profileDir, args, undefined, runOpts);

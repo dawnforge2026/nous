@@ -128,6 +128,8 @@ export const NodeCapabilitiesSchema = z.object({
   agentBrowser: z.boolean().default(false),
   chromiumAvailable: z.boolean().optional(),
   agentBrowserVersion: z.string().optional(),
+  /** True when the host node has an active graphical desktop session capable of headed browser windows. */
+  hasGraphicalDesktop: z.boolean().optional(),
   desktopCua: DesktopCuaCapabilitiesSchema.optional(),
   mobileCua: MobileCuaCapabilitiesSchema.optional(),
   /** True when this NodeAgent supports `node.provider_quota` RPC and safe background prewarm on connect. */
