@@ -46,6 +46,9 @@ struct RootCockpitView: View {
                     store: store,
                     startConversationAtTop: startConversationAtTop,
                     onOpenHubSwitcher: { activeSheet = .hubSwitcher },
+                    onOpenPairHub: {
+                        presentSheetSafely(.qrScanner(initialInput: store.pendingPairingUri))
+                    },
                     onOpenSettings: { activeSheet = .settings() },
                     onOpenVoice: { bot in
                         activeSheet = .voice(preferredBot: bot, initialBotQuery: nil)
@@ -337,17 +340,40 @@ struct RootCockpitView: View {
     @ToolbarContentBuilder
     private func topCockpitToolbar(includeVoiceButton: Bool) -> some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            Button {
-                Haptics.light()
-                activeSheet = .hubSwitcher
-            } label: {
-                ConnectionBadgeCapsule(
-                    hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
-                    status: store.connectionStatus
-                )
+            if HubSwitcherHelper.shouldUseInlineMenu(hubCount: store.hubs.count) {
+                HubSwitcherMenu(
+                    store: store,
+                    onOpenPair: {
+                        presentSheetSafely(.qrScanner(initialInput: store.pendingPairingUri))
+                    },
+                    onOpenManageHubs: {
+                        activeSheet = .hubSwitcher
+                    },
+                    onOpenSettings: {
+                        activeSheet = .settings()
+                    },
+                    accessibilityId: "hub-switcher-capsule"
+                ) {
+                    ConnectionBadgeCapsule(
+                        hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
+                        status: store.connectionStatus
+                    )
+                    .contentShape(Rectangle())
+                }
+            } else {
+                Button {
+                    Haptics.light()
+                    activeSheet = .hubSwitcher
+                } label: {
+                    ConnectionBadgeCapsule(
+                        hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
+                        status: store.connectionStatus
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("hub-switcher-capsule")
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("hub-switcher-capsule")
         }
 
         if includeVoiceButton {

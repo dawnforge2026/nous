@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Compact, non-crowded top navigation Hub Switcher pill with chevron opening `HubSwitcherSheet`.
+/// Compact, non-crowded top navigation Hub Switcher pill with chevron opening a 1-tap `Menu` or `HubSwitcherSheet`.
 struct ConnectionBadgeCapsule: View {
     let hubName: String
     let status: ConnectionStatus
@@ -240,6 +240,96 @@ struct SessionStateBadge: View {
     }
 }
 
+/// Reusable 1-tap native SwiftUI `Menu` for switching paired Hubs immediately with zero modal sheet,
+/// plus direct shortcuts for Pair New Hub, Manage Hubs (full sheet), and Hub & Security Settings.
+struct HubSwitcherMenu<LabelContent: View>: View {
+    @Bindable var store: MultiHubStore
+    let onOpenPair: () -> Void
+    let onOpenManageHubs: () -> Void
+    let onOpenSettings: () -> Void
+    let accessibilityId: String
+    @ViewBuilder let label: () -> LabelContent
+
+    private static func boundaryIcon(for boundary: NetworkBoundary) -> String {
+        switch boundary {
+        case .intranetOnly: return "lock.shield"
+        case .localOnly: return "laptopcomputer"
+        case .lan: return "wifi"
+        case .lanWithRelay: return "lock.icloud"
+        }
+    }
+
+    var body: some View {
+        let orderedHubs = HubSwitcherHelper.orderedHubs(store.hubs, activeHubId: store.activeHub?.id)
+        Menu {
+            if !orderedHubs.isEmpty {
+                Section(L10n.t("Switch Hub", "切换 Hub")) {
+                    ForEach(orderedHubs) { hub in
+                        let isActive = hub.id == store.activeHub?.id
+                        let subtitle = HubSwitcherHelper.subtitle(
+                            for: hub,
+                            boundaryLabel: L10n.networkBoundary(hub.networkBoundary)
+                        )
+                        Button {
+                            let action = HubSwitcherHelper.resolveHubSelection(
+                                targetHubId: hub.id,
+                                activeHubId: store.activeHub?.id,
+                                availableHubs: store.hubs
+                            )
+                            switch action {
+                            case .noopAlreadyActive:
+                                Haptics.light()
+                            case .switchToHub(let hubId):
+                                Haptics.selection()
+                                Task { await store.switchHub(to: hubId) }
+                            }
+                        } label: {
+                            Text(hub.cleanDisplayName)
+                            if !subtitle.isEmpty {
+                                Text(subtitle)
+                            }
+                            Image(systemName: isActive ? "checkmark" : Self.boundaryIcon(for: hub.networkBoundary))
+                        }
+                        .accessibilityIdentifier("hub-switcher-menu-hub-\(hub.id)")
+                    }
+                }
+                Divider()
+            }
+
+            Button {
+                Haptics.light()
+                onOpenPair()
+            } label: {
+                Label(L10n.t("Pair New Hub…", "配对新 Hub…"), systemImage: "qrcode.viewfinder")
+            }
+            .accessibilityIdentifier("hub-switcher-pair-new")
+
+            Button {
+                Haptics.light()
+                onOpenManageHubs()
+            } label: {
+                Label(L10n.t("Manage Hubs…", "管理 Hub…"), systemImage: "server.rack")
+            }
+            .accessibilityIdentifier("hub-switcher-manage-hubs")
+
+            Button {
+                Haptics.light()
+                onOpenSettings()
+            } label: {
+                Label(L10n.t("Hub & Security Settings", "Hub 与安全设置"), systemImage: "gearshape")
+            }
+            .accessibilityIdentifier("hub-switcher-settings")
+        } label: {
+            label()
+        }
+        .accessibilityLabel(L10n.t(
+            "Switch Hub: \(store.activeHub?.cleanDisplayName ?? "Pair Hub")",
+            "切换 Hub：\(store.activeHub?.cleanDisplayName ?? "配对 Hub")"
+        ))
+        .accessibilityIdentifier(accessibilityId)
+    }
+}
+
 /// Clean Calm Precision Hub Switcher sheet showing boundary badge, transport status, RTT, and pending count per Hub.
 struct HubSwitcherSheet: View {
     @Bindable var store: MultiHubStore
@@ -305,8 +395,11 @@ struct HubSwitcherSheet: View {
                                 }
                             }
                             .padding(.vertical, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("hub-switcher-sheet-row-\(hub.id)")
                     }
                 }
 
@@ -317,6 +410,8 @@ struct HubSwitcherSheet: View {
                     } label: {
                         Label(L10n.t("Pair New Hub", "配对新 Hub"), systemImage: "qrcode.viewfinder")
                             .foregroundStyle(NousTheme.accent)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityIdentifier("hub-switcher-pair-new")
 
@@ -326,6 +421,8 @@ struct HubSwitcherSheet: View {
                     } label: {
                         Label(L10n.t("Hub & Security Settings", "Hub 与安全设置"), systemImage: "gearshape")
                             .foregroundStyle(NousTheme.inkPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityIdentifier("hub-switcher-settings")
                 }
