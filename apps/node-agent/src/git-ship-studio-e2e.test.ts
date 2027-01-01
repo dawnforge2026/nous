@@ -51,6 +51,7 @@ describe("@nous/node-agent Git Ship Studio E2E (commit, discard, checkout, push,
     git(bareRemote, ["init", "--bare"]);
 
     git(writableRepo, ["init", "-b", "main"]);
+    git(writableRepo, ["config", "core.autocrlf", "false"]);
     git(writableRepo, ["config", "user.email", "dev@example.com"]);
     git(writableRepo, ["config", "user.name", "Ship E2E"]);
     git(writableRepo, ["config", "core.hooksPath", join(writableRepo, ".git", "hooks")]);
@@ -60,6 +61,7 @@ describe("@nous/node-agent Git Ship Studio E2E (commit, discard, checkout, push,
     git(writableRepo, ["commit", "-m", "chore: base"]);
 
     git(readOnlyRepo, ["init", "-b", "main"]);
+    git(readOnlyRepo, ["config", "core.autocrlf", "false"]);
     git(readOnlyRepo, ["config", "user.email", "dev@example.com"]);
     git(readOnlyRepo, ["config", "user.name", "Ship E2E"]);
     writeFileSync(join(readOnlyRepo, "locked.ts"), "export const locked = 1;\n");
