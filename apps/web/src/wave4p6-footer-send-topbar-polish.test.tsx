@@ -838,7 +838,14 @@ describe("Wave 4.6 — Real Chromium Playwright Layout & Motion Stability Verifi
       expect(beforeHover.microOpacity).toBe(0);
 
       await page.getByTestId("assistant-turn-shell").hover();
-      await page.waitForTimeout(200);
+      await page.waitForFunction(
+        () => {
+          const micro = document.querySelector<HTMLElement>('[data-testid="assistant-turn-micro-actions"]');
+          return Boolean(micro && parseFloat(getComputedStyle(micro).opacity) >= 0.95);
+        },
+        undefined,
+        { timeout: 5_000 },
+      );
       const afterHover = await page.evaluate(() => {
         const telemetry = document.querySelector<HTMLElement>('[data-testid="turn-usage-telemetry"]');
         const micro = document.querySelector<HTMLElement>('[data-testid="assistant-turn-micro-actions"]');
@@ -868,7 +875,14 @@ describe("Wave 4.6 — Real Chromium Playwright Layout & Motion Stability Verifi
       expect(userGeo.bubbleWidth).toBeLessThan(260);
 
       await page.getByTestId("user-turn-group").hover();
-      await page.waitForTimeout(200);
+      await page.waitForFunction(
+        () => {
+          const micro = document.querySelector<HTMLElement>('[data-testid="user-turn-micro-actions"]');
+          return Boolean(micro && parseFloat(getComputedStyle(micro).opacity) >= 0.95);
+        },
+        undefined,
+        { timeout: 5_000 },
+      );
       const userAfterHover = await page.evaluate(() => {
         const bubble = document.querySelector<HTMLElement>('[data-testid="user-message-bubble"]');
         const micro = document.querySelector<HTMLElement>('[data-testid="user-turn-micro-actions"]');
