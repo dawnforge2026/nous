@@ -729,8 +729,10 @@ public final class MultiHubStore: SyncEngineDelegate {
             throw HubTransportError.disconnected("Could not reach Hub on any direct URL: \(summary)")
         }
 
-        let hubId = (response.hubFingerprint?.prefix(16)).map(String.init)
-            ?? (payload.relay?.hubFingerprint.prefix(16)).map(String.init)
+        let responseHubId: String? = response.hubFingerprint.map { String($0.prefix(16)) }
+        let relayHubId: String? = payload.relay.map { String($0.hubFingerprint.prefix(16)) }
+        let hubId: String = responseHubId
+            ?? relayHubId
             ?? response.hubInstanceId
             ?? "hub_\(UUID().uuidString.prefix(12))"
 
