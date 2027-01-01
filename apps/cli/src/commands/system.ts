@@ -1153,7 +1153,7 @@ export function registerSystemCommands(ctx: CliContext): void {
   relayCmd
     .command("proxy")
     .description(
-      "Start a local loopback HTTP bridge forwarding requests to a remote NAT/intranet Hub over an E2EE Blind Relay",
+      "Start a local loopback HTTP + /ws/ui bridge forwarding Web/Desktop/CLI traffic to a remote NAT/intranet Hub over an E2EE Blind Relay",
     )
     .requiredOption("--relay-url <url>", "Blind relay WebSocket URL (wss://... or loopback ws:// with --allow-local-insecure-ws)")
     .option("--hub-pubkey-pem <pem>", "Pinned remote Hub Ed25519 public key PEM")
@@ -1163,9 +1163,29 @@ export function registerSystemCommands(ctx: CliContext): void {
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
     .option("--key-path <path>", "Explicit 0600 Ed25519 caller identity private key PEM path")
     .option("--proxy-url <url>", "Optional outbound HTTP CONNECT proxy URL for dialing the relay")
-    .option("--host <host>", "Local HTTP listen host (loopback recommended)", "127.0.0.1")
+    .option("--host <host>", "Local HTTP listen host (loopback enforced by default)", "127.0.0.1")
     .option("--port <port>", "Local HTTP listen port (0 for ephemeral)", "18787")
-    .option("--timeout-ms <ms>", "Per-request tunnel HTTP timeout in ms", "30000")
+    .option("--timeout-ms <ms>", "Per-request tunnel HTTP/WS timeout in ms", "30000")
+    .option(
+      "--allowed-origin <origin>",
+      "Additional trusted Origin allowed to access the local proxy (repeatable)",
+      (value: string, prev: string[]) => [...prev, value],
+      [] as string[],
+    )
+    .option(
+      "--local-token <token>",
+      "Optional local access token protecting /api/* and /ws/ui on the local proxy port",
+    )
+    .option(
+      "--generate-local-token",
+      "Generate a random local access token at startup to protect /api/* and /ws/ui on the local proxy port",
+      false,
+    )
+    .option(
+      "--allow-non-loopback",
+      "Explicitly allow binding to a non-loopback host (requires caution; combine with --local-token)",
+      false,
+    )
     .option(
       "--allow-local-insecure-ws",
       "Allow cleartext ws:// ONLY for loopback relay URLs in local tests",
@@ -1173,9 +1193,11 @@ export function registerSystemCommands(ctx: CliContext): void {
     )
     .action(async (opts) => {
       const g = program.opts<{ profile?: string }>();
-      const http = await import("node:http");
+      const { randomBytes } = await import("node:crypto");
       const { join } = await import("node:path");
-      const { E2eeRelayPeerClient, loadOrCreateIdentityKeyPair } = await import("@nous/cloud-relay");
+      const { createLocalRelayProxyServer, loadOrCreateIdentityKeyPair } = await import(
+        "@nous/cloud-relay"
+      );
       const { loadProfile } = await import("../profiles.js");
 
       const port = parseBoundedIntOption(opts.port, "--port", 0, 65535);
@@ -1215,137 +1237,47 @@ export function registerSystemCommands(ctx: CliContext): void {
           : join(resolve(cfg.paths.keysDir), "hub-relay-ed25519.pem");
       }
 
+      const generatedToken = Boolean(opts.generateLocalToken)
+        ? `nrp_${randomBytes(24).toString("base64url")}`
+        : undefined;
+      const localToken =
+        typeof opts.localToken === "string" && opts.localToken.trim()
+          ? opts.localToken.trim()
+          : generatedToken;
+
       const peerIdentity = loadOrCreateIdentityKeyPair(keyPath);
-      const createClient = () =>
-        new E2eeRelayPeerClient({
-          relayUrl: String(opts.relayUrl).trim(),
-          peerIdentity,
-          hubPublicKeyPem,
-          ...(opts.roomId ? { roomId: String(opts.roomId).trim() } : {}),
-          ...(opts.proxyUrl ? { proxyUrl: String(opts.proxyUrl).trim() } : {}),
-          allowLocalInsecureWs: Boolean(opts.allowLocalInsecureWs),
-        });
-
-      let activeClient: InstanceType<typeof E2eeRelayPeerClient> | null = null;
-      let connectPromise: Promise<InstanceType<typeof E2eeRelayPeerClient>> | null = null;
-      const getConnectedClient = async () => {
-        if (activeClient) return activeClient;
-        if (connectPromise) return connectPromise;
-        connectPromise = (async () => {
-          const client = createClient();
-          client.onDisconnected(() => {
-            if (activeClient === client) activeClient = null;
-          });
-          await client.connect();
-          activeClient = client;
-          return client;
-        })().finally(() => {
-          connectPromise = null;
-        });
-        return connectPromise;
-      };
-
-      // Verify initial E2EE handshake before advertising proxy readiness
-      await getConnectedClient();
-
-      const server = http.createServer(async (req, res) => {
-        try {
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) {
-            chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf-8") : chunk);
-          }
-          const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
-          const reqHeaders: Record<string, string> = {};
-          for (const [k, v] of Object.entries(req.headers)) {
-            const lower = k.toLowerCase();
-            if (
-              lower === "host" ||
-              lower === "connection" ||
-              lower === "content-length" ||
-              lower === "authorization" ||
-              lower.startsWith("x-nous-internal-")
-            ) {
-              continue;
-            }
-            if (typeof v === "string") reqHeaders[lower] = v;
-            else if (Array.isArray(v)) reqHeaders[lower] = v.join(", ");
-          }
-
-          const method = (req.method ?? "GET").toUpperCase();
-          const path = req.url && req.url.startsWith("/") ? req.url : "/";
-          const runReq = async () => {
-            const client = await getConnectedClient();
-            return client.requestHttp(method, path, {
-              headers: reqHeaders,
-              ...(bodyBuf ? { body: bodyBuf } : {}),
-              timeoutMs,
-            });
-          };
-
-          let relayRes;
-          try {
-            relayRes = await runReq();
-          } catch {
-            if (activeClient) {
-              try {
-                activeClient.close();
-              } catch {
-                // ignore
-              }
-              activeClient = null;
-            }
-            relayRes = await runReq();
-          }
-
-          const resHeaders: Record<string, string> = {};
-          for (const [k, v] of Object.entries(relayRes.headers)) {
-            const lower = k.toLowerCase();
-            if (lower === "transfer-encoding" || lower === "connection") continue;
-            resHeaders[k] = v;
-          }
-          resHeaders["content-length"] = String(relayRes.body.byteLength);
-          res.writeHead(relayRes.status, resHeaders);
-          res.end(relayRes.body);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const payload = JSON.stringify({ error: "RELAY_PROXY_ERROR", message: msg });
-          res.writeHead(502, {
-            "content-type": "application/json",
-            "content-length": String(Buffer.byteLength(payload, "utf-8")),
-          });
-          res.end(payload);
-        }
+      const proxyServer = createLocalRelayProxyServer({
+        relayUrl: String(opts.relayUrl).trim(),
+        peerIdentity,
+        hubPublicKeyPem,
+        ...(opts.roomId ? { roomId: String(opts.roomId).trim() } : {}),
+        ...(opts.proxyUrl ? { proxyUrl: String(opts.proxyUrl).trim() } : {}),
+        allowLocalInsecureWs: Boolean(opts.allowLocalInsecureWs),
+        host: String(opts.host).trim() || "127.0.0.1",
+        port,
+        allowNonLoopback: Boolean(opts.allowNonLoopback),
+        timeoutMs,
+        ...(Array.isArray(opts.allowedOrigin) && opts.allowedOrigin.length > 0
+          ? { allowedOrigins: opts.allowedOrigin as string[] }
+          : {}),
+        ...(localToken ? { localToken } : {}),
       });
 
-      const listenHost = String(opts.host).trim() || "127.0.0.1";
-      await new Promise<void>((resolveListen, rejectListen) => {
-        server.once("error", rejectListen);
-        server.listen(port, listenHost, () => {
-          server.off("error", rejectListen);
-          resolveListen();
-        });
-      });
-      const addr = server.address();
-      const boundPort = typeof addr === "object" && addr ? addr.port : port;
+      const info = await proxyServer.start();
       console.log(
         JSON.stringify({
           status: "relay_proxy_started",
-          listenUrl: `http://${listenHost}:${boundPort}`,
-          relayUrl: String(opts.relayUrl).trim(),
-          peerFingerprint: peerIdentity.fingerprint,
+          listenUrl: info.listenUrl,
+          wsUiUrl: info.wsUiUrl,
+          relayUrl: info.relayUrl,
+          peerFingerprint: info.peerFingerprint,
+          localAuthEnabled: info.localAuthEnabled,
+          ...(generatedToken ? { localToken: generatedToken } : {}),
         }),
       );
 
       const shutdown = () => {
-        if (activeClient) {
-          try {
-            activeClient.close();
-          } catch {
-            // ignore
-          }
-          activeClient = null;
-        }
-        server.close(() => process.exit(0));
+        void proxyServer.stop().finally(() => process.exit(0));
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
