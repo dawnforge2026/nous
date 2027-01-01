@@ -170,6 +170,7 @@ struct ConversationListScrollContainer<Content: View>: View {
     var topContentMargin: CGFloat = 7
     var bottomContentMargin: CGFloat = 25
     var accessibilityId: String = "conversation-scroll-view"
+    var onBackgroundTapDismiss: (() -> Void)? = nil
     let onTriggerLoadMore: () -> Void
     @ViewBuilder let content: () -> Content
 
@@ -184,6 +185,7 @@ struct ConversationListScrollContainer<Content: View>: View {
         topContentMargin: CGFloat = 7,
         bottomContentMargin: CGFloat = 25,
         accessibilityId: String = "conversation-scroll-view",
+        onBackgroundTapDismiss: (() -> Void)? = nil,
         onTriggerLoadMore: @escaping () -> Void,
         @ViewBuilder content: @escaping () -> Content
     ) {
@@ -197,6 +199,7 @@ struct ConversationListScrollContainer<Content: View>: View {
         self.topContentMargin = topContentMargin
         self.bottomContentMargin = bottomContentMargin
         self.accessibilityId = accessibilityId
+        self.onBackgroundTapDismiss = onBackgroundTapDismiss
         self.onTriggerLoadMore = onTriggerLoadMore
         self.content = content
     }
@@ -228,7 +231,13 @@ struct ConversationListScrollContainer<Content: View>: View {
         .buttonStyle(.borderless)
         .contentMargins(.top, topContentMargin, for: .scrollContent)
         .contentMargins(.bottom, bottomContentMargin, for: .scrollContent)
+        .scrollBounceBehavior(.always, axes: .vertical)
         .scrollDismissesKeyboard(.interactively)
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                onBackgroundTapDismiss?()
+            }
+        )
         .accessibilityIdentifier(accessibilityId)
         .onAppear {
             scrollController.performScrollToBottom = { animated in
