@@ -415,8 +415,8 @@ describe("verify-affected graph & affected planning", () => {
     assert.ok(sharedPlan.ciShards.packages.testOrder.includes("@nous/cli"));
     assert.equal(sharedPlan.ciShards.packages.testOrder.includes("@nous/hub"), false);
     assert.equal(sharedPlan.ciShards.packages.testOrder.includes("@nous/node-agent"), false);
-    assert.deepEqual(sharedPlan.ciShards.apps.testOrder, ["@nous/hub"]);
-    assert.equal(sharedPlan.ciShards.apps.runWebBundleBudget, false);
+    assert.deepEqual(sharedPlan.ciShards.apps.testOrder, ["@nous/hub", "@nous/web"]);
+    assert.equal(sharedPlan.ciShards.apps.runWebBundleBudget, true);
     assert.deepEqual(sharedPlan.ciShards.nodeAgent.testOrder, ["@nous/node-agent"]);
 
     // 5. .github/workflows/ci.yml triggers full fallback across all 3 shards + script tests
