@@ -1,5 +1,10 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import type { ChannelAdapter } from "@nous/channel-sdk";
+import type {
+  ChannelAdapter,
+  ChannelAdapterHealthSnapshot,
+  ChannelTestMessageParams,
+  ChannelTestMessageResult,
+} from "@nous/channel-sdk";
 import type { ChannelCapabilities, InboundEnvelope, OutboundResponse } from "@nous/protocol";
 
 export interface WebhookAdapterOptions {
@@ -97,9 +102,11 @@ function parseTimestampEpochSec(rawHeader: string | undefined): number | null {
  */
 export class WebhookChannelAdapter implements ChannelAdapter {
   public readonly id: string;
+  public readonly platform = "webhook";
   public readonly capabilities: ChannelCapabilities = WEBHOOK_CAPABILITIES;
 
   private readonly hmacSecret: string;
+  private readonly configuredAuth: boolean;
   private readonly trustedSenders: Set<string>;
   private readonly callbackUrl?: string;
   private readonly callbackTimeoutMs: number;
@@ -109,11 +116,16 @@ export class WebhookChannelAdapter implements ChannelAdapter {
   private readonly nowMs: () => number;
   private readonly onOutbound?: (res: OutboundResponse) => Promise<{ externalMessageId: string }>;
   private onInbound?: (env: InboundEnvelope) => Promise<void>;
+  private connected = false;
+  private lastInboundAt: number | null = null;
+  private lastOutboundAt: number | null = null;
+  private lastError: string | null = null;
   private sentCount = 0;
 
   constructor(opts: WebhookAdapterOptions) {
     this.id = opts.id ?? "webhook";
     this.hmacSecret = opts.hmacSecret;
+    this.configuredAuth = Boolean(this.hmacSecret);
     this.trustedSenders = new Set(opts.trustedSenderIds ?? []);
     this.callbackUrl = opts.callbackUrl?.trim() || undefined;
     this.callbackTimeoutMs = Math.max(500, opts.callbackTimeoutMs ?? 15_000);
@@ -124,65 +136,110 @@ export class WebhookChannelAdapter implements ChannelAdapter {
     this.onOutbound = opts.onOutbound;
   }
 
+  public getHealthSnapshot(): ChannelAdapterHealthSnapshot {
+    return {
+      platform: this.platform,
+      connected: this.connected,
+      lastInboundAt: this.lastInboundAt,
+      lastOutboundAt: this.lastOutboundAt,
+      lastError: this.lastError,
+      configuredAuth: this.configuredAuth,
+    };
+  }
+
+  public async sendTestMessage(
+    params: ChannelTestMessageParams = {},
+  ): Promise<ChannelTestMessageResult> {
+    const targetChatId = params.targetChatId?.trim() || "webhook:test";
+    const text = params.text?.trim() || "Nous Webhook connectivity test ping";
+    const sent = await this.send({
+      conversationKey: targetChatId,
+      markdown: text,
+      isFinal: true,
+    });
+    return {
+      ok: true,
+      externalMessageId: sent.externalMessageId,
+      targetChatId,
+      message: "Webhook test message delivered",
+    };
+  }
+
   public async start(onInbound: (env: InboundEnvelope) => Promise<void>): Promise<void> {
     this.onInbound = onInbound;
+    this.connected = true;
+    this.lastError = null;
   }
 
   public async stop(): Promise<void> {
     this.onInbound = undefined;
+    this.connected = false;
   }
 
   public async send(res: OutboundResponse): Promise<{ externalMessageId: string }> {
-    if (this.onOutbound) {
-      return this.onOutbound(res);
-    }
-    if (this.callbackUrl) {
-      const body = JSON.stringify({
-        channelId: this.id,
-        conversationKey: res.conversationKey,
-        ...(res.threadKey ? { threadKey: res.threadKey } : {}),
-        markdown: res.markdown,
-        ...(res.artifactIds ? { artifactIds: res.artifactIds } : {}),
-        ...(res.actions ? { actions: res.actions } : {}),
-        ...(res.editMessageId ? { editMessageId: res.editMessageId } : {}),
-        ...(res.isFinal !== undefined ? { isFinal: res.isFinal } : {}),
-      });
-      const timestamp = String(Math.floor(this.nowMs() / 1000));
-      const signature = computeWebhookSignature(body, this.hmacSecret);
-      const signatureV2 = computeWebhookSignatureV2(timestamp, body, this.hmacSecret);
-      const response = await this.fetchImpl(this.callbackUrl, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-nous-signature": signature,
-          "x-nous-signature-v2": signatureV2,
-          "x-nous-timestamp": timestamp,
-        },
-        body,
-        signal: AbortSignal.timeout(this.callbackTimeoutMs),
-      });
-      if (!response.ok) {
-        const errText = await response.text().catch(() => "");
-        throw new Error(
-          `Webhook outbound callback POST failed (${response.status}): ${errText.slice(0, 200)}`,
-        );
+    try {
+      if (this.onOutbound) {
+        const result = await this.onOutbound(res);
+        this.lastOutboundAt = this.nowMs();
+        this.lastError = null;
+        return result;
+      }
+      if (this.callbackUrl) {
+        const body = JSON.stringify({
+          channelId: this.id,
+          conversationKey: res.conversationKey,
+          ...(res.threadKey ? { threadKey: res.threadKey } : {}),
+          markdown: res.markdown,
+          ...(res.artifactIds ? { artifactIds: res.artifactIds } : {}),
+          ...(res.actions ? { actions: res.actions } : {}),
+          ...(res.editMessageId ? { editMessageId: res.editMessageId } : {}),
+          ...(res.isFinal !== undefined ? { isFinal: res.isFinal } : {}),
+        });
+        const timestamp = String(Math.floor(this.nowMs() / 1000));
+        const signature = computeWebhookSignature(body, this.hmacSecret);
+        const signatureV2 = computeWebhookSignatureV2(timestamp, body, this.hmacSecret);
+        const response = await this.fetchImpl(this.callbackUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-nous-signature": signature,
+            "x-nous-signature-v2": signatureV2,
+            "x-nous-timestamp": timestamp,
+          },
+          body,
+          signal: AbortSignal.timeout(this.callbackTimeoutMs),
+        });
+        if (!response.ok) {
+          const errText = await response.text().catch(() => "");
+          throw new Error(
+            `Webhook outbound callback POST failed (${response.status}): ${errText.slice(0, 200)}`,
+          );
+        }
+        this.sentCount += 1;
+        this.lastOutboundAt = this.nowMs();
+        this.lastError = null;
+        try {
+          const parsed = (await response.json()) as { externalMessageId?: unknown; id?: unknown };
+          if (typeof parsed.externalMessageId === "string" && parsed.externalMessageId) {
+            return { externalMessageId: parsed.externalMessageId };
+          }
+          if (typeof parsed.id === "string" && parsed.id) {
+            return { externalMessageId: parsed.id };
+          }
+        } catch {
+          // Non-JSON 2xx acknowledgement is valid
+        }
+        return { externalMessageId: `wh_out_${this.sentCount}` };
       }
       this.sentCount += 1;
-      try {
-        const parsed = (await response.json()) as { externalMessageId?: unknown; id?: unknown };
-        if (typeof parsed.externalMessageId === "string" && parsed.externalMessageId) {
-          return { externalMessageId: parsed.externalMessageId };
-        }
-        if (typeof parsed.id === "string" && parsed.id) {
-          return { externalMessageId: parsed.id };
-        }
-      } catch {
-        // Non-JSON 2xx acknowledgement is valid
-      }
+      this.lastOutboundAt = this.nowMs();
+      this.lastError = null;
       return { externalMessageId: `wh_out_${this.sentCount}` };
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      this.lastError = this.hmacSecret ? rawMsg.split(this.hmacSecret).join("[REDACTED]") : rawMsg;
+      throw err;
     }
-    this.sentCount += 1;
-    return { externalMessageId: `wh_out_${this.sentCount}` };
   }
 
   /**
@@ -261,6 +318,8 @@ export class WebhookChannelAdapter implements ChannelAdapter {
         ? payload.text
         : `[webhook:${eventType}] ${JSON.stringify(payload).slice(0, 2000)}`;
 
+    const now = this.nowMs();
+    this.lastInboundAt = now;
     await this.onInbound({
       channelId: this.id,
       idempotencyKey: deliveryId,
@@ -273,7 +332,7 @@ export class WebhookChannelAdapter implements ChannelAdapter {
       },
       text,
       attachments: [],
-      timestamp: this.nowMs(),
+      timestamp: now,
     });
 
     return { accepted: true };

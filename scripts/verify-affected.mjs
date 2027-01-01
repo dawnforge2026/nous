@@ -283,6 +283,9 @@ export function formatPnpmFilterString(packages) {
  *   fullFallback: boolean;
  *   touchedIos?: boolean;
  *   touchedMacosCua?: boolean;
+ *   touchedCuaCore?: boolean;
+ *   touchedLinuxCua?: boolean;
+ *   touchedWinCua?: boolean;
  * }} params
  */
 export function buildCiShards({
@@ -296,6 +299,9 @@ export function buildCiShards({
   fullFallback,
   touchedIos = false,
   touchedMacosCua = false,
+  touchedCuaCore = false,
+  touchedLinuxCua = false,
+  touchedWinCua = false,
 }) {
   const inShard = (name, shard) => {
     const ws = graph.byName.get(name);
@@ -320,6 +326,9 @@ export function buildCiShards({
   });
   const runWebBundleBudget = hasWebWorkspace && (fullFallback || webAffected);
   const runMacosSwift = Boolean(touchedIos || touchedMacosCua);
+  const runCuaCoreRust = Boolean(touchedCuaCore);
+  const runLinuxCuaRust = Boolean(touchedLinuxCua || touchedCuaCore);
+  const runWinCuaRust = Boolean(touchedWinCua || touchedCuaCore);
 
   return {
     runBuild: buildOrder.length > 0,
@@ -328,6 +337,10 @@ export function buildCiShards({
     runMacosSwift,
     touchedIos: Boolean(touchedIos),
     touchedMacosCua: Boolean(touchedMacosCua),
+    touchedCuaCore: Boolean(touchedCuaCore),
+    runCuaCoreRust,
+    runLinuxCuaRust,
+    runWinCuaRust,
     packages: {
       run:
         packagesTypecheckOrder.length > 0 ||
@@ -382,7 +395,19 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
   const touchedMacosCua = normalizedFiles.some(
     (file) => file === "native/nous-cua-macos" || file.startsWith("native/nous-cua-macos/"),
   );
+  const touchedCuaCore = normalizedFiles.some(
+    (file) => file === "native/nous-cua-core" || file.startsWith("native/nous-cua-core/"),
+  );
+  const touchedLinuxCua = normalizedFiles.some(
+    (file) => file === "native/nous-cua-linux" || file.startsWith("native/nous-cua-linux/"),
+  );
+  const touchedWinCua = normalizedFiles.some(
+    (file) => file === "native/nous-cua-win" || file.startsWith("native/nous-cua-win/"),
+  );
   const runMacosSwift = touchedIos || touchedMacosCua;
+  const runCuaCoreRust = touchedCuaCore;
+  const runLinuxCuaRust = touchedLinuxCua || touchedCuaCore;
+  const runWinCuaRust = touchedWinCua || touchedCuaCore;
   const directlyAffectedSet = new Set();
 
   // Sort by longest dir first to prevent prefix ambiguity
@@ -490,6 +515,9 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
     fullFallback,
     touchedIos,
     touchedMacosCua,
+    touchedCuaCore,
+    touchedLinuxCua,
+    touchedWinCua,
   });
 
   return {
@@ -499,7 +527,11 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
     fullFallbackReasons,
     touchedIos,
     touchedMacosCua,
+    touchedCuaCore,
     runMacosSwift,
+    runCuaCoreRust,
+    runLinuxCuaRust,
+    runWinCuaRust,
     changedFiles: normalizedFiles,
     directlyAffected,
     affected,

@@ -54,6 +54,7 @@ jobs:
       run_macos_swift: ${{ steps.filter.outputs.run_macos_swift }}
       run_windows: ${{ steps.filter.outputs.run_windows }}
       run_tauri_rust: ${{ steps.filter.outputs.run_tauri_rust }}
+      run_cua_core_rust: ${{ steps.filter.outputs.run_cua_core_rust }}
       run_win_cua_rust: ${{ steps.filter.outputs.run_win_cua_rust }}
       run_linux_cua_rust: ${{ steps.filter.outputs.run_linux_cua_rust }}
       preview_macos_cua: ${{ steps.filter.outputs.preview_macos_cua }}
@@ -116,7 +117,7 @@ jobs:
 
             run_ubuntu_packages_node="${packages_ts_run}"
             run_ubuntu_packages="false"
-            if [ "${packages_ts_run}" = "true" ] || [ "${run_tauri_rust}" = "true" ] || [ "${run_win_cua_rust}" = "true" ] || [ "${run_linux_cua_rust}" = "true" ]; then
+            if [ "${packages_ts_run}" = "true" ] || [ "${run_tauri_rust}" = "true" ] || [ "${run_cua_core_rust}" = "true" ] || [ "${run_win_cua_rust}" = "true" ] || [ "${run_linux_cua_rust}" = "true" ]; then
               run_ubuntu_packages="true"
             fi
 
@@ -139,6 +140,7 @@ jobs:
               echo "run_macos_swift=${run_macos_swift}"
               echo "run_windows=${run_windows}"
               echo "run_tauri_rust=${run_tauri_rust}"
+              echo "run_cua_core_rust=${run_cua_core_rust}"
               echo "run_win_cua_rust=${run_win_cua_rust}"
               echo "run_linux_cua_rust=${run_linux_cua_rust}"
               echo "preview_macos_cua=${preview_macos_cua}"
@@ -146,13 +148,14 @@ jobs:
             } >> "${GITHUB_OUTPUT}"
 
             echo "CI shard plan: mode=${ci_mode} run_build=${run_build} packages=${run_ubuntu_packages} (node=${run_ubuntu_packages_node}) apps=${run_ubuntu_apps} (web_budget=${run_web_budget}) node_agent=${run_ubuntu_node_agent}"
-            echo "Cross-OS/Rust decisions: run_macos=${run_macos} run_macos_swift=${run_macos_swift} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} run_linux_cua_rust=${run_linux_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
+            echo "Cross-OS/Rust decisions: run_macos=${run_macos} run_macos_swift=${run_macos_swift} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_cua_core_rust=${run_cua_core_rust} run_win_cua_rust=${run_win_cua_rust} run_linux_cua_rust=${run_linux_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
           }
 
           run_macos=false
           run_macos_swift=false
           run_windows=false
           run_tauri_rust=false
+          run_cua_core_rust=false
           run_win_cua_rust=false
           run_linux_cua_rust=false
           preview_macos_cua=false
@@ -165,6 +168,7 @@ jobs:
             run_windows="$(to_bool "${INPUT_RUN_WINDOWS:-false}")"
             run_rust="$(to_bool "${INPUT_RUN_RUST:-false}")"
             run_tauri_rust="${run_rust}"
+            run_cua_core_rust="${run_rust}"
             run_win_cua_rust="${run_rust}"
             run_linux_cua_rust="${run_rust}"
             PLAN_JSON="$(node scripts/verify-affected.mjs --full --dry-run --json)"
@@ -226,6 +230,14 @@ jobs:
                   ;;
               esac
               case "${file}" in
+                native/nous-cua-core/*)
+                  run_cua_core_rust=true
+                  run_win_cua_rust=true
+                  run_linux_cua_rust=true
+                  touched_win_cua=true
+                  ;;
+              esac
+              case "${file}" in
                 native/nous-cua-win/*)
                   run_win_cua_rust=true
                   touched_win_cua=true
@@ -251,6 +263,7 @@ jobs:
             run_macos_swift=true
             run_windows=true
             run_tauri_rust=true
+            run_cua_core_rust=true
             run_win_cua_rust=true
             run_linux_cua_rust=true
             if [ "${touched_macos_cua}" = "true" ]; then
@@ -410,11 +423,12 @@ jobs:
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Restore Rust Cargo cache
-        if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true' || needs.changes.outputs.run_linux_cua_rust == 'true'
+        if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_cua_core_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true' || needs.changes.outputs.run_linux_cua_rust == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             apps/desktop-tauri/src-tauri
+            native/nous-cua-core
             native/nous-cua-win
             native/nous-cua-linux
           shared-key: ci-rust-${{ runner.os }}-${{ runner.arch }}
@@ -422,6 +436,10 @@ jobs:
       - name: Compile & test Tauri v2 desktop thin shell (Linux Rust)
         if: needs.changes.outputs.run_tauri_rust == 'true'
         run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
+
+      - name: Compile & test shared native CUA core crate (Linux Rust)
+        if: needs.changes.outputs.run_cua_core_rust == 'true'
+        run: cargo test --manifest-path native/nous-cua-core/Cargo.toml
 
       - name: Compile & test Windows native CUA helper (Linux Rust)
         if: needs.changes.outputs.run_win_cua_rust == 'true'
@@ -636,17 +654,22 @@ jobs:
         run: node scripts/run-workspace-tests-collect-all.mjs --max-workers 2
 
       - name: Restore Rust Cargo cache
-        if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true'
+        if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_cua_core_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             apps/desktop-tauri/src-tauri
+            native/nous-cua-core
             native/nous-cua-win
           shared-key: ci-rust-${{ runner.os }}-${{ runner.arch }}
 
       - name: Compile & test Tauri v2 desktop thin shell (Windows Rust)
         if: needs.changes.outputs.run_tauri_rust == 'true'
         run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
+
+      - name: Compile & test shared native CUA core crate (Windows Rust)
+        if: needs.changes.outputs.run_cua_core_rust == 'true'
+        run: cargo test --manifest-path native/nous-cua-core/Cargo.toml
 
       - name: Compile & test Windows native CUA helper (Windows Rust)
         if: needs.changes.outputs.run_win_cua_rust == 'true'

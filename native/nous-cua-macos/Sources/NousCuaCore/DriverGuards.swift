@@ -41,6 +41,25 @@ public struct NdjsonFrameBuffer: Sendable {
         return try drainCompleteLines()
     }
 
+    /// Drains any remaining buffered bytes at EOF when no trailing newline was received.
+    public mutating func drainTrailingLine() throws -> String? {
+        guard !buffer.isEmpty else { return nil }
+        let lineData = buffer
+        buffer.removeAll(keepingCapacity: false)
+        guard let rawLine = String(data: lineData, encoding: .utf8) else {
+            throw FrameBufferError.invalidUtf8
+        }
+        return rawLine
+    }
+
+    mutating func appendRawBytes<C: Collection>(_ bytes: C) throws where C.Element == UInt8 {
+        guard buffer.count + bytes.count <= maxBufferBytes else {
+            buffer.removeAll(keepingCapacity: false)
+            throw FrameBufferError.frameTooLarge(maxBytes: maxBufferBytes)
+        }
+        buffer.append(contentsOf: bytes)
+    }
+
     private mutating func drainCompleteLines() throws -> [String] {
         var lines: [String] = []
         while let newlineIndex = buffer.firstIndex(of: 0x0A) {
@@ -52,6 +71,183 @@ public struct NdjsonFrameBuffer: Sendable {
             lines.append(rawLine)
         }
         return lines
+    }
+}
+
+/// Output event produced by `StdioNdjsonProcessor` when consuming raw stdio byte chunks or EOF.
+public enum StdioNdjsonEvent: Equatable, Sendable {
+    case line(String)
+    case frameTooLarge(maxBytes: Int)
+    case invalidUtf8
+}
+
+/// Bounded NDJSON stdio frame processor built on `NdjsonFrameBuffer`.
+/// Caps in-flight line buffering to `maxBufferBytes`; if a line exceeds the limit, remaining bytes
+/// are discarded until the next `\n` (or EOF) with zero buffer growth, a clean JSON-RPC 2.0
+/// `-32600` error is emitted, and subsequent valid lines continue to be processed cleanly.
+public struct StdioNdjsonProcessor: Sendable {
+    public let maxBufferBytes: Int
+    private var frameBuffer: NdjsonFrameBuffer
+    private var discardingOversizedLine = false
+
+    public init(maxBufferBytes: Int = NdjsonFrameBuffer.defaultMaxBufferBytes) {
+        let clampedMax = max(1, maxBufferBytes)
+        self.maxBufferBytes = clampedMax
+        self.frameBuffer = NdjsonFrameBuffer(maxBufferBytes: clampedMax)
+    }
+
+    public var bufferedByteCount: Int {
+        frameBuffer.bufferedByteCount
+    }
+
+    public var isDiscardingOversizedLine: Bool {
+        discardingOversizedLine
+    }
+
+    public mutating func append(_ chunk: ArraySlice<UInt8>) -> [StdioNdjsonEvent] {
+        appendCollection(chunk)
+    }
+
+    public mutating func append(_ data: Data) -> [StdioNdjsonEvent] {
+        appendCollection(data)
+    }
+
+    public mutating func finish() -> StdioNdjsonEvent? {
+        if discardingOversizedLine {
+            discardingOversizedLine = false
+            return .frameTooLarge(maxBytes: maxBufferBytes)
+        }
+        do {
+            guard let trailing = try frameBuffer.drainTrailingLine() else {
+                return nil
+            }
+            return .line(trailing)
+        } catch {
+            return .invalidUtf8
+        }
+    }
+
+    public mutating func processChunk(
+        _ chunk: ArraySlice<UInt8>,
+        router: Router
+    ) -> (responses: [String], shouldExit: Bool) {
+        routeEvents(append(chunk), router: router)
+    }
+
+    public mutating func processChunk(
+        _ data: Data,
+        router: Router
+    ) -> (responses: [String], shouldExit: Bool) {
+        routeEvents(append(data), router: router)
+    }
+
+    public mutating func finish(router: Router) -> (responses: [String], shouldExit: Bool) {
+        guard let event = finish() else {
+            return ([], false)
+        }
+        return routeEvents([event], router: router)
+    }
+
+    public static func encodeFrameTooLargeResponse(maxBytes: Int) -> String {
+        let message = "Invalid Request: NDJSON frame exceeded maximum allowed size of \(maxBytes) bytes"
+        let response = JsonRpcResponse.failure(
+            id: .null,
+            error: JsonRpcError(code: -32600, message: message)
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        if let data = try? encoder.encode(response),
+           let line = String(data: data, encoding: .utf8) {
+            return line
+        }
+        return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"\(message)\"}}"
+    }
+
+    public static func encodeInvalidUtf8Response() -> String {
+        let response = JsonRpcResponse.failure(
+            id: .null,
+            error: JsonRpcError(code: -32700, message: "Parse error: invalid UTF-8 input")
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        if let data = try? encoder.encode(response),
+           let line = String(data: data, encoding: .utf8) {
+            return line
+        }
+        return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error: invalid UTF-8 input\"}}"
+    }
+
+    private mutating func appendCollection<C: Collection>(_ chunk: C) -> [StdioNdjsonEvent] where C.Element == UInt8 {
+        var events: [StdioNdjsonEvent] = []
+        var cursor = chunk.startIndex
+        let end = chunk.endIndex
+
+        while cursor < end {
+            if discardingOversizedLine {
+                if let newlineIndex = chunk[cursor..<end].firstIndex(of: 0x0A) {
+                    discardingOversizedLine = false
+                    events.append(.frameTooLarge(maxBytes: maxBufferBytes))
+                    cursor = chunk.index(after: newlineIndex)
+                } else {
+                    break
+                }
+                continue
+            }
+
+            if let newlineIndex = chunk[cursor..<end].firstIndex(of: 0x0A) {
+                let linePayload = chunk[cursor..<newlineIndex]
+                cursor = chunk.index(after: newlineIndex)
+                if frameBuffer.bufferedByteCount == 0 && linePayload.isEmpty {
+                    events.append(.line(""))
+                    continue
+                }
+                do {
+                    try frameBuffer.appendRawBytes(linePayload)
+                    if let line = try frameBuffer.drainTrailingLine() {
+                        events.append(.line(line))
+                    }
+                } catch NdjsonFrameBuffer.FrameBufferError.frameTooLarge(let maxBytes) {
+                    events.append(.frameTooLarge(maxBytes: maxBytes))
+                } catch {
+                    events.append(.invalidUtf8)
+                }
+            } else {
+                let remaining = chunk[cursor..<end]
+                do {
+                    try frameBuffer.appendRawBytes(remaining)
+                } catch NdjsonFrameBuffer.FrameBufferError.frameTooLarge {
+                    discardingOversizedLine = true
+                } catch {
+                    // appendRawBytes only throws .frameTooLarge
+                }
+                break
+            }
+        }
+        return events
+    }
+
+    private func routeEvents(
+        _ events: [StdioNdjsonEvent],
+        router: Router
+    ) -> (responses: [String], shouldExit: Bool) {
+        var responses: [String] = []
+        for event in events {
+            switch event {
+            case .line(let rawLine):
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                let (responseLine, shouldExit) = router.handleLine(trimmed)
+                responses.append(responseLine)
+                if shouldExit {
+                    return (responses, true)
+                }
+            case .frameTooLarge(let maxBytes):
+                responses.append(Self.encodeFrameTooLargeResponse(maxBytes: maxBytes))
+            case .invalidUtf8:
+                responses.append(Self.encodeInvalidUtf8Response())
+            }
+        }
+        return (responses, false)
     }
 }
 

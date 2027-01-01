@@ -1,15 +1,18 @@
 import { OutboundResponseSchema, type ChannelCapabilities, type InboundEnvelope, type OutboundResponse } from "@nous/protocol";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   adaptOutboundForCapabilities,
   buildApprovalCard,
   buildBrowserTakeoverCard,
   ChannelGateway,
+  HttpArtifactBridge,
   isAuthorizedOwner,
+  isSilentNoReplyMarkdown,
   parseBrowserTakeoverChannelCommand,
   resolveChannelRoute,
   sanitizeTakeoverUrl,
   splitMarkdownLossless,
+  StreamingEditController,
   verifyChannelAdapterContract,
   type ChannelAdapter,
 } from "./index.js";
@@ -786,5 +789,201 @@ describe("@nous/channel-sdk", () => {
     expect(adapter.sent.at(-1)?.markdown).toMatch(/budget limit/i);
     expect(seenIds.has("mock:budget-key-1")).toBe(false);
     expect(submitCount).toBeGreaterThanOrEqual(5);
+  });
+
+  it("identifies NO_REPLY sentinel markdown accurately with isSilentNoReplyMarkdown", () => {
+    expect(isSilentNoReplyMarkdown("NO_REPLY")).toBe(true);
+    expect(isSilentNoReplyMarkdown("  NO_REPLY \n")).toBe(true);
+    expect(isSilentNoReplyMarkdown("`NO_REPLY`")).toBe(true);
+    expect(isSilentNoReplyMarkdown("  `NO_REPLY`  ")).toBe(true);
+    expect(isSilentNoReplyMarkdown("")).toBe(false);
+    expect(isSilentNoReplyMarkdown("no_reply")).toBe(false);
+    expect(isSilentNoReplyMarkdown("NO_REPLY with explanation")).toBe(false);
+  });
+
+  it("StreamingEditController throttles, coalesces, guards version+inFlight terminal races, deduplicates signatures, and bounds/evicts entries", async () => {
+    // 1. Version + while(inFlight) race: terminal edit overtakes a trailing timer waiting on slow in-flight edit
+    const events: string[] = [];
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+
+    const raceCtrl = new StreamingEditController<{ text: string }>({
+      throttleMs: 25,
+      stateTtlMs: 60_000,
+      maxEntries: 10,
+      getSignature: (p) => p.text,
+      dispatch: async (_key, payload) => {
+        calls += 1;
+        if (calls === 1) {
+          events.push(`start:${payload.text}`);
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          events.push(`end:${payload.text}`);
+          return;
+        }
+        events.push(`run:${payload.text}`);
+      },
+    });
+
+    // Delta 1 starts immediately and stays in-flight
+    const p1 = raceCtrl.enqueue("msg_1", { text: "delta-1" }, false);
+    // Delta 2 & 3 coalesce onto a 25ms trailing timer
+    await raceCtrl.enqueue("msg_1", { text: "delta-2" }, false);
+    await raceCtrl.enqueue("msg_1", { text: "delta-3" }, false);
+    // Wait past 25ms so the trailing timer fires and enters `while (st.inFlight)` waiting on delta-1
+    await new Promise((r) => setTimeout(r, 45));
+    expect(events).toEqual(["start:delta-1"]);
+
+    // Terminal edit overtakes the waiting trailing timer!
+    const pFinal = raceCtrl.enqueue("msg_1", { text: "final-answer" }, true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(events).toEqual(["start:delta-1"]);
+
+    // Release delta-1 -> stale delta-3 timer MUST bail out on version mismatch; only final-answer runs!
+    releaseFirst!();
+    await Promise.all([p1, pFinal]);
+    expect(events).toEqual(["start:delta-1", "end:delta-1", "run:final-answer"]);
+    expect(raceCtrl.size).toBe(0);
+    await raceCtrl.stop();
+
+    // 2. Signature deduplication + isSameAsLast / markCommitted + flush() + TTL eviction
+    const dispatched: Array<{ key: string; text: string }> = [];
+    const dedupeCtrl = new StreamingEditController<{ text: string }>({
+      throttleMs: 40,
+      stateTtlMs: 60,
+      maxEntries: 10,
+      getSignature: (p) => p.text,
+      dispatch: async (key, payload) => {
+        dispatched.push({ key, text: payload.text });
+      },
+    });
+
+    await dedupeCtrl.enqueue("m1", { text: "hello" }, false);
+    expect(dedupeCtrl.isSameAsLast("m1", { text: "hello" })).toBe(true);
+    expect(dedupeCtrl.isSameAsLast("m1", { text: "hello world" })).toBe(false);
+    // Identical terminal payload is deduplicated without calling dispatch
+    await dedupeCtrl.enqueue("m1", { text: "hello" }, true);
+    expect(dispatched).toEqual([{ key: "m1", text: "hello" }]);
+    expect(dedupeCtrl.size).toBe(0);
+
+    // Pending edit flushed explicitly via flush()
+    await dedupeCtrl.enqueue("m2", { text: "v1" }, false);
+    await dedupeCtrl.enqueue("m2", { text: "v2" }, false);
+    expect(dispatched).toHaveLength(2);
+    await dedupeCtrl.flush("m2");
+    expect(dispatched).toEqual([
+      { key: "m1", text: "hello" },
+      { key: "m2", text: "v1" },
+      { key: "m2", text: "v2" },
+    ]);
+    expect(dedupeCtrl.size).toBe(0);
+
+    // Idle entry evicts after stateTtlMs
+    await dedupeCtrl.enqueue("m3", { text: "idle-entry" }, false);
+    dedupeCtrl.markCommitted("m3", { text: "marked-custom" });
+    expect(dedupeCtrl.isSameAsLast("m3", { text: "marked-custom" })).toBe(true);
+    expect(dedupeCtrl.size).toBe(1);
+    await new Promise((r) => setTimeout(r, 95));
+    expect(dedupeCtrl.size).toBe(0);
+    await dedupeCtrl.stop();
+
+    // 3. maxEntries cap prefers evicting idle entries first, then oldest busy entry (clearing its timer)
+    const capDispatched: string[] = [];
+    const capCtrl = new StreamingEditController<string>({
+      throttleMs: 80,
+      stateTtlMs: 60_000,
+      maxEntries: 2,
+      dispatch: async (key, payload) => {
+        capDispatched.push(`${key}:${payload}`);
+      },
+    });
+
+    // k1 is idle (sent once, no pending timer); k2 is busy (pending trailing timer)
+    await capCtrl.enqueue("k1", "a1", false);
+    await capCtrl.enqueue("k2", "b1", false);
+    await capCtrl.enqueue("k2", "b2", false);
+    expect(capCtrl.size).toBe(2);
+
+    // Inserting k3 should evict idle k1 (NOT busy k2!)
+    await capCtrl.enqueue("k3", "c1", false);
+    await capCtrl.enqueue("k3", "c2", false);
+    expect(capCtrl.size).toBe(2);
+
+    // Inserting k4 when both k2 and k3 are busy evicts oldest busy entry (k2) and clears k2's timer
+    await capCtrl.enqueue("k4", "d1", false);
+    expect(capCtrl.size).toBe(2);
+
+    await new Promise((r) => setTimeout(r, 110));
+    expect(capDispatched).not.toContain("k2:b2");
+    expect(capDispatched).toContain("k3:c2");
+    await capCtrl.stop();
+    expect(capCtrl.size).toBe(0);
+  });
+
+  it("bounds HttpArtifactBridge token cache with FIFO cap and TTL expiration", async () => {
+    let now = 1_000;
+    const requestedUrls: string[] = [];
+    let uploadSeq = 0;
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith("/api/v1/artifacts")) {
+        uploadSeq += 1;
+        return new Response(
+          JSON.stringify({
+            artifact: { id: `art_${uploadSeq}`, mimeType: "text/plain", byteSize: 4 },
+            token: `tok_${uploadSeq}`,
+            downloadUrl: `/api/v1/artifacts/art_${uploadSeq}?token=tok_${uploadSeq}`,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    });
+
+    try {
+      const bridge = new HttpArtifactBridge("http://127.0.0.1:4096", "api-token", {
+        maxTokens: 2,
+        tokenTtlMs: 5_000,
+        nowMs: () => now,
+      });
+
+      // Upload 3 artifacts at t=1000 -> FIFO cap of 2 evicts art_1
+      await bridge.upload({ data: Buffer.from("aaaa"), mimeType: "text/plain" });
+      await bridge.upload({ data: Buffer.from("bbbb"), mimeType: "text/plain" });
+      expect(bridge.cachedTokenCount).toBe(2);
+
+      await bridge.upload({ data: Buffer.from("cccc"), mimeType: "text/plain" });
+      expect(bridge.cachedTokenCount).toBe(2);
+
+      // Downloading evicted art_1 has empty token; art_2 and art_3 retain cached tokens
+      await bridge.download("art_1");
+      await bridge.download("art_2");
+      await bridge.download("art_3");
+      expect(requestedUrls.slice(-3)).toEqual([
+        "http://127.0.0.1:4096/api/v1/artifacts/art_1?token=",
+        "http://127.0.0.1:4096/api/v1/artifacts/art_2?token=tok_2",
+        "http://127.0.0.1:4096/api/v1/artifacts/art_3?token=tok_3",
+      ]);
+
+      // Advance clock past tokenTtlMs -> cached tokens expire and are pruned
+      now += 5_001;
+      await bridge.download("art_2");
+      expect(requestedUrls.at(-1)).toBe("http://127.0.0.1:4096/api/v1/artifacts/art_2?token=");
+      expect(bridge.cachedTokenCount).toBe(0);
+
+      // Explicit token override still works even after cache expiration
+      await bridge.download("art_2", "explicit_tok");
+      expect(requestedUrls.at(-1)).toBe(
+        "http://127.0.0.1:4096/api/v1/artifacts/art_2?token=explicit_tok",
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

@@ -60,9 +60,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ,
+    HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenElevation,
@@ -928,8 +928,8 @@ enum WorkerCommand {
         reply: mpsc::Sender<Result<Option<LiveElementProbe>, HelperError>>,
     },
     Screenshot {
-        window_id: String,
-        hwnd: isize,
+        window_id: Option<String>,
+        hwnd: Option<isize>,
         dpi_scale: f64,
         cached_password_rects: Vec<DesktopCuaRect>,
         cached_annotations: Vec<(String, DesktopCuaRect)>,
@@ -942,6 +942,7 @@ enum WorkerCommand {
         params: DesktopCuaActionParams,
         target: Option<CachedNode>,
         resolved_point: Option<ResolvedPoint>,
+        resolved_to_point: Option<ResolvedPoint>,
         reply: mpsc::Sender<Result<DesktopCuaActionResult, HelperError>>,
     },
     Shutdown,
@@ -1141,7 +1142,7 @@ impl MtaState {
         Ok(SnapshotCapture {
             snapshot_id: None,
             tree: vec![root_node],
-            runtime_ids,
+            native_handles: runtime_ids,
             precomputed_diff: None,
         })
     }
@@ -1279,6 +1280,7 @@ impl MtaState {
                 focused,
                 is_password: if is_password { Some(true) } else { None },
                 interactive: Some(interactive),
+                actions: None,
                 children: None,
             },
             runtime_id,
@@ -1384,6 +1386,67 @@ impl MtaState {
         rects
     }
 
+    fn capture_fullscreen_screenshot(&mut self) -> Result<ScreenshotCapture, HelperError> {
+        let desktop = query_virtual_desktop_metrics();
+        if desktop.width <= 0 || desktop.height <= 0 {
+            return Err(HelperError::cua(
+                DesktopCuaErrorCode::NoActiveDisplay,
+                "Virtual desktop has zero dimensions.",
+            ));
+        }
+        let rgba_img = capture_fullscreen_gdi(desktop)?;
+        let logical = DesktopCuaRect::new(
+            f64::from(desktop.x),
+            f64::from(desktop.y),
+            f64::from(desktop.width),
+            f64::from(desktop.height),
+        );
+
+        let mut redaction_rects = Vec::new();
+        for win in enumerate_visible_windows() {
+            if !win.minimized && crate::router::is_sensitive_redaction_window(&win) {
+                let scale = if win.dpi_scale.is_finite() && win.dpi_scale > 0.0 {
+                    win.dpi_scale
+                } else {
+                    1.0
+                };
+                let phys_rect = DesktopCuaRect::new(
+                    win.bounds.x * scale - f64::from(desktop.x),
+                    win.bounds.y * scale - f64::from(desktop.y),
+                    win.bounds.width * scale,
+                    win.bounds.height * scale,
+                );
+                if phys_rect.width > 0.0 && phys_rect.height > 0.0 {
+                    redaction_rects.push(phys_rect);
+                }
+            }
+        }
+
+        Ok(ScreenshotCapture::Raw(RawScreenshotCapture {
+            screenshot_id: None,
+            window_id: Some("display_win32_0".to_string()),
+            app: Some(DesktopCuaVerifiedAppIdentity {
+                app_id: "win32.display".to_string(),
+                pid: 0,
+                process_start_time_ms: None,
+                bundle_id: None,
+                executable_path: None,
+                package_family_name: None,
+                signing_team_id: None,
+                code_sign_valid: None,
+                elevated: Some(false),
+                sensitive_category: Some(crate::protocol::DesktopCuaSensitiveCategory::None),
+            }),
+            image: rgba_img,
+            window_bounds_logical: logical,
+            dpi_scale: 1.0,
+            redaction_rects,
+            annotations: Vec::new(),
+            border_shown: Some(false),
+            capture_backend: Some("GDI.BitBlt".to_string()),
+        }))
+    }
+
     fn capture_screenshot(
         &mut self,
         window_id: &str,
@@ -1451,6 +1514,8 @@ impl MtaState {
 
         Ok(ScreenshotCapture::Raw(RawScreenshotCapture {
             screenshot_id: None,
+            window_id: None,
+            app: None,
             image: rgba_img,
             window_bounds_logical: logical,
             dpi_scale,
@@ -1621,6 +1686,7 @@ impl MtaState {
         params: &DesktopCuaActionParams,
         target: Option<&CachedNode>,
         resolved_point: Option<ResolvedPoint>,
+        resolved_to_point: Option<ResolvedPoint>,
     ) -> Result<DesktopCuaActionResult, HelperError> {
         // 1. launch_app (shell: false via CreateProcessW)
         if params.action == DesktopCuaActionName::LaunchApp {
@@ -1678,7 +1744,7 @@ impl MtaState {
         // 3. Tier 1: Zero-focus background UIA semantic execution (`Invoke` / `Toggle` / `SetValue`).
         if let Some(cached) = target {
             if let Some(live_el) = cached
-                .runtime_id
+                .native_handle
                 .as_ref()
                 .and_then(|rid| self.live_elements.get(win_id_str).and_then(|m| m.get(rid)))
                 .cloned()
@@ -1908,10 +1974,21 @@ impl MtaState {
         match params.action {
             DesktopCuaActionName::Click
             | DesktopCuaActionName::DoubleClick
-            | DesktopCuaActionName::RightClick => {
+            | DesktopCuaActionName::RightClick
+            | DesktopCuaActionName::Move => {
                 let (px, py) = resolve_phys_click()?;
                 let (abs_x, abs_y) = physical_to_virtual_desktop_abs(px, py, desktop)?;
                 send_mouse_click(abs_x, abs_y, params.action)?;
+            }
+            DesktopCuaActionName::Drag => {
+                let (px1, py1) = resolve_phys_click()?;
+                let to_pt = resolved_to_point.ok_or_else(|| {
+                    HelperError::rpc(JSONRPC_INVALID_PARAMS, "drag requires toPoint")
+                })?;
+                let (abs_x1, abs_y1) = physical_to_virtual_desktop_abs(px1, py1, desktop)?;
+                let (abs_x2, abs_y2) =
+                    physical_to_virtual_desktop_abs(to_pt.physical_x, to_pt.physical_y, desktop)?;
+                send_mouse_drag(abs_x1, abs_y1, abs_x2, abs_y2)?;
             }
             DesktopCuaActionName::Scroll => {
                 let (px, py) = resolve_phys_click()?;
@@ -2088,6 +2165,99 @@ fn map_uia_control_type(ct: UIA_CONTROLTYPE_ID, is_password: bool) -> (&'static 
         UIA_HeaderItemControlTypeId => ("header_item", true),
         _ => ("custom", false),
     }
+}
+
+fn capture_fullscreen_gdi(desktop: VirtualDesktopMetrics) -> Result<image::RgbaImage, HelperError> {
+    let width = desktop.width.max(0) as u32;
+    let height = desktop.height.max(0) as u32;
+    if width == 0 || height == 0 {
+        return Err(HelperError::cua(
+            DesktopCuaErrorCode::NoActiveDisplay,
+            "Virtual desktop has zero capture dimensions.",
+        ));
+    }
+
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        return Err(HelperError::rpc(-32603, "GetDC(NULL) failed"));
+    }
+    let _screen_dc_guard = OwnedDc {
+        hwnd: HWND::default(),
+        hdc: screen_dc,
+        is_memory: false,
+    };
+
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    if mem_dc.is_invalid() {
+        return Err(HelperError::rpc(-32603, "CreateCompatibleDC failed"));
+    }
+    let _mem_dc_guard = OwnedDc {
+        hwnd: HWND::default(),
+        hdc: mem_dc,
+        is_memory: true,
+    };
+
+    let bmp = unsafe { CreateCompatibleBitmap(screen_dc, width as i32, height as i32) };
+    if bmp.is_invalid() {
+        return Err(HelperError::rpc(-32603, "CreateCompatibleBitmap failed"));
+    }
+    let _bmp_guard = OwnedBitmap(bmp);
+
+    let prev_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(bmp.0)) };
+    let blt_ok = unsafe {
+        BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            Some(screen_dc),
+            desktop.x,
+            desktop.y,
+            SRCCOPY,
+        )
+    };
+    if blt_ok.is_err() {
+        unsafe {
+            let _ = SelectObject(mem_dc, prev_obj);
+        }
+        return Err(HelperError::rpc(-32603, "GDI BitBlt fullscreen capture failed"));
+    }
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+    let lines = unsafe {
+        GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            height,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    unsafe {
+        let _ = SelectObject(mem_dc, prev_obj);
+    }
+
+    if lines == 0 {
+        return Err(HelperError::rpc(-32603, "GetDIBits returned 0 scanlines"));
+    }
+
+    bgra_buffer_to_rgba_image(width, height, &bgra)
 }
 
 fn capture_print_window(hwnd: HWND, ext_rect: RECT) -> Result<image::RgbaImage, HelperError> {
@@ -2338,10 +2508,32 @@ fn send_mouse_click(
             events.push(mouse_input(abs_x, abs_y, 0, move_flags | MOUSEEVENTF_RIGHTDOWN));
             events.push(mouse_input(abs_x, abs_y, 0, move_flags | MOUSEEVENTF_RIGHTUP));
         }
+        DesktopCuaActionName::Move => {}
         _ => {}
     }
 
     send_inputs(&events)
+}
+
+fn send_mouse_drag(
+    abs_x1: i32,
+    abs_y1: i32,
+    abs_x2: i32,
+    abs_y2: i32,
+) -> Result<(), HelperError> {
+    let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    send_inputs(&[
+        mouse_input(abs_x1, abs_y1, 0, move_flags),
+        mouse_input(abs_x1, abs_y1, 0, move_flags | MOUSEEVENTF_LEFTDOWN),
+    ])?;
+    let steps = 8i32;
+    for step in 1..=steps {
+        let nx = abs_x1 + ((abs_x2 - abs_x1) * step) / steps;
+        let ny = abs_y1 + ((abs_y2 - abs_y1) * step) / steps;
+        send_inputs(&[mouse_input(nx, ny, 0, move_flags)])?;
+        thread::sleep(Duration::from_millis(8));
+    }
+    send_inputs(&[mouse_input(abs_x2, abs_y2, 0, move_flags | MOUSEEVENTF_LEFTUP)])
 }
 
 fn send_mouse_scroll(
@@ -2728,13 +2920,16 @@ fn spawn_mta_worker() -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>, mpsc::Rec
                         reply,
                     } => {
                         let res = match state.as_mut() {
-                            Ok(st) => st.capture_screenshot(
-                                &window_id,
-                                HWND(hwnd as *mut c_void),
-                                dpi_scale,
-                                cached_password_rects,
-                                cached_annotations,
-                            ),
+                            Ok(st) => match (window_id.as_deref(), hwnd) {
+                                (Some(wid), Some(h)) => st.capture_screenshot(
+                                    wid,
+                                    HWND(h as *mut c_void),
+                                    dpi_scale,
+                                    cached_password_rects,
+                                    cached_annotations,
+                                ),
+                                _ => st.capture_fullscreen_screenshot(),
+                            },
                             Err(err) => Err(err.clone()),
                         };
                         let _ = reply.send(res);
@@ -2746,6 +2941,7 @@ fn spawn_mta_worker() -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>, mpsc::Rec
                         params,
                         target,
                         resolved_point,
+                        resolved_to_point,
                         reply,
                     } => {
                         let res = match state.as_mut() {
@@ -2756,6 +2952,7 @@ fn spawn_mta_worker() -> (mpsc::Sender<WorkerCommand>, JoinHandle<()>, mpsc::Rec
                                 &params,
                                 target.as_ref(),
                                 resolved_point,
+                                resolved_to_point,
                             ),
                             Err(err) => Err(err.clone()),
                         };
@@ -2875,6 +3072,7 @@ impl Drop for WinDesktopCuaDriver {
 }
 
 impl DesktopCuaDriver for WinDesktopCuaDriver {
+    type NodeHandle = Vec<i32>;
     fn capabilities(
         &mut self,
         _params: &DesktopCuaCapabilitiesParams,
@@ -2910,10 +3108,14 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
         Ok(())
     }
 
-    fn is_uipi_blocked(&mut self, window: &DesktopCuaWindowInfo) -> bool {
+    fn is_elevation_blocked(&mut self, window: &DesktopCuaWindowInfo) -> bool {
         let self_info = self_process_integrity();
         let target_info = query_pid_integrity_info(window.pid);
         is_uipi_blocked_by_integrity(self_info, target_info)
+    }
+
+    fn elevation_blocked_message(&self) -> &'static str {
+        "Target window runs at a higher Windows integrity level (UIPI blocked)."
     }
 
     fn list_apps(
@@ -3041,19 +3243,29 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
 
     fn capture_screenshot(
         &mut self,
-        window: &DesktopCuaWindowInfo,
-        _params: &DesktopCuaScreenshotParams,
+        window: Option<&DesktopCuaWindowInfo>,
+        params: &DesktopCuaScreenshotParams,
         cached_password_rects: &[DesktopCuaRect],
         cached_annotations: &[(String, DesktopCuaRect)],
     ) -> Result<ScreenshotCapture, HelperError> {
-        let (_pid, hwnd) = parse_window_id(&window.window_id)?;
+        let (window_id, hwnd, dpi_scale) = if params.full_screen && window.is_none() {
+            (None, None, 1.0)
+        } else if let Some(win) = window {
+            let (_pid, h) = parse_window_id(&win.window_id)?;
+            (Some(win.window_id.clone()), Some(h.0 as isize), win.dpi_scale)
+        } else {
+            return Err(HelperError::rpc(
+                JSONRPC_INVALID_PARAMS,
+                "screenshot requires windowId (or fullScreen=true)",
+            ));
+        };
         let (reply_tx, reply_rx) = mpsc::channel();
         if self
             .worker()
             .send(WorkerCommand::Screenshot {
-                window_id: window.window_id.clone(),
-                hwnd: hwnd.0 as isize,
-                dpi_scale: window.dpi_scale,
+                window_id: window_id.clone(),
+                hwnd,
+                dpi_scale,
                 cached_password_rects: cached_password_rects.to_vec(),
                 cached_annotations: cached_annotations.to_vec(),
                 reply: reply_tx,
@@ -3061,13 +3273,16 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
             .is_err()
         {
             self.detach_wedged_worker();
-            return Err(HelperError::cua(
+            let mut err = HelperError::cua(
                 DesktopCuaErrorCode::HelperUnavailable,
                 "COM MTA worker channel disconnected.",
-            )
-            .with_window_id(&window.window_id));
+            );
+            if let Some(ref wid) = window_id {
+                err = err.with_window_id(wid);
+            }
+            return Err(err);
         }
-        self.wait_mta_reply(reply_rx, "capture_screenshot", Some(&window.window_id))
+        self.wait_mta_reply(reply_rx, "capture_screenshot", window_id.as_deref())
     }
 
     fn probe_element(
@@ -3082,7 +3297,7 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
             .send(WorkerCommand::ProbeElement {
                 window_id: window.window_id.clone(),
                 ref_id: cached.ref_id.clone(),
-                runtime_id: cached.runtime_id.clone(),
+                runtime_id: cached.native_handle.clone(),
                 hwnd: hwnd.0 as isize,
                 dpi_scale: window.dpi_scale,
                 reply: reply_tx,
@@ -3105,6 +3320,7 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
         params: &DesktopCuaActionParams,
         target: Option<&CachedNode>,
         resolved_point: Option<ResolvedPoint>,
+        resolved_to_point: Option<ResolvedPoint>,
     ) -> Result<DesktopCuaActionResult, HelperError> {
         if self.preemption.is_armed() {
             self.poll_preemption();
@@ -3129,6 +3345,7 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
                 params: params.clone(),
                 target: target.cloned(),
                 resolved_point,
+                resolved_to_point,
                 reply: reply_tx,
             })
             .is_err()
@@ -3147,7 +3364,7 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
         if res.is_ok() && self.preemption.is_armed() {
             let cursor = query_win_cursor_pos();
             let tick = query_win_last_input_tick().unwrap_or(0);
-            self.preemption.record_synthetic(cursor, tick);
+            self.preemption.record_synthetic(cursor, Some(tick));
         }
         res
     }
@@ -3162,7 +3379,7 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
                 let _ = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) };
                 let cursor = query_win_cursor_pos();
                 let tick = query_win_last_input_tick().unwrap_or(0);
-                self.preemption.arm(cursor, tick, params.deadband_px);
+                self.preemption.arm(cursor, Some(tick), params.deadband_px);
                 Ok(self.preemption.status(true))
             }
             DesktopCuaInputMonitorAction::Check => {

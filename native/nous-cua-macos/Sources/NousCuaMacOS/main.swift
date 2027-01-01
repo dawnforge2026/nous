@@ -24,40 +24,26 @@ private struct RequestPermissionResponse: Encodable {
 private func runStdioLoop(driver: DesktopCuaDriver) -> Int32 {
     _ = Darwin.signal(SIGPIPE, SIG_IGN)
     let router = Router(driver: driver)
-    var readBuffer = Data()
+    var processor = StdioNdjsonProcessor(maxBufferBytes: NdjsonFrameBuffer.defaultMaxBufferBytes)
     var chunk = [UInt8](repeating: 0, count: 4096)
 
     while true {
-        while let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
-            let lineData = Data(readBuffer[readBuffer.startIndex..<newlineIndex])
-            readBuffer.removeSubrange(readBuffer.startIndex...newlineIndex)
-
-            guard let rawLine = String(data: lineData, encoding: .utf8) else {
-                continue
-            }
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-
-            let (responseLine, shouldExit) = router.handleLine(trimmed)
-            let outData = Data((responseLine + "\n").utf8)
-            if !writeAll(fd: STDOUT_FILENO, data: outData) {
-                return 0
+        let bytesRead = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
+        if bytesRead > 0 {
+            let (responses, shouldExit) = processor.processChunk(chunk[0..<bytesRead], router: router)
+            for responseLine in responses {
+                let outData = Data((responseLine + "\n").utf8)
+                if !writeAll(fd: STDOUT_FILENO, data: outData) {
+                    return 0
+                }
             }
             if shouldExit {
                 return 0
             }
-        }
-
-        let bytesRead = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
-        if bytesRead > 0 {
-            readBuffer.append(contentsOf: chunk[0..<bytesRead])
         } else if bytesRead == 0 {
-            // Process any trailing line without newline before EOF exit.
-            if !readBuffer.isEmpty,
-               let trailing = String(data: readBuffer, encoding: .utf8)?
-                   .trimmingCharacters(in: .whitespacesAndNewlines),
-               !trailing.isEmpty {
-                let (responseLine, _) = router.handleLine(trailing)
+            // Process any trailing line (or oversized trailing frame error) before EOF exit.
+            let (responses, _) = processor.finish(router: router)
+            for responseLine in responses {
                 _ = writeAll(fd: STDOUT_FILENO, data: Data((responseLine + "\n").utf8))
             }
             return 0

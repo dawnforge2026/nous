@@ -208,4 +208,104 @@ describe("@nous/channel-webhook", () => {
 
     await gateway.stopAll();
   });
+
+  it("exposes platform='webhook', getHealthSnapshot() lifecycle, and sendTestMessage() with error tracking", async () => {
+    let now = 1_700_000_000_000;
+    const secret = "wh-health-secret-abc";
+    const outboundRequests: Array<{ url: string; body: string }> = [];
+    let failCallback = false;
+
+    const adapter = new WebhookChannelAdapter({
+      id: "webhook-ci",
+      hmacSecret: secret,
+      trustedSenderIds: ["ci-owner"],
+      callbackUrl: "https://hooks.example.com/nous-reply",
+      nowMs: () => now,
+      fetchImpl: (async (url, init) => {
+        if (failCallback) {
+          return new Response(`upstream error with ${secret}`, { status: 502 });
+        }
+        outboundRequests.push({ url: String(url), body: String(init?.body ?? "") });
+        return new Response(JSON.stringify({ externalMessageId: "cb_msg_42" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+
+    expect(adapter.platform).toBe("webhook");
+    expect(adapter.getHealthSnapshot()).toEqual({
+      platform: "webhook",
+      connected: false,
+      lastInboundAt: null,
+      lastOutboundAt: null,
+      lastError: null,
+      configuredAuth: true,
+    });
+
+    await adapter.start(async () => undefined);
+    expect(adapter.getHealthSnapshot().connected).toBe(true);
+
+    // Inbound request updates lastInboundAt
+    now += 1_000;
+    const raw = JSON.stringify({ senderId: "ci-owner", text: "deploy check" });
+    const inboundRes = await adapter.handleHttpRequest({
+      rawBody: raw,
+      headers: { "x-nous-signature": computeWebhookSignature(raw, secret) },
+    });
+    expect(inboundRes.accepted).toBe(true);
+    expect(adapter.getHealthSnapshot().lastInboundAt).toBe(now);
+
+    // sendTestMessage with default target & text delivers via callbackUrl and updates lastOutboundAt
+    now += 2_000;
+    const defaultPing = await adapter.sendTestMessage();
+    expect(defaultPing).toEqual({
+      ok: true,
+      externalMessageId: "cb_msg_42",
+      targetChatId: "webhook:test",
+      message: "Webhook test message delivered",
+    });
+    expect(adapter.getHealthSnapshot().lastOutboundAt).toBe(now);
+    expect(adapter.getHealthSnapshot().lastError).toBeNull();
+    expect(JSON.parse(outboundRequests[0]!.body)).toMatchObject({
+      channelId: "webhook-ci",
+      conversationKey: "webhook:test",
+      markdown: "Nous Webhook connectivity test ping",
+      isFinal: true,
+    });
+
+    // Failed callback records redacted lastError
+    failCallback = true;
+    await expect(
+      adapter.sendTestMessage({ targetChatId: "ops:alerts", text: "Custom ping" }),
+    ).rejects.toThrow(/502/);
+    expect(adapter.getHealthSnapshot().lastError).toContain("502");
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secret);
+
+    // Subsequent successful send clears lastError
+    failCallback = false;
+    now += 3_000;
+    const recovered = await adapter.sendTestMessage({
+      targetChatId: "ops:alerts",
+      text: "Recovered ping",
+    });
+    expect(recovered.ok).toBe(true);
+    expect(recovered.targetChatId).toBe("ops:alerts");
+    expect(adapter.getHealthSnapshot().lastError).toBeNull();
+    expect(adapter.getHealthSnapshot().lastOutboundAt).toBe(now);
+
+    await adapter.stop();
+    expect(adapter.getHealthSnapshot().connected).toBe(false);
+
+    // Default adapter without callbackUrl / onOutbound and empty secret reflects configuredAuth=false
+    const minimal = new WebhookChannelAdapter({ hmacSecret: "" });
+    expect(minimal.getHealthSnapshot().configuredAuth).toBe(false);
+    const localPing = await minimal.sendTestMessage();
+    expect(localPing).toEqual({
+      ok: true,
+      externalMessageId: "wh_out_1",
+      targetChatId: "webhook:test",
+      message: "Webhook test message delivered",
+    });
+  });
 });

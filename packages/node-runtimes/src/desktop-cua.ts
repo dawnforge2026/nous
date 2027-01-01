@@ -512,8 +512,7 @@ export type DesktopCuaPolicyInput = Partial<Omit<DesktopCuaPolicy, "allowlistApp
 export type DesktopCuaWindowsInput = Partial<DesktopCuaWindowsParams>;
 export type DesktopCuaSnapshotInput = Pick<DesktopCuaSnapshotParams, "windowId"> &
   Partial<Omit<DesktopCuaSnapshotParams, "windowId">>;
-export type DesktopCuaScreenshotInput = Pick<DesktopCuaScreenshotParams, "windowId"> &
-  Partial<Omit<DesktopCuaScreenshotParams, "windowId">>;
+export type DesktopCuaScreenshotInput = Partial<DesktopCuaScreenshotParams>;
 export type DesktopCuaScriptInput = Pick<DesktopCuaScriptParams, "windowId" | "script"> &
   Partial<Omit<DesktopCuaScriptParams, "windowId" | "script">>;
 
@@ -2133,7 +2132,7 @@ export class DesktopCuaBridge {
 
   private async screenshotUnlocked(
     parsed: DesktopCuaScreenshotParams,
-    targetWindow: CachedWindowEntry,
+    targetWindow: CachedWindowEntry | undefined,
     opts?: {
       onHelperCall?: () => void;
       pinnedIdentity?: PinnedProcessIdentity;
@@ -2153,14 +2152,16 @@ export class DesktopCuaBridge {
       opts?.onHelperCall?.();
       raw = await this.callHelper("screenshot", requestParams);
     } catch (err) {
-      if (err instanceof DesktopCuaError && err.code === "WINDOW_NOT_FOUND") {
+      if (err instanceof DesktopCuaError && err.code === "WINDOW_NOT_FOUND" && parsed.windowId) {
         this.windowCache.delete(parsed.windowId);
       }
       throw err;
     }
 
     const result = DesktopCuaScreenshotResultSchema.parse(raw);
-    const effectiveApp = mergeVerifiedSameProcessIdentity(targetWindow.app, result.app);
+    const effectiveApp = targetWindow
+      ? mergeVerifiedSameProcessIdentity(targetWindow.app, result.app)
+      : result.app;
     if (opts?.pinnedIdentity) {
       this.verifyPinnedProcessIdentity(opts.pinnedIdentity, effectiveApp);
     } else {
@@ -2169,7 +2170,7 @@ export class DesktopCuaBridge {
         throw new DesktopCuaError(
           postEval.reason ?? "APP_DENYLISTED",
           `Desktop CUA screenshot blocked for "${effectiveApp.appId}"`,
-          { windowId: parsed.windowId, appId: effectiveApp.appId },
+          { ...(parsed.windowId ? { windowId: parsed.windowId } : {}), appId: effectiveApp.appId },
         );
       }
     }
@@ -2181,7 +2182,7 @@ export class DesktopCuaBridge {
         "HELPER_UNAVAILABLE",
         `Desktop CUA screenshot payload (${actualBytes} bytes) exceeds 4 MiB limit`,
         {
-          windowId: parsed.windowId,
+          ...(parsed.windowId ? { windowId: parsed.windowId } : {}),
           byteSize: actualBytes,
           maxBytes: DESKTOP_CUA_MAX_SCREENSHOT_BYTES,
         },
@@ -2189,13 +2190,15 @@ export class DesktopCuaBridge {
     }
 
     const enrichedApp = enrichAppIdentity(effectiveApp);
-    this.windowCache.set(result.windowId, {
-      windowId: result.windowId,
-      app: enrichedApp,
-      title: targetWindow.title,
-      ...(targetWindow.focused !== undefined ? { focused: targetWindow.focused } : {}),
-      updatedAt: Date.now(),
-    });
+    if (targetWindow) {
+      this.windowCache.set(result.windowId, {
+        windowId: result.windowId,
+        app: enrichedApp,
+        title: targetWindow.title,
+        ...(targetWindow.focused !== undefined ? { focused: targetWindow.focused } : {}),
+        updatedAt: Date.now(),
+      });
+    }
 
     return {
       ...result,
@@ -2257,6 +2260,10 @@ export class DesktopCuaBridge {
   public async screenshot(params: DesktopCuaScreenshotInput): Promise<DesktopCuaScreenshotResult> {
     this.assertEnabled();
     const parsed = DesktopCuaScreenshotParamsSchema.parse(params);
+
+    if (!parsed.windowId) {
+      return this.withWindowLock("__fullscreen__", () => this.screenshotUnlocked(parsed, undefined));
+    }
 
     const targetWindow = await this.requireWindowForPolicy(parsed.windowId);
     const preEval = evaluateDesktopCuaPolicy(this.policy, targetWindow.app, "screenshot");

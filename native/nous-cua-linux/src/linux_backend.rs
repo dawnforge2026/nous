@@ -2733,7 +2733,7 @@ impl LinuxDesktopCuaDriver {
         if let Ok(x11) = self.ensure_x11() {
             let cursor = x11.query_root_pointer();
             let esc = x11.is_escape_key_down();
-            self.preemption.observe_poll(cursor, esc, now_epoch_ms());
+            self.preemption.observe_poll(cursor, None, esc, now_epoch_ms());
         }
     }
 
@@ -3015,6 +3015,7 @@ impl LinuxDesktopCuaDriver {
 }
 
 impl DesktopCuaDriver for LinuxDesktopCuaDriver {
+    type NodeHandle = AtspiNodeRef;
     fn capabilities(
         &mut self,
         params: &DesktopCuaCapabilitiesParams,
@@ -3214,7 +3215,7 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                     return Ok(SnapshotCapture {
                         snapshot_id: None,
                         tree: vec![root_node],
-                        atspi_refs,
+                        native_handles: atspi_refs,
                         precomputed_diff: None,
                     });
                 }
@@ -3226,7 +3227,7 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         Ok(SnapshotCapture {
             snapshot_id: None,
             tree: vec![fallback_root()],
-            atspi_refs: HashMap::new(),
+            native_handles: HashMap::new(),
             precomputed_diff: None,
         })
     }
@@ -3236,7 +3237,7 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         window: &DesktopCuaWindowInfo,
         cached: &CachedNode,
     ) -> Result<Option<LiveElementProbe>, HelperError> {
-        let Some(ref atspi_ref) = cached.atspi_ref else {
+        let Some(ref atspi_ref) = cached.native_handle else {
             return Ok(None);
         };
         let Some(conn) = self.ensure_atspi().cloned() else {
@@ -3563,7 +3564,7 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
 
         // 3. Tier 1: Background AT-SPI2 semantic execution (`Action.DoAction`, `EditableText.SetTextContents`).
         if let Some(cached) = target {
-            if let Some(ref atspi_ref) = cached.atspi_ref {
+            if let Some(ref atspi_ref) = cached.native_handle {
                 if let Some(atspi_conn) = self.ensure_atspi().cloned() {
                     let ifaces = atspi_get_interfaces(
                         &atspi_conn,
@@ -3925,7 +3926,7 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         if self.preemption.is_armed() {
             if let Ok(x11) = self.ensure_x11() {
                 let cursor = x11.query_root_pointer();
-                self.preemption.record_synthetic(cursor);
+                self.preemption.record_synthetic(cursor, None);
             }
         }
 
@@ -3946,7 +3947,7 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         match params.action {
             DesktopCuaInputMonitorAction::Arm => {
                 let cursor = self.ensure_x11().ok().and_then(|x| x.query_root_pointer());
-                self.preemption.arm(cursor, params.deadband_px);
+                self.preemption.arm(cursor, None, params.deadband_px);
                 Ok(self.preemption.status(true))
             }
             DesktopCuaInputMonitorAction::Check => {

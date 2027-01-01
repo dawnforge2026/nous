@@ -58,16 +58,71 @@ export interface ArtifactBridge {
   download(artifactId: string): Promise<{ data: Buffer; mimeType: string }>;
 }
 
+export interface HttpArtifactBridgeOptions {
+  /** Hard cap on cached artifact download tokens (default 1000). */
+  maxTokens?: number;
+  /** Time-to-live (ms) for cached artifact download tokens (default 30 minutes). */
+  tokenTtlMs?: number;
+  /** Optional clock override (defaults to `Date.now`). */
+  nowMs?: () => number;
+}
+
+const DEFAULT_MAX_ARTIFACT_TOKENS = 1_000;
+const DEFAULT_ARTIFACT_TOKEN_TTL_MS = 30 * 60_000;
+
+interface CachedArtifactToken {
+  token: string;
+  expiresAt: number;
+}
+
 /**
  * Default HTTP client talking to Hub's HMAC-signed `/api/v1/artifacts` store.
  */
 export class HttpArtifactBridge implements ArtifactBridge {
-  private readonly tokens = new Map<string, string>();
+  private readonly tokens = new Map<string, CachedArtifactToken>();
+  private readonly maxTokens: number;
+  private readonly tokenTtlMs: number;
+  private readonly nowMs: () => number;
 
   constructor(
     private readonly hubBaseUrl: string,
     private readonly apiToken?: string,
-  ) {}
+    opts?: HttpArtifactBridgeOptions,
+  ) {
+    this.maxTokens = Math.max(1, Math.trunc(opts?.maxTokens ?? DEFAULT_MAX_ARTIFACT_TOKENS));
+    this.tokenTtlMs = Math.max(0, Math.trunc(opts?.tokenTtlMs ?? DEFAULT_ARTIFACT_TOKEN_TTL_MS));
+    this.nowMs = opts?.nowMs ?? Date.now;
+  }
+
+  public get cachedTokenCount(): number {
+    this.pruneExpiredTokens(this.nowMs());
+    return this.tokens.size;
+  }
+
+  private pruneExpiredTokens(now: number): void {
+    for (const [artifactId, entry] of this.tokens.entries()) {
+      if (entry.expiresAt <= now) {
+        this.tokens.delete(artifactId);
+      }
+    }
+  }
+
+  private cacheToken(artifactId: string, token: string): void {
+    const now = this.nowMs();
+    this.pruneExpiredTokens(now);
+    if (this.tokens.has(artifactId)) {
+      this.tokens.delete(artifactId);
+    }
+    while (this.tokens.size >= this.maxTokens) {
+      const oldest = this.tokens.keys().next().value;
+      if (oldest === undefined) break;
+      this.tokens.delete(oldest);
+    }
+    this.tokens.set(artifactId, {
+      token,
+      expiresAt: now + this.tokenTtlMs,
+    });
+  }
 
   public async upload(params: {
     data: Buffer;
@@ -95,7 +150,7 @@ export class HttpArtifactBridge implements ArtifactBridge {
       token: string;
       downloadUrl: string;
     };
-    this.tokens.set(json.artifact.id, json.token);
+    this.cacheToken(json.artifact.id, json.token);
     return {
       artifactId: json.artifact.id,
       mimeType: json.artifact.mimeType,
@@ -105,8 +160,18 @@ export class HttpArtifactBridge implements ArtifactBridge {
   }
 
   public async download(artifactId: string, explicitToken?: string): Promise<{ data: Buffer; mimeType: string }> {
-    const token = explicitToken ?? this.tokens.get(artifactId) ?? "";
-    const url = `${this.hubBaseUrl.replace(/\/$/, "")}/api/v1/artifacts/${encodeURIComponent(artifactId)}?token=${encodeURIComponent(token)}`;
+    let token = explicitToken;
+    if (token === undefined) {
+      const entry = this.tokens.get(artifactId);
+      if (entry) {
+        if (entry.expiresAt <= this.nowMs()) {
+          this.tokens.delete(artifactId);
+        } else {
+          token = entry.token;
+        }
+      }
+    }
+    const url = `${this.hubBaseUrl.replace(/\/$/, "")}/api/v1/artifacts/${encodeURIComponent(artifactId)}?token=${encodeURIComponent(token ?? "")}`;
     const res = await fetch(url);
     if (!res.ok) {
       throw new Error(`Artifact download failed (${res.status}) for ${artifactId}`);

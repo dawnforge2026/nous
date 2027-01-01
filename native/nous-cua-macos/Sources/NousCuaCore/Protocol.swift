@@ -65,6 +65,8 @@ public enum DesktopCuaActionName: String, Codable, Equatable, Hashable, Sendable
     case click = "click"
     case doubleClick = "double_click"
     case rightClick = "right_click"
+    case move = "move"
+    case drag = "drag"
     case setValue = "set_value"
     case typeText = "type_text"
     case pressKey = "press_key"
@@ -793,7 +795,8 @@ public struct CropRect: Codable, Equatable, Sendable {
 }
 
 public struct ScreenshotParams: Codable, Equatable, Sendable {
-    public let windowId: String
+    public let windowId: String?
+    public let fullScreen: Bool?
     public let annotated: Bool?
     public let format: DesktopCuaScreenshotFormat?
     public let quality: Int?
@@ -802,7 +805,8 @@ public struct ScreenshotParams: Codable, Equatable, Sendable {
     public let inlineImage: Bool?
 
     public init(
-        windowId: String,
+        windowId: String? = nil,
+        fullScreen: Bool? = nil,
         annotated: Bool? = nil,
         format: DesktopCuaScreenshotFormat? = nil,
         quality: Int? = nil,
@@ -811,6 +815,7 @@ public struct ScreenshotParams: Codable, Equatable, Sendable {
         inlineImage: Bool? = nil
     ) {
         self.windowId = windowId
+        self.fullScreen = fullScreen
         self.annotated = annotated
         self.format = format
         self.quality = quality
@@ -886,6 +891,7 @@ public struct ActionParams: Codable, Equatable, Sendable {
     public let target: String?
     public let snapshotId: String?
     public let point: Point?
+    public let toPoint: Point?
     public let text: String?
     public let keys: [String]?
     public let direction: DesktopCuaScrollDirection?
@@ -900,6 +906,7 @@ public struct ActionParams: Codable, Equatable, Sendable {
         target: String? = nil,
         snapshotId: String? = nil,
         point: Point? = nil,
+        toPoint: Point? = nil,
         text: String? = nil,
         keys: [String]? = nil,
         direction: DesktopCuaScrollDirection? = nil,
@@ -913,6 +920,7 @@ public struct ActionParams: Codable, Equatable, Sendable {
         self.target = target
         self.snapshotId = snapshotId
         self.point = point
+        self.toPoint = toPoint
         self.text = text
         self.keys = keys
         self.direction = direction

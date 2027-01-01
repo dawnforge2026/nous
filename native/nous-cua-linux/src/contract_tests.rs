@@ -122,6 +122,7 @@ struct MockLinuxDriver {
 }
 
 impl DesktopCuaDriver for MockLinuxDriver {
+    type NodeHandle = crate::cache::AtspiNodeRef;
     fn capabilities(
         &mut self,
         _params: &DesktopCuaCapabilitiesParams,
@@ -379,7 +380,7 @@ fn golden_ndjson_contract_all_12_happy_cases_and_5_error_cases() {
                 router.driver_mut().next_snapshot = Some(SnapshotCapture {
                     snapshot_id: snap_res["snapshotId"].as_str().map(ToOwned::to_owned),
                     tree,
-                    atspi_refs: HashMap::new(),
+                    native_handles: HashMap::new(),
                     precomputed_diff: pass_precomputed,
                 });
             }
@@ -447,7 +448,7 @@ fn golden_ndjson_contract_all_12_happy_cases_and_5_error_cases() {
     router.driver_mut().next_snapshot = Some(SnapshotCapture {
         snapshot_id: Some("snap_001".to_string()),
         tree: snap_tree,
-        atspi_refs: HashMap::new(),
+        native_handles: HashMap::new(),
         precomputed_diff: None,
     });
     let seed_resp = router.handle_line(&serde_json::to_string(&snap_case.request).unwrap());
@@ -639,7 +640,7 @@ fn router_blocks_linux_password_managers_redacts_password_text_and_supports_alia
                 children: None,
             }]),
         }],
-        atspi_refs: HashMap::new(),
+        native_handles: HashMap::new(),
         precomputed_diff: None,
     });
     let snap_resp: Value = serde_json::from_str(

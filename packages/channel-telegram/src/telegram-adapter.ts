@@ -1,10 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { Bot, InlineKeyboard, InputFile } from "grammy";
-import type {
-  ArtifactBridge,
-  ChannelAdapter,
-  ChannelAdapterHealthSnapshot,
-  NonOwnerPolicyMode,
+import {
+  isSilentNoReplyMarkdown,
+  StreamingEditController,
+  type ArtifactBridge,
+  type ChannelAdapter,
+  type ChannelAdapterHealthSnapshot,
+  type ChannelTestMessageParams,
+  type ChannelTestMessageResult,
+  type NonOwnerPolicyMode,
 } from "@nous/channel-sdk";
 import type {
   ChannelCapabilities,
@@ -296,11 +300,6 @@ export function buildInlineKeyboard(rows?: TelegramButtonSpec[][]): InlineKeyboa
 function isTelegramMessageNotModifiedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? "");
   return /message is not modified/i.test(msg);
-}
-
-function isSilentNoReplyMarkdown(markdown: string): boolean {
-  const trimmed = markdown.trim();
-  return trimmed === "NO_REPLY" || trimmed === "`NO_REPLY`";
 }
 
 /**
@@ -977,18 +976,16 @@ export function decodeCompactTelegramCallback(
  * - Degrades private/localhost URL buttons to plain text lines to prevent Telegram `400 BUTTON_URL_INVALID`
  * - Strict `ownerUserIds` allowlist for `sender.isOwner`
  */
-interface StreamingEditState {
+interface TelegramStreamingEditPayload {
   chatId: string;
-  lastEditAt: number;
-  lastSignature: string | null;
-  pending: { text: string; buttons?: TelegramButtonSpec[][]; signature: string } | null;
-  timer: NodeJS.Timeout | null;
-  cleanupTimer: NodeJS.Timeout | null;
-  inFlight: Promise<void> | null;
+  text: string;
+  buttons?: TelegramButtonSpec[][];
+  signature: string;
 }
 
 export class TelegramChannelAdapter implements ChannelAdapter {
   public readonly id: string;
+  public readonly platform = "telegram";
   public readonly capabilities: ChannelCapabilities = TELEGRAM_CAPABILITIES;
 
   private readonly ownerSet: Set<string>;
@@ -998,18 +995,16 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private readonly artifactBridge?: ArtifactBridge;
   private readonly callbackPayloads = new Map<string, StoredCallbackEntry>();
   private readonly callbackTtlMs: number;
-  private readonly editThrottleMs: number;
-  private readonly editStateTtlMs: number;
-  private readonly maxStreamingEditEntries: number;
   private readonly nonOwnerMode: NonOwnerPolicyMode;
   private readonly shouldDownloadAttachment?: (ctx: {
     senderId: string;
     isOwner: boolean;
     chatId: string;
   }) => boolean;
-  private readonly streamingEdits = new Map<string, StreamingEditState>();
+  private readonly streamingEdits: StreamingEditController<TelegramStreamingEditPayload>;
   private connected = false;
   private lastInboundAt: number | null = null;
+  private lastInboundChatId: string | null = null;
   private lastOutboundAt: number | null = null;
   private lastError: string | null = null;
   private onInbound?: (env: InboundEnvelope) => Promise<void>;
@@ -1021,12 +1016,6 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     this.configuredAuth = Boolean(opts.transport || opts.botToken);
     this.artifactBridge = opts.artifactBridge;
     this.callbackTtlMs = opts.callbackTtlMs ?? DEFAULT_FALLBACK_CALLBACK_TTL_MS;
-    this.editThrottleMs = opts.editThrottleMs ?? 1_000;
-    this.editStateTtlMs = opts.editStateTtlMs ?? DEFAULT_EDIT_STATE_TTL_MS;
-    this.maxStreamingEditEntries = Math.max(
-      1,
-      Math.trunc(opts.maxStreamingEditEntries ?? DEFAULT_MAX_STREAMING_EDIT_ENTRIES),
-    );
     this.nonOwnerMode = opts.nonOwnerMode ?? "ignore";
     this.shouldDownloadAttachment = opts.shouldDownloadAttachment;
     if (opts.transport) {
@@ -1046,6 +1035,30 @@ export class TelegramChannelAdapter implements ChannelAdapter {
         },
       });
     }
+
+    this.streamingEdits = new StreamingEditController<TelegramStreamingEditPayload>({
+      throttleMs: opts.editThrottleMs ?? 1_000,
+      stateTtlMs: opts.editStateTtlMs ?? DEFAULT_EDIT_STATE_TTL_MS,
+      maxEntries: opts.maxStreamingEditEntries ?? DEFAULT_MAX_STREAMING_EDIT_ENTRIES,
+      getSignature: (payload) => payload.signature,
+      dispatch: async (messageId, payload) => {
+        try {
+          await this.transport.editMessage({
+            chatId: payload.chatId,
+            messageId,
+            text: payload.text,
+            buttons: payload.buttons,
+          });
+        } catch (err) {
+          if (isTelegramMessageNotModifiedError(err)) {
+            return;
+          }
+          const safeErr = sanitizeTelegramError(err, this.botToken);
+          this.lastError = safeErr.message;
+          throw safeErr;
+        }
+      },
+    });
   }
 
   public get trackedStreamingEditCount(): number {
@@ -1054,12 +1067,40 @@ export class TelegramChannelAdapter implements ChannelAdapter {
 
   public getHealthSnapshot(): ChannelAdapterHealthSnapshot {
     return {
-      platform: "telegram",
+      platform: this.platform,
       connected: this.connected,
       lastInboundAt: this.lastInboundAt,
       lastOutboundAt: this.lastOutboundAt,
       lastError: this.lastError,
       configuredAuth: this.configuredAuth,
+    };
+  }
+
+  public async sendTestMessage(
+    params: ChannelTestMessageParams = {},
+  ): Promise<ChannelTestMessageResult> {
+    const firstOwner = this.ownerSet.values().next().value;
+    const targetChatId =
+      params.targetChatId?.trim() ||
+      this.lastInboundChatId ||
+      (typeof firstOwner === "string" && firstOwner.trim() ? firstOwner.trim() : "");
+    if (!targetChatId) {
+      return {
+        ok: false,
+        message: "targetChatId is required to send a Telegram test message",
+      };
+    }
+    const text = params.text?.trim() || "Nous Telegram connectivity test ping";
+    const sent = await this.send({
+      conversationKey: targetChatId,
+      markdown: text,
+      isFinal: true,
+    });
+    return {
+      ok: true,
+      externalMessageId: sent.externalMessageId,
+      targetChatId,
+      message: "Telegram test message delivered",
     };
   }
 
@@ -1081,12 +1122,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   }
 
   public async stop(): Promise<void> {
-    await this.flushStreamingEdits();
-    for (const [key, state] of this.streamingEdits.entries()) {
-      if (state.timer) clearTimeout(state.timer);
-      if (state.cleanupTimer) clearTimeout(state.cleanupTimer);
-      this.streamingEdits.delete(key);
-    }
+    await this.streamingEdits.stop();
     this.onInbound = undefined;
     this.connected = false;
     try {
@@ -1099,203 +1135,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   }
 
   public async flushStreamingEdits(messageId?: string): Promise<void> {
-    const keys = messageId ? [messageId] : [...this.streamingEdits.keys()];
-    for (const key of keys) {
-      const state = this.streamingEdits.get(key);
-      if (!state) continue;
-      if (state.timer) {
-        clearTimeout(state.timer);
-        state.timer = null;
-      }
-      if (state.cleanupTimer) {
-        clearTimeout(state.cleanupTimer);
-        state.cleanupTimer = null;
-      }
-      if (state.inFlight) {
-        await state.inFlight.catch(() => undefined);
-      }
-      if (state.pending) {
-        const pending = state.pending;
-        state.pending = null;
-        await this.dispatchEdit(key, state, pending.text, pending.buttons, pending.signature, true);
-      }
-      if (!state.timer && !state.inFlight && !state.pending) {
-        this.streamingEdits.delete(key);
-      }
-    }
-  }
-
-  private scheduleEditStateEviction(messageId: string, state: StreamingEditState): void {
-    if (state.cleanupTimer) {
-      clearTimeout(state.cleanupTimer);
-      state.cleanupTimer = null;
-    }
-    if (this.editStateTtlMs <= 0) return;
-    state.cleanupTimer = setTimeout(() => {
-      const current = this.streamingEdits.get(messageId);
-      if (!current || current !== state) return;
-      current.cleanupTimer = null;
-      if (!current.timer && !current.inFlight && !current.pending) {
-        this.streamingEdits.delete(messageId);
-      }
-    }, this.editStateTtlMs);
-    state.cleanupTimer.unref?.();
-  }
-
-  private enforceStreamingEditsCap(): void {
-    while (this.streamingEdits.size >= this.maxStreamingEditEntries) {
-      // Prefer evicting an idle entry first; fall back to oldest entry if all are busy
-      let victimKey: string | undefined;
-      for (const [key, st] of this.streamingEdits.entries()) {
-        if (!st.timer && !st.inFlight && !st.pending) {
-          victimKey = key;
-          break;
-        }
-      }
-      if (victimKey === undefined) {
-        victimKey = this.streamingEdits.keys().next().value;
-      }
-      if (victimKey === undefined) break;
-      const victim = this.streamingEdits.get(victimKey);
-      if (victim) {
-        if (victim.timer) clearTimeout(victim.timer);
-        if (victim.cleanupTimer) clearTimeout(victim.cleanupTimer);
-      }
-      this.streamingEdits.delete(victimKey);
-    }
-  }
-
-  private async dispatchEdit(
-    messageId: string,
-    state: StreamingEditState,
-    text: string,
-    buttons: TelegramButtonSpec[][] | undefined,
-    signature: string,
-    evictWhenIdle: boolean,
-  ): Promise<void> {
-    if (state.cleanupTimer) {
-      clearTimeout(state.cleanupTimer);
-      state.cleanupTimer = null;
-    }
-    if (state.lastSignature === signature) {
-      if (!state.timer && !state.pending && !state.inFlight) {
-        if (evictWhenIdle) {
-          this.streamingEdits.delete(messageId);
-        } else {
-          this.scheduleEditStateEviction(messageId, state);
-        }
-      }
-      return;
-    }
-    state.lastEditAt = Date.now();
-    const p = this.transport
-      .editMessage({
-        chatId: state.chatId,
-        messageId,
-        text,
-        buttons,
-      })
-      .then(() => {
-        state.lastSignature = signature;
-      })
-      .catch((err) => {
-        if (isTelegramMessageNotModifiedError(err)) {
-          state.lastSignature = signature;
-          return;
-        }
-        const safeErr = sanitizeTelegramError(err, this.botToken);
-        this.lastError = safeErr.message;
-        throw safeErr;
-      });
-    state.inFlight = p;
-    try {
-      await p;
-    } finally {
-      if (state.inFlight === p) {
-        state.inFlight = null;
-      }
-      if (
-        this.streamingEdits.get(messageId) === state &&
-        !state.timer &&
-        !state.pending &&
-        !state.inFlight
-      ) {
-        if (evictWhenIdle) {
-          this.streamingEdits.delete(messageId);
-        } else {
-          this.scheduleEditStateEviction(messageId, state);
-        }
-      }
-    }
-  }
-
-  private async sendThrottledEdit(
-    chatId: string,
-    messageId: string,
-    text: string,
-    buttons: TelegramButtonSpec[][] | undefined,
-    isTerminal: boolean,
-  ): Promise<void> {
-    const signature = JSON.stringify({ text, buttons });
-    let state = this.streamingEdits.get(messageId);
-    if (!state) {
-      this.enforceStreamingEditsCap();
-      state = {
-        chatId,
-        lastEditAt: 0,
-        lastSignature: null,
-        pending: null,
-        timer: null,
-        cleanupTimer: null,
-        inFlight: null,
-      };
-      this.streamingEdits.set(messageId, state);
-    }
-
-    if (isTerminal || this.editThrottleMs <= 0) {
-      if (state.timer) {
-        clearTimeout(state.timer);
-        state.timer = null;
-      }
-      state.pending = null;
-      if (state.inFlight) {
-        await state.inFlight.catch(() => undefined);
-      }
-      if (this.streamingEdits.get(messageId) !== state) {
-        this.streamingEdits.set(messageId, state);
-      }
-      await this.dispatchEdit(messageId, state, text, buttons, signature, isTerminal);
-      return;
-    }
-
-    const elapsed = Date.now() - state.lastEditAt;
-    if (elapsed >= this.editThrottleMs && !state.timer && !state.inFlight) {
-      await this.dispatchEdit(messageId, state, text, buttons, signature, false);
-      return;
-    }
-
-    state.pending = { text, buttons, signature };
-    if (!state.timer) {
-      const waitMs = Math.max(1, this.editThrottleMs - elapsed);
-      state.timer = setTimeout(() => {
-        const st = this.streamingEdits.get(messageId);
-        if (!st) return;
-        st.timer = null;
-        if (st.pending) {
-          const latest = st.pending;
-          st.pending = null;
-          void this.dispatchEdit(
-            messageId,
-            st,
-            latest.text,
-            latest.buttons,
-            latest.signature,
-            false,
-          ).catch(() => undefined);
-        }
-      }, waitMs);
-      state.timer.unref?.();
-    }
+    await this.streamingEdits.flush(messageId);
   }
 
   private async deliverOutboundArtifacts(res: OutboundResponse): Promise<boolean> {
@@ -1357,11 +1197,15 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       if (res.editMessageId) {
         const isTerminal = Boolean(res.isFinal || (res.actions && res.actions.length > 0));
         const hasOverflow = chunks.length > 1;
-        await this.sendThrottledEdit(
-          res.conversationKey,
+        const editButtons = hasOverflow ? undefined : buttons;
+        await this.streamingEdits.enqueue(
           res.editMessageId,
-          chunks[0]!,
-          hasOverflow ? undefined : buttons,
+          {
+            chatId: res.conversationKey,
+            text: chunks[0]!,
+            buttons: editButtons,
+            signature: JSON.stringify({ text: chunks[0]!, buttons: editButtons }),
+          },
           isTerminal,
         );
         if (isTerminal && hasOverflow) {
@@ -1484,6 +1328,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private async handleMessage(evt: TelegramRawMessage): Promise<void> {
     if (!this.onInbound) return;
     this.lastInboundAt = Date.now();
+    if (evt.chatId) {
+      this.lastInboundChatId = evt.chatId;
+    }
 
     const isOwner = this.ownerSet.has(evt.fromUserId);
     const allowMediaDownload = this.shouldDownloadAttachment
@@ -1538,6 +1385,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private async handleCallback(evt: TelegramRawCallback): Promise<void> {
     if (!this.onInbound) return;
     this.lastInboundAt = Date.now();
+    if (evt.chatId) {
+      this.lastInboundChatId = evt.chatId;
+    }
     const now = Date.now();
     let resolved = decodeCompactTelegramCallback(evt.data);
     if (!resolved) {
