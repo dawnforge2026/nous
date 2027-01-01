@@ -1593,11 +1593,22 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(pasteImageMenuBtn2, timeout: 4), "Paste Clipboard Image entry should appear in [+] menu")
         pasteImageMenuBtn2.tap()
 
-        // On iOS 16+, reading a pasteboard populated by the XCUITest runner process may present the system paste prompt
+        // On iOS 16+, reading a pasteboard populated by the XCUITest runner process may present a
+        // SpringBoard paste-permission alert localized to the Simulator's OS language (independent of `-nous-locale`).
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let allowPasteButton = springboard.alerts.buttons["Allow Paste"]
-        if allowPasteButton.waitForExistence(timeout: 2) {
-            allowPasteButton.tap()
+        let pasteAlert = springboard.alerts.firstMatch
+        if pasteAlert.waitForExistence(timeout: 2.5) {
+            let localizedAllowLabels = ["Allow Paste", "允许粘贴", "允許貼上"]
+            if let matched = localizedAllowLabels
+                .map({ pasteAlert.buttons[$0] })
+                .first(where: { $0.exists && $0.isHittable }) {
+                matched.tap()
+            } else if pasteAlert.buttons.count >= 2 {
+                // iOS paste alert layout: button 0 = "Don't Allow Paste", button 1 = "Allow Paste"
+                pasteAlert.buttons.element(boundBy: 1).tap()
+            } else if pasteAlert.buttons.firstMatch.exists {
+                pasteAlert.buttons.firstMatch.tap()
+            }
         }
 
         let attachmentsStrip = app.descendants(matching: .any)["conversation-pending-attachments-strip"]
