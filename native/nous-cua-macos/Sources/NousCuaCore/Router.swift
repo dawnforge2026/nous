@@ -201,7 +201,7 @@ public final class Router {
                     shouldExit: false
                 )
 
-            case "apps":
+            case "apps", "list_apps":
                 let params: AppsParams = try decodeParams(request.params, required: false)
                 let result = try driver.apps(params: params)
                 return RouteResult(
@@ -209,7 +209,7 @@ public final class Router {
                     shouldExit: false
                 )
 
-            case "windows":
+            case "windows", "list_windows":
                 let params: WindowsParams = try decodeParams(request.params, required: false)
                 let result = try driver.windows(params: params)
                 return RouteResult(
@@ -243,7 +243,23 @@ public final class Router {
 
             case "screenshot":
                 let params: ScreenshotParams = try decodeParams(request.params, required: true)
-                try assertWindowNotDenylisted(windowId: params.windowId)
+                let normalizedWindowId = params.windowId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveWindowId = (normalizedWindowId?.isEmpty == false) ? normalizedWindowId : nil
+                if effectiveWindowId == nil && params.fullScreen != true {
+                    return RouteResult(
+                        response: .failure(
+                            id: request.id,
+                            error: JsonRpcError(
+                                code: -32602,
+                                message: "screenshot requires windowId (or fullScreen=true)"
+                            )
+                        ),
+                        shouldExit: false
+                    )
+                }
+                if let wid = effectiveWindowId {
+                    try assertWindowNotDenylisted(windowId: wid)
+                }
                 let result = try driver.screenshot(params: params)
                 try assertAppNotDenylisted(result.app, windowId: result.windowId)
                 return RouteResult(

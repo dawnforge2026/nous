@@ -805,4 +805,175 @@ describe("@nous/channel-telegram P1 ergonomics & resilience", () => {
 
     await adapter.stop();
   });
+
+  it("guards streaming edits with version + while(inFlight) barrier so stale trailing timers never overwrite terminal isFinal edits", async () => {
+    const editLog: string[] = [];
+    let releaseFirstEdit: (() => void) | null = null;
+    let editCallCount = 0;
+
+    const transport: TelegramTransport = {
+      async start() {},
+      async stop() {},
+      async sendMessage() {
+        return { messageId: "100:1" };
+      },
+      async editMessage({ text }) {
+        editCallCount += 1;
+        if (editCallCount === 1) {
+          editLog.push(`start:${text}`);
+          await new Promise<void>((resolve) => {
+            releaseFirstEdit = resolve;
+          });
+          editLog.push(`finish:${text}`);
+          return;
+        }
+        editLog.push(`run:${text}`);
+      },
+      async deleteMessage() {},
+    };
+
+    const adapter = new TelegramChannelAdapter({
+      ownerUserIds: ["100"],
+      transport,
+      editThrottleMs: 25,
+    });
+    await adapter.start(async () => undefined);
+
+    // 1. Slow intermediate edit stays in-flight
+    const firstPromise = adapter.send({
+      conversationKey: "100",
+      editMessageId: "100:1",
+      markdown: "draft-1",
+      isFinal: false,
+    });
+    // 2. Rapid intermediate delta queues a 25ms trailing timer
+    await adapter.send({
+      conversationKey: "100",
+      editMessageId: "100:1",
+      markdown: "draft-2-stale",
+      isFinal: false,
+    });
+    // Wait past 25ms so trailing timer fires and waits on `while (st.inFlight)`
+    await new Promise((r) => setTimeout(r, 45));
+    expect(editLog).toEqual(["start:draft-1"]);
+
+    // 3. Terminal edit arrives while draft-1 is still in-flight and draft-2-stale timer is queued
+    const finalPromise = adapter.send({
+      conversationKey: "100",
+      editMessageId: "100:1",
+      markdown: "final-verified",
+      isFinal: true,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(editLog).toEqual(["start:draft-1"]);
+
+    // 4. Release slow first edit -> stale draft-2-stale is dropped; final-verified runs strictly after draft-1!
+    releaseFirstEdit!();
+    await Promise.all([firstPromise, finalPromise]);
+    expect(editLog).toEqual(["start:draft-1", "finish:draft-1", "run:final-verified"]);
+    expect(adapter.trackedStreamingEditCount).toBe(0);
+
+    await adapter.stop();
+  });
+
+  it("exposes platform='telegram', getHealthSnapshot(), and sendTestMessage() with inbound/owner fallbacks & botToken redaction", async () => {
+    const secretToken = "7788990011:AAH_PING_SECRET_TOKEN_ABC";
+    let onMsg: ((evt: TelegramRawMessage) => Promise<void>) | undefined;
+    const sent: Array<{ chatId: string; text: string }> = [];
+    let shouldFailSend = false;
+
+    const transport: TelegramTransport = {
+      async start(h) {
+        onMsg = h.onMessage;
+      },
+      async stop() {},
+      async sendMessage(params) {
+        if (shouldFailSend) {
+          throw new Error(`POST https://api.telegram.org/bot${secretToken}/sendMessage failed`);
+        }
+        sent.push({ chatId: params.chatId, text: params.text });
+        return { messageId: `${params.chatId}:${sent.length}` };
+      },
+      async editMessage() {},
+      async deleteMessage() {},
+    };
+
+    // 1. Adapter with ownerUserIds falls back to first owner userId
+    const adapter = new TelegramChannelAdapter({
+      botToken: secretToken,
+      ownerUserIds: ["10001", "10002"],
+      transport,
+    });
+    expect(adapter.platform).toBe("telegram");
+    expect(adapter.getHealthSnapshot()).toMatchObject({
+      platform: "telegram",
+      connected: false,
+      lastInboundAt: null,
+      lastOutboundAt: null,
+      lastError: null,
+      configuredAuth: true,
+    });
+
+    await adapter.start(async () => undefined);
+    expect(adapter.getHealthSnapshot().connected).toBe(true);
+
+    const viaOwner = await adapter.sendTestMessage();
+    expect(viaOwner).toEqual({
+      ok: true,
+      externalMessageId: "10001:1",
+      targetChatId: "10001",
+      message: "Telegram test message delivered",
+    });
+    expect(sent[0]).toEqual({
+      chatId: "10001",
+      text: "Nous Telegram connectivity test ping",
+    });
+
+    // 2. Inbound message updates lastInboundChatId (takes precedence over ownerSet)
+    await onMsg!({
+      messageId: "tg_in_1",
+      chatId: "-100888999",
+      fromUserId: "10001",
+      fromName: "owner",
+      text: "ping check",
+    });
+    const viaInbound = await adapter.sendTestMessage({ text: "Custom TG ping" });
+    expect(viaInbound).toEqual({
+      ok: true,
+      externalMessageId: "-100888999:2",
+      targetChatId: "-100888999",
+      message: "Telegram test message delivered",
+    });
+    expect(sent[1]).toEqual({ chatId: "-100888999", text: "Custom TG ping" });
+
+    // 3. Explicit targetChatId overrides lastInboundChatId
+    const viaExplicit = await adapter.sendTestMessage({ targetChatId: "55555" });
+    expect(viaExplicit.targetChatId).toBe("55555");
+
+    // 4. Error sanitization strips botToken from thrown error and health snapshot
+    shouldFailSend = true;
+    let caught: Error | undefined;
+    try {
+      await adapter.sendTestMessage({ targetChatId: "55555" });
+    } catch (err) {
+      caught = err as Error;
+    }
+    expect(caught).toBeDefined();
+    expect(caught?.message).not.toContain(secretToken);
+    expect(caught?.message).toContain("bot[REDACTED]");
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secretToken);
+    expect(adapter.getHealthSnapshot().lastError).toContain("bot[REDACTED]");
+    await adapter.stop();
+
+    // 5. No ownerUserIds, no inbound chat, and no explicit targetChatId -> returns ok: false
+    const emptyOwnerAdapter = new TelegramChannelAdapter({
+      ownerUserIds: [],
+      transport,
+    });
+    const missing = await emptyOwnerAdapter.sendTestMessage({});
+    expect(missing).toEqual({
+      ok: false,
+      message: "targetChatId is required to send a Telegram test message",
+    });
+  });
 });

@@ -331,15 +331,21 @@ export const DesktopCuaCropSchema = z.object({
 });
 export type DesktopCuaCrop = z.infer<typeof DesktopCuaCropSchema>;
 
-export const DesktopCuaScreenshotParamsSchema = z.object({
-  windowId: z.string().min(1),
-  annotated: z.boolean().default(false),
-  format: z.enum(["jpeg", "png"]).default("jpeg"),
-  quality: z.number().int().min(30).max(95).default(82),
-  maxWidth: z.number().int().min(320).max(1920).optional(),
-  crop: DesktopCuaCropSchema.optional(),
-  inlineImage: z.boolean().optional(),
-});
+export const DesktopCuaScreenshotParamsSchema = z
+  .object({
+    windowId: z.string().min(1).optional(),
+    fullScreen: z.boolean().optional(),
+    annotated: z.boolean().default(false),
+    format: z.enum(["jpeg", "png"]).default("jpeg"),
+    quality: z.number().int().min(30).max(95).default(82),
+    maxWidth: z.number().int().min(320).max(1920).optional(),
+    crop: DesktopCuaCropSchema.optional(),
+    inlineImage: z.boolean().optional(),
+  })
+  .refine((value) => Boolean(value.windowId) || value.fullScreen === true, {
+    message: "windowId is required unless fullScreen is true",
+    path: ["windowId"],
+  });
 export type DesktopCuaScreenshotParams = z.infer<typeof DesktopCuaScreenshotParamsSchema>;
 
 export const DesktopCuaScreenshotResultSchema = z.object({
@@ -371,6 +377,8 @@ export const DesktopCuaActionNameSchema = z.enum([
   "click",
   "double_click",
   "right_click",
+  "move",
+  "drag",
   "set_value",
   "type_text",
   "press_key",
@@ -398,6 +406,7 @@ export const DesktopCuaActionParamsSchema = z.object({
   target: z.string().min(1).optional(),
   snapshotId: z.string().min(1).optional(),
   point: DesktopCuaPointSchema.optional(),
+  toPoint: DesktopCuaPointSchema.optional(),
   text: z.string().optional(),
   keys: z.array(z.string().min(1)).max(8).optional(),
   direction: DesktopCuaScrollDirectionSchema.optional(),

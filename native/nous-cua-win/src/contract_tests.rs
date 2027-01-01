@@ -139,6 +139,7 @@ impl Default for MockContractDriver {
 }
 
 impl DesktopCuaDriver for MockContractDriver {
+    type NodeHandle = Vec<i32>;
     fn capabilities(
         &mut self,
         _params: &DesktopCuaCapabilitiesParams,
@@ -169,7 +170,7 @@ impl DesktopCuaDriver for MockContractDriver {
         Ok(())
     }
 
-    fn is_uipi_blocked(&mut self, window: &DesktopCuaWindowInfo) -> bool {
+    fn is_elevation_blocked(&mut self, window: &DesktopCuaWindowInfo) -> bool {
         if let Some(self_info) = self.self_integrity {
             let target_info = self
                 .target_integrity_by_window
@@ -183,6 +184,10 @@ impl DesktopCuaDriver for MockContractDriver {
             return is_uipi_blocked_by_integrity(self_info, target_info);
         }
         window.elevated || window.app.elevated == Some(true)
+    }
+
+    fn elevation_blocked_message(&self) -> &'static str {
+        "Target window runs at a higher Windows integrity level (UIPI blocked)."
     }
 
     fn list_apps(
@@ -225,7 +230,7 @@ impl DesktopCuaDriver for MockContractDriver {
 
     fn capture_screenshot(
         &mut self,
-        _window: &DesktopCuaWindowInfo,
+        _window: Option<&DesktopCuaWindowInfo>,
         _params: &DesktopCuaScreenshotParams,
         _cached_password_rects: &[DesktopCuaRect],
         _cached_annotations: &[(String, DesktopCuaRect)],
@@ -249,6 +254,7 @@ impl DesktopCuaDriver for MockContractDriver {
         params: &DesktopCuaActionParams,
         _target: Option<&CachedNode>,
         resolved_point: Option<ResolvedPoint>,
+        _resolved_to_point: Option<ResolvedPoint>,
     ) -> Result<DesktopCuaActionResult, HelperError> {
         self.driver_action_calls += 1;
         self.last_resolved_point = resolved_point;
@@ -417,7 +423,7 @@ fn golden_ndjson_contract_all_12_happy_cases_and_5_error_cases() {
                 router.driver_mut().next_snapshot = Some(SnapshotCapture {
                     snapshot_id: snap_res["snapshotId"].as_str().map(ToOwned::to_owned),
                     tree,
-                    runtime_ids: HashMap::new(),
+                    native_handles: HashMap::new(),
                     precomputed_diff: pass_precomputed,
                 });
             }
@@ -494,7 +500,7 @@ fn golden_ndjson_contract_all_12_happy_cases_and_5_error_cases() {
     router.driver_mut().next_snapshot = Some(SnapshotCapture {
         snapshot_id: Some("snap_001".to_string()),
         tree: snap_tree,
-        runtime_ids: HashMap::new(),
+        native_handles: HashMap::new(),
         precomputed_diff: None,
     });
     let seed_resp = router.handle_line(&serde_json::to_string(&snap_case.request).unwrap());
@@ -649,6 +655,8 @@ fn router_raw_screenshot_paints_opaque_redaction_and_maps_image_px_coords() {
     let overlap_denylisted = DesktopCuaRect::new(220.0, 140.0, 120.0, 80.0);
     driver.next_screenshot = Some(ScreenshotCapture::Raw(RawScreenshotCapture {
         screenshot_id: Some("shot_raw_1".to_string()),
+        window_id: None,
+        app: None,
         image: raw_img,
         window_bounds_logical: win.bounds,
         dpi_scale: win.dpi_scale,
@@ -749,9 +757,10 @@ fn router_detects_live_bounds_drift_and_scrubs_text_errors_and_handles_rpc_error
             focused: Some(false),
             is_password: None,
             interactive: Some(true),
+            actions: None,
             children: None,
         }],
-        runtime_ids: HashMap::new(),
+        native_handles: HashMap::new(),
         precomputed_diff: None,
     });
 

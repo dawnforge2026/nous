@@ -82,7 +82,11 @@ private final class MockDesktopCuaDriver: DesktopCuaDriver {
 
     func screenshot(params: ScreenshotParams) throws -> ScreenshotResult {
         if let h = screenshotHandler { return try h(params) }
-        throw DesktopCuaFailure(code: .windowNotFound, message: "No mock screenshot for \(params.windowId)", windowId: params.windowId)
+        throw DesktopCuaFailure(
+            code: .windowNotFound,
+            message: "No mock screenshot for \(params.windowId ?? "fullScreen")",
+            windowId: params.windowId
+        )
     }
 
     func action(params: ActionParams) throws -> ActionResult {
@@ -2085,5 +2089,284 @@ final class NousCuaCoreTests: XCTestCase {
         )
         let umaskAfterThrow = Darwin.umask(0o022)
         XCTAssertEqual(umaskAfterThrow, 0o022, "Previous umask must be restored after throwing")
+    }
+
+    // MARK: - Bounded Stdio NDJSON & 3-OS Protocol Consolidation Tests
+
+    func testStdioNdjsonProcessorBoundedReadsOversizedRecoveryAndTrailingEof() throws {
+        let driver = MockDesktopCuaDriver()
+        let router = Router(driver: driver)
+        let decoder = JSONDecoder()
+
+        var processor = StdioNdjsonProcessor(maxBufferBytes: 128)
+        XCTAssertEqual(processor.maxBufferBytes, 128)
+
+        // 1. Valid multi-chunk frame under limit succeeds cleanly.
+        let (r1, exit1) = processor.processChunk(Data("{\"jsonrpc\":\"2.0\",\"id\":1,".utf8), router: router)
+        XCTAssertTrue(r1.isEmpty)
+        XCTAssertFalse(exit1)
+        XCTAssertGreaterThan(processor.bufferedByteCount, 0)
+
+        let (r2, exit2) = processor.processChunk(Data("\"method\":\"ping\"}\n".utf8), router: router)
+        XCTAssertFalse(exit2)
+        XCTAssertEqual(r2.count, 1)
+        XCTAssertEqual(processor.bufferedByteCount, 0)
+        let ping1 = try decoder.decode(JsonRpcResponse.self, from: Data(r2[0].utf8))
+        XCTAssertEqual(ping1.id, .int(1))
+        XCTAssertNil(ping1.error)
+        XCTAssertEqual(try ping1.result?.decodeAs(PingResult.self).ok, true)
+
+        // 2. Oversized frame spanning multiple chunks discards without growing buffer.
+        let chunk90 = Data(repeating: 0x61, count: 90)
+        let (over1, _) = processor.processChunk(chunk90, router: router)
+        XCTAssertTrue(over1.isEmpty)
+        XCTAssertEqual(processor.bufferedByteCount, 90)
+        XCTAssertFalse(processor.isDiscardingOversizedLine)
+
+        let (over2, _) = processor.processChunk(chunk90, router: router)
+        XCTAssertTrue(over2.isEmpty)
+        XCTAssertEqual(processor.bufferedByteCount, 0, "Oversized frame must clear buffer immediately without growing RAM")
+        XCTAssertTrue(processor.isDiscardingOversizedLine)
+
+        let (over3, _) = processor.processChunk(chunk90, router: router)
+        XCTAssertTrue(over3.isEmpty)
+        XCTAssertEqual(processor.bufferedByteCount, 0, "Continued oversized chunks must not allocate into buffer")
+        XCTAssertTrue(processor.isDiscardingOversizedLine)
+
+        // 3. Newline terminates oversized line -> emits -32600 error, then recovers on next valid frame in same chunk!
+        let recoveryChunk = Data("tail-discard\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n".utf8)
+        let (r3, exit3) = processor.processChunk(recoveryChunk, router: router)
+        XCTAssertFalse(exit3)
+        XCTAssertFalse(processor.isDiscardingOversizedLine)
+        XCTAssertEqual(processor.bufferedByteCount, 0)
+        XCTAssertEqual(r3.count, 2)
+
+        let oversizedErr = try decoder.decode(JsonRpcResponse.self, from: Data(r3[0].utf8))
+        XCTAssertEqual(oversizedErr.id, .null)
+        XCTAssertNil(oversizedErr.result)
+        XCTAssertEqual(oversizedErr.error?.code, -32600)
+        XCTAssertTrue(oversizedErr.error?.message.contains("128") ?? false)
+
+        let ping2 = try decoder.decode(JsonRpcResponse.self, from: Data(r3[1].utf8))
+        XCTAssertEqual(ping2.id, .int(2))
+        XCTAssertNil(ping2.error)
+        XCTAssertEqual(try ping2.result?.decodeAs(PingResult.self).ok, true)
+
+        // 4. Valid trailing line without newline is processed at EOF.
+        let (r4, _) = processor.processChunk(Data("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}".utf8), router: router)
+        XCTAssertTrue(r4.isEmpty)
+        XCTAssertGreaterThan(processor.bufferedByteCount, 0)
+
+        let (eofValid, eofExit) = processor.finish(router: router)
+        XCTAssertFalse(eofExit)
+        XCTAssertEqual(processor.bufferedByteCount, 0)
+        XCTAssertEqual(eofValid.count, 1)
+        let ping3 = try decoder.decode(JsonRpcResponse.self, from: Data(eofValid[0].utf8))
+        XCTAssertEqual(ping3.id, .int(3))
+        XCTAssertNil(ping3.error)
+        XCTAssertEqual(try ping3.result?.decodeAs(PingResult.self).ok, true)
+
+        // 5. Oversized trailing line without newline emits -32600 at EOF.
+        let oversizedTail = Data(repeating: 0x7A, count: 200)
+        let (r5, _) = processor.processChunk(oversizedTail, router: router)
+        XCTAssertTrue(r5.isEmpty)
+        XCTAssertTrue(processor.isDiscardingOversizedLine)
+        XCTAssertEqual(processor.bufferedByteCount, 0)
+
+        let (eofErr, _) = processor.finish(router: router)
+        XCTAssertFalse(processor.isDiscardingOversizedLine)
+        XCTAssertEqual(eofErr.count, 1)
+        let tailErrResp = try decoder.decode(JsonRpcResponse.self, from: Data(eofErr[0].utf8))
+        XCTAssertEqual(tailErrResp.id, .null)
+        XCTAssertEqual(tailErrResp.error?.code, -32600)
+
+        // 6. Direct NdjsonFrameBuffer.drainTrailingLine() coverage.
+        var frameBuf = NdjsonFrameBuffer(maxBufferBytes: 64)
+        XCTAssertNil(try frameBuf.drainTrailingLine())
+        let noComplete = try frameBuf.append(Data("partial-line".utf8))
+        XCTAssertTrue(noComplete.isEmpty)
+        XCTAssertEqual(try frameBuf.drainTrailingLine(), "partial-line")
+        XCTAssertEqual(frameBuf.bufferedByteCount, 0)
+    }
+
+    func testActionNameMoveAndDragAndActionParamsToPointCodable() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let allExpectedRaw: [(DesktopCuaActionName, String)] = [
+            (.click, "click"),
+            (.doubleClick, "double_click"),
+            (.rightClick, "right_click"),
+            (.move, "move"),
+            (.drag, "drag"),
+            (.setValue, "set_value"),
+            (.typeText, "type_text"),
+            (.pressKey, "press_key"),
+            (.scroll, "scroll"),
+            (.focus, "focus"),
+            (.moveResize, "move_resize"),
+            (.launchApp, "launch_app")
+        ]
+        for (action, expectedRaw) in allExpectedRaw {
+            XCTAssertEqual(action.rawValue, expectedRaw)
+            let encoded = try encoder.encode(action)
+            XCTAssertEqual(String(decoding: encoded, as: UTF8.self), "\"\(expectedRaw)\"")
+            let decoded = try decoder.decode(DesktopCuaActionName.self, from: encoded)
+            XCTAssertEqual(decoded, action)
+        }
+
+        // Decode drag ActionParams with both point and toPoint from wire JSON.
+        let dragJson = """
+        {
+            "windowId": "win_macos_100_1",
+            "action": "drag",
+            "point": { "x": 0.2, "y": 0.3, "space": "window_norm" },
+            "toPoint": { "x": 420, "y": 310, "space": "image_px", "screenshotId": "shot_0001" },
+            "focusPolicy": "allow_focus"
+        }
+        """
+        let decodedDrag = try decoder.decode(ActionParams.self, from: Data(dragJson.utf8))
+        XCTAssertEqual(decodedDrag.windowId, "win_macos_100_1")
+        XCTAssertEqual(decodedDrag.action, .drag)
+        XCTAssertEqual(decodedDrag.point, Point(x: 0.2, y: 0.3, space: .windowNorm))
+        XCTAssertEqual(decodedDrag.toPoint, Point(x: 420, y: 310, space: .imagePx, screenshotId: "shot_0001"))
+        XCTAssertEqual(decodedDrag.focusPolicy, .allowFocus)
+
+        let roundTripped = try decoder.decode(ActionParams.self, from: try encoder.encode(decodedDrag))
+        XCTAssertEqual(roundTripped, decodedDrag)
+
+        // Default toPoint is nil for non-drag actions.
+        let moveParams = ActionParams(
+            windowId: "win_macos_100_1",
+            action: .move,
+            point: Point(x: 0.5, y: 0.5, space: .windowNorm)
+        )
+        XCTAssertNil(moveParams.toPoint)
+        XCTAssertEqual(moveParams.action, .move)
+    }
+
+    func testRouterListAppsAndListWindowsAliases() throws {
+        let driver = MockDesktopCuaDriver()
+        let appIdentity = VerifiedAppIdentity(
+            appId: "com.example.editor",
+            pid: 4210,
+            bundleId: "com.example.editor"
+        )
+        let appInfo = AppInfo(app: appIdentity, name: "Example Editor", active: true, windowCount: 1)
+        let winInfo = WindowInfo(
+            windowId: "win_macos_4210_1",
+            pid: 4210,
+            title: "Document.swift",
+            app: appIdentity,
+            bounds: Rect(x: 40, y: 60, width: 1000, height: 700),
+            dpiScale: 2.0,
+            minimized: false,
+            focused: true
+        )
+        driver.appsHandler = { _ in AppsResult(apps: [appInfo]) }
+        driver.windowsById[winInfo.windowId] = winInfo
+
+        let router = Router(driver: driver)
+        let decoder = JSONDecoder()
+
+        let (appsLine, _) = router.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"apps\",\"params\":{}}")
+        let (listAppsLine, _) = router.handleLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"list_apps\",\"params\":{}}")
+        let appsResp = try decoder.decode(JsonRpcResponse.self, from: Data(appsLine.utf8))
+        let listAppsResp = try decoder.decode(JsonRpcResponse.self, from: Data(listAppsLine.utf8))
+        XCTAssertNil(appsResp.error)
+        XCTAssertNil(listAppsResp.error)
+        XCTAssertEqual(
+            try appsResp.result?.decodeAs(AppsResult.self),
+            try listAppsResp.result?.decodeAs(AppsResult.self)
+        )
+        XCTAssertEqual(try listAppsResp.result?.decodeAs(AppsResult.self).apps.count, 1)
+
+        let (winsLine, _) = router.handleLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"windows\",\"params\":{}}")
+        let (listWinsLine, _) = router.handleLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"list_windows\",\"params\":{}}")
+        let winsResp = try decoder.decode(JsonRpcResponse.self, from: Data(winsLine.utf8))
+        let listWinsResp = try decoder.decode(JsonRpcResponse.self, from: Data(listWinsLine.utf8))
+        XCTAssertNil(winsResp.error)
+        XCTAssertNil(listWinsResp.error)
+        XCTAssertEqual(
+            try winsResp.result?.decodeAs(WindowsResult.self),
+            try listWinsResp.result?.decodeAs(WindowsResult.self)
+        )
+        XCTAssertEqual(try listWinsResp.result?.decodeAs(WindowsResult.self).windows.first?.windowId, "win_macos_4210_1")
+    }
+
+    func testRouterScreenshotOptionalWindowIdAndFullScreen() throws {
+        let driver = MockDesktopCuaDriver()
+        var screenshotCalls = 0
+        var capturedParams: ScreenshotParams?
+        let displayApp = VerifiedAppIdentity(
+            appId: "macos.display",
+            pid: 0,
+            sensitiveCategory: DesktopCuaSensitiveCategory.none
+        )
+        driver.screenshotHandler = { params in
+            screenshotCalls += 1
+            capturedParams = params
+            return ScreenshotResult(
+                screenshotId: "shot_display_1",
+                windowId: params.windowId ?? "display_main",
+                app: displayApp,
+                mimeType: "image/jpeg",
+                base64: "AAAA",
+                byteSize: 3,
+                imageSizePx: ImageSize(width: 1280, height: 800),
+                windowBoundsLogical: Rect(x: 0, y: 0, width: 1440, height: 900),
+                dpiScale: 2.0,
+                redactedRegionsCount: 0,
+                borderShown: false,
+                captureBackend: "ScreenCaptureKit"
+            )
+        }
+
+        let router = Router(driver: driver)
+        let decoder = JSONDecoder()
+
+        // 1. Empty params `{}` rejected with JSON-RPC -32602 without calling driver.
+        let (emptyLine, _) = router.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\",\"params\":{}}")
+        let emptyResp = try decoder.decode(JsonRpcResponse.self, from: Data(emptyLine.utf8))
+        XCTAssertNil(emptyResp.result)
+        XCTAssertEqual(emptyResp.error?.code, -32602)
+        XCTAssertEqual(emptyResp.error?.message, "screenshot requires windowId (or fullScreen=true)")
+        XCTAssertEqual(screenshotCalls, 0)
+
+        // 2. Explicit `fullScreen: false` without windowId also rejected with -32602.
+        let (falseLine, _) = router.handleLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"screenshot\",\"params\":{\"fullScreen\":false}}")
+        let falseResp = try decoder.decode(JsonRpcResponse.self, from: Data(falseLine.utf8))
+        XCTAssertEqual(falseResp.error?.code, -32602)
+        XCTAssertEqual(screenshotCalls, 0)
+
+        // 3. `fullScreen: true` without windowId succeeds and returns display_main screenshot.
+        let (fullLine, _) = router.handleLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"screenshot\",\"params\":{\"fullScreen\":true,\"format\":\"jpeg\"}}")
+        let fullResp = try decoder.decode(JsonRpcResponse.self, from: Data(fullLine.utf8))
+        XCTAssertNil(fullResp.error)
+        XCTAssertEqual(screenshotCalls, 1)
+        XCTAssertNil(capturedParams?.windowId)
+        XCTAssertEqual(capturedParams?.fullScreen, true)
+        let result = try XCTUnwrap(fullResp.result?.decodeAs(ScreenshotResult.self))
+        XCTAssertEqual(result.windowId, "display_main")
+        XCTAssertEqual(result.app, displayApp)
+
+        // 4. Post-guard still blocks if driver returns a denylisted app identity.
+        driver.screenshotHandler = { _ in
+            ScreenshotResult(
+                screenshotId: "shot_denied",
+                windowId: "display_main",
+                app: VerifiedAppIdentity(appId: "com.1password.1password", pid: 900, bundleId: "com.1password.1password"),
+                mimeType: "image/jpeg",
+                base64: "AAAA",
+                byteSize: 3,
+                imageSizePx: ImageSize(width: 100, height: 100),
+                windowBoundsLogical: Rect(x: 0, y: 0, width: 100, height: 100),
+                dpiScale: 1.0,
+                redactedRegionsCount: 0
+            )
+        }
+        let (deniedLine, _) = router.handleLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"screenshot\",\"params\":{\"fullScreen\":true}}")
+        let deniedResp = try decoder.decode(JsonRpcResponse.self, from: Data(deniedLine.utf8))
+        XCTAssertEqual(deniedResp.error?.data?.errorCode, .appDenylisted)
     }
 }

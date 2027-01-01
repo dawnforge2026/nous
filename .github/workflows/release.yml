@@ -663,7 +663,9 @@ jobs:
         if: runner.os == 'Windows'
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/nous-cua-win
+          workspaces: |
+            native/nous-cua-core
+            native/nous-cua-win
           shared-key: release-cua-rust-${{ matrix.label }}
 
       - name: Build Windows native CUA helper (x86_64-pc-windows-msvc)
@@ -766,7 +768,9 @@ jobs:
         if: runner.os == 'Linux'
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/nous-cua-linux
+          workspaces: |
+            native/nous-cua-core
+            native/nous-cua-linux
           shared-key: release-cua-rust-${{ matrix.label }}
 
       - name: Build & archive Linux native CUA helper (x86_64-unknown-linux-gnu)

@@ -834,4 +834,101 @@ describe("@nous/channel-feishu P1 hardening", () => {
 
     await adapter.stop();
   });
+
+  it("exposes platform='feishu', getHealthSnapshot(), and sendTestMessage() with fallback chat resolution & secret redaction", async () => {
+    const appSecret = "feishu-ping-super-secret-xyz";
+    let onMsg: ((evt: FeishuRawMessageEvent) => Promise<void>) | undefined;
+    const sentCards: Array<{ chatId: string; cardJson: string }> = [];
+    let shouldFailSend = false;
+
+    const transport: FeishuTransport = {
+      async start(h) {
+        onMsg = h.onMessage;
+      },
+      async stop() {},
+      async sendInteractiveCard(params) {
+        if (shouldFailSend) {
+          throw new Error(`Feishu ping failed with app_secret=${appSecret}`);
+        }
+        sentCards.push({ chatId: params.chatId, cardJson: params.cardJson });
+        return { messageId: `om_ping_${sentCards.length}` };
+      },
+      async patchInteractiveCard() {},
+      async deleteMessage() {},
+    };
+
+    const adapter = new FeishuChannelAdapter({
+      appId: "cli_ping",
+      appSecret,
+      ownerOpenIds: ["ou_owner"],
+      transport,
+    });
+
+    expect(adapter.platform).toBe("feishu");
+    expect(adapter.getHealthSnapshot()).toMatchObject({
+      platform: "feishu",
+      connected: false,
+      lastInboundAt: null,
+      lastOutboundAt: null,
+      lastError: null,
+      configuredAuth: true,
+    });
+
+    await adapter.start(async () => undefined);
+    expect(adapter.getHealthSnapshot().connected).toBe(true);
+
+    // 1. No targetChatId & no inbound chat -> returns ok: false
+    const missing = await adapter.sendTestMessage({});
+    expect(missing.ok).toBe(false);
+    expect(missing.message).toMatch(/targetChatId is required/i);
+
+    // 2. Explicit targetChatId with default text
+    const explicit = await adapter.sendTestMessage({ targetChatId: "oc_explicit_1" });
+    expect(explicit).toEqual({
+      ok: true,
+      externalMessageId: "om_ping_1",
+      targetChatId: "oc_explicit_1",
+      message: "Feishu test message delivered",
+    });
+    expect(sentCards[0]?.chatId).toBe("oc_explicit_1");
+    expect(sentCards[0]?.cardJson).toContain("Nous Feishu connectivity test ping");
+    expect(adapter.getHealthSnapshot().lastOutboundAt).not.toBeNull();
+
+    // 3. Hydrated binding provides fallback chatId; subsequent inbound message updates lastInboundChatId
+    adapter.hydrateBindings([
+      { externalKey: "oc_hydrated_1::th_1", meta: { conversationKey: "oc_hydrated_1" } },
+    ]);
+    const viaHydrated = await adapter.sendTestMessage({ text: "Hydrated ping" });
+    expect(viaHydrated.ok).toBe(true);
+    expect(viaHydrated.targetChatId).toBe("oc_hydrated_1");
+    expect(sentCards[1]?.cardJson).toContain("Hydrated ping");
+
+    await onMsg!({
+      messageId: "om_in_1",
+      chatId: "oc_live_chat",
+      senderOpenId: "ou_owner",
+      messageType: "text",
+      contentJson: JSON.stringify({ text: "hello" }),
+    });
+    const viaInbound = await adapter.sendTestMessage();
+    expect(viaInbound.ok).toBe(true);
+    expect(viaInbound.targetChatId).toBe("oc_live_chat");
+
+    // 4. Transport error sanitizes appSecret in both thrown error and lastError snapshot
+    shouldFailSend = true;
+    let caught: Error | undefined;
+    try {
+      await adapter.sendTestMessage({ targetChatId: "oc_fail" });
+    } catch (err) {
+      caught = err as Error;
+    }
+    expect(caught).toBeDefined();
+    expect(caught?.message).not.toContain(appSecret);
+    expect(caught?.message).toContain("[REDACTED]");
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(appSecret);
+    expect(adapter.getHealthSnapshot().lastError).toContain("[REDACTED]");
+
+    await adapter.stop();
+    expect(adapter.getHealthSnapshot().connected).toBe(false);
+  });
 });

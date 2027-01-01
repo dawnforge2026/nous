@@ -2401,6 +2401,8 @@ describe("@nous/protocol schemas", () => {
       "click",
       "double_click",
       "right_click",
+      "move",
+      "drag",
       "set_value",
       "type_text",
       "press_key",
@@ -2546,6 +2548,15 @@ describe("@nous/protocol schemas", () => {
       format: "jpeg",
       quality: 82,
     });
+    const fullScreenShot = DesktopCuaScreenshotParamsSchema.parse({ fullScreen: true });
+    expect(fullScreenShot).toEqual({
+      fullScreen: true,
+      annotated: false,
+      format: "jpeg",
+      quality: 82,
+    });
+    expect(() => DesktopCuaScreenshotParamsSchema.parse({})).toThrow();
+    expect(() => DesktopCuaScreenshotParamsSchema.parse({ fullScreen: false })).toThrow();
     expect(() => DesktopCuaScreenshotParamsSchema.parse({ windowId: "win_1", quality: 29 })).toThrow();
     expect(() => DesktopCuaScreenshotParamsSchema.parse({ windowId: "win_1", quality: 96 })).toThrow();
 

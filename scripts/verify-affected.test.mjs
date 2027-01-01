@@ -401,6 +401,23 @@ describe("verify-affected graph & affected planning", () => {
       assert.equal(emptyPlan.ciShards.runMacosSwift, runMacosSwift);
     }
 
+    // 3b. Shared native/nous-cua-core/** changes trigger core + Linux + Windows CUA Rust lanes
+    const cuaCorePlan = computeAffectedPlan({
+      workspaces,
+      changedFiles: ["native/nous-cua-core/src/stdio.rs"],
+    });
+    assert.equal(cuaCorePlan.mode, "affected");
+    assert.equal(cuaCorePlan.touchedCuaCore, true);
+    assert.equal(cuaCorePlan.runCuaCoreRust, true);
+    assert.equal(cuaCorePlan.runLinuxCuaRust, true);
+    assert.equal(cuaCorePlan.runWinCuaRust, true);
+    assert.equal(cuaCorePlan.runMacosSwift, false);
+    assert.equal(cuaCorePlan.ciShards.touchedCuaCore, true);
+    assert.equal(cuaCorePlan.ciShards.runCuaCoreRust, true);
+    assert.equal(cuaCorePlan.ciShards.runLinuxCuaRust, true);
+    assert.equal(cuaCorePlan.ciShards.runWinCuaRust, true);
+    assert.equal(cuaCorePlan.ciShards.runBuild, false);
+
     // 4. Shared layer PR (packages/protocol) -> reverse closure activates all 3 shards
     const sharedPlan = computeAffectedPlan({
       workspaces,

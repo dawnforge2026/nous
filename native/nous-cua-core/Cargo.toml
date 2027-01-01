@@ -1,0 +1,13 @@
+[package]
+name = "nous-cua-core"
+version = "0.9.0"
+description = "Shared cross-platform protocol, policy, cache, imaging, router, and bounded NDJSON stdio runtime for Nous Native Desktop CUA helpers"
+authors = ["Nous Contributors"]
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

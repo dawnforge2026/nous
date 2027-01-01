@@ -94,6 +94,7 @@ nous computer flow delete quick-search --json
 | Action | Required / Key Flags | Notes |
 | :--- | :--- | :--- |
 | `click`, `double_click`, `right_click` | `--window`, (`--target` + `--snapshot` OR `--point-x`/`--point-y`/`--point-space` [+ `--screenshot`]) | `@uN` refs verify `(pid, processStartTimeMs, windowId, role, boundsDrift <= 50%)` and return `STALE_ELEMENT_REF` when stale. |
+| `move`, `drag` | `--window`, `--point-x`/`--point-y`/`--point-space` (and `toPoint` for `drag`) | Moves pointer to target coordinates or drags from `point` to `toPoint`. |
 | `set_value`, `type_text` | `--window`, `--text`, optional `--target`/`--snapshot`, `--focus-policy` | Rejects password fields (`PASSWORD_FIELD_BLOCKED`). Default focus policy is `background_only`; use `--focus-policy allow_focus` for foreground IME/clipboard input when required. |
 | `press_key` | `--window`, `--keys <k1,k2>` (1..8 keys), optional `--focus-policy` | Sends key combinations to the target window. |
 | `scroll` | `--window`, `--direction up\|down\|left\|right`, optional `--amount <1..20000>`, `--target`/`--point-*` | Supports targeted or coordinate-based scrolling. |

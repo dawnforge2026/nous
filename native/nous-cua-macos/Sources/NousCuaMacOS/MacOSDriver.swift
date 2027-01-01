@@ -1063,14 +1063,27 @@ public final class MacOSDriver: DesktopCuaDriver {
     // MARK: - Occluded Window Screenshot via ScreenCaptureKit
 
     public func screenshot(params: ScreenshotParams) throws -> ScreenshotResult {
+        let normalizedWindowId = params.windowId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveWindowId = (normalizedWindowId?.isEmpty == false) ? normalizedWindowId : nil
+
+        guard let targetWindowId = effectiveWindowId else {
+            guard params.fullScreen == true else {
+                throw DesktopCuaFailure(
+                    code: .windowNotFound,
+                    message: "screenshot requires windowId (or fullScreen=true).",
+                    retryable: false
+                )
+            }
+            return try captureFullScreenScreenshot(params: params)
+        }
         try assertDesktopSessionReady(
             requireAccessibility: false,
             requireScreenRecording: true,
             checkSecureInput: false,
-            windowId: params.windowId
+            windowId: targetWindowId
         )
 
-        let record = try resolveWindowRecord(windowId: params.windowId)
+        let record = try resolveWindowRecord(windowId: targetWindowId)
         let win = record.info
 
         if HardDenylist.isDenylisted(win.app) {
@@ -1193,6 +1206,282 @@ public final class MacOSDriver: DesktopCuaDriver {
             borderShown: false,
             captureBackend: captured.backend
         )
+    }
+
+    private func captureFullScreenScreenshot(params: ScreenshotParams) throws -> ScreenshotResult {
+        let syntheticWindowId = "display_main"
+        try assertDesktopSessionReady(
+            requireAccessibility: false,
+            requireScreenRecording: true,
+            checkSecureInput: false,
+            windowId: syntheticWindowId
+        )
+
+        let mainDisplayId = CGMainDisplayID()
+        let rawDisplayBounds = CGDisplayBounds(mainDisplayId)
+        let displayBounds = Rect(
+            x: Double(rawDisplayBounds.origin.x),
+            y: Double(rawDisplayBounds.origin.y),
+            width: max(0.0, Double(rawDisplayBounds.size.width)),
+            height: max(0.0, Double(rawDisplayBounds.size.height))
+        )
+        guard displayBounds.width > 0 && displayBounds.height > 0 else {
+            throw DesktopCuaFailure(
+                code: .noActiveDisplay,
+                message: "No active main display with valid bounds is available.",
+                retryable: true,
+                windowId: syntheticWindowId
+            )
+        }
+        let scale = displayBackingScale(mainDisplayId)
+
+        let cropResolved: (relativeLogical: Rect, globalLogical: Rect)?
+        if let crop = params.crop {
+            let refSpace = crop.screenshotId.flatMap { cache.screenshotSpace(byId: $0) }
+            let fallbackSize = ImageSize(
+                width: max(1, Int((displayBounds.width * scale).rounded())),
+                height: max(1, Int((displayBounds.height * scale).rounded()))
+            )
+            cropResolved = try Geometry.resolveCropRect(
+                crop: crop,
+                windowBoundsLogical: displayBounds,
+                referenceSpace: refSpace,
+                fallbackImageSizePx: fallbackSize,
+                windowId: syntheticWindowId
+            )
+        } else {
+            cropResolved = nil
+        }
+
+        let effectiveMaxWidth = min(max(params.maxWidth ?? Self.defaultCaptureMaxWidth, 320), 1920)
+        let gpuTargetMaxWidth: Int? = (cropResolved == nil) ? effectiveMaxWidth : nil
+
+        let captured = try captureDisplaySync(
+            displayId: mainDisplayId,
+            windowId: syntheticWindowId,
+            bounds: displayBounds,
+            dpiScale: scale,
+            gpuMaxWidth: gpuTargetMaxWidth
+        )
+
+        // Redact overlapping on-screen hard-denylisted windows and cached password fields.
+        let records = refreshWindowRecords()
+        var redactionRects: [Rect] = []
+        for record in records {
+            if record.info.minimized || !record.isOnScreen { continue }
+            if HardDenylist.isDenylisted(record.info.app) {
+                if let overlap = Geometry.overlappingWindowRectInTargetWindow(
+                    targetBounds: displayBounds,
+                    otherBounds: record.info.bounds
+                ) {
+                    redactionRects.append(overlap)
+                }
+            } else if let latest = cache.latestSnapshot(forWindow: record.info.windowId) {
+                for pwRect in latest.passwordRects {
+                    let globalPwRect = Rect(
+                        x: record.info.bounds.x + pwRect.x,
+                        y: record.info.bounds.y + pwRect.y,
+                        width: pwRect.width,
+                        height: pwRect.height
+                    )
+                    if let overlap = Geometry.overlappingWindowRectInTargetWindow(
+                        targetBounds: displayBounds,
+                        otherBounds: globalPwRect
+                    ) {
+                        redactionRects.append(overlap)
+                    }
+                }
+            }
+        }
+
+        let processed = try PasswordRedactor.processScreenshot(
+            cgImage: captured.image,
+            windowBoundsLogical: displayBounds,
+            redactionRectsLogical: redactionRects,
+            annotations: [],
+            annotated: false,
+            format: params.format ?? .jpeg,
+            quality: params.quality ?? 82,
+            maxWidth: effectiveMaxWidth,
+            cropRelLogical: cropResolved?.relativeLogical,
+            inlineImage: params.inlineImage ?? true
+        )
+
+        let screenshotId = nextScreenshotId()
+        cache.storeScreenshotSpace(
+            ScreenshotCoordinateSpace(
+                screenshotId: screenshotId,
+                windowId: syntheticWindowId,
+                windowBoundsLogical: displayBounds,
+                cropBoundsLogical: cropResolved?.globalLogical,
+                imageSizePx: processed.imageSizePx,
+                dpiScale: scale
+            )
+        )
+
+        let displayApp = VerifiedAppIdentity(
+            appId: "macos.display",
+            pid: 0,
+            sensitiveCategory: DesktopCuaSensitiveCategory.none
+        )
+
+        return ScreenshotResult(
+            screenshotId: screenshotId,
+            windowId: syntheticWindowId,
+            app: displayApp,
+            mimeType: processed.mimeType,
+            base64: processed.data.base64EncodedString(),
+            byteSize: processed.data.count,
+            imageSizePx: processed.imageSizePx,
+            windowBoundsLogical: displayBounds,
+            cropBoundsLogical: cropResolved?.globalLogical,
+            dpiScale: scale,
+            redactedRegionsCount: processed.redactedRegionsCount,
+            borderShown: false,
+            captureBackend: captured.backend
+        )
+    }
+
+    private func captureDisplaySync(
+        displayId: CGDirectDisplayID,
+        windowId: String,
+        bounds: Rect,
+        dpiScale: Double,
+        gpuMaxWidth: Int?
+    ) throws -> (image: CGImage, backend: String) {
+        let semaphore = DispatchSemaphore(value: 0)
+        let outcomeBox = LockedBox<Result<(CGImage, String), Error>?>(nil)
+
+        let captureTask = Task.detached(priority: .userInitiated) {
+            do {
+                let result = try await self.captureDisplayAsync(
+                    displayId: displayId,
+                    windowId: windowId,
+                    bounds: bounds,
+                    dpiScale: dpiScale,
+                    gpuMaxWidth: gpuMaxWidth
+                )
+                outcomeBox.set(.success(result))
+            } catch {
+                outcomeBox.set(.failure(error))
+            }
+            semaphore.signal()
+        }
+
+        let waitResult = semaphore.wait(timeout: .now() + .seconds(12))
+        if waitResult == .timedOut {
+            captureTask.cancel()
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "ScreenCaptureKit full-display capture timed out.",
+                retryable: true,
+                windowId: windowId
+            )
+        }
+
+        guard let finalOutcome = outcomeBox.get() else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "ScreenCaptureKit returned no image for full-display capture.",
+                retryable: true,
+                windowId: windowId
+            )
+        }
+
+        switch finalOutcome {
+        case .success(let pair):
+            return pair
+        case .failure(let failure as DesktopCuaFailure):
+            throw failure
+        case .failure(let error):
+            let nsErr = error as NSError
+            if nsErr.domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain" && nsErr.code == -3801 {
+                throw DesktopCuaFailure(
+                    code: .permissionDenied,
+                    message: "Screen Recording permission was denied or expired (macOS Sequoia requires periodic re-approval).",
+                    retryable: false,
+                    windowId: windowId
+                )
+            }
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "ScreenCaptureKit full-display capture failed.",
+                retryable: true,
+                detail: nsErr.localizedDescription,
+                windowId: windowId
+            )
+        }
+    }
+
+    private func captureDisplayAsync(
+        displayId: CGDirectDisplayID,
+        windowId: String,
+        bounds: Rect,
+        dpiScale: Double,
+        gpuMaxWidth: Int?
+    ) async throws -> (CGImage, String) {
+        var usedCache = false
+        var content: SCShareableContent
+        if let cached = getCachedSCContent() {
+            content = cached
+            usedCache = true
+        } else {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            storeCachedSCContent(content)
+        }
+        try Task.checkCancellation()
+
+        var scDisplay = content.displays.first(where: { $0.displayID == displayId }) ?? content.displays.first
+        if scDisplay == nil && usedCache {
+            invalidateSCContentCache()
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            storeCachedSCContent(content)
+            try Task.checkCancellation()
+            scDisplay = content.displays.first(where: { $0.displayID == displayId }) ?? content.displays.first
+        }
+
+        guard let resolvedDisplay = scDisplay else {
+            invalidateSCContentCache()
+            throw DesktopCuaFailure(
+                code: .noActiveDisplay,
+                message: "No active display is present in ScreenCaptureKit shareable content.",
+                retryable: true,
+                windowId: windowId
+            )
+        }
+
+        let filter = SCContentFilter(display: resolvedDisplay, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        let naturalW = max(1, Int((bounds.width * dpiScale).rounded()))
+        let naturalH = max(1, Int((bounds.height * dpiScale).rounded()))
+        if let maxW = gpuMaxWidth, naturalW > maxW {
+            let ratio = Double(maxW) / Double(naturalW)
+            config.width = maxW
+            config.height = max(1, Int((Double(naturalH) * ratio).rounded()))
+        } else {
+            config.width = naturalW
+            config.height = naturalH
+        }
+        config.showsCursor = false
+        config.scalesToFit = true
+        config.capturesAudio = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+
+        if #available(macOS 14.0, *) {
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            )
+            return (image, "ScreenCaptureKit")
+        } else {
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+            let image = try await MacOSDriver.captureSingleFrameViaSCStream(
+                filter: filter,
+                configuration: config,
+                windowId: windowId
+            )
+            return (image, "ScreenCaptureKit-SCStream")
+        }
     }
 
     private func invalidateSCContentCache() {
@@ -1685,6 +1974,30 @@ public final class MacOSDriver: DesktopCuaDriver {
                 focusPolicy: focusPolicy
             )
 
+        case .move:
+            return try executeMove(
+                window: win,
+                point: resolvedPoint,
+                focusPolicy: focusPolicy
+            )
+
+        case .drag:
+            guard let destination = params.toPoint else {
+                throw DesktopCuaFailure(
+                    code: .helperUnavailable,
+                    message: "toPoint is required for drag.",
+                    retryable: false,
+                    windowId: win.windowId
+                )
+            }
+            let endPoint = try resolveGlobalPoint(destination, window: win)
+            return try executeDrag(
+                window: win,
+                from: resolvedPoint,
+                to: endPoint,
+                focusPolicy: focusPolicy
+            )
+
         case .setValue:
             let focusPoint: CGPoint? = (params.target != nil || params.point != nil) ? resolvedPoint : nil
             return try executeSetValue(
@@ -2027,6 +2340,142 @@ public final class MacOSDriver: DesktopCuaDriver {
             windowId: window.windowId,
             tierUsed: focusPolicy == .allowFocus ? .foregroundInput : .backgroundEvent,
             focusChanged: focusPolicy == .allowFocus
+        )
+    }
+
+    private func executeMove(
+        window: WindowInfo,
+        point: CGPoint,
+        focusPolicy: DesktopCuaFocusPolicy
+    ) throws -> ActionResult {
+        let foreground = (focusPolicy == .allowFocus)
+        if foreground {
+            try activateWindowAndVerify(window: window)
+        }
+        guard let moveEvent = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        ) else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Failed to construct mouse move event.",
+                retryable: true,
+                windowId: window.windowId
+            )
+        }
+        tagSyntheticEvent(moveEvent, cursorLocation: point)
+        if foreground {
+            moveEvent.post(tap: .cghidEventTap)
+        } else {
+            moveEvent.postToPid(window.pid)
+        }
+        return ActionResult(
+            ok: true,
+            action: .move,
+            windowId: window.windowId,
+            tierUsed: foreground ? .foregroundInput : .backgroundEvent,
+            focusChanged: foreground
+        )
+    }
+
+    private func executeDrag(
+        window: WindowInfo,
+        from startPoint: CGPoint,
+        to endPoint: CGPoint,
+        focusPolicy: DesktopCuaFocusPolicy
+    ) throws -> ActionResult {
+        let foreground = (focusPolicy == .allowFocus)
+        if foreground {
+            try activateWindowAndVerify(window: window)
+        }
+
+        let postEvent: (CGEvent, CGPoint) -> Void = { event, location in
+            self.tagSyntheticEvent(event, cursorLocation: location)
+            if foreground {
+                event.post(tap: .cghidEventTap)
+            } else {
+                event.postToPid(window.pid)
+            }
+        }
+
+        guard let down = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: startPoint,
+            mouseButton: .left
+        ) else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Failed to construct mouse down event for drag.",
+                retryable: true,
+                windowId: window.windowId
+            )
+        }
+        postEvent(down, startPoint)
+        Thread.sleep(forTimeInterval: 0.015)
+
+        let steps = 8
+        let startX = Double(startPoint.x)
+        let startY = Double(startPoint.y)
+        let deltaX = Double(endPoint.x) - startX
+        let deltaY = Double(endPoint.y) - startY
+
+        for step in 1...steps {
+            if preemptionGuard.isArmed {
+                pollHidFallbackIfNeeded()
+                do {
+                    try preemptionGuard.assertNotPreempted(windowId: window.windowId)
+                } catch {
+                    let prevT = Double(step - 1) / Double(steps)
+                    let releasePt = CGPoint(x: startX + deltaX * prevT, y: startY + deltaY * prevT)
+                    if let releaseUp = CGEvent(
+                        mouseEventSource: nil,
+                        mouseType: .leftMouseUp,
+                        mouseCursorPosition: releasePt,
+                        mouseButton: .left
+                    ) {
+                        postEvent(releaseUp, releasePt)
+                    }
+                    throw error
+                }
+            }
+
+            let t = Double(step) / Double(steps)
+            let stepPoint = CGPoint(x: startX + deltaX * t, y: startY + deltaY * t)
+            if let dragEvent = CGEvent(
+                mouseEventSource: nil,
+                mouseType: .leftMouseDragged,
+                mouseCursorPosition: stepPoint,
+                mouseButton: .left
+            ) {
+                postEvent(dragEvent, stepPoint)
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        guard let up = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: endPoint,
+            mouseButton: .left
+        ) else {
+            throw DesktopCuaFailure(
+                code: .helperUnavailable,
+                message: "Failed to construct mouse up event for drag.",
+                retryable: true,
+                windowId: window.windowId
+            )
+        }
+        postEvent(up, endPoint)
+
+        return ActionResult(
+            ok: true,
+            action: .drag,
+            windowId: window.windowId,
+            tierUsed: foreground ? .foregroundInput : .backgroundEvent,
+            focusChanged: foreground
         )
     }
 
@@ -2931,27 +3380,31 @@ public final class MacOSDriver: DesktopCuaDriver {
         Thread.sleep(forTimeInterval: PasteboardSnapshotFilter.postPasteSettleInterval)
     }
 
+    private func resolveGlobalPoint(_ pt: Point, window: WindowInfo) throws -> CGPoint {
+        let space: ScreenshotCoordinateSpace
+        if let shotId = pt.screenshotId, let recorded = cache.screenshotSpace(byId: shotId) {
+            space = recorded
+        } else {
+            let fallbackImgW = max(1, Int((window.bounds.width * window.dpiScale).rounded()))
+            let fallbackImgH = max(1, Int((window.bounds.height * window.dpiScale).rounded()))
+            space = ScreenshotCoordinateSpace(
+                screenshotId: pt.screenshotId ?? "fallback",
+                windowId: window.windowId,
+                windowBoundsLogical: window.bounds,
+                imageSizePx: ImageSize(width: fallbackImgW, height: fallbackImgH),
+                dpiScale: window.dpiScale
+            )
+        }
+        return try Geometry.mapPointToGlobalLogical(point: pt, space: space)
+    }
+
     private func resolveTargetGlobalPoint(
         params: ActionParams,
         window: WindowInfo,
         entry: CachedElementEntry?
     ) throws -> CGPoint {
         if let pt = params.point {
-            let space: ScreenshotCoordinateSpace
-            if let shotId = pt.screenshotId, let recorded = cache.screenshotSpace(byId: shotId) {
-                space = recorded
-            } else {
-                let fallbackImgW = max(1, Int((window.bounds.width * window.dpiScale).rounded()))
-                let fallbackImgH = max(1, Int((window.bounds.height * window.dpiScale).rounded()))
-                space = ScreenshotCoordinateSpace(
-                    screenshotId: pt.screenshotId ?? "fallback",
-                    windowId: window.windowId,
-                    windowBoundsLogical: window.bounds,
-                    imageSizePx: ImageSize(width: fallbackImgW, height: fallbackImgH),
-                    dpiScale: window.dpiScale
-                )
-            }
-            return try Geometry.mapPointToGlobalLogical(point: pt, space: space)
+            return try resolveGlobalPoint(pt, window: window)
         }
 
         if let b = entry?.node.bounds {

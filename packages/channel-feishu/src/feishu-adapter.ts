@@ -1,9 +1,13 @@
 import * as lark from "@larksuiteoapi/node-sdk";
-import type {
-  ArtifactBridge,
-  ChannelAdapter,
-  ChannelAdapterHealthSnapshot,
-  NonOwnerPolicyMode,
+import {
+  isSilentNoReplyMarkdown,
+  StreamingEditController,
+  type ArtifactBridge,
+  type ChannelAdapter,
+  type ChannelAdapterHealthSnapshot,
+  type ChannelTestMessageParams,
+  type ChannelTestMessageResult,
+  type NonOwnerPolicyMode,
 } from "@nous/channel-sdk";
 import type {
   ChannelCapabilities,
@@ -266,11 +270,6 @@ function extractRawContentSummary(messageType: string, contentJson: string): str
     return "[merge_forward]";
   }
   return String(parsed.text ?? `[${messageType}]`).trim();
-}
-
-function isSilentNoReplyMarkdown(markdown: string): boolean {
-  const trimmed = markdown.trim();
-  return trimmed === "NO_REPLY" || trimmed === "`NO_REPLY`";
 }
 
 function parseRetryAfterHeaderMs(rawHeader: unknown): number | null {
@@ -813,15 +812,6 @@ interface PendingMediaEntry {
   sourceMessageIds: string[];
 }
 
-interface StreamingPatchState {
-  lastPatchAt: number;
-  pendingCardJson: string | null;
-  timer: NodeJS.Timeout | null;
-  cleanupTimer: NodeJS.Timeout | null;
-  inFlight: Promise<void> | null;
-  version: number;
-}
-
 interface ThreadReplyTarget {
   replyMessageId: string;
   replyInThread: boolean;
@@ -838,6 +828,7 @@ interface ThreadReplyTarget {
  */
 export class FeishuChannelAdapter implements ChannelAdapter {
   public readonly id: string;
+  public readonly platform = "feishu";
   public readonly capabilities: ChannelCapabilities = FEISHU_CAPABILITIES;
 
   private readonly ownerSet: Set<string>;
@@ -846,9 +837,6 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   private readonly transport: FeishuTransport;
   private readonly artifactBridge?: ArtifactBridge;
   private readonly mediaDebounceMs: number;
-  private readonly patchThrottleMs: number;
-  private readonly patchStateTtlMs: number;
-  private readonly maxStreamingPatchEntries: number;
   private readonly nonOwnerMode: NonOwnerPolicyMode;
   private readonly shouldDownloadAttachment?: (ctx: {
     senderId: string;
@@ -857,10 +845,11 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   }) => boolean;
   private readonly pendingMedia = new Map<string, PendingMediaEntry>();
   private readonly recentMergedMessageIds = new Set<string>();
-  private readonly streamingPatches = new Map<string, StreamingPatchState>();
+  private readonly streamingPatches: StreamingEditController<string>;
   private readonly threadReplyTargets = new Map<string, ThreadReplyTarget>();
   private connected = false;
   private lastInboundAt: number | null = null;
+  private lastInboundChatId: string | null = null;
   private lastOutboundAt: number | null = null;
   private lastError: string | null = null;
   private onInbound?: (env: InboundEnvelope) => Promise<unknown>;
@@ -872,12 +861,6 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     this.configuredAuth = Boolean(opts.transport || (opts.appId && opts.appSecret));
     this.artifactBridge = opts.artifactBridge;
     this.mediaDebounceMs = opts.mediaDebounceMs ?? (opts.transport ? 0 : 600);
-    this.patchThrottleMs = opts.patchThrottleMs ?? 800;
-    this.patchStateTtlMs = opts.patchStateTtlMs ?? 10 * 60_000;
-    this.maxStreamingPatchEntries = Math.max(
-      1,
-      Math.trunc(opts.maxStreamingPatchEntries ?? DEFAULT_MAX_STREAMING_PATCH_ENTRIES),
-    );
     this.nonOwnerMode = opts.nonOwnerMode ?? "ignore";
     this.shouldDownloadAttachment = opts.shouldDownloadAttachment;
 
@@ -892,6 +875,21 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         appSecret: opts.appSecret,
       });
     }
+
+    this.streamingPatches = new StreamingEditController<string>({
+      throttleMs: opts.patchThrottleMs ?? 800,
+      stateTtlMs: opts.patchStateTtlMs ?? 10 * 60_000,
+      maxEntries: opts.maxStreamingPatchEntries ?? DEFAULT_MAX_STREAMING_PATCH_ENTRIES,
+      dispatch: async (messageId, cardJson) => {
+        try {
+          await this.transport.patchInteractiveCard({ messageId, cardJson });
+        } catch (err) {
+          const safeErr = sanitizeFeishuError(err, this.appSecret);
+          this.lastError = safeErr.message;
+          throw safeErr;
+        }
+      },
+    });
   }
 
   public get trackedStreamingPatchCount(): number {
@@ -900,12 +898,36 @@ export class FeishuChannelAdapter implements ChannelAdapter {
 
   public getHealthSnapshot(): ChannelAdapterHealthSnapshot {
     return {
-      platform: "feishu",
+      platform: this.platform,
       connected: this.connected,
       lastInboundAt: this.lastInboundAt,
       lastOutboundAt: this.lastOutboundAt,
       lastError: this.lastError,
       configuredAuth: this.configuredAuth,
+    };
+  }
+
+  public async sendTestMessage(
+    params: ChannelTestMessageParams = {},
+  ): Promise<ChannelTestMessageResult> {
+    const targetChatId = params.targetChatId?.trim() || this.lastInboundChatId || "";
+    if (!targetChatId) {
+      return {
+        ok: false,
+        message: "targetChatId is required to send a Feishu test message (no recent inbound chat recorded)",
+      };
+    }
+    const text = params.text?.trim() || "Nous Feishu connectivity test ping";
+    const sent = await this.send({
+      conversationKey: targetChatId,
+      markdown: text,
+      isFinal: true,
+    });
+    return {
+      ok: true,
+      externalMessageId: sent.externalMessageId,
+      targetChatId,
+      message: "Feishu test message delivered",
     };
   }
 
@@ -931,12 +953,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
 
   public async stop(): Promise<void> {
     await this.flushPendingMedia();
-    await this.flushStreamingPatches();
-    for (const [key, state] of this.streamingPatches.entries()) {
-      if (state.timer) clearTimeout(state.timer);
-      if (state.cleanupTimer) clearTimeout(state.cleanupTimer);
-      this.streamingPatches.delete(key);
-    }
+    await this.streamingPatches.stop();
     this.onInbound = undefined;
     this.connected = false;
     try {
@@ -978,181 +995,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   }
 
   public async flushStreamingPatches(messageId?: string): Promise<void> {
-    const keys = messageId ? [messageId] : [...this.streamingPatches.keys()];
-    for (const key of keys) {
-      const state = this.streamingPatches.get(key);
-      if (!state) continue;
-      if (state.timer) {
-        clearTimeout(state.timer);
-        state.timer = null;
-      }
-      if (state.cleanupTimer) {
-        clearTimeout(state.cleanupTimer);
-        state.cleanupTimer = null;
-      }
-      if (state.inFlight) {
-        await state.inFlight.catch(() => undefined);
-      }
-      if (state.pendingCardJson !== null) {
-        const cardJson = state.pendingCardJson;
-        state.pendingCardJson = null;
-        await this.dispatchCardPatch(key, cardJson, state, true);
-      }
-      if (!state.timer && !state.inFlight && state.pendingCardJson === null) {
-        this.streamingPatches.delete(key);
-      }
-    }
-  }
-
-  private schedulePatchStateEviction(messageId: string, state: StreamingPatchState): void {
-    if (state.cleanupTimer) {
-      clearTimeout(state.cleanupTimer);
-      state.cleanupTimer = null;
-    }
-    if (this.patchStateTtlMs <= 0) return;
-    state.cleanupTimer = setTimeout(() => {
-      const current = this.streamingPatches.get(messageId);
-      if (!current || current !== state) return;
-      current.cleanupTimer = null;
-      if (!current.timer && !current.inFlight && current.pendingCardJson === null) {
-        this.streamingPatches.delete(messageId);
-      }
-    }, this.patchStateTtlMs);
-    state.cleanupTimer.unref?.();
-  }
-
-  private enforceStreamingPatchesCap(): void {
-    while (this.streamingPatches.size >= this.maxStreamingPatchEntries) {
-      // Prefer evicting an idle entry first; fall back to oldest entry if all are busy
-      let victimKey: string | undefined;
-      for (const [key, st] of this.streamingPatches.entries()) {
-        if (!st.timer && !st.inFlight && st.pendingCardJson === null) {
-          victimKey = key;
-          break;
-        }
-      }
-      if (victimKey === undefined) {
-        victimKey = this.streamingPatches.keys().next().value;
-      }
-      if (victimKey === undefined) break;
-      const victim = this.streamingPatches.get(victimKey);
-      if (victim) {
-        if (victim.timer) {
-          clearTimeout(victim.timer);
-          victim.timer = null;
-        }
-        if (victim.cleanupTimer) {
-          clearTimeout(victim.cleanupTimer);
-          victim.cleanupTimer = null;
-        }
-        victim.pendingCardJson = null;
-      }
-      this.streamingPatches.delete(victimKey);
-    }
-  }
-
-  private async dispatchCardPatch(
-    messageId: string,
-    cardJson: string,
-    state: StreamingPatchState,
-    evictWhenIdle: boolean,
-  ): Promise<void> {
-    if (state.cleanupTimer) {
-      clearTimeout(state.cleanupTimer);
-      state.cleanupTimer = null;
-    }
-    state.lastPatchAt = Date.now();
-    const p = this.transport.patchInteractiveCard({ messageId, cardJson }).catch((err) => {
-      const safeErr = sanitizeFeishuError(err, this.appSecret);
-      this.lastError = safeErr.message;
-      throw safeErr;
-    });
-    state.inFlight = p;
-    try {
-      await p;
-    } finally {
-      if (state.inFlight === p) {
-        state.inFlight = null;
-      }
-      if (this.streamingPatches.get(messageId) === state && !state.timer && state.pendingCardJson === null && !state.inFlight) {
-        if (evictWhenIdle) {
-          this.streamingPatches.delete(messageId);
-        } else {
-          this.schedulePatchStateEviction(messageId, state);
-        }
-      }
-    }
-  }
-
-  private async sendThrottledPatch(
-    messageId: string,
-    cardJson: string,
-    isTerminal: boolean,
-  ): Promise<void> {
-    let state = this.streamingPatches.get(messageId);
-    if (!state) {
-      this.enforceStreamingPatchesCap();
-      state = {
-        lastPatchAt: 0,
-        pendingCardJson: null,
-        timer: null,
-        cleanupTimer: null,
-        inFlight: null,
-        version: 0,
-      };
-      this.streamingPatches.set(messageId, state);
-    }
-
-    if (isTerminal || this.patchThrottleMs <= 0) {
-      state.version += 1;
-      if (state.timer) {
-        clearTimeout(state.timer);
-        state.timer = null;
-      }
-      state.pendingCardJson = null;
-      while (state.inFlight) {
-        await state.inFlight.catch(() => undefined);
-      }
-      if (this.streamingPatches.get(messageId) !== state) {
-        if (!this.streamingPatches.has(messageId)) {
-          this.enforceStreamingPatchesCap();
-        }
-        this.streamingPatches.set(messageId, state);
-      }
-      await this.dispatchCardPatch(messageId, cardJson, state, isTerminal);
-      return;
-    }
-
-    const elapsed = Date.now() - state.lastPatchAt;
-    if (elapsed >= this.patchThrottleMs && !state.timer && !state.inFlight) {
-      state.version += 1;
-      await this.dispatchCardPatch(messageId, cardJson, state, false);
-      return;
-    }
-
-    // Coalesce rapid deltas and schedule a single trailing PATCH after patchThrottleMs
-    state.pendingCardJson = cardJson;
-    if (!state.timer) {
-      const waitMs = Math.max(1, this.patchThrottleMs - elapsed);
-      const scheduledVersion = state.version;
-      state.timer = setTimeout(() => {
-        const st = this.streamingPatches.get(messageId);
-        if (!st) return;
-        st.timer = null;
-        if (st.pendingCardJson !== null) {
-          const latest = st.pendingCardJson;
-          st.pendingCardJson = null;
-          void (async () => {
-            while (st.inFlight) {
-              await st.inFlight.catch(() => undefined);
-            }
-            if (st.version !== scheduledVersion) return;
-            await this.dispatchCardPatch(messageId, latest, st, false);
-          })().catch(() => undefined);
-        }
-      }, waitMs);
-      state.timer.unref?.();
-    }
+    await this.streamingPatches.flush(messageId);
   }
 
   public hydrateBindings(
@@ -1164,6 +1007,9 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         typeof meta.conversationKey === "string" && meta.conversationKey
           ? meta.conversationKey
           : b.externalKey.split("::")[0];
+      if (chatId && !this.lastInboundChatId) {
+        this.lastInboundChatId = chatId;
+      }
       const threadKey = typeof meta.threadKey === "string" ? meta.threadKey : undefined;
       const cm =
         meta.channelMeta && typeof meta.channelMeta === "object"
@@ -1292,7 +1138,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     try {
       if (res.editMessageId) {
         const isTerminal = Boolean(res.isFinal || (res.actions && res.actions.length > 0));
-        await this.sendThrottledPatch(res.editMessageId, cardJson, isTerminal);
+        await this.streamingPatches.enqueue(res.editMessageId, cardJson, isTerminal);
         let hadArtifactError = false;
         if (isTerminal && res.artifactIds && res.artifactIds.length > 0) {
           const { replyToMessageId, replyInThread } = this.resolveOutboundReplyTarget(
@@ -1387,6 +1233,9 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   private async handleRawMessage(evt: FeishuRawMessageEvent): Promise<void> {
     if (!this.onInbound) return;
     this.lastInboundAt = Date.now();
+    if (evt.chatId) {
+      this.lastInboundChatId = evt.chatId;
+    }
 
     const threadKey = evt.threadId ?? evt.rootId ?? evt.parentId;
     const debounceKey = `${evt.chatId}::${evt.senderOpenId}::${threadKey ?? ""}`;
@@ -1647,6 +1496,9 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   private async handleRawCardAction(evt: FeishuRawCardActionEvent): Promise<FeishuCardActionOutcome> {
     if (!this.onInbound) return "failed";
     this.lastInboundAt = Date.now();
+    if (evt.chatId) {
+      this.lastInboundChatId = evt.chatId;
+    }
     const isOwner = this.ownerSet.has(evt.operatorOpenId);
     const actionId =
       typeof evt.actionValue.actionId === "string" ? evt.actionValue.actionId : "card_action";
