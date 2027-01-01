@@ -425,7 +425,7 @@ final class NousAppUITests: XCTestCase {
         )
     }
 
-    // MARK: - 7. Hub Switcher Sheet Chaining (iOS 26/27 Dismissal -> Next Sheet)
+    // MARK: - 7. Hub Switcher 1-Tap Menu & Sheet Chaining (iOS 26/27 Dismissal -> Next Sheet)
 
     func testHubSwitcherChainsToSettingsAndPairSheets() {
         let app = launchShowcase(route: "sessions")
@@ -433,6 +433,14 @@ final class NousAppUITests: XCTestCase {
         let hubCapsule = app.buttons["hub-switcher-capsule"]
         XCTAssertTrue(ensureExists(hubCapsule, timeout: 8), "Top Hub Switcher capsule should appear")
         hubCapsule.tap()
+
+        // Multi-Hub showcase opens native 1-tap Hub Switcher Menu: open Manage Hubs… -> HubSwitcherSheet
+        let manageHubsMenuBtn = app.buttons["hub-switcher-manage-hubs"].waitForExistence(timeout: 2)
+            ? app.buttons["hub-switcher-manage-hubs"]
+            : app.buttons["Manage Hubs…"]
+        if manageHubsMenuBtn.exists {
+            manageHubsMenuBtn.tap()
+        }
 
         let settingsRow = app.buttons["hub-switcher-settings"]
         XCTAssertTrue(ensureExists(settingsRow, timeout: 5), "Hub & Security Settings row should appear in HubSwitcherSheet")
@@ -450,6 +458,13 @@ final class NousAppUITests: XCTestCase {
 
         XCTAssertTrue(ensureExists(hubCapsule, timeout: 5), "Hub Switcher capsule should be reachable after dismissing Settings")
         hubCapsule.tap()
+
+        let manageHubsMenuBtn2 = app.buttons["hub-switcher-manage-hubs"].waitForExistence(timeout: 2)
+            ? app.buttons["hub-switcher-manage-hubs"]
+            : app.buttons["Manage Hubs…"]
+        if manageHubsMenuBtn2.exists {
+            manageHubsMenuBtn2.tap()
+        }
 
         let pairRow = app.buttons["hub-switcher-pair-new"]
         XCTAssertTrue(ensureExists(pairRow, timeout: 5), "Pair New Hub row should appear in HubSwitcherSheet")
@@ -1635,5 +1650,90 @@ final class NousAppUITests: XCTestCase {
         )
         let restoredDraft = (app.descendants(matching: .any)["conversation-composer-input"].value as? String) ?? ""
         XCTAssertTrue(restoredDraft.contains("Keep draft image"), "Draft text must also persist alongside draft attachment")
+    }
+
+    // MARK: - 23. 1-Tap Hub Menu Switching, Tap-to-Dictate Mic Feedback & iPad Full-Width Toggle
+
+    func testOneTapHubMenuSwitchingVoiceMicTapResponseAndIPadFullWidthToggle() {
+        let app = launchShowcase(route: "sessions", theme: "light", locale: "en")
+
+        // 1. Direct 1-tap Hub switch via native Menu (zero modal HubSwitcherSheet)
+        let isPadLayout = app.buttons["ipad-toggle-full-width-button"].waitForExistence(timeout: 3)
+        if isPadLayout {
+            let fullWidthBtn = app.buttons["ipad-toggle-full-width-button"]
+            XCTAssertTrue(fullWidthBtn.exists, "iPad detail toolbar must expose 1-tap full-width collapse toggle")
+            fullWidthBtn.tap()
+
+            let collapsedHubMenu = app.buttons["ipad-collapsed-hub-switcher"]
+            XCTAssertTrue(
+                ensureExists(collapsedHubMenu, timeout: 5),
+                "Collapsing iPad left panels to full-width must surface the 1-tap Hub switcher Menu in detail toolbar"
+            )
+            collapsedHubMenu.tap()
+
+            let workHubItem = app.buttons["hub-switcher-menu-hub-hub_lab_intranet"].waitForExistence(timeout: 2)
+                ? app.buttons["hub-switcher-menu-hub-hub_lab_intranet"]
+                : app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Lab Intranet")).firstMatch
+            XCTAssertTrue(ensureExists(workHubItem, timeout: 4), "1-tap Hub Menu should list secondary Lab Intranet Hub")
+            workHubItem.tap()
+
+            // Expand left panel back to split mode
+            fullWidthBtn.tap()
+        } else {
+            let hubCapsule = app.buttons["hub-switcher-capsule"]
+            XCTAssertTrue(ensureExists(hubCapsule, timeout: 8), "iPhone Hub switcher capsule Menu should exist")
+            hubCapsule.tap()
+
+            let workHubItem = app.buttons["hub-switcher-menu-hub-hub_lab_intranet"].waitForExistence(timeout: 2)
+                ? app.buttons["hub-switcher-menu-hub-hub_lab_intranet"]
+                : app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Lab Intranet")).firstMatch
+            XCTAssertTrue(ensureExists(workHubItem, timeout: 4), "1-tap Hub Menu should list secondary Lab Intranet Hub")
+            workHubItem.tap()
+
+            // Verify HubSwitcherSheet still opens via Manage Hubs… and full right-side row tap works
+            hubCapsule.tap()
+            let manageHubsBtn = app.buttons["hub-switcher-manage-hubs"].waitForExistence(timeout: 2)
+                ? app.buttons["hub-switcher-manage-hubs"]
+                : app.buttons["Manage Hubs…"]
+            XCTAssertTrue(ensureExists(manageHubsBtn, timeout: 4), "Hub Menu must expose Manage Hubs…")
+            manageHubsBtn.tap()
+
+            let homeRow = app.buttons["hub-switcher-sheet-row-hub_studio_main"]
+            XCTAssertTrue(ensureExists(homeRow, timeout: 4), "HubSwitcherSheet must display Studio Hub row")
+            // Tap the right side (85% across the row) to verify full-row hit target
+            homeRow.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+            XCTAssertTrue(
+                homeRow.waitForNonExistence(timeout: 4),
+                "Tapping the right side of a Hub row in HubSwitcherSheet must switch & dismiss the sheet"
+            )
+        }
+        app.terminate()
+
+        // 2. Short tap (< 150ms) on composer mic button must immediately respond (HUD or error banner — never silent!)
+        let convApp = launchShowcase(route: "conversation", theme: "light", locale: "en")
+        let voiceBtn = convApp.descendants(matching: .any)["conversation-voice-hold-button"]
+        XCTAssertTrue(ensureExists(voiceBtn, timeout: 8), "Composer microphone button should exist")
+        voiceBtn.tap()
+
+        // Dismiss system Microphone / Speech permission prompt if presented by SpringBoard on Simulator
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        for _ in 0..<2 {
+            let permAlert = springboard.alerts.firstMatch
+            if permAlert.waitForExistence(timeout: 1.5) {
+                if permAlert.buttons.firstMatch.exists {
+                    permAlert.buttons.firstMatch.tap()
+                }
+            } else {
+                break
+            }
+        }
+
+        let voiceHud = convApp.descendants(matching: .any)["conversation-voice-hud"]
+        let voiceErr = convApp.descendants(matching: .any)["conversation-voice-error-banner"]
+        let responded = voiceHud.waitForExistence(timeout: 4) || voiceErr.waitForExistence(timeout: 4)
+        XCTAssertTrue(
+            responded,
+            "Short tap on composer microphone button must immediately show dictation HUD or a visible permission/audio error banner"
+        )
     }
 }

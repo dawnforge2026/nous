@@ -9,6 +9,7 @@ struct iPadCockpitView: View {
     @Bindable var store: MultiHubStore
     var startConversationAtTop: Bool = false
     let onOpenHubSwitcher: () -> Void
+    let onOpenPairHub: () -> Void
     let onOpenSettings: () -> Void
     let onOpenVoice: (BotSummary?) -> Void
     var onDismissActiveModal: (() -> Void)? = nil
@@ -17,6 +18,32 @@ struct iPadCockpitView: View {
     @State private var showNewSessionSheet = false
     @State private var customNewSessionInitialBotId: String? = nil
     @State private var isCreatingQuickSession = false
+
+    private var splitVisibilityMode: IPadSplitVisibilityMode {
+        switch columnVisibility {
+        case .all: return .all
+        case .doubleColumn: return .doubleColumn
+        case .detailOnly: return .detailOnly
+        default: return .automatic
+        }
+    }
+
+    private func applySplitVisibilityMode(_ mode: IPadSplitVisibilityMode) {
+        switch mode {
+        case .all: columnVisibility = .all
+        case .doubleColumn: columnVisibility = .doubleColumn
+        case .detailOnly: columnVisibility = .detailOnly
+        case .automatic: columnVisibility = .automatic
+        }
+    }
+
+    private func toggleFullWidthDetail() {
+        Haptics.light()
+        let nextMode = splitVisibilityMode.toggledFullWidth()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+            applySplitVisibilityMode(nextMode)
+        }
+    }
 
     private var emptyComposeAction: SmartNewSessionPlanner.ComposeAction {
         SmartNewSessionPlanner.resolveComposeAction(
@@ -110,29 +137,53 @@ struct iPadCockpitView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarColumn
-                .navigationSplitViewColumnWidth(min: 252, ideal: 280, max: 320)
+                .navigationSplitViewColumnWidth(min: 236, ideal: 260, max: 300)
         } content: {
             contentColumn
                 .offlineReconnectInset(store: store)
-                .navigationSplitViewColumnWidth(min: 320, ideal: 368, max: 440)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 400)
         } detail: {
             detailColumn
                 .toolbar {
-                    if columnVisibility != .all {
+                    ToolbarItem(placement: .topBarLeading) {
+                        let isFullWidth = splitVisibilityMode.isDetailFullWidth
+                        Button {
+                            toggleFullWidthDetail()
+                        } label: {
+                            Image(systemName: isFullWidth ? "sidebar.leading" : "arrow.up.left.and.arrow.down.right")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                        }
+                        .help(
+                            isFullWidth
+                                ? L10n.t("Show Left Panel (⌘\\)", "展开左侧栏 (⌘\\)")
+                                : L10n.t("Expand Content (⌘\\)", "收起左侧栏 (⌘\\)")
+                        )
+                        .accessibilityLabel(
+                            isFullWidth
+                                ? L10n.t("Show Left Panel", "展开左侧栏")
+                                : L10n.t("Expand Content", "收起左侧栏")
+                        )
+                        .accessibilityIdentifier("ipad-toggle-full-width-button")
+                    }
+
+                    if splitVisibilityMode.showsDetailToolbarHubSwitcher {
                         ToolbarItemGroup(placement: .topBarTrailing) {
-                            Button {
-                                Haptics.light()
-                                onOpenHubSwitcher()
-                            } label: {
+                            HubSwitcherMenu(
+                                store: store,
+                                onOpenPair: onOpenPairHub,
+                                onOpenManageHubs: onOpenHubSwitcher,
+                                onOpenSettings: onOpenSettings,
+                                accessibilityId: "ipad-collapsed-hub-switcher"
+                            ) {
                                 ConnectionBadgeCapsule(
                                     hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
                                     status: store.connectionStatus,
                                     pendingCount: store.snapshot.inbox.actionableCount,
                                     inNativeToolbar: true
                                 )
+                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("ipad-collapsed-hub-switcher")
 
                             Button {
                                 Haptics.light()
@@ -151,7 +202,7 @@ struct iPadCockpitView: View {
         .navigationSplitViewStyle(.balanced)
         .tint(NousTheme.accent)
         .background {
-            // Hardware keyboard shortcuts: ⌘N New Session, ⌘K Switch Hub, ⌘1/2/3 Tabs, ⌘R Refresh, ⇧⌘V Voice, Esc Dismiss
+            // Hardware keyboard shortcuts: ⌘N New Session, ⌘K Switch Hub, ⌘\ Toggle Full Width, ⌘1/2/3 Tabs, ⌘R Refresh, ⇧⌘V Voice, Esc Dismiss
             Group {
                 Button("") {
                     handleCommandNNewSession()
@@ -163,6 +214,11 @@ struct iPadCockpitView: View {
                     onOpenHubSwitcher()
                 }
                 .keyboardShortcut("k", modifiers: .command)
+
+                Button("") {
+                    toggleFullWidthDetail()
+                }
+                .keyboardShortcut("\\", modifiers: .command)
 
                 Button("") {
                     Haptics.selection()
@@ -244,10 +300,13 @@ struct iPadCockpitView: View {
                         Spacer(minLength: 4)
                     }
 
-                    Button {
-                        Haptics.light()
-                        onOpenHubSwitcher()
-                    } label: {
+                    HubSwitcherMenu(
+                        store: store,
+                        onOpenPair: onOpenPairHub,
+                        onOpenManageHubs: onOpenHubSwitcher,
+                        onOpenSettings: onOpenSettings,
+                        accessibilityId: "ipad-sidebar-hub-switcher"
+                    ) {
                         HStack(spacing: 8) {
                             ConnectionBadgeCapsule(
                                 hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
@@ -257,9 +316,10 @@ struct iPadCockpitView: View {
                             )
                             Spacer(minLength: 0)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("ipad-sidebar-hub-switcher")
                 }
                 .padding(.vertical, 4)
                 .listRowBackground(Color.clear)
