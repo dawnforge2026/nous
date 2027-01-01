@@ -156,9 +156,11 @@ public extension MultiHubStore {
 
     @discardableResult
     func fetchSessionQueue(sessionId: String) async -> SessionQueueState? {
+        #if DEBUG
         if isShowcaseMode {
             return sessionQueue(for: sessionId)
         }
+        #endif
         guard let engine = activeEngine else { return nil }
         do {
             let queue = try await engine.fetchSessionQueue(sessionId: sessionId)
@@ -182,6 +184,7 @@ public extension MultiHubStore {
         let trimmed = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             var current = sessionQueue(for: sessionId)
@@ -205,6 +208,7 @@ public extension MultiHubStore {
             sessionQueuesBySessionId[sessionId] = current
             return true
         }
+        #endif
 
         guard let engine = activeEngine else { return false }
         do {
@@ -226,6 +230,7 @@ public extension MultiHubStore {
 
     @discardableResult
     func deleteQueuedTurn(sessionId: String, itemId: String) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             let current = sessionQueue(for: sessionId)
             let remaining = current.items
@@ -252,6 +257,7 @@ public extension MultiHubStore {
             )
             return true
         }
+        #endif
 
         guard let engine = activeEngine else { return false }
         do {
@@ -267,10 +273,12 @@ public extension MultiHubStore {
 
     @discardableResult
     func clearSessionQueue(sessionId: String) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             sessionQueuesBySessionId[sessionId] = .empty(sessionId: sessionId)
             return true
         }
+        #endif
         guard let engine = activeEngine else { return false }
         do {
             let res = try await engine.clearSessionQueue(sessionId: sessionId)
@@ -285,6 +293,7 @@ public extension MultiHubStore {
 
     @discardableResult
     func promoteQueuedTurnToSteer(sessionId: String, itemId: String) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             let current = sessionQueue(for: sessionId)
             guard let target = current.items.first(where: { $0.id == itemId }) else {
@@ -315,6 +324,7 @@ public extension MultiHubStore {
             _ = await sendTurnOrSteer(sessionId: sessionId, text: target.userPrompt, artifacts: target.artifacts)
             return true
         }
+        #endif
 
         guard let engine = activeEngine else { return false }
         do {
@@ -333,6 +343,7 @@ public extension MultiHubStore {
 
     @discardableResult
     func resumeSessionQueue(sessionId: String, cwd: String? = nil) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             let current = sessionQueue(for: sessionId)
             sessionQueuesBySessionId[sessionId] = SessionQueueState(
@@ -343,6 +354,7 @@ public extension MultiHubStore {
             )
             return true
         }
+        #endif
 
         guard let engine = activeEngine else { return false }
         do {

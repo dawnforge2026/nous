@@ -5,7 +5,6 @@ import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import {
   useSessionHasLiveThinking,
   useSessionLiveRate,
-  useSessionLiveStream,
   useSessionLiveText,
   useSessionLiveThinking,
 } from "../../lib/live-stream-store.js";
@@ -15,11 +14,7 @@ import {
 } from "../../lib/stream-rate.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import { ThinkingBlock } from "./ToolTimelineGroup.js";
-import {
-  mergeLiveThinkingSnapshot,
-  resolveRetainedLiveBuffers,
-  type RetainedLiveSnapshot,
-} from "./useConversationStream.js";
+import { mergeLiveThinkingSnapshot } from "./useConversationStream.js";
 
 /**
  * Isolated 250ms live running stopwatch hook scoped strictly to the streaming turn leaf.
@@ -86,154 +81,6 @@ export interface ActiveLiveLeafParams {
   liveThinkingOverride?: string;
   liveStreamRateOverride?: LiveStreamRateSnapshot | null;
   onLiveStreamFrame?: () => void;
-}
-
-/**
- * Leaf-scoped subscription to 60fps `liveText` / `liveThinking` / `liveStreamRate` deltas,
- * preserving anti-white-flash retained buffers across transient WS-clear / durable-hydration handoffs.
- */
-export function useActiveLiveLeaf({
-  sessionId,
-  useLiveStore,
-  isRunning,
-  lastTurn,
-  hasOptimisticMsg,
-  replayedLiveThinking = "",
-  liveTextOverride,
-  liveThinkingOverride,
-  liveStreamRateOverride,
-  onLiveStreamFrame,
-}: ActiveLiveLeafParams): {
-  effectiveLiveText: string;
-  effectiveLiveThinking: string;
-  effectiveLiveStreamRate: LiveStreamRateSnapshot | null;
-} {
-  const storeLive = useSessionLiveStream(useLiveStore ? sessionId : null);
-  const liveText = useLiveStore ? storeLive.liveText : (liveTextOverride ?? "");
-  const liveThinking = useLiveStore ? storeLive.liveThinking : (liveThinkingOverride ?? "");
-  const liveStreamRate = useLiveStore
-    ? storeLive.liveStreamRate
-    : (liveStreamRateOverride ?? null);
-
-  const isLastTurnSettled = Boolean(
-    lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
-  );
-  const currentLastTurnIdx = lastTurn ? lastTurn.turnIndex : null;
-
-  const rawLiveThinking = useMemo(
-    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : liveThinking),
-    [isRunning, replayedLiveThinking, liveThinking],
-  );
-
-  const retainedRef = useRef<RetainedLiveSnapshot | null>(null);
-  const [retainedState, setRetainedState] = useState<RetainedLiveSnapshot | null>(null);
-
-  const prevRetained = retainedRef.current;
-  const prevMatchesTurn = Boolean(
-    prevRetained &&
-      prevRetained.sessionId === sessionId &&
-      !hasOptimisticMsg &&
-      !isLastTurnSettled &&
-      !(
-        prevRetained.turnIndex !== null &&
-        currentLastTurnIdx !== null &&
-        currentLastTurnIdx !== prevRetained.turnIndex
-      ),
-  );
-  if (!prevMatchesTurn && prevRetained !== null) {
-    retainedRef.current = null;
-  }
-  if (!isLastTurnSettled && !hasOptimisticMsg && (liveText || rawLiveThinking)) {
-    const base = retainedRef.current;
-    const sameBase = Boolean(base && base.sessionId === sessionId);
-    retainedRef.current = {
-      sessionId,
-      turnIndex: currentLastTurnIdx,
-      text: liveText || (sameBase ? base!.text : ""),
-      thinking: rawLiveThinking || (sameBase ? base!.thinking : ""),
-    };
-  }
-
-  const effectiveRetainedSnapshot = retainedRef.current ?? retainedState;
-  const {
-    effectiveLiveText,
-    effectiveLiveThinking,
-    shouldClearRetained,
-  } = useMemo(
-    () =>
-      resolveRetainedLiveBuffers({
-        activeStreamSessionId: sessionId,
-        lastTurn,
-        hasOptimisticMsg,
-        liveText,
-        liveThinking: rawLiveThinking,
-        retained: effectiveRetainedSnapshot,
-      }),
-    [sessionId, lastTurn, hasOptimisticMsg, liveText, rawLiveThinking, effectiveRetainedSnapshot],
-  );
-
-  const hasActiveLiveChunks = Boolean(liveText || rawLiveThinking);
-
-  useEffect(() => {
-    const snap = retainedRef.current;
-    // During active streaming, keep the latest snapshot strictly in `retainedRef` without
-    // calling `setRetainedState` on every delta chunk (prevents 120Hz double-renders).
-    // Commit retained fallback state ONLY when transitioning from active live stream to
-    // empty/idle so durable-hydration handoffs stay zero-white-flash and arm the 8s cleanup timer.
-    if (hasActiveLiveChunks) {
-      return;
-    }
-    if (snap && !isLastTurnSettled && !hasOptimisticMsg) {
-      setRetainedState((prev) => {
-        if (
-          prev &&
-          prev.sessionId === snap.sessionId &&
-          prev.turnIndex === snap.turnIndex &&
-          prev.text === snap.text &&
-          prev.thinking === snap.thinking
-        ) {
-          return prev;
-        }
-        return snap;
-      });
-      return;
-    }
-    if (shouldClearRetained && retainedState !== null) {
-      retainedRef.current = null;
-      setRetainedState(null);
-    }
-  }, [
-    sessionId,
-    isLastTurnSettled,
-    currentLastTurnIdx,
-    hasActiveLiveChunks,
-    hasOptimisticMsg,
-    shouldClearRetained,
-    retainedState,
-  ]);
-
-  useEffect(() => {
-    if (!retainedState || isRunning || liveText || rawLiveThinking) return;
-    const timer = window.setTimeout(() => {
-      retainedRef.current = null;
-      setRetainedState(null);
-    }, 8_000);
-    return () => window.clearTimeout(timer);
-  }, [retainedState, isRunning, liveText, rawLiveThinking]);
-
-  // Keep bottom-pinned scroll container following new streaming lines without re-rendering parents
-  useEffect(() => {
-    if (!onLiveStreamFrame) return;
-    if (effectiveLiveText || effectiveLiveThinking) {
-      onLiveStreamFrame();
-    }
-  }, [effectiveLiveText, effectiveLiveThinking, onLiveStreamFrame]);
-
-  return {
-    effectiveLiveText,
-    effectiveLiveThinking,
-    effectiveLiveStreamRate: liveStreamRate,
-  };
 }
 
 /**

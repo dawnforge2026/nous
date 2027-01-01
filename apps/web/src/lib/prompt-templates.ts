@@ -44,7 +44,6 @@ export interface PromptTemplateRenderResult {
 
 export const PROMPT_TEMPLATES_CHANGED_EVENT = "nous:prompt-templates-changed";
 export const OPEN_TEMPLATE_MANAGER_EVENT = "nous:open-template-manager";
-export const TOGGLE_GLOBAL_SEARCH_EVENT = "nous:toggle-global-search";
 
 export interface OpenTemplateManagerDetail {
   mode?: "list" | "create";

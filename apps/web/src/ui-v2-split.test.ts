@@ -5,13 +5,6 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.hoisted(() => {
-  // `@xterm/addon-fit` UMD bundle references `self` at module evaluation time in Node Vitest.
-  if (typeof globalThis.self === "undefined") {
-    (globalThis as unknown as Record<string, unknown>).self = globalThis;
-  }
-});
-
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { RightInspector } from "./components/RightInspector.js";
 import { ChildReportCard } from "./components/conversation/ChildReportCard.js";

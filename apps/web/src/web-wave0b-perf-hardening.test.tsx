@@ -222,7 +222,8 @@ describe("Wave 0B · Cold-Boot Bundle Splitting, Route ErrorBoundary & 60fps Per
 
     // 4. ActiveLiveTurnSlot avoids setRetainedState during active streaming
     const liveSlotSrc = readSrc("components/conversation/ActiveLiveTurnSlot.tsx");
-    expect(liveSlotSrc).toContain("if (hasActiveLiveChunks)");
+    expect(liveSlotSrc).toContain("function useRetainedLiveStringSlice");
+    expect(liveSlotSrc).toContain("if (value) return;");
 
     // 5. useConversationStream throttles anchor capture via rAF & debounces scroll persistence
     const streamSrc = readSrc("components/conversation/useConversationStream.ts");

@@ -76,7 +76,7 @@ export function buildSandboxedVisualSrcDoc(
   const surface = isDark ? "#181c24" : "#f8fafc";
   const accent = isDark ? "#60a5fa" : "#1d4ed8";
 
-  const safeIdJson = JSON.stringify(cardId);
+  const safeIdJson = JSON.stringify(cardId).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en" data-theme="${theme}">
 <head>

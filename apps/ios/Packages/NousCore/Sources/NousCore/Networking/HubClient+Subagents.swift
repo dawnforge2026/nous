@@ -101,9 +101,11 @@ public extension MultiHubStore {
         sessionId: String,
         turnIndex: Int? = nil
     ) async throws -> SessionSubagentsResponse {
+        #if DEBUG
         if isShowcaseMode {
             return SessionSubagentsResponse(sessionId: sessionId, subagents: [])
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Hub is offline")
         }
@@ -120,6 +122,7 @@ public extension MultiHubStore {
         afterSeq: Int? = nil,
         tail: Int? = nil
     ) async throws -> SubagentEventsResponse {
+        #if DEBUG
         if isShowcaseMode {
             return SubagentEventsResponse(
                 sessionId: sessionId,
@@ -131,6 +134,7 @@ public extension MultiHubStore {
                 errorCount: 0
             )
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Hub is offline")
         }

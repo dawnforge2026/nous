@@ -156,12 +156,6 @@ export const CHILD_REFRESH_FALLBACK_COOLDOWN_MS = 2000;
 export const TRACE_REFRESH_THROTTLE_MS = 1800;
 const SESSION_ID_RE = /\b(sess_[a-zA-Z0-9_-]+)\b/g;
 
-export function defaultShellForPlatform(platform?: string): string {
-  if (platform === "win32") return "pwsh";
-  if (platform === "darwin") return "zsh";
-  return "bash";
-}
-
 export function getTerminalStateBadgeMeta(state?: string): {
   label: string;
   badgeClass: string;

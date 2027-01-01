@@ -1924,6 +1924,7 @@ struct SideChatSheetView: View {
                     updateSidechatStatus(sidechatId: detail.sidechat.id, status: "running")
                 }
                 await loadEventsAndTrackActiveTurn(sidechatId: detail.sidechat.id)
+                #if DEBUG
                 if store.isShowcaseMode && !refs.isEmpty {
                     let optimistic = makeOptimisticUserEvent(
                         sessionId: detail.sidechat.id,
@@ -1936,6 +1937,7 @@ struct SideChatSheetView: View {
                     paginationBySidechat[detail.sidechat.id] = state
                     scrollController.requestScrollToBottom(animated: !reduceMotion)
                 }
+                #endif
             }
         } catch {
             draftPrompt = rawPrompt

@@ -1142,6 +1142,7 @@ struct SessionInspectorSheetView: View {
     private func triggerShareMarkdown(_ session: SessionSummary) {
         guard !isExportingShare else { return }
         Haptics.light()
+        #if DEBUG
         if store.isShowcaseMode {
             pendingSharePayload = LazySharePayload(
                 subject: session.displayTitle,
@@ -1149,6 +1150,7 @@ struct SessionInspectorSheetView: View {
             )
             return
         }
+        #endif
         isExportingShare = true
         Task {
             let md: String
@@ -1180,7 +1182,9 @@ struct SessionInspectorSheetView: View {
     }
 
     private func loadPushMuteState() async {
+        #if DEBUG
         guard !store.isShowcaseMode else { return }
+        #endif
         if let res = try? await store.fetchPushChannel(), let channel = res.channel {
             isPushMuted = channel.mutedSessionIds.contains(sessionId)
         }
@@ -1192,9 +1196,11 @@ struct SessionInspectorSheetView: View {
         let previous = isPushMuted
         isPushMuted = next
         pushMuteError = nil
+        #if DEBUG
         if store.isShowcaseMode {
             return
         }
+        #endif
         isUpdatingPushMute = true
         Task {
             do {

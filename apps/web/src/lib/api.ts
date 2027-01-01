@@ -1,10 +1,325 @@
+import type {
+  AcpAuthStatusState,
+  AcpExtensionEventPayload,
+  AcpExtensionKind,
+  AcpPermissionPolicy,
+  AgentAnomalyKind,
+  AgentAnomalySeverity,
+  AgentAnomalyStatus,
+  ApprovalGrantRecord,
+  ApprovalGrantScopeKind,
+  ApprovalRiskTier,
+  ApprovalSource,
+  Arch,
+  BrowserFlowRunResult,
+  BrowserFlowRunStatus,
+  BrowserProfileMeta,
+  BrowserProfileMetaUpsert,
+  BrowserSsoHealth,
+  BrowserSsoStatus,
+  BrowserStreamMode,
+  BrowserTabLease,
+  BrowserTabOwner,
+  BrowserTakeoverOrigin,
+  BrowserTakeoverStatus,
+  BulkSessionSkipReason,
+  BulkSessionsAction,
+  CanonicalApprovalDecision,
+  ChannelNonOwnerMode,
+  CircuitBreakerState,
+  CliInstallSource,
+  CliUpdateStatus,
+  ClientDevicePlatform,
+  ClientDeviceStatus,
+  CostBudgetAction,
+  CostBudgetScopeType,
+  CostBudgetWindow,
+  CowStrategy,
+  CustomQuotaScope,
+  DecisionGrantBundleItem,
+  DecisionOption,
+  DecisionStatus,
+  DesktopCuaActionName,
+  DesktopCuaFocusPolicy,
+  DesktopCuaPermissionState,
+  DesktopCuaScrollDirection,
+  DesktopCuaSensitiveCategory,
+  EffortLevel,
+  ExternalDelegationStatus,
+  ExternalDelegationWakePolicy,
+  FailoverErrorClass,
+  FailoverPolicy,
+  FallbackProviderTarget,
+  GlobalSearchEntityType,
+  GlobalSearchHitType,
+  GuardHookDecision,
+  HookDryRunEffectiveDecision,
+  HookDryRunMatchAction,
+  HookEventName,
+  HookKind,
+  HookRunOutcome,
+  InvariantGuardAction,
+  InvariantGuardMatchKind,
+  KnowledgeHealthGrade,
+  MatchedInvariantGuard,
+  McpToolGroup,
+  MemoryCardCategory,
+  MemoryCardScope,
+  MemoryConsolidationRunStatus,
+  NativeSlashCommandAction,
+  NativeSlashCommandTier,
+  NodeStatus,
+  ObservatoryLatencyCategory,
+  ObservatoryRange,
+  OsSandboxKind,
+  PermissionLevel,
+  PlanEntryPriority,
+  PlanEntryStatus,
+  Platform,
+  ProviderFailoverEventPayload,
+  ProviderFailoverMode,
+  ProviderHealthEntry,
+  ProviderModeSemantic,
+  ProviderNativeCapabilitiesSource,
+  QueuedTurnItem,
+  QueuedTurnStatus,
+  QuotaDataSource,
+  QuotaStatus,
+  RecipeInputField,
+  RecipeInputFieldType,
+  RecipeStage,
+  RecipeStageContextMode,
+  RecipeStageFederationSpec,
+  RecipeStageFlowRef,
+  RecipeStageInput,
+  RecipeStageKind,
+  RecipeStageLoopBack,
+  RecipeStageRaceSpec,
+  RecipeStageWorktreePolicy,
+  RepoFileEntry,
+  SanitizedVisualGroundingConfig,
+  SessionArchivePreview,
+  SessionContextMode,
+  SessionDerivedState,
+  SessionEdgeKind,
+  SessionExportFormat,
+  SessionForkStrategy,
+  SessionPermissionMode,
+  SessionPlanSource,
+  SessionQueueState,
+  SessionRaceIsolationMode,
+  SessionRaceLaneStatus,
+  SessionRaceStatus,
+  SessionStatus,
+  SessionWorkspaceLiveGit,
+  SessionWorkspaceOrigin,
+  SkillDraftMode,
+  SkillDraftSourceKind,
+  SteerStrategy,
+  SyncEntityType,
+  TaskTraceAnomalyCode,
+  TerminalAgentState,
+  TerminalAttentionStatus,
+  TokenQuadrant,
+  ToolCategory,
+  UiWsEphemeralMode,
+  VisualGroundingBackend,
+  VisualGroundingBaseUrlValidation,
+  VisualGroundingConfig,
+  VisualGroundingConfigInput,
+  VisualGroundingCropHint,
+  VisualGroundingErrorCode,
+  VisualGroundingErrorResult,
+  VisualGroundingLocalOcrCapabilities,
+  VisualGroundingLogicalSize,
+  VisualGroundingNormBox,
+  VisualGroundingNormPoint,
+  VisualGroundingPoint,
+  VisualGroundingProvider,
+  VisualGroundingRequest,
+  VisualGroundingRequestInput,
+  VisualGroundingResponse,
+  VisualGroundingResult,
+  VisualGroundingSizePx,
+  WorkflowRecipe,
+  WorkflowRecipeRecord,
+  WorkflowRun,
+  WorkflowRunOrigin,
+  WorkflowRunStatus,
+  WorkflowStageRun,
+  WorkflowStageRunStatus,
+  WorkstreamPhase,
+  WorkstreamSearchMatchSource,
+  WorkstreamStatus,
+  WorktreeRecordStatus,
+  WorktreeStageAction,
+  WorktreeStatusFile,
+} from "@nous/protocol";
+
+export type {
+  AcpAuthStatusState,
+  AcpExtensionEventPayload,
+  AcpExtensionKind,
+  AcpPermissionPolicy,
+  AgentAnomalyKind,
+  AgentAnomalySeverity,
+  AgentAnomalyStatus,
+  ApprovalGrantRecord,
+  ApprovalGrantScopeKind,
+  ApprovalRiskTier,
+  ApprovalSource,
+  Arch,
+  BrowserFlowRunResult,
+  BrowserFlowRunStatus,
+  BrowserProfileMeta,
+  BrowserProfileMetaUpsert,
+  BrowserSsoHealth,
+  BrowserSsoStatus,
+  BrowserStreamMode,
+  BrowserTabLease,
+  BrowserTabOwner,
+  BrowserTakeoverOrigin,
+  BrowserTakeoverStatus,
+  BulkSessionSkipReason,
+  BulkSessionsAction,
+  CanonicalApprovalDecision,
+  ChannelNonOwnerMode,
+  CircuitBreakerState,
+  CliInstallSource,
+  CliUpdateStatus,
+  ClientDevicePlatform,
+  ClientDeviceStatus,
+  CostBudgetAction,
+  CostBudgetScopeType,
+  CostBudgetWindow,
+  CowStrategy,
+  CustomQuotaScope,
+  DecisionGrantBundleItem,
+  DecisionOption,
+  DecisionStatus,
+  DesktopCuaActionName,
+  DesktopCuaFocusPolicy,
+  DesktopCuaPermissionState,
+  DesktopCuaScrollDirection,
+  DesktopCuaSensitiveCategory,
+  EffortLevel,
+  ExternalDelegationStatus,
+  ExternalDelegationWakePolicy,
+  FailoverErrorClass,
+  FailoverPolicy,
+  FallbackProviderTarget,
+  GlobalSearchEntityType,
+  GlobalSearchHitType,
+  GuardHookDecision,
+  HookDryRunEffectiveDecision,
+  HookDryRunMatchAction,
+  HookEventName,
+  HookKind,
+  HookRunOutcome,
+  InvariantGuardAction,
+  InvariantGuardMatchKind,
+  KnowledgeHealthGrade,
+  MatchedInvariantGuard,
+  McpToolGroup,
+  MemoryCardCategory,
+  MemoryCardScope,
+  MemoryConsolidationRunStatus,
+  NativeSlashCommandAction,
+  NativeSlashCommandTier,
+  NodeStatus,
+  ObservatoryLatencyCategory,
+  ObservatoryRange,
+  OsSandboxKind,
+  PermissionLevel,
+  PlanEntryPriority,
+  PlanEntryStatus,
+  Platform,
+  ProviderFailoverEventPayload,
+  ProviderFailoverMode,
+  ProviderHealthEntry,
+  ProviderModeSemantic,
+  ProviderNativeCapabilitiesSource,
+  QueuedTurnItem,
+  QueuedTurnStatus,
+  QuotaDataSource,
+  QuotaStatus,
+  RecipeInputField,
+  RecipeInputFieldType,
+  RecipeStage,
+  RecipeStageContextMode,
+  RecipeStageFederationSpec,
+  RecipeStageFlowRef,
+  RecipeStageInput,
+  RecipeStageKind,
+  RecipeStageLoopBack,
+  RecipeStageRaceSpec,
+  RecipeStageWorktreePolicy,
+  RepoFileEntry,
+  SanitizedVisualGroundingConfig,
+  SessionArchivePreview,
+  SessionContextMode,
+  SessionDerivedState,
+  SessionEdgeKind,
+  SessionExportFormat,
+  SessionForkStrategy,
+  SessionPermissionMode,
+  SessionPlanSource,
+  SessionQueueState,
+  SessionRaceIsolationMode,
+  SessionRaceLaneStatus,
+  SessionRaceStatus,
+  SessionStatus,
+  SessionWorkspaceLiveGit,
+  SessionWorkspaceOrigin,
+  SkillDraftMode,
+  SkillDraftSourceKind,
+  SteerStrategy,
+  SyncEntityType,
+  TaskTraceAnomalyCode,
+  TerminalAgentState,
+  TerminalAttentionStatus,
+  TokenQuadrant,
+  ToolCategory,
+  UiWsEphemeralMode,
+  VisualGroundingBackend,
+  VisualGroundingBaseUrlValidation,
+  VisualGroundingConfig,
+  VisualGroundingConfigInput,
+  VisualGroundingCropHint,
+  VisualGroundingErrorCode,
+  VisualGroundingErrorResult,
+  VisualGroundingLocalOcrCapabilities,
+  VisualGroundingLogicalSize,
+  VisualGroundingNormBox,
+  VisualGroundingNormPoint,
+  VisualGroundingPoint,
+  VisualGroundingProvider,
+  VisualGroundingRequest,
+  VisualGroundingRequestInput,
+  VisualGroundingResponse,
+  VisualGroundingResult,
+  VisualGroundingSizePx,
+  WorkflowRecipe,
+  WorkflowRecipeRecord,
+  WorkflowRun,
+  WorkflowRunOrigin,
+  WorkflowRunStatus,
+  WorkflowStageRun,
+  WorkflowStageRunStatus,
+  WorkstreamPhase,
+  WorkstreamSearchMatchSource,
+  WorkstreamStatus,
+  WorktreeRecordStatus,
+  WorktreeStageAction,
+  WorktreeStatusFile,
+};
+
 import { classifyHubNetwork } from "./platform.js";
 import { formatRelativeTime as formatRelativeTimeCore, sanitizeSessionTitle } from "./rollover-chains.js";
 
 export type ThemePreference = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
 
-export type DesktopCuaPermissionState = "granted" | "denied" | "unknown";
 
 export interface DesktopCuaCapabilitiesSummary {
   available: boolean;
@@ -61,32 +376,6 @@ export interface NodeSummary {
 
 export type NodeRecord = NodeSummary;
 
-export type McpToolGroup =
-  | "core"
-  | "delegation"
-  | "workstream"
-  | "git"
-  | "browser"
-  | "computer"
-  | "mobile"
-  | "channel"
-  | "scheduling"
-  | "decisions"
-  | "lifecycle";
-
-export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
-  "core",
-  "delegation",
-  "workstream",
-  "git",
-  "browser",
-  "computer",
-  "mobile",
-  "channel",
-  "scheduling",
-  "decisions",
-  "lifecycle",
-];
 
 export const DEFAULT_MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
   "core",
@@ -101,38 +390,9 @@ export const DEFAULT_MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
   "decisions",
 ];
 
-export const MCP_TOOL_GROUP_META: Record<McpToolGroup, { label: string; description: string }> = {
-  core: { label: "Core", description: "知识检索、Skill 加载、草案提案、Bot/会话状态（始终包含）" },
-  delegation: { label: "Delegation", description: "多 Bot 委派与会话消息发送" },
-  workstream: { label: "Workstream", description: "事项容器、Brief 与按需文档读写" },
-  git: { label: "Git", description: "Worktree 列表、创建与清理" },
-  browser: { label: "Browser", description: "远端浏览器操控与人工接管" },
-  computer: { label: "Computer", description: "原生桌面 CUA 操控（需集群节点可用）" },
-  mobile: { label: "Mobile", description: "移动设备 CUA 操控（Android / iOS / HarmonyOS 模拟器与真机）" },
-  channel: { label: "Channel", description: "IM 外部通道消息外发（单次确认红线）" },
-  scheduling: { label: "Scheduling", description: "一次性延迟自唤醒定时器" },
-  decisions: { label: "Decisions", description: "结构化人工决策卡片 (nous_ask_decision)" },
-  lifecycle: {
-    label: "Lifecycle (Opt-In)",
-    description: "特权自升级/自重启 (nous_lifecycle_manage，默认关闭，需显式开启)",
-  },
-};
 
 export type ApprovalDecision = "allow_once" | "allow_session" | "reject";
-export type ApprovalRiskTier = "hard_l2" | "soft_l2";
-export type ApprovalGrantScopeKind = "lane" | "tree" | "bot";
 
-export interface ApprovalGrantRecord {
-  id: string;
-  scopeKind: ApprovalGrantScopeKind;
-  scopeId: string;
-  botId?: string | null;
-  matchedRule: string;
-  targetScope: string;
-  grantedBy: string;
-  createdAt: number;
-  expiresAt?: number | null;
-}
 
 export interface McpKeyValueEntry {
   name: string;
@@ -198,7 +458,6 @@ export interface CronRunsResponse {
   runs: CronRunHistoryItem[];
 }
 
-export type SessionPermissionMode = "full_access" | "auto_edit" | "ask" | "read_only";
 
 export const SESSION_PERMISSION_MODES: readonly SessionPermissionMode[] = [
   "full_access",
@@ -350,10 +609,6 @@ export interface BotSummary {
   updatedAt?: number;
 }
 
-export type SessionContextMode = "standard" | "minimal";
-
-export type PlanEntryStatus = "pending" | "in_progress" | "completed";
-export type PlanEntryPriority = "high" | "medium" | "low";
 
 export interface PlanEntry {
   content: string;
@@ -362,7 +617,6 @@ export interface PlanEntry {
   activeForm?: string;
 }
 
-export type SessionPlanSource = "acp" | "tool" | "system";
 
 export interface SessionPlanSnapshot {
   planId?: string;
@@ -375,28 +629,6 @@ export interface SessionPlanSnapshot {
   priorCompletedSummaries?: string[];
 }
 
-export type SessionDerivedState =
-  | "running"
-  | "needs_you"
-  | "waiting_wakeup"
-  | "waiting_delegation"
-  | "idle"
-  | "error"
-  | "closed";
-
-export interface SessionArchivePreview {
-  sessionId: string;
-  chainSessionIds: string[];
-  running: boolean;
-  pendingWakeupsCount: number;
-  pendingDecisionsCount: number;
-  pendingApprovalsCount: number;
-  pendingTakeoversCount: number;
-  activeDelegationsCount: number;
-  hasRisks: boolean;
-}
-
-export type SessionEdgeKind = "root" | "delegation" | "rollover" | "fork" | "sidechat";
 
 export interface SidechatSummary {
   id: string;
@@ -420,7 +652,6 @@ export interface SidechatSummary {
   updatedAt: number;
 }
 
-export type SessionForkStrategy = "native_acp" | "continuity_brief";
 
 export interface SessionForkRequest {
   atTurn?: number;
@@ -542,13 +773,6 @@ export interface ProjectSummary {
   updatedAt: number;
 }
 
-export interface WorktreeStatusFile {
-  path: string;
-  origPath?: string;
-  stagedStatus: string;
-  unstagedStatus: string;
-  untracked: boolean;
-}
 
 export interface WorktreeStatus {
   worktreePath: string;
@@ -570,10 +794,6 @@ export interface WorktreeStatus {
   repoPath?: string;
 }
 
-export type WorkstreamStatus = "active" | "archived";
-export type WorkstreamPhase = "planning" | "in_progress" | "verifying" | "ready_to_archive";
-export type WorkstreamSearchMatchSource = "title" | "brief" | "doc" | "closure";
-export type WorktreeRecordStatus = "active" | "archived" | "cleaned";
 
 export const WORKSTREAM_PHASE_LABELS: Record<WorkstreamPhase, string> = {
   planning: "规划中",
@@ -772,28 +992,6 @@ export interface WorktreeCommitDiffResponse {
   byteSize: number;
 }
 
-export type WorktreeStageAction = "stage" | "unstage";
-
-export type SessionWorkspaceOrigin = "session" | "child" | "workstream";
-
-export interface SessionWorkspaceLiveGit {
-  exists: boolean;
-  currentBranch: string | null;
-  headOid?: string | null;
-  upstream?: string | null;
-  ahead: number;
-  behind: number;
-  aheadOfBase?: number | null;
-  behindOfBase?: number | null;
-  mergedIntoBase?: boolean | null;
-  baseRef: string | null;
-  dirtyCount: number;
-  stagedCount: number;
-  unstagedCount: number;
-  untrackedCount: number;
-  clean: boolean;
-  availableBaseRefs: string[];
-}
 
 export interface SessionWorkspaceSummary {
   sessionId: string;
@@ -833,12 +1031,6 @@ export interface SessionWorkspacesResponse {
   generatedAt: number;
 }
 
-export interface RepoFileEntry {
-  name: string;
-  path: string;
-  kind: "dir" | "file";
-  size?: number;
-}
 
 export interface RepoDirListing {
   relPath: string;
@@ -893,16 +1085,6 @@ export interface LatestUpdateFeedResponse {
   fetchedAt?: number;
 }
 
-export type TerminalAgentState =
-  | "running"
-  | "waiting_input"
-  | "needs_approval"
-  | "idle"
-  | "errored"
-  | "exited"
-  | "unknown";
-
-export type TerminalAttentionStatus = "open" | "replied" | "dismissed" | "resolved";
 
 export interface TerminalAttentionRecord {
   id: string;
@@ -1028,7 +1210,6 @@ export interface SessionEventsResponse {
   activeTurnStartedAt?: number | null;
 }
 
-export type UiWsEphemeralMode = "all" | "active_only" | "none";
 
 export interface UiWsSubscribeMessage {
   type: "subscribe";
@@ -1036,15 +1217,6 @@ export interface UiWsSubscribeMessage {
   ephemeralMode?: UiWsEphemeralMode;
 }
 
-export type SyncEntityType =
-  | "bot"
-  | "node"
-  | "session"
-  | "workstream"
-  | "approval"
-  | "decision"
-  | "takeover"
-  | "anomaly";
 
 export type SyncDeltaResponse =
   | {
@@ -1093,7 +1265,6 @@ export interface SessionHydrateResponse {
   pendingTakeovers?: BrowserTakeoverRecord[];
 }
 
-export type SkillDraftMode = "new" | "patch";
 
 export interface SkillDraftQualityReport {
   passed: boolean;
@@ -1174,60 +1345,6 @@ export interface FailedJobRecord {
   createdAt: number;
 }
 
-export type BrowserTabOwner = "bot" | "human" | "unmanaged";
-export type BrowserSsoStatus = "healthy" | "expired" | "error";
-export type BrowserTakeoverStatus =
-  | "waiting_human"
-  | "in_progress"
-  | "completed"
-  | "cancelled"
-  | "expired"
-  | "superseded";
-export type BrowserTakeoverOrigin = "bot_request" | "human_interrupt";
-export type BrowserStreamMode = "spectate" | "interactive";
-
-export interface BrowserTabLease {
-  leaseId: string;
-  profileId: string;
-  sessionId: string;
-  tabIndex: number;
-  url?: string;
-  createdAt: number;
-  targetId?: string;
-  lastUsedAt?: number;
-  owner?: BrowserTabOwner;
-  paused?: boolean;
-  takeoverId?: string | null;
-}
-
-export interface BrowserSsoHealth {
-  profileId: string;
-  status: BrowserSsoStatus;
-  currentUrl?: string;
-  checkedAt: number;
-  detail?: string;
-}
-
-export interface BrowserProfileMeta {
-  nodeId: string;
-  profileId: string;
-  checkUrl?: string | null;
-  loginUrlPattern?: string | null;
-  lastSsoStatus?: BrowserSsoStatus | null;
-  lastSsoUrl?: string | null;
-  lastSsoDetail?: string | null;
-  lastCheckedAt?: number | null;
-  updatedAt?: number;
-}
-
-export interface BrowserProfileMetaUpsert {
-  checkUrl?: string | null;
-  loginUrlPattern?: string | null;
-  lastSsoStatus?: BrowserSsoStatus | null;
-  lastSsoUrl?: string | null;
-  lastSsoDetail?: string | null;
-  lastCheckedAt?: number | null;
-}
 
 export interface BrowserProfileSummary {
   profileId: string;
@@ -1416,22 +1533,6 @@ export interface NodeDoctorSyncResult {
   durationMs?: number;
 }
 
-export type DecisionStatus = "pending" | "answered" | "dismissed" | "superseded";
-
-export interface DecisionGrantBundleItem {
-  matchedRule: string;
-  targetScope?: string;
-  ttlMs?: number;
-  label?: string;
-}
-
-export interface DecisionOption {
-  id: string;
-  label: string;
-  description?: string;
-  recommended?: boolean;
-  grantBundle?: DecisionGrantBundleItem[];
-}
 
 export interface DecisionRequestRecord {
   id: string;
@@ -1644,7 +1745,6 @@ export interface KnowledgeCombinedInvariantsWarning {
   maxCount: number;
 }
 
-export type KnowledgeHealthGrade = "A" | "B" | "C" | "D" | "F";
 
 export interface KnowledgeHealthKpis {
   draftApprovalYield: number | null;
@@ -1775,8 +1875,6 @@ export async function triggerKnowledgeReflectionRun(
   );
 }
 
-export type MemoryCardScope = "global" | "project" | "pack" | "bot";
-export type MemoryCardCategory = "preference" | "env" | "map" | "pitfall" | "decision";
 
 export interface MemoryCardRecord {
   scope: MemoryCardScope;
@@ -1876,7 +1974,6 @@ export interface MemoryCardPromoteResponse {
   draft: SkillDraftRecord;
 }
 
-export type MemoryConsolidationRunStatus = "succeeded" | "failed" | "skipped" | "noop";
 export type MemoryConsolidationDetailStatus =
   | "noop"
   | "applied"
@@ -1992,30 +2089,9 @@ export interface UploadedArtifactRef {
   downloadUrl?: string;
 }
 
-export type ToolCategory =
-  | "shell"
-  | "file_read"
-  | "file_edit"
-  | "mcp"
-  | "delegate"
-  | "subagent"
-  | "browser"
-  | "computer"
-  | "mobile"
-  | "other";
 
-export type ObservatoryLatencyCategory = ToolCategory | "approval_wait";
-
-export type ObservatoryRange = "today" | "24h" | "7d" | "30d" | "all";
 export type ObservatoryRangePreset = ObservatoryRange;
 
-export interface TokenQuadrant {
-  grossInput: number;
-  cachedInput: number;
-  uncachedInput: number;
-  output: number;
-  weightedCostUnits: number;
-}
 
 export interface LiveStepUsage {
   sessionId: string;
@@ -2104,11 +2180,6 @@ export interface TaskTraceEdge {
   rounds: TaskTraceEdgeRound[];
 }
 
-export type TaskTraceAnomalyCode =
-  | "L2_APPROVAL_WAIT"
-  | "HIGH_ROLLOVER"
-  | "LONG_TOOL_RUN"
-  | "SESSION_ERROR";
 
 export interface TaskTraceAnomaly {
   code: TaskTraceAnomalyCode;
@@ -2134,14 +2205,6 @@ export interface TaskTraceSummary {
   tokens: TokenQuadrant;
 }
 
-export type ExternalDelegationStatus =
-  | "pending"
-  | "running"
-  | "completed"
-  | "failed"
-  | "cancelled";
-
-export type ExternalDelegationWakePolicy = "immediate" | "wait_all";
 
 export interface ExternalDelegationRecord {
   id: string;
@@ -2636,13 +2699,6 @@ export function savePersistedThemePreference(pref: ThemePreference): void {
   }
 }
 
-export function loadPersistedTheme(): ResolvedTheme {
-  return resolveEffectiveTheme(loadPersistedThemePreference());
-}
-
-export function savePersistedTheme(theme: ThemePreference): void {
-  savePersistedThemePreference(theme);
-}
 
 export function defaultHubBaseUrl(): string {
   const saved = loadPersistedHubUrl();
@@ -3505,22 +3561,6 @@ export async function fetchSyncDelta(
   );
 }
 
-export async function fetchSessionSubagents(
-  hubUrl: string,
-  sessionId: string,
-  opts?: { turnIndex?: number; signal?: AbortSignal },
-): Promise<SessionSubagentsResponse> {
-  const qs = new URLSearchParams();
-  if (typeof opts?.turnIndex === "number" && Number.isFinite(opts.turnIndex) && opts.turnIndex >= 0) {
-    qs.set("turnIndex", String(Math.floor(opts.turnIndex)));
-  }
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  return await hubFetch<SessionSubagentsResponse>(
-    hubUrl,
-    `/api/v1/sessions/${encodeURIComponent(sessionId)}/subagents${suffix}`,
-    opts?.signal ? { signal: opts.signal } : undefined,
-  );
-}
 
 export async function fetchSubagentEvents(
   hubUrl: string,
@@ -3922,48 +3962,6 @@ export async function fetchSessionRolloverChain(
   );
 }
 
-export async function fetchSessionExternalDelegations(
-  hubUrl: string,
-  sessionId: string,
-  opts?: { scope?: "session" | "root"; signal?: AbortSignal },
-): Promise<{ externalDelegations: ExternalDelegationRecord[] }> {
-  const qs = opts?.scope ? `?scope=${encodeURIComponent(opts.scope)}` : "";
-  return await hubFetch<{ externalDelegations: ExternalDelegationRecord[] }>(
-    hubUrl,
-    `/api/v1/sessions/${encodeURIComponent(sessionId)}/external-delegations${qs}`,
-    opts?.signal ? { signal: opts.signal } : undefined,
-  );
-}
-
-export async function createSessionExternalDelegation(
-  hubUrl: string,
-  sessionId: string,
-  input: ExternalDelegationCreateInput,
-): Promise<ExternalDelegationCreateResponse> {
-  return await hubFetch<ExternalDelegationCreateResponse>(
-    hubUrl,
-    `/api/v1/sessions/${encodeURIComponent(sessionId)}/external-delegations`,
-    {
-      method: "POST",
-      body: JSON.stringify(input),
-    },
-  );
-}
-
-export async function updateExternalDelegation(
-  hubUrl: string,
-  id: string,
-  patch: ExternalDelegationUpdateInput,
-): Promise<{ delegation: ExternalDelegationRecord; wokeParent?: boolean; wokeSessionId?: string }> {
-  return await hubFetch<{
-    delegation: ExternalDelegationRecord;
-    wokeParent?: boolean;
-    wokeSessionId?: string;
-  }>(hubUrl, `/api/v1/external-delegations/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
-  });
-}
 
 export async function fetchObservatory(
   hubUrl: string,
@@ -4125,26 +4123,6 @@ export async function cancelBrowserTakeover(
   );
 }
 
-export async function fetchDecisions(
-  hubUrl: string,
-  filter?: {
-    status?: DecisionStatus | "all";
-    sessionId?: string;
-    botId?: string;
-    signal?: AbortSignal;
-  },
-): Promise<{ decisions: DecisionRequestRecord[] }> {
-  const qs = new URLSearchParams();
-  if (filter?.status) qs.set("status", filter.status);
-  if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
-  if (filter?.botId) qs.set("botId", filter.botId);
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  return await hubFetch<{ decisions: DecisionRequestRecord[] }>(
-    hubUrl,
-    `/api/v1/decisions${suffix}`,
-    filter?.signal ? { signal: filter.signal } : undefined,
-  );
-}
 
 export async function answerDecision(
   hubUrl: string,
@@ -4328,110 +4306,12 @@ export async function syncNodeDoctor(
   );
 }
 
-// ---------- Wave 2A: Provider Auto-Failover & ACP Extension Types / Helpers ----------
-
-export type FailoverErrorClass =
-  | "rate_limit"
-  | "quota_exhausted"
-  | "auth_expired"
-  | "service_unavailable"
-  | "provider_timeout"
-  | "process_crash"
-  | "user_abort"
-  | "permission_denied"
-  | "policy_blocked"
-  | "invalid_request"
-  | "unknown";
-
-export interface FallbackProviderTarget {
-  provider: string;
-  model: string;
-  effort?: "low" | "medium" | "high" | "xhigh";
-  priority?: number;
-}
-
-export interface FailoverPolicy {
-  enabled: boolean;
-  maxFailoversPerTurn: number;
-  cooldownMs: number;
-  failureThreshold: number;
-  retryableClasses: FailoverErrorClass[];
-}
-
-export type CircuitBreakerState = "closed" | "open" | "half_open";
-
-export interface ProviderHealthEntry {
-  nodeId: string;
-  provider: string;
-  model: string;
-  state: CircuitBreakerState;
-  consecutiveFailures: number;
-  failureThreshold: number;
-  cooldownMs: number;
-  lastErrorClass?: FailoverErrorClass | null;
-  lastErrorMessage?: string | null;
-  lastFailureAt?: number | null;
-  lastSuccessAt?: number | null;
-  openedAt?: number | null;
-  nextRetryAt?: number | null;
-}
 
 export interface ProviderHealthResponse {
   providers: ProviderHealthEntry[];
   generatedAt: number;
 }
 
-export type AcpExtensionKind = "compaction_update" | "quota_status" | "auth_status" | "vendor_ext";
-export type AcpAuthStatusState = "valid" | "expiring" | "expired" | "reauth_required" | "unknown";
-
-export interface AcpExtensionEventPayload {
-  kind: AcpExtensionKind;
-  method: string;
-  provider?: string;
-  status?: string;
-  summary?: string;
-  ephemeral?: boolean;
-  compactionId?: string;
-  tokensBefore?: number;
-  tokensAfter?: number;
-  quotaRemaining?: number;
-  quotaLimit?: number;
-  quotaResetAt?: string | number;
-  quotaExhausted?: boolean;
-  authState?: AcpAuthStatusState;
-  data?: unknown;
-  truncated?: boolean;
-  timestamp: number;
-}
-
-export type ProviderFailoverMode = "same_turn_retry" | "next_turn_handoff";
-
-export interface ProviderFailoverEventPayload {
-  fromProvider: string;
-  fromModel: string;
-  toProvider: string;
-  toModel: string;
-  toEffort?: "low" | "medium" | "high" | "xhigh";
-  errorClass: FailoverErrorClass;
-  reason: string;
-  mode: ProviderFailoverMode;
-  mutatingToolCalls: number;
-  attempt: number;
-  maxAttempts: number;
-  timestamp: number;
-}
-
-export async function fetchProviderHealth(
-  hubUrl: string,
-  filter?: { nodeId?: string; provider?: string; model?: string },
-): Promise<ProviderHealthResponse> {
-  const qs = new URLSearchParams();
-  if (filter?.nodeId) qs.set("nodeId", filter.nodeId);
-  if (filter?.provider) qs.set("provider", filter.provider);
-  if (filter?.model) qs.set("model", filter.model);
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  return await hubFetch<ProviderHealthResponse>(hubUrl, `/api/v1/providers/health${suffix}`);
-}
 
 export async function resetProviderCircuit(
   hubUrl: string,
@@ -4459,14 +4339,6 @@ export interface SessionBroadcastModelOverride {
   effort?: "low" | "medium" | "high" | "xhigh";
 }
 
-export type SessionRaceIsolationMode =
-  | "auto_isolated"
-  | "cow_clone"
-  | "new_worktree"
-  | "shared_readonly";
-
-export type SessionRaceStatus = "running" | "completed" | "decided" | "archived";
-export type SessionRaceLaneStatus = "active" | "eliminated" | "winner" | "failed";
 
 export interface SessionRaceTargetPayload {
   laneId?: string;
@@ -4679,20 +4551,6 @@ export async function broadcastSessions(
   });
 }
 
-export async function createRace(
-  hubUrl: string,
-  payload: SessionBroadcastRequestPayload,
-  opts?: { idempotencyKey?: string },
-): Promise<SessionBroadcastResponse> {
-  return await hubFetch<SessionBroadcastResponse>(hubUrl, "/api/v1/races", {
-    method: "POST",
-    headers: {
-      "x-caller-id": "web",
-      ...(opts?.idempotencyKey ? { "idempotency-key": opts.idempotencyKey } : {}),
-    },
-    body: JSON.stringify(payload),
-  });
-}
 
 export async function forkSessionToRace(
   hubUrl: string,
@@ -4916,20 +4774,6 @@ export async function forkSession(
   );
 }
 
-export async function cloneWorktreeCow(
-  hubUrl: string,
-  nodeId: string,
-  payload: WorktreeCloneCowRequest,
-): Promise<{ worktree: WorktreeRecord; clone: WorktreeCloneCowInfo }> {
-  return await hubFetch<{ worktree: WorktreeRecord; clone: WorktreeCloneCowInfo }>(
-    hubUrl,
-    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/clone-cow`,
-    {
-      method: "POST",
-      body: JSON.stringify(payload),
-    },
-  );
-}
 
 // ============================================================================
 // Git Ship Studio & Live Header Git/PR Status API Wrappers
@@ -4991,20 +4835,6 @@ export function dispatchWorktreeGitChanged(detail: WorktreeGitChangedDetail): vo
   window.dispatchEvent(new CustomEvent<WorktreeGitChangedDetail>(WORKTREE_GIT_CHANGED_EVENT, { detail }));
 }
 
-export async function fetchWorktreeStatusApi(
-  hubUrl: string,
-  nodeId: string,
-  worktreePath: string,
-  opts?: { repoPath?: string; baseRef?: string },
-): Promise<WorktreeStatus> {
-  const qs = new URLSearchParams({ worktreePath });
-  if (opts?.repoPath) qs.set("repoPath", opts.repoPath);
-  if (opts?.baseRef && opts.baseRef !== "HEAD") qs.set("baseRef", opts.baseRef);
-  return await hubFetch<WorktreeStatus>(
-    hubUrl,
-    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/status?${qs.toString()}`,
-  );
-}
 
 export async function commitWorktreeApi(
   hubUrl: string,
@@ -5078,30 +4908,6 @@ export async function fetchWorktreePrStatusApi(
   );
 }
 
-// ============================================================================
-// v0.9.0 Wave 2C: Native AgentOps Anomalies & Trajectory Friction Distillation
-// ============================================================================
-
-export type SkillDraftSourceKind =
-  | "manual"
-  | "explicit_friction"
-  | "trajectory_distill"
-  | "memory_promote"
-  | "sleep_reflection";
-
-export type AgentAnomalyKind =
-  | "TOOL_ERROR_LOOP"
-  | "TOOL_THRASHING"
-  | "CACHE_COLLAPSE"
-  | "TOKEN_BURN_SPIKE"
-  | "FAILOVER_STORM"
-  | "HIGH_ROLLOVER"
-  | "LONG_TOOL_RUN"
-  | "L2_APPROVAL_WAIT"
-  | "STALLED_RUN";
-
-export type AgentAnomalySeverity = "info" | "warning" | "critical";
-export type AgentAnomalyStatus = "open" | "acknowledged" | "resolved" | "dismissed";
 
 export interface AgentAnomalyRecord {
   id: string;
@@ -5261,30 +5067,6 @@ export async function distillSessionTrajectory(
   );
 }
 
-// ============================================================================
-// v0.9.0 Wave 3A: herdr-core Terminal Agent Attention Inbox APIs
-// ============================================================================
-
-export async function fetchTerminalAttention(
-  hubUrl: string,
-  filter?: {
-    status?: TerminalAttentionStatus | "all";
-    nodeId?: string;
-    limit?: number;
-    signal?: AbortSignal;
-  },
-): Promise<{ items: TerminalAttentionRecord[]; generatedAt: number }> {
-  const qs = new URLSearchParams();
-  if (filter?.status) qs.set("status", filter.status);
-  if (filter?.nodeId) qs.set("nodeId", filter.nodeId);
-  if (filter?.limit !== undefined) qs.set("limit", String(filter.limit));
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  return await hubFetch<{ items: TerminalAttentionRecord[]; generatedAt: number }>(
-    hubUrl,
-    `/api/v1/terminal-attention${suffix}`,
-    filter?.signal ? { signal: filter.signal } : undefined,
-  );
-}
 
 export async function replyTerminalAttention(
   hubUrl: string,
@@ -5332,8 +5114,7 @@ export type HubHookEventName =
   | "approval_decided"
   | "anomaly_detected"
   | "budget_threshold_reached";
-export type GuardHookDecision = "allow" | "deny" | "escalate_l2";
-export type HookRunOutcome = "allow" | "deny" | "escalate_l2" | "observed" | "timeout" | "error";
+
 
 export interface HookRunRecipeConfig {
   recipeSlug: string;
@@ -5413,15 +5194,6 @@ export interface HubHookUpdateInput {
   priority?: number;
 }
 
-export type HookDryRunEffectiveDecision = "allow" | "deny" | "require_l2" | "mutate";
-export type HookDryRunMatchAction =
-  | "allow"
-  | "deny"
-  | "require_l2"
-  | "mutate"
-  | "observe"
-  | "webhook_skipped"
-  | "local_skipped";
 
 export interface HubHookDryRunRequest {
   event: HubHookEventName;
@@ -5648,10 +5420,6 @@ export async function revokeRelayPeer(
   );
 }
 
-// ---------- Mobile Client Foundation: Per-Device QR Pairing & Device Management ----------
-
-export type ClientDevicePlatform = "ios" | "android" | "desktop" | "web";
-export type ClientDeviceStatus = "active" | "revoked";
 
 export interface DevicePushChannelSummary {
   deviceId: string;
@@ -6189,32 +5957,6 @@ export async function fetchFederationOverview(
   );
 }
 
-export async function fetchFederationDelegations(
-  hubUrl: string,
-  opts?: {
-    status?: ExternalDelegationStatus | "active" | "all";
-    limit?: number;
-    signal?: AbortSignal;
-  },
-): Promise<FederationDelegationsResponse> {
-  const params = new URLSearchParams();
-  if (opts?.status && opts.status !== "all") params.set("status", opts.status);
-  if (typeof opts?.limit === "number") params.set("limit", String(opts.limit));
-  const qs = params.toString() ? `?${params.toString()}` : "";
-  return await hubFetch<FederationDelegationsResponse>(
-    hubUrl,
-    `/api/v1/federation/delegations${qs}`,
-    opts?.signal ? { signal: opts.signal } : undefined,
-  );
-}
-
-// =========================================================================
-// Proactive AgentOps: USD Cost Budgets, Session Export & Delegation Batches
-// =========================================================================
-
-export type CostBudgetScopeType = "global" | "bot" | "workstream";
-export type CostBudgetWindow = "daily" | "monthly";
-export type CostBudgetAction = "warn" | "escalate_l2" | "block";
 
 export interface CostBudgetRecord {
   id: string;
@@ -6307,7 +6049,6 @@ export async function deleteCostBudget(
   );
 }
 
-export type SessionExportFormat = "markdown" | "jsonl" | "trace_bundle" | "html_report";
 
 export function buildSessionExportUrl(
   hubUrl: string,
@@ -6420,20 +6161,6 @@ export async function fetchSessionDelegationBatches(
   );
 }
 
-export async function fetchWorkstreamDelegationBatches(
-  hubUrl: string,
-  workstreamId: string,
-  opts?: { status?: "open" | "flushed" | "cancelled" | "all"; signal?: AbortSignal },
-): Promise<{ batches: DelegationBatchView[] }> {
-  const qs = new URLSearchParams();
-  if (opts?.status) qs.set("status", opts.status);
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  return await hubFetch<{ batches: DelegationBatchView[] }>(
-    hubUrl,
-    `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/delegation-batches${suffix}`,
-    opts?.signal ? { signal: opts.signal } : undefined,
-  );
-}
 
 export async function flushDelegationBatch(
   hubUrl: string,
@@ -6647,19 +6374,6 @@ export async function fetchMemoryConsolidations(
   }
 }
 
-export async function triggerMemoryConsolidation(
-  hubUrl: string,
-  body: { sessionId: string; reason?: string },
-): Promise<{ run: MemoryConsolidationRunRecord }> {
-  return await hubFetch<{ run: MemoryConsolidationRunRecord }>(
-    hubUrl,
-    "/api/v1/knowledge/memory/consolidate",
-    {
-      method: "POST",
-      body: JSON.stringify(body),
-    },
-  );
-}
 
 export async function runMemoryGc(
   hubUrl: string,
@@ -6671,20 +6385,6 @@ export async function runMemoryGc(
   });
 }
 
-// ============================================================================
-// Multi-Node Agent CLI Version Audit & Account-Safe Provider Quota Monitor
-// ============================================================================
-
-export type CliInstallSource =
-  | "native"
-  | "homebrew_cask"
-  | "homebrew_formula"
-  | "npm_global"
-  | "winget"
-  | "acp_package"
-  | "unknown";
-
-export type CliUpdateStatus = "up_to_date" | "outdated" | "unknown" | "not_installed" | "error";
 
 export interface CliUpdatePlan {
   runnable: boolean;
@@ -6751,26 +6451,6 @@ export interface CliUpdateResult {
   updatedAt: number;
 }
 
-export type QuotaDataSource =
-  | "official_cli"
-  | "official_rpc"
-  | "passive_session"
-  | "manual_oauth"
-  | "official_api"
-  | "custom_api"
-  | "custom_command";
-
-export type CustomQuotaScope = "hub" | "node";
-
-export type QuotaStatus =
-  | "ok"
-  | "passive_waiting"
-  | "unavailable"
-  | "rate_limited"
-  | "auth_error"
-  | "unsupported_by_node"
-  | "offline"
-  | "error";
 
 export interface QuotaWindow {
   id: string;
@@ -7101,16 +6781,6 @@ export async function testCustomQuotaProvider(
   );
 }
 
-// ─── ACP Provider-Native Slash Commands, Modes, Extra ConfigOptions & Compact ───────────────
-
-export type NativeSlashCommandTier = "workflow" | "info" | "skill" | "blocked";
-
-export type NativeSlashCommandAction =
-  | "mode_toggle"
-  | "immediate"
-  | "prompt_prefix"
-  | "nous_remap"
-  | "blocked";
 
 export interface ProviderSlashCommand {
   name: string;
@@ -7123,13 +6793,6 @@ export interface ProviderSlashCommand {
   targetModeId?: string | null;
 }
 
-export type ProviderModeSemantic =
-  | "default"
-  | "plan"
-  | "accept_edits"
-  | "auto"
-  | "bypass"
-  | "custom";
 
 export interface ProviderMode {
   id: string;
@@ -7164,7 +6827,6 @@ export interface SessionNativeGoalState {
   updatedAt?: number;
 }
 
-export type ProviderNativeCapabilitiesSource = "live" | "fallback";
 
 export interface ProviderCapabilityModelOption {
   id: string;
@@ -7262,23 +6924,6 @@ export async function setSessionNativeConfigOption(
   );
 }
 
-export type GlobalSearchEntityType =
-  | "sessions"
-  | "messages"
-  | "workstreams"
-  | "docs"
-  | "knowledge"
-  | "memory"
-  | "bookmarks";
-
-export type GlobalSearchHitType =
-  | "session"
-  | "message"
-  | "workstream"
-  | "doc"
-  | "knowledge"
-  | "memory"
-  | "bookmark";
 
 export interface GlobalSearchHitUnified {
   type: GlobalSearchHitType;
@@ -7312,9 +6957,6 @@ export interface TurnBookmarkDto {
   updatedAt: number;
 }
 
-export type BulkSessionsAction = "archive" | "unarchive" | "delete" | "add_tag" | "remove_tag";
-
-export type BulkSessionSkipReason = "ACTIVE_RUN" | "PENDING_APPROVAL" | "NOT_FOUND";
 
 export interface BulkSessionsRequestDto {
   sessionIds: string[];
@@ -7482,60 +7124,6 @@ export async function triggerSessionCompact(
   );
 }
 
-// ---------- Executable Multi-Step Workflow Recipes & Runs ----------
-
-export type RecipeInputFieldType = "string" | "number" | "boolean" | "select";
-
-export interface RecipeInputField {
-  key: string;
-  label: string;
-  type: RecipeInputFieldType;
-  required?: boolean;
-  defaultValue?: string;
-  options?: string[];
-  description?: string;
-}
-
-export interface RecipeStage {
-  id: string;
-  name: string;
-  botId?: string;
-  botSlug?: string;
-  promptTemplate: string;
-  contextMode?: "standard" | "minimal";
-  approvalGate?: boolean;
-  approvalPrompt?: string;
-  dependsOn?: string[];
-  maxRetries?: number;
-}
-
-export interface WorkflowRecipeRecord {
-  slug: string;
-  name: string;
-  description: string;
-  version?: number;
-  inputs: RecipeInputField[];
-  stages: RecipeStage[];
-  tags?: string[];
-  builtin?: boolean;
-  overridesBuiltin?: boolean;
-  path?: string;
-}
-
-export type WorkflowRunStatus =
-  | "running"
-  | "waiting_gate"
-  | "completed"
-  | "failed"
-  | "cancelled";
-
-export type WorkflowStageRunStatus =
-  | "pending"
-  | "running"
-  | "waiting_gate"
-  | "completed"
-  | "failed"
-  | "cancelled";
 
 export interface WorkflowStageRunRecord {
   stageId: string;
@@ -7583,17 +7171,6 @@ export async function fetchRecipes(
   );
 }
 
-export async function fetchRecipe(
-  hubUrl: string,
-  slug: string,
-  signal?: AbortSignal,
-): Promise<{ recipe: WorkflowRecipeRecord }> {
-  return await hubFetch<{ recipe: WorkflowRecipeRecord }>(
-    hubUrl,
-    `/api/v1/recipes/${encodeURIComponent(slug)}`,
-    signal ? { signal } : undefined,
-  );
-}
 
 export async function saveRecipe(
   hubUrl: string,
@@ -7666,17 +7243,6 @@ export async function fetchRecipeRuns(
   );
 }
 
-export async function fetchRecipeRun(
-  hubUrl: string,
-  runId: string,
-  signal?: AbortSignal,
-): Promise<{ run: WorkflowRunRecord }> {
-  return await hubFetch<{ run: WorkflowRunRecord }>(
-    hubUrl,
-    `/api/v1/recipe-runs/${encodeURIComponent(runId)}`,
-    signal ? { signal } : undefined,
-  );
-}
 
 export async function approveRecipeGate(
   hubUrl: string,
@@ -7708,16 +7274,6 @@ export async function cancelRecipeRun(
   );
 }
 
-// ---------- Desktop CUA Control Deck APIs ----------
-
-export type DesktopCuaSensitiveCategory =
-  | "password_manager"
-  | "security_agent"
-  | "terminal"
-  | "browser"
-  | "im_mail"
-  | "system_settings"
-  | "none";
 
 export interface DesktopCuaVerifiedAppIdentity {
   appId: string;
@@ -7829,20 +7385,6 @@ export interface DesktopCuaMaterializedScreenshot {
   captureBackend?: string;
 }
 
-export type DesktopCuaActionName =
-  | "click"
-  | "double_click"
-  | "right_click"
-  | "set_value"
-  | "type_text"
-  | "press_key"
-  | "scroll"
-  | "focus"
-  | "move_resize"
-  | "launch_app";
-
-export type DesktopCuaScrollDirection = "up" | "down" | "left" | "right";
-export type DesktopCuaFocusPolicy = "background_only" | "allow_focus";
 
 export interface DesktopCuaActionRequest {
   windowId?: string;
@@ -7965,9 +7507,6 @@ export async function runNodeComputerAction(
   );
 }
 
-// ---------- IM Channel Bridge Management Console APIs ----------
-
-export type ChannelNonOwnerMode = "read_only_l0" | "ignore";
 
 export interface ChannelAdapterStatusSummary {
   id: string;
@@ -8053,20 +7592,6 @@ export async function fetchSessionChannelBindings(
   );
 }
 
-export async function rebindChannelConversation(
-  hubUrl: string,
-  channelId: string,
-  body: { conversationKey: string; sessionId: string },
-): Promise<{ ok: true; binding: ChannelBindingSummary }> {
-  return await hubFetch<{ ok: true; binding: ChannelBindingSummary }>(
-    hubUrl,
-    `/api/v1/channels/${encodeURIComponent(channelId)}/bindings`,
-    {
-      method: "PUT",
-      body: JSON.stringify(body),
-    },
-  );
-}
 
 export async function unbindChannelConversation(
   hubUrl: string,
@@ -8111,28 +7636,6 @@ export async function updateChannelsConfig(
   );
 }
 
-// ---------- Session Follow-Up Prompt Queue ----------
-
-export type QueuedTurnStatus = "queued" | "dispatched" | "cancelled";
-
-export interface QueuedTurnItem {
-  id: string;
-  sessionId: string;
-  position: number;
-  userPrompt: string;
-  artifacts: UploadedArtifactRef[];
-  cwd?: string | null;
-  status: QueuedTurnStatus;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface SessionQueueState {
-  sessionId: string;
-  paused: boolean;
-  pauseReason: string | null;
-  items: QueuedTurnItem[];
-}
 
 export async function fetchSessionQueue(
   hubUrl: string,
@@ -8222,7 +7725,6 @@ export async function resumeSessionQueue(
   );
 }
 
-export type SteerStrategy = "auto" | "interrupt" | "followup";
 
 export async function promoteQueuedTurnToSteer(
   hubUrl: string,

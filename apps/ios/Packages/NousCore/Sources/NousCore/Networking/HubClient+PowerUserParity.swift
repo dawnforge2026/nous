@@ -453,9 +453,11 @@ public extension MultiHubStore {
         worktreePath: String? = nil,
         baseRef: String? = nil
     ) async throws -> SessionDiffResponse? {
+        #if DEBUG
         if isShowcaseMode {
             return Self.showcaseDiff(mode: mode, worktreePath: worktreePath)
         }
+        #endif
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
@@ -471,9 +473,11 @@ public extension MultiHubStore {
         sessionId: String,
         worktreePath: String? = nil
     ) async throws -> [SessionCheckpointRecord] {
+        #if DEBUG
         if isShowcaseMode {
             return Self.showcaseCheckpoints(sessionId: sessionId)
         }
+        #endif
         guard let engine = sharedEngine else {
             return []
         }
@@ -496,9 +500,11 @@ public extension MultiHubStore {
                 return false
             }
         }
+        #if DEBUG
         if isShowcaseMode {
             return true
         }
+        #endif
         guard let engine = sharedEngine else { return false }
         do {
             _ = try await engine.restoreSessionCheckpoint(
@@ -550,6 +556,7 @@ public extension MultiHubStore {
             }
         }
 
+        #if DEBUG
         if isShowcaseMode {
             let targetBranch = (branch?.isEmpty == false ? branch! : "feat/ios-wave3b2-overhaul")
             return WorktreeCommitAndPushResult(
@@ -566,6 +573,7 @@ public extension MultiHubStore {
                 )
             )
         }
+        #endif
 
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
@@ -590,9 +598,11 @@ public extension MultiHubStore {
     // MARK: 2. Fleet Provider Quota, Cost Budgets & CLI Versions
 
     func fetchFleetQuotaGlance(refreshCli: Bool = false) async -> FleetQuotaGlanceSnapshot {
+        #if DEBUG
         if isShowcaseMode {
             return Self.showcaseFleetQuotaGlance()
         }
+        #endif
         guard let engine = sharedEngine else {
             return FleetQuotaGlanceSnapshot()
         }
@@ -607,9 +617,11 @@ public extension MultiHubStore {
     }
 
     func refreshFleetProviderQuota() async -> ProviderQuotaResponse? {
+        #if DEBUG
         if isShowcaseMode {
             return Self.showcaseFleetQuotaGlance().quota
         }
+        #endif
         guard let engine = sharedEngine else { return nil }
         return try? await engine.refreshProviderQuota(force: true)
     }
@@ -617,9 +629,11 @@ public extension MultiHubStore {
     // MARK: 3. Contextual Side Chats
 
     func fetchSidechats(parentSessionId: String) async throws -> [SidechatSummary] {
+        #if DEBUG
         if isShowcaseMode {
             return Self.showcaseSidechats(parentSessionId: parentSessionId)
         }
+        #endif
         guard let engine = sharedEngine else { return [] }
         return try await engine.fetchSidechats(parentSessionId: parentSessionId)
     }
@@ -634,6 +648,7 @@ public extension MultiHubStore {
         canRun: Bool? = nil,
         permissionMode: String? = nil
     ) async throws -> SidechatDetailResponse {
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let effectiveMode = permissionMode ?? (canRun == false ? "read_only" : "full_access")
@@ -660,6 +675,7 @@ public extension MultiHubStore {
             )
             return SidechatDetailResponse(sidechat: created, session: nil)
         }
+        #endif
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
@@ -681,6 +697,7 @@ public extension MultiHubStore {
         sidechatId: String,
         permissionMode: String?
     ) async throws -> SidechatDetailResponse {
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let effective = permissionMode ?? "full_access"
@@ -701,6 +718,7 @@ public extension MultiHubStore {
                 )
             )
         }
+        #endif
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
@@ -721,12 +739,14 @@ public extension MultiHubStore {
         turnsLimit: Int? = 10,
         maxEvents: Int? = 600
     ) async throws -> SessionEventsResponse {
+        #if DEBUG
         if isShowcaseMode {
             if let beforeSeq, beforeSeq > 0 {
                 return SessionEventsResponse(session: nil, events: [], hasMore: false)
             }
             return Self.showcaseSidechatEvents(sidechatId: sidechatId)
         }
+        #endif
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
@@ -745,6 +765,7 @@ public extension MultiHubStore {
         prompt: String,
         artifacts: [ArtifactRef] = []
     ) async throws -> SubmitTurnResponse {
+        #if DEBUG
         if isShowcaseMode {
             return SubmitTurnResponse(
                 deduplicated: false,
@@ -756,6 +777,7 @@ public extension MultiHubStore {
                 generation: 1
             )
         }
+        #endif
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
@@ -771,6 +793,7 @@ public extension MultiHubStore {
     }
 
     private func setSidechatClosed(sidechatId: String, closed: Bool) async throws -> SidechatDetailResponse {
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             return SidechatDetailResponse(
@@ -787,6 +810,7 @@ public extension MultiHubStore {
                 )
             )
         }
+        #endif
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
@@ -797,7 +821,9 @@ public extension MultiHubStore {
     }
 
     func deleteSidechat(sidechatId: String) async throws {
+        #if DEBUG
         if isShowcaseMode { return }
+        #endif
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
@@ -810,7 +836,9 @@ public extension MultiHubStore {
         model: String,
         effort: String?
     ) async throws {
+        #if DEBUG
         if isShowcaseMode { return }
+        #endif
         guard let engine = sharedEngine else {
             throw HubTransportError.disconnected("Hub is not connected")
         }
@@ -827,9 +855,11 @@ public extension MultiHubStore {
     func searchGlobal(query: String, limit: Int = 30) async -> [GlobalSearchHit] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
+        #if DEBUG
         if isShowcaseMode {
             return showcaseGlobalSearch(query: q)
         }
+        #endif
         guard let engine = sharedEngine else { return [] }
         do {
             return try await engine.searchGlobal(query: q, limit: limit)
@@ -839,6 +869,7 @@ public extension MultiHubStore {
         }
     }
 
+    #if DEBUG
     // MARK: - Deterministic Showcase Fixtures (100% Generic)
 
     private static func showcaseDiff(mode: SessionDiffMode, worktreePath: String?) -> SessionDiffResponse {
@@ -1164,4 +1195,5 @@ public extension MultiHubStore {
         }
         return hits
     }
+    #endif
 }

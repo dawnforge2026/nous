@@ -13,6 +13,7 @@ import {
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_PHASE_LABELS,
   type BotSummary,
+  type EffortLevel,
   type GitRepoCandidate,
   type NodeSummary,
   type ProjectSummary,
@@ -60,7 +61,7 @@ export function CreateBotDialog({
   const [nodeId, setNodeId] = useState(nodes[0]?.id ?? "");
   const [provider, setProvider] = useState("");
   const [model, setModel] = useState("");
-  const [effort, setEffort] = useState<"low" | "medium" | "high" | "xhigh">("medium");
+  const [effort, setEffort] = useState<EffortLevel>("medium");
   const [permissionMode, setPermissionMode] = useState<SessionPermissionMode>("full_access");
   const [allowLifecycleTools, setAllowLifecycleTools] = useState(false);
   const [homeDir, setHomeDir] = useState("");
@@ -334,12 +335,15 @@ export function CreateBotDialog({
                 <select
                   className="ui-select mono"
                   value={effort}
-                  onChange={(e) => setEffort(e.target.value as "low" | "medium" | "high" | "xhigh")}
+                  onChange={(e) => setEffort(e.target.value as EffortLevel)}
                 >
+                  <option value="off">off</option>
+                  <option value="minimal">minimal</option>
                   <option value="low">low</option>
                   <option value="medium">medium</option>
                   <option value="high">high</option>
                   <option value="xhigh">xhigh</option>
+                  <option value="max">max</option>
                 </select>
               </div>
             </div>
