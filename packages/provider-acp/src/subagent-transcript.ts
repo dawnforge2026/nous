@@ -141,6 +141,31 @@ export function deriveAgySessionSwarmDir(
 }
 
 /**
+ * Deterministically derives an AGY session's local `transcript.jsonl` `file://` URI
+ * (`<appDataRoot>/brain/<sessionId>/.system_generated/logs/transcript.jsonl`) with strict
+ * path-traversal containment under `resolveAgyBrainDir(config)`.
+ * Supports both UUID and generic safe session IDs so parent turns can incrementally discover
+ * async `invoke_subagent` spawns when `agy acp` omits `rawOutput` (`output: "{}"`) on the wire.
+ */
+export function deriveAgySessionTranscriptUri(
+  config: AgyLaunchConfigLike,
+  sessionId: string,
+): string | undefined {
+  const brainDir = resolveAgyBrainDir(config);
+  if (!brainDir) return undefined;
+  const cleanId = validateSafeAgySessionId(sessionId);
+  if (!cleanId) return undefined;
+
+  const transcriptPath = resolve(brainDir, cleanId, ".system_generated", "logs", "transcript.jsonl");
+  const rel = relative(brainDir, transcriptPath);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    return undefined;
+  }
+
+  return pathToFileURL(transcriptPath).href;
+}
+
+/**
  * Deterministically derives an AGY subagent's local `transcript.jsonl` `file://` URI from
  * the launcher's `--gemini-dir` and `--app-data-dir` arguments when `agy acp` omits
  * `logAbsoluteUri` on the ACP wire (`invoke_subagent` returning `output: "{}"`).
@@ -836,5 +861,301 @@ export class SubagentTranscriptReader {
       ...(resolvedCompletedAt !== undefined ? { reportCompletedAt: resolvedCompletedAt } : {}),
       metadataChanged,
     };
+  }
+}
+
+export interface AgyParentSubagentSpawnRecord {
+  subagentId: string;
+  logAbsoluteUri?: string;
+  workspaceUris?: string[];
+  createdAtMs?: number;
+}
+
+const AGY_CREATED_SUBAGENT_HEADER_RE = /Created\s+the\s+following\s+subagent\s*:\s*/i;
+const SAFE_SPAWNED_SUBAGENT_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
+
+function isSafeSpawnedSubagentId(raw: string): boolean {
+  return (
+    raw.length > 0 &&
+    !raw.includes("/") &&
+    !raw.includes("\\") &&
+    !raw.includes("..") &&
+    !raw.includes("\0") &&
+    SAFE_SPAWNED_SUBAGENT_ID_RE.test(raw)
+  );
+}
+
+/**
+ * Extracts a spawned subagent descriptor from a single AGY parent transcript JSONL line
+ * (e.g. a `GENERIC` step containing `Created the following subagent:\n{ "conversationId": ... }`).
+ * Returns `null` for non-spawn entries or malformed/unsafe records.
+ */
+export function parseAgyParentSubagentSpawnLine(
+  rawLine: string,
+  parentSessionId?: string,
+): AgyParentSubagentSpawnRecord | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed || !/conversationId|conversation_id|Created\s+the\s+following\s+subagent/i.test(trimmed)) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const entry = parsed as Record<string, unknown>;
+  const contentText = extractTextField(entry.content ?? entry.text ?? entry.output ?? entry.message);
+  if (!contentText) return null;
+
+  const headerMatch = AGY_CREATED_SUBAGENT_HEADER_RE.exec(contentText);
+  if (!headerMatch) return null;
+
+  const afterHeader = contentText.slice(headerMatch.index + headerMatch[0].length);
+  const jsonStart = afterHeader.indexOf("{");
+  if (jsonStart < 0) return null;
+
+  // Balance braces starting from the first `{` so trailing prose after the JSON block is ignored
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let jsonEnd = -1;
+  for (let i = jsonStart; i < afterHeader.length; i++) {
+    const ch = afterHeader[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        jsonEnd = i + 1;
+        break;
+      }
+    }
+  }
+  if (jsonEnd <= jsonStart) return null;
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(afterHeader.slice(jsonStart, jsonEnd));
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return null;
+  }
+  const rec = payload as Record<string, unknown>;
+  const rawSubId =
+    typeof rec.conversationId === "string"
+      ? rec.conversationId.trim()
+      : typeof rec.conversation_id === "string"
+        ? rec.conversation_id.trim()
+        : typeof rec.subagentId === "string"
+          ? rec.subagentId.trim()
+          : "";
+  if (!rawSubId || !isSafeSpawnedSubagentId(rawSubId)) return null;
+  if (parentSessionId && rawSubId === parentSessionId.trim()) return null;
+
+  const rawLogUri =
+    typeof rec.logAbsoluteUri === "string"
+      ? rec.logAbsoluteUri.trim()
+      : typeof rec.log_absolute_uri === "string"
+        ? rec.log_absolute_uri.trim()
+        : "";
+  const logAbsoluteUri =
+    rawLogUri && resolveSubagentTranscriptPath(rawLogUri) ? rawLogUri : undefined;
+
+  const rawWorkspaces = Array.isArray(rec.workspaceUris)
+    ? rec.workspaceUris
+    : Array.isArray(rec.workspace_uris)
+      ? rec.workspace_uris
+      : undefined;
+  const workspaceUris = rawWorkspaces
+    ? [
+        ...new Set(
+          rawWorkspaces
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .map((x) => x.trim()),
+        ),
+      ]
+    : undefined;
+
+  const createdAtMs = parseTranscriptTimestampMs(entry.created_at ?? entry.createdAt ?? entry.timestamp);
+
+  return {
+    subagentId: rawSubId,
+    ...(logAbsoluteUri ? { logAbsoluteUri } : {}),
+    ...(workspaceUris && workspaceUris.length > 0 ? { workspaceUris } : {}),
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+  };
+}
+
+/**
+ * Bounded incremental reader for an AGY parent session's `transcript_full.jsonl` /
+ * `transcript.jsonl` that discovers newly spawned async `invoke_subagent` conversations
+ * when `agy acp` strips `rawOutput` (`output: "{}"`) on the ACP wire.
+ *
+ * Initializes at the current end-of-file (`startAtEnd: true` by default) so multi-turn
+ * resumed sessions never re-hydrate stale subagents from earlier turns.
+ */
+export class AgyParentSubagentSpawnReader {
+  private readonly logAbsoluteUri: string;
+  private readonly parentSessionId?: string;
+  private activePath: string | null = null;
+  private byteOffset = 0;
+  private totalBytesRead = 0;
+  private minCreatedAtMs?: number;
+  private readonly seenSubagentIds = new Set<string>();
+
+  constructor(
+    logAbsoluteUri: string,
+    opts?: { parentSessionId?: string; startAtEnd?: boolean },
+  ) {
+    this.logAbsoluteUri = logAbsoluteUri;
+    this.parentSessionId = opts?.parentSessionId;
+    if (opts?.startAtEnd !== false) {
+      this.minCreatedAtMs = Date.now() - 5_000;
+      const resolved = resolveSubagentTranscriptPath(logAbsoluteUri);
+      if (resolved) {
+        const candidate = this.pickExistingPath(resolved);
+        if (candidate) {
+          this.activePath = candidate;
+          try {
+            const st = statSync(candidate);
+            if (st.isFile() && st.size > 0) {
+              this.byteOffset = st.size;
+            }
+          } catch {
+            // ignore stat errors on initialization
+          }
+        }
+      }
+    }
+  }
+
+  private pickExistingPath(resolved: { basePath: string; preferredPath: string }): string | null {
+    if (resolved.preferredPath !== resolved.basePath) {
+      try {
+        if (statSync(resolved.preferredPath).isFile()) {
+          return resolved.preferredPath;
+        }
+      } catch {
+        // fall through to basePath
+      }
+    }
+    try {
+      if (statSync(resolved.basePath).isFile()) {
+        return resolved.basePath;
+      }
+    } catch {
+      // file does not exist yet
+    }
+    return null;
+  }
+
+  poll(): AgyParentSubagentSpawnRecord[] {
+    if (this.totalBytesRead >= MAX_TOTAL_BYTES_READ) return [];
+    const resolved = resolveSubagentTranscriptPath(this.logAbsoluteUri);
+    if (!resolved) return [];
+
+    const nextPath = this.pickExistingPath(resolved);
+    if (!nextPath) return [];
+
+    let st;
+    try {
+      st = statSync(nextPath);
+      if (!st.isFile()) return [];
+    } catch {
+      return [];
+    }
+
+    if (this.activePath !== nextPath) {
+      const switchedFromExisting = this.activePath !== null;
+      this.activePath = nextPath;
+      // When upgrading from transcript.jsonl -> newly created transcript_full.jsonl mid-turn,
+      // start from 0 and rely on `minCreatedAtMs` + `seenSubagentIds` to skip prior turns.
+      if (switchedFromExisting || this.byteOffset > st.size) {
+        this.byteOffset = 0;
+      }
+    } else if (st.size < this.byteOffset) {
+      // File truncated/rotated
+      this.byteOffset = 0;
+    }
+
+    if (st.size <= this.byteOffset) return [];
+
+    const remainingTotal = MAX_TOTAL_BYTES_READ - this.totalBytesRead;
+    const toRead = Math.min(st.size - this.byteOffset, MAX_BYTES_PER_POLL, remainingTotal);
+    if (toRead <= 0) return [];
+
+    let rawChunk = "";
+    let fd: number | null = null;
+    try {
+      fd = openSync(nextPath, "r");
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, this.byteOffset);
+      if (bytesRead <= 0) return [];
+      rawChunk = buf.toString("utf8", 0, bytesRead);
+    } catch {
+      return [];
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+
+    const lastNewlineIdx = rawChunk.lastIndexOf("\n");
+    if (lastNewlineIdx < 0) return [];
+
+    const completeSlice = rawChunk.slice(0, lastNewlineIdx + 1);
+    const lines = completeSlice.split("\n");
+    const discovered: AgyParentSubagentSpawnRecord[] = [];
+    let processedLines = 0;
+    let consumedChars = 0;
+
+    for (let i = 0; i < lines.length - 1; i++) {
+      const line = lines[i]!;
+      if (processedLines >= MAX_LINES_PER_POLL) break;
+      consumedChars += line.length + 1;
+      processedLines += 1;
+
+      const record = parseAgyParentSubagentSpawnLine(line, this.parentSessionId);
+      if (!record) continue;
+      if (this.seenSubagentIds.has(record.subagentId)) continue;
+      if (
+        this.minCreatedAtMs !== undefined &&
+        record.createdAtMs !== undefined &&
+        record.createdAtMs < this.minCreatedAtMs
+      ) {
+        continue;
+      }
+      this.seenSubagentIds.add(record.subagentId);
+      discovered.push(record);
+    }
+
+    const advanceBytes = Buffer.byteLength(completeSlice.slice(0, consumedChars), "utf8");
+    this.byteOffset += advanceBytes;
+    this.totalBytesRead += advanceBytes;
+
+    return discovered;
   }
 }

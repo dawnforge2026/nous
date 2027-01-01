@@ -83,8 +83,10 @@ import {
   type ClassifiedProviderError,
 } from "./error-classifier.js";
 import {
+  AgyParentSubagentSpawnReader,
   deriveAgySessionSwarmDir,
   deriveAgySessionTasksDir,
+  deriveAgySessionTranscriptUri,
   deriveAgySubagentLogUri,
   readSubagentInitialPromptFromTranscript,
   SubagentTranscriptReader,
@@ -375,6 +377,7 @@ interface ActiveTurnContext {
   swarmPromptHint: boolean;
   swarmBoardReader?: AgySwarmBoardReader;
   swarmMembersByConvId: Map<string, TrackedSwarmMemberMeta>;
+  parentSpawnReader?: AgyParentSubagentSpawnReader;
   subagentActivitySeq: number;
   lastToolPlanSignatureByCallId: Map<string, string>;
   hasNativePlan: boolean;
@@ -2794,6 +2797,15 @@ function hasActiveSwarmWork(turn: ActiveTurnContext): boolean {
   return false;
 }
 
+function hasPendingUnlinkedAsyncSubagents(turn: ActiveTurnContext): boolean {
+  for (const entry of turn.unlinkedPendingSpawns) {
+    if (entry.meta.isAsyncLauncher && !entry.meta.subagentId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasActiveTrackedAsyncSubagents(turn: ActiveTurnContext): boolean {
   if (hasActiveSwarmWork(turn)) return true;
   for (const sub of turn.subagentsById.values()) {
@@ -2815,11 +2827,137 @@ function collectActiveSubagentsForDiagnostics(turn: ActiveTurnContext): TrackedS
   return out;
 }
 
+function collectUnlinkedAsyncSpawnRolesForDiagnostics(turn: ActiveTurnContext): string[] {
+  const roles: string[] = [];
+  for (const entry of turn.unlinkedPendingSpawns) {
+    if (!entry.meta.isAsyncLauncher || entry.meta.subagentId) continue;
+    roles.push(entry.meta.role || entry.meta.agentType || entry.callId.slice(0, 12));
+  }
+  return roles;
+}
+
+/**
+ * Incrementally polls the AGY parent session's `transcript_full.jsonl` / `transcript.jsonl`
+ * to hydrate async `invoke_subagent` conversations when `agy acp` omits `rawOutput` (`"{}"`)
+ * on the ACP wire. Correlates discovered `conversationId` records to `unlinkedPendingSpawns`
+ * via initial-prompt matching (falling back to FIFO), registers each subagent in
+ * `turn.subagentsById`, emits `subagent_spawn`, and attaches a `SubagentTranscriptReader`.
+ */
+function pollAgyParentSubagentSpawns(turn: ActiveTurnContext): boolean {
+  const reader = turn.parentSpawnReader;
+  if (!reader) return false;
+  if (!hasPendingUnlinkedAsyncSubagents(turn)) return false;
+
+  const discovered = reader.poll();
+  if (discovered.length === 0) return false;
+
+  const now = Date.now();
+  let changed = false;
+  const freshRecords: typeof discovered = [];
+
+  for (const rec of discovered) {
+    const subId = rec.subagentId;
+    if (!subId || subId === turn.sessionId) continue;
+
+    const existing = turn.subagentsById.get(subId);
+    if (existing) {
+      let updated = false;
+      if (rec.logAbsoluteUri && !existing.logAbsoluteUri) {
+        existing.logAbsoluteUri = rec.logAbsoluteUri;
+        updated = true;
+      }
+      if (
+        rec.workspaceUris &&
+        rec.workspaceUris.length > 0 &&
+        (!existing.workspaceUris || existing.workspaceUris.length === 0)
+      ) {
+        existing.workspaceUris = [...rec.workspaceUris];
+        updated = true;
+      }
+      if (!existing.doneEmitted) {
+        ensureSubagentTranscriptReader(turn, existing);
+      }
+      if (updated) {
+        emitSubagentSpawnEvent(turn, existing);
+        changed = true;
+      }
+      continue;
+    }
+
+    freshRecords.push(rec);
+  }
+
+  if (freshRecords.length === 0) return changed;
+
+  // Two-pass correlation: Pass 1 performs exact prompt matching across the entire discovered
+  // batch BEFORE Pass 2 falls back to FIFO so reversed/raced flush order never steals a
+  // sibling's pending spawn metadata.
+  const matchedBySubId = new Map<
+    string,
+    { linked: boolean; meta?: PendingSubagentSpawnMeta; parentCallId?: string }
+  >();
+  for (const rec of freshRecords) {
+    const probeState = rec.logAbsoluteUri
+      ? createTrackedSubagentState({
+          subagentId: rec.subagentId,
+          logAbsoluteUri: rec.logAbsoluteUri,
+          isAsyncLauncher: true,
+        })
+      : undefined;
+    const exact = linkFifoPendingSpawnIfAvailable(turn, rec.subagentId, probeState, {
+      allowFifoFallback: false,
+    });
+    if (exact.linked) {
+      matchedBySubId.set(rec.subagentId, exact);
+    }
+  }
+
+  for (const rec of freshRecords) {
+    const subId = rec.subagentId;
+    const linked =
+      matchedBySubId.get(subId) ??
+      linkFifoPendingSpawnIfAvailable(
+        turn,
+        subId,
+        rec.logAbsoluteUri
+          ? createTrackedSubagentState({
+              subagentId: subId,
+              logAbsoluteUri: rec.logAbsoluteUri,
+              isAsyncLauncher: true,
+            })
+          : undefined,
+      );
+    const meta = linked.meta;
+    const state = createTrackedSubagentState({
+      subagentId: subId,
+      ...(linked.parentCallId ? { parentCallId: linked.parentCallId } : {}),
+      ...(meta?.role ? { role: meta.role } : {}),
+      ...(meta?.agentType ? { agentType: meta.agentType } : {}),
+      ...(meta?.model ? { model: meta.model } : {}),
+      ...(meta?.promptPreview ? { promptPreview: meta.promptPreview } : {}),
+      ...(meta?.prompt ? { prompt: meta.prompt } : {}),
+      ...(rec.workspaceUris && rec.workspaceUris.length > 0
+        ? { workspaceUris: [...rec.workspaceUris] }
+        : {}),
+      ...(rec.logAbsoluteUri ? { logAbsoluteUri: rec.logAbsoluteUri } : {}),
+      startedAt: meta?.startedAt ?? rec.createdAtMs ?? now,
+      isAsyncLauncher: true,
+    });
+    turn.subagentsById.set(subId, state);
+    emitSubagentSpawnEvent(turn, state);
+    ensureSubagentTranscriptReader(turn, state);
+    changed = true;
+  }
+
+  return changed;
+}
+
 function ensureSubagentPollerRunning(turn: ActiveTurnContext): void {
   if (turn.transcriptPollTimer) return;
   const timer = setInterval(() => {
     try {
       pollAgySwarm(turn, { flushFinal: false });
+      pollAgyParentSubagentSpawns(turn);
       pollSubagentTranscripts(turn, { flushFinal: false });
     } catch {
       // Never allow background poll errors to disturb active turns
@@ -3255,6 +3393,7 @@ function linkFifoPendingSpawnIfAvailable(
   turn: ActiveTurnContext,
   subagentId: string,
   state?: TrackedSubagentState,
+  opts?: { allowFifoFallback?: boolean },
 ): { linked: boolean; meta?: PendingSubagentSpawnMeta; parentCallId?: string } {
   // Never re-link if this subagent already has a parentCallId
   if (state?.parentCallId) return { linked: false };
@@ -3312,6 +3451,10 @@ function linkFifoPendingSpawnIfAvailable(
         }
       }
     }
+  }
+
+  if (opts?.allowFifoFallback === false) {
+    return { linked: false };
   }
 
   const next = turn.unlinkedPendingSpawns.shift();
@@ -5718,6 +5861,7 @@ export class AcpProviderAdapter {
         injectSystemContextUpdate,
       });
 
+      const parentTranscriptUri = deriveAgySessionTranscriptUri(this.config, sessionId);
       const turnCtx: ActiveTurnContext = {
         runId,
         sessionId,
@@ -5743,6 +5887,14 @@ export class AcpProviderAdapter {
         swarmToolInvoked: false,
         swarmPromptHint: /^\/swarm(?:\s|$)/i.test(opts.prompt.trimStart()),
         swarmMembersByConvId: new Map(),
+        ...(parentTranscriptUri
+          ? {
+              parentSpawnReader: new AgyParentSubagentSpawnReader(parentTranscriptUri, {
+                parentSessionId: sessionId,
+                startAtEnd: true,
+              }),
+            }
+          : {}),
         subagentActivitySeq: 0,
         lastToolPlanSignatureByCallId: new Map(),
         hasNativePlan: false,
@@ -5854,6 +6006,7 @@ export class AcpProviderAdapter {
           const openTimers = [...turnCtx.openClientScheduleTimers.values()];
           const openBgCommands = collectOpenBlockingBackgroundCommands(turnCtx);
           const activeSubagents = collectActiveSubagentsForDiagnostics(turnCtx);
+          const unlinkedAsyncRoles = collectUnlinkedAsyncSpawnRolesForDiagnostics(turnCtx);
           const streamedPartialText = sanitizeErrorPartialText(turnCtx.textChunks.join(""));
           const streamedNote =
             streamedPartialText !== undefined
@@ -5893,19 +6046,28 @@ export class AcpProviderAdapter {
             timeoutMsg +=
               ` — blocked by unresolved non-daemon background command [${cmdSummary}${extraCount}]${ceilingNote}.${streamedNote}` +
               ` Non-daemon background commands keep the ACP turn open until timeout; use \`IsDaemon: true\` / external daemon for long-running processes or Hub MCP \`nous_schedule_wakeup\` for delayed wakeups.`;
-          } else if (turnCtx.swarmActive || activeSubagents.length > 0) {
-            const workerSummary = activeSubagents
-              .slice(0, 3)
-              .map((s) => s.role || s.subagentId.slice(0, 12))
-              .join(", ");
+          } else if (
+            turnCtx.swarmActive ||
+            activeSubagents.length > 0 ||
+            unlinkedAsyncRoles.length > 0
+          ) {
+            const combinedNames = [
+              ...activeSubagents.map((s) => s.role || s.subagentId.slice(0, 12)),
+              ...unlinkedAsyncRoles,
+            ];
+            const workerSummary = combinedNames.slice(0, 3).join(", ");
             const extraCount =
-              activeSubagents.length > 3 ? ` (+${activeSubagents.length - 3} more)` : "";
+              combinedNames.length > 3 ? ` (+${combinedNames.length - 3} more)` : "";
             const ceilingNote = bgHeartbeatCeilingReached
               ? ` (swarm/subagent heartbeat ceiling ${this.backgroundTaskHeartbeatMaxMs}ms reached)`
               : "";
+            const unlinkedNote =
+              activeSubagents.length === 0 && unlinkedAsyncRoles.length > 0
+                ? " (unlinked; tool_end output omitted subagent ID)"
+                : "";
             const label = turnCtx.swarmActive ? "active swarm" : "active async subagents";
             timeoutMsg +=
-              ` — waiting on ${label}${workerSummary ? ` [${workerSummary}${extraCount}]` : ""}${ceilingNote}.${streamedNote}` +
+              ` — waiting on ${label}${workerSummary ? ` [${workerSummary}${extraCount}]` : ""}${unlinkedNote}${ceilingNote}.${streamedNote}` +
               ` No coordinator ACP frame or worker transcript/board progress was observed before the inactivity deadline.`;
           }
           const timeoutErr = new Error(timeoutMsg);
@@ -5950,6 +6112,7 @@ export class AcpProviderAdapter {
       const hasHeartbeatMonitorTargets = (openBgCommands: BlockingBackgroundCommandInfo[]): boolean =>
         (Boolean(bgTasksDir) && openBgCommands.length > 0) ||
         hasActiveTrackedAsyncSubagents(turnCtx) ||
+        (Boolean(turnCtx.parentSpawnReader) && hasPendingUnlinkedAsyncSubagents(turnCtx)) ||
         (Boolean(bgSwarmDir) && (turnCtx.swarmActive || turnCtx.swarmPromptHint));
 
       const probeBgTaskLogs = (isBaseline: boolean) => {
@@ -5964,12 +6127,19 @@ export class AcpProviderAdapter {
           return;
         }
 
-        // Hydrate swarm members/board & worker transcripts on every probe tick
+        // Hydrate swarm members/board, unlinked AGY invoke_subagent spawns & worker transcripts on every probe tick
         if (bgSwarmDir && (turnCtx.swarmActive || turnCtx.swarmPromptHint)) {
           try {
             pollAgySwarm(turnCtx, { flushFinal: false });
           } catch {
             // Never let swarm polling disturb the active turn
+          }
+        }
+        if (turnCtx.parentSpawnReader && hasPendingUnlinkedAsyncSubagents(turnCtx)) {
+          try {
+            pollAgyParentSubagentSpawns(turnCtx);
+          } catch {
+            // Never let parent transcript spawn polling disturb the active turn
           }
         }
         if (turnCtx.transcriptReaders.size > 0) {
@@ -6517,6 +6687,11 @@ export class AcpProviderAdapter {
           pollAgySwarm(turnCtx, { flushFinal: true });
         } catch {
           // ignore final swarm flush error
+        }
+        try {
+          pollAgyParentSubagentSpawns(turnCtx);
+        } catch {
+          // ignore final parent spawn flush error
         }
         for (const sub of turnCtx.subagentsById.values()) {
           if (!sub.doneEmitted) {
@@ -7655,6 +7830,32 @@ export class AcpProviderAdapter {
                     : {}),
                 });
               }
+            } else if (status === "failed") {
+              // Drop failed unlinked launch so watchdog does not wait on a spawn that never started
+              const failedIdx = turn.unlinkedPendingSpawns.findIndex(
+                (entry) => entry.callId === toolCallId,
+              );
+              if (failedIdx >= 0) {
+                turn.unlinkedPendingSpawns.splice(failedIdx, 1);
+              }
+            } else if (spawnMeta.isAsyncLauncher) {
+              // AGY `invoke_subagent` omits `rawOutput` (`output: "{}"`) on the ACP wire while
+              // persisting `Created the following subagent: { "conversationId", "logAbsoluteUri" }`
+              // into the parent session's local `transcript_full.jsonl`. Hydrate immediately when
+              // already flushed, and keep the poller running for delayed writes.
+              try {
+                pollAgyParentSubagentSpawns(turn);
+              } catch {
+                // ignore parent transcript hydration error
+              }
+              if (spawnMeta.subagentId) {
+                resolvedSubagentId = spawnMeta.subagentId;
+                resolvedSubagentRole =
+                  turn.subagentsById.get(spawnMeta.subagentId)?.role ?? spawnMeta.role;
+              }
+              if (hasPendingUnlinkedAsyncSubagents(turn)) {
+                ensureSubagentPollerRunning(turn);
+              }
             }
           }
 
@@ -7920,6 +8121,35 @@ export class AcpProviderAdapter {
               turn.subagentSpawnByParentCallId.set(u.toolCallId, pendingMeta);
               if (spawnMeta.isAsyncLauncher && !spawnMeta.explicitSubagentId) {
                 turn.unlinkedPendingSpawns.push({ callId: u.toolCallId, meta: pendingMeta });
+                // Backfill any already-discovered unlinked async subagent whose transcript arrived slightly ahead of this tool_call
+                for (const existingSub of turn.subagentsById.values()) {
+                  if (existingSub.parentCallId || !existingSub.isAsyncLauncher) continue;
+                  const backfilled = linkFifoPendingSpawnIfAvailable(
+                    turn,
+                    existingSub.subagentId,
+                    existingSub,
+                    { allowFifoFallback: false },
+                  );
+                  if (backfilled.linked && backfilled.meta) {
+                    existingSub.parentCallId = backfilled.parentCallId;
+                    if (!existingSub.role && backfilled.meta.role) {
+                      existingSub.role = backfilled.meta.role;
+                    }
+                    if (!existingSub.agentType && backfilled.meta.agentType) {
+                      existingSub.agentType = backfilled.meta.agentType;
+                    }
+                    if (!existingSub.model && backfilled.meta.model) {
+                      existingSub.model = backfilled.meta.model;
+                    }
+                    if (!existingSub.promptPreview && backfilled.meta.promptPreview) {
+                      existingSub.promptPreview = backfilled.meta.promptPreview;
+                    }
+                    if (!existingSub.prompt && backfilled.meta.prompt) {
+                      existingSub.prompt = backfilled.meta.prompt;
+                    }
+                    emitSubagentSpawnEvent(turn, existingSub);
+                  }
+                }
               }
               subagentRole = spawnMeta.role;
               subagentPromptPreview = spawnMeta.promptPreview;
