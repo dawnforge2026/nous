@@ -325,7 +325,7 @@ describe("verify-affected graph & affected planning", () => {
     assert.equal(webOnly.ciShards.apps.testFilters, "--filter @nous/web");
     assert.equal(webOnly.ciShards.apps.runWebBundleBudget, true);
 
-    // 2. Web + iOS PR -> identical fast @nous/web-only TS plan
+    // 2. Web + iOS PR -> identical fast @nous/web-only TS plan + macOS Swift lane
     const webIos = computeAffectedPlan({
       workspaces,
       changedFiles: [
@@ -335,21 +335,53 @@ describe("verify-affected graph & affected planning", () => {
     });
     assert.equal(webIos.mode, "affected");
     assert.deepEqual(webIos.affected, ["@nous/web"]);
+    assert.equal(webIos.touchedIos, true);
+    assert.equal(webIos.touchedMacosCua, false);
+    assert.equal(webIos.runMacosSwift, true);
+    assert.equal(webIos.ciShards.touchedIos, true);
+    assert.equal(webIos.ciShards.touchedMacosCua, false);
+    assert.equal(webIos.ciShards.runMacosSwift, true);
     assert.equal(webIos.ciShards.packages.run, false);
     assert.equal(webIos.ciShards.nodeAgent.run, false);
     assert.equal(webIos.ciShards.apps.run, true);
     assert.equal(webIos.ciShards.apps.runWebBundleBudget, true);
 
-    // 3. Pure iOS / docs / skills / native Rust PR -> empty TS plan, all 3 TS shards skipped
-    for (const nonTsFiles of [
-      ["apps/ios/NousApp/Views/SideChatSheetView.swift"],
-      ["README.md", "docs/architecture.md"],
-      ["skills/nous/SKILL.md"],
-      ["native/nous-cua-linux/src/main.rs"],
+    // 3. Pure iOS / native macOS Swift / docs / skills / native Rust PR -> empty TS plan, all 3 TS shards skipped
+    for (const { files, touchedIos, touchedMacosCua, runMacosSwift } of [
+      {
+        files: ["apps/ios/NousApp/Views/SideChatSheetView.swift"],
+        touchedIos: true,
+        touchedMacosCua: false,
+        runMacosSwift: true,
+      },
+      {
+        files: ["native/nous-cua-macos/Sources/NousCuaMacos/main.swift"],
+        touchedIos: false,
+        touchedMacosCua: true,
+        runMacosSwift: true,
+      },
+      {
+        files: ["README.md", "docs/architecture.md"],
+        touchedIos: false,
+        touchedMacosCua: false,
+        runMacosSwift: false,
+      },
+      {
+        files: ["skills/nous/SKILL.md"],
+        touchedIos: false,
+        touchedMacosCua: false,
+        runMacosSwift: false,
+      },
+      {
+        files: ["native/nous-cua-linux/src/main.rs"],
+        touchedIos: false,
+        touchedMacosCua: false,
+        runMacosSwift: false,
+      },
     ]) {
       const emptyPlan = computeAffectedPlan({
         workspaces,
-        changedFiles: nonTsFiles,
+        changedFiles: files,
       });
       assert.equal(emptyPlan.mode, "affected");
       assert.deepEqual(emptyPlan.buildOrder, []);
@@ -361,6 +393,12 @@ describe("verify-affected graph & affected planning", () => {
       assert.equal(emptyPlan.ciShards.apps.run, false);
       assert.equal(emptyPlan.ciShards.apps.runWebBundleBudget, false);
       assert.equal(emptyPlan.ciShards.nodeAgent.run, false);
+      assert.equal(emptyPlan.touchedIos, touchedIos);
+      assert.equal(emptyPlan.touchedMacosCua, touchedMacosCua);
+      assert.equal(emptyPlan.runMacosSwift, runMacosSwift);
+      assert.equal(emptyPlan.ciShards.touchedIos, touchedIos);
+      assert.equal(emptyPlan.ciShards.touchedMacosCua, touchedMacosCua);
+      assert.equal(emptyPlan.ciShards.runMacosSwift, runMacosSwift);
     }
 
     // 4. Shared layer PR (packages/protocol) -> reverse closure activates all 3 shards
@@ -445,6 +483,83 @@ describe("verify-affected graph & affected planning", () => {
       assert.equal(cliConfPlan.ciShards.apps.run, false);
       assert.equal(cliConfPlan.ciShards.nodeAgent.run, false);
     }
+
+    // 7. spikes/** changes trigger @nous/provider-acp, @nous/node-agent, @nous/node-runtimes
+    const spikesPlan = computeAffectedPlan({
+      workspaces,
+      changedFiles: ["spikes/src/acp-proto.ts"],
+    });
+    assert.equal(spikesPlan.mode, "affected");
+    assert.ok(spikesPlan.directlyAffected.includes("@nous/provider-acp"));
+    assert.ok(spikesPlan.directlyAffected.includes("@nous/node-agent"));
+    assert.ok(spikesPlan.directlyAffected.includes("@nous/node-runtimes"));
+    assert.ok(spikesPlan.buildOrder.includes("@nous/provider-pi-acp"));
+    assert.equal(spikesPlan.ciShards.runBuild, true);
+    assert.equal(spikesPlan.ciShards.packages.run, true);
+    assert.equal(spikesPlan.ciShards.nodeAgent.run, true);
+
+    // 8. Implicit build dependency on @nous/provider-pi-acp for its runtime consumers
+    for (const [changedFile, expectedConsumer] of [
+      ["packages/provider-acp/src/types.ts", "@nous/provider-acp"],
+      ["packages/node-runtimes/src/index.ts", "@nous/node-runtimes"],
+      ["apps/node-agent/src/index.ts", "@nous/node-agent"],
+      ["apps/cli/src/index.ts", "@nous/cli"],
+    ]) {
+      const piDepPlan = computeAffectedPlan({
+        workspaces,
+        changedFiles: [changedFile],
+      });
+      assert.ok(
+        piDepPlan.affected.includes(expectedConsumer),
+        `expected ${expectedConsumer} in affected for ${changedFile}`,
+      );
+      assert.ok(
+        piDepPlan.buildOrder.includes("@nous/provider-pi-acp"),
+        `expected @nous/provider-pi-acp in buildOrder for ${changedFile}`,
+      );
+    }
+
+    // 9. ACP permission / sessions route paths trigger scripts/cli-conformance.test.mjs
+    //    and ensure its dynamically imported dist artifacts are in buildOrder
+    for (const confTriggerFile of [
+      "apps/node-agent/src/acp-permission-policy.ts",
+      "packages/provider-acp/src/acp-adapter.ts",
+      "packages/provider-acp/src/launchers.ts",
+      "apps/hub/src/routes/sessions.ts",
+    ]) {
+      const plan = computeAffectedPlan({
+        workspaces,
+        changedFiles: [confTriggerFile],
+      });
+      assert.equal(plan.mode, "affected");
+      assert.ok(
+        plan.scriptTests.includes("scripts/cli-conformance.test.mjs"),
+        `expected scripts/cli-conformance.test.mjs for ${confTriggerFile}`,
+      );
+      assert.equal(plan.ciShards.packages.run, true);
+      for (const reqPkg of [
+        "@nous/hub",
+        "@nous/node-agent",
+        "@nous/provider-acp",
+        "@nous/node-runtimes",
+        "@nous/protocol",
+        "@nous/provider-pi-acp",
+      ]) {
+        assert.ok(
+          plan.buildOrder.includes(reqPkg),
+          `expected ${reqPkg} in buildOrder when ${confTriggerFile} triggers cli-conformance.test.mjs`,
+        );
+      }
+    }
+    // Verify apps/node-agent/src/acp-permission-policy.ts builds @nous/hub for cli-conformance.test.mjs
+    // without pulling @nous/hub into testOrder or triggering the apps shard
+    const nodePermPlan = computeAffectedPlan({
+      workspaces,
+      changedFiles: ["apps/node-agent/src/acp-permission-policy.ts"],
+    });
+    assert.equal(nodePermPlan.ciShards.apps.run, false);
+    assert.equal(nodePermPlan.testOrder.includes("@nous/hub"), false);
+    assert.equal(nodePermPlan.buildOrder.includes("@nous/hub"), true);
   });
 
   it("discovers the real monorepo DAG in valid topological order and executes --dry-run --json", () => {
@@ -473,6 +588,9 @@ describe("verify-affected graph & affected planning", () => {
     assert.ok(Array.isArray(parsed.commands));
     assert.equal(typeof parsed.ciShards, "object");
     assert.equal(typeof parsed.ciShards.runBuild, "boolean");
+    assert.equal(typeof parsed.ciShards.runMacosSwift, "boolean");
+    assert.equal(typeof parsed.ciShards.touchedIos, "boolean");
+    assert.equal(typeof parsed.ciShards.touchedMacosCua, "boolean");
     assert.equal(typeof parsed.ciShards.packages.run, "boolean");
     assert.equal(typeof parsed.ciShards.apps.run, "boolean");
     assert.equal(typeof parsed.ciShards.nodeAgent.run, "boolean");

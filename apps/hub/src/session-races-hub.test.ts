@@ -147,6 +147,7 @@ describe("Multi-Lane Race / Compare Arena — Hub E2E", () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
     let failCloneOnCallNumber = -1;
     let cloneCallCount = 0;
+    let createCallCount = 0;
 
     await connectMockNode({
       wsUrl: hub.wsNodeUrl,
@@ -174,7 +175,12 @@ describe("Multi-Lane Race / Compare Arena — Hub E2E", () => {
           };
         }
         if (method === "worktree.create") {
-          if (failCloneOnCallNumber > 0 && cloneCallCount === failCloneOnCallNumber) {
+          createCallCount += 1;
+          if (
+            failCloneOnCallNumber > 0 &&
+            (cloneCallCount === failCloneOnCallNumber ||
+              (cloneCallCount === 0 && createCallCount === failCloneOnCallNumber))
+          ) {
             throw new Error("Simulated worktree.create failure on lane 2");
           }
           return {

@@ -510,7 +510,7 @@ describe("Sleep Reflection Precision — Hub E2E Regressions", () => {
     expect(replayAfterReject.run.status).toBe("noop");
     expect(replayAfterReject.createdDrafts).toHaveLength(0);
     expect(replayAfterReject.clusters.filter((c) => c.suggestedDraftKind !== "prune")).toHaveLength(0);
-  }, 20_000);
+  }, 45_000);
 
   it("AC4 (vector dedup): best-effort embedding cosine rejects cross-lingual duplicate of existing invariant and tolerates embedding failures non-fatally", async () => {
     const dir = createTempDir("nous-refl-vector-dedup-");

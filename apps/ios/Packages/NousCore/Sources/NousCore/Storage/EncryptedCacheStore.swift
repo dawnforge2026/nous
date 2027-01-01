@@ -163,22 +163,22 @@ public actor EncryptedCacheStore {
         let key = try keychain.loadOrCreateCacheKey(hubId: hubId)
         let db = try persistentDatabase(hubId: hubId)
 
-        try withImmediateTransaction(db: db) {
-            try upsertEncryptedKV(db: db, keyName: "meta.syncSeq", value: bounded.latestSyncSeq, updatedAt: nowMs, symmetricKey: key)
-            try upsertEncryptedKV(db: db, keyName: "meta.sessionsCapped", value: wasCapped, updatedAt: nowMs, symmetricKey: key)
-            try upsertEncryptedKV(db: db, keyName: "bots", value: bounded.bots, updatedAt: nowMs, symmetricKey: key)
-            try upsertEncryptedKV(db: db, keyName: "nodes", value: bounded.nodes, updatedAt: nowMs, symmetricKey: key)
-            try upsertEncryptedKV(db: db, keyName: "projects", value: bounded.projects, updatedAt: nowMs, symmetricKey: key)
-            try upsertEncryptedKV(db: db, keyName: "workstreams", value: bounded.workstreams, updatedAt: nowMs, symmetricKey: key)
-            try upsertEncryptedKV(db: db, keyName: "inbox", value: bounded.inbox, updatedAt: nowMs, symmetricKey: key)
+        try withImmediateTransaction(db: db) { txDb in
+            try upsertEncryptedKV(db: txDb, keyName: "meta.syncSeq", value: bounded.latestSyncSeq, updatedAt: nowMs, symmetricKey: key)
+            try upsertEncryptedKV(db: txDb, keyName: "meta.sessionsCapped", value: wasCapped, updatedAt: nowMs, symmetricKey: key)
+            try upsertEncryptedKV(db: txDb, keyName: "bots", value: bounded.bots, updatedAt: nowMs, symmetricKey: key)
+            try upsertEncryptedKV(db: txDb, keyName: "nodes", value: bounded.nodes, updatedAt: nowMs, symmetricKey: key)
+            try upsertEncryptedKV(db: txDb, keyName: "projects", value: bounded.projects, updatedAt: nowMs, symmetricKey: key)
+            try upsertEncryptedKV(db: txDb, keyName: "workstreams", value: bounded.workstreams, updatedAt: nowMs, symmetricKey: key)
+            try upsertEncryptedKV(db: txDb, keyName: "inbox", value: bounded.inbox, updatedAt: nowMs, symmetricKey: key)
 
             // Replace sessions table with bounded top-30 encrypted rows atomically
-            try execute(db: db, sql: "DELETE FROM cached_sessions;")
+            try execute(db: txDb, sql: "DELETE FROM cached_sessions;")
             for session in bounded.sessions {
                 let blob = try encryptCodable(session, using: key)
-                try insertSessionRow(db: db, sessionId: session.id, updatedAt: session.updatedAt, savedAt: nowMs, blob: blob)
+                try insertSessionRow(db: txDb, sessionId: session.id, updatedAt: session.updatedAt, savedAt: nowMs, blob: blob)
             }
-            try pruneSessionsToCap(db: db, maxCount: Self.maxCachedSessions)
+            try pruneSessionsToCap(db: txDb, maxCount: Self.maxCachedSessions)
         }
         try applyFileProtectionAndBackupExclusion(hubId: hubId)
     }
@@ -259,10 +259,10 @@ public actor EncryptedCacheStore {
         let key = try keychain.loadOrCreateCacheKey(hubId: hubId)
         let db = try persistentDatabase(hubId: hubId)
 
-        try withImmediateTransaction(db: db) {
+        try withImmediateTransaction(db: db) { txDb in
             let blob = try encryptCodable(boundedEvents, using: key)
-            try upsertSessionEventsRow(db: db, sessionId: sessionId, lastOpenedAt: openedAtMs, blob: blob)
-            try pruneEventSessionsToCap(db: db, maxSessions: Self.maxCachedEventSessions)
+            try upsertSessionEventsRow(db: txDb, sessionId: sessionId, lastOpenedAt: openedAtMs, blob: blob)
+            try pruneEventSessionsToCap(db: txDb, maxSessions: Self.maxCachedEventSessions)
         }
         try applyFileProtectionAndBackupExclusion(hubId: hubId)
     }
@@ -438,10 +438,10 @@ public actor EncryptedCacheStore {
         return opened
     }
 
-    private func withImmediateTransaction(db: OpaquePointer, _ body: () throws -> Void) throws {
+    private func withImmediateTransaction(db: OpaquePointer, _ body: (OpaquePointer) throws -> Void) throws {
         try execute(db: db, sql: "BEGIN IMMEDIATE;")
         do {
-            try body()
+            try body(db)
             try execute(db: db, sql: "COMMIT;")
         } catch {
             _ = try? execute(db: db, sql: "ROLLBACK;")
@@ -486,8 +486,13 @@ public actor EncryptedCacheStore {
     private func execute(db: OpaquePointer, sql: String) throws {
         var errMsg: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
-            let msg = errMsg.map { String(cString: $0) } ?? sqliteErrorMessage(db)
-            sqlite3_free(errMsg)
+            let msg: String
+            if let errMsg {
+                msg = String(cString: errMsg)
+                sqlite3_free(errMsg)
+            } else {
+                msg = sqliteErrorMessage(db)
+            }
             throw EncryptedCacheError.sqliteExecFailed(msg)
         }
     }
@@ -667,10 +672,10 @@ public actor EncryptedCacheStore {
     private func purgeExpiredRows(db: OpaquePointer, ttlDays: Int, nowMs: Int64) throws {
         let clampedDays = max(1, ttlDays)
         let cutoffMs = nowMs - Int64(clampedDays) * 86_400_000
-        try withImmediateTransaction(db: db) {
-            try execute(db: db, sql: "DELETE FROM encrypted_kv WHERE updated_at < \(cutoffMs);")
-            try execute(db: db, sql: "DELETE FROM cached_sessions WHERE saved_at < \(cutoffMs);")
-            try execute(db: db, sql: "DELETE FROM cached_session_events WHERE last_opened_at < \(cutoffMs);")
+        try withImmediateTransaction(db: db) { txDb in
+            try execute(db: txDb, sql: "DELETE FROM encrypted_kv WHERE updated_at < \(cutoffMs);")
+            try execute(db: txDb, sql: "DELETE FROM cached_sessions WHERE saved_at < \(cutoffMs);")
+            try execute(db: txDb, sql: "DELETE FROM cached_session_events WHERE last_opened_at < \(cutoffMs);")
         }
     }
 }

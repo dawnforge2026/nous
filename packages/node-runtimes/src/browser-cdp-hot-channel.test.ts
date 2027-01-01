@@ -820,10 +820,13 @@ describe("@nous/node-runtimes Browser Efficiency PR-2 (Loopback CDP Hot Channel,
     expect(elapsed).toBeLessThan(220);
   });
 
-  it("runs offline browser benchmark smoke test against real local Chrome (0 CLI spawns in PR-2 hot path)", async () => {
+  it("runs offline browser benchmark smoke test against real local Chrome (0 CLI spawns in PR-2 hot path)", async (ctx) => {
     const abBin = resolveAgentBrowserBinary();
     const chromeBin = findBrowserExecutable();
-    if (!abBin || !chromeBin) return;
+    if (!abBin || !chromeBin) {
+      ctx.skip();
+      return;
+    }
 
     const report = await runBrowserBenchmark({ rounds: 2, binaryPath: abBin });
     expect(report.scenarioA.cdpHotCodeMode.cliSpawns).toBe(0);

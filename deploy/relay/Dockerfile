@@ -18,10 +18,13 @@ COPY packages/channel-feishu/package.json packages/channel-feishu/package.json
 COPY packages/channel-telegram/package.json packages/channel-telegram/package.json
 COPY packages/channel-webhook/package.json packages/channel-webhook/package.json
 COPY packages/provider-acp/package.json packages/provider-acp/package.json
+COPY packages/provider-pi-acp/package.json packages/provider-pi-acp/package.json
 COPY apps/hub/package.json apps/hub/package.json
 COPY apps/node-agent/package.json apps/node-agent/package.json
 COPY apps/cli/package.json apps/cli/package.json
 COPY apps/web/package.json apps/web/package.json
+COPY apps/desktop-tauri/package.json apps/desktop-tauri/package.json
+COPY spikes/package.json spikes/package.json
 
 RUN pnpm install --frozen-lockfile
 

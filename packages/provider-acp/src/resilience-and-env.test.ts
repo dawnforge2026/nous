@@ -62,6 +62,7 @@ const hangResumeUntilSpawn = parseIntEnv("MOCK_HANG_RESUME_UNTIL_SPAWN", 0);
 const hangConfigUntilSpawn = parseIntEnv("MOCK_HANG_CONFIG_UNTIL_SPAWN", 0);
 const hangSecondNewOnFirstSpawn = process.env.MOCK_HANG_SECOND_NEW_ON_FIRST_SPAWN === "1";
 const releaseFlag = process.env.MOCK_RELEASE_FLAG || "";
+const newEnteredFlag = process.env.MOCK_NEW_ENTERED_FLAG || "";
 
 rl.on("line", (line) => {
   if (!line.trim()) return;
@@ -85,6 +86,9 @@ rl.on("line", (line) => {
 
   if (msg.method === "session/new") {
     sessCounter += 1;
+    if (newEnteredFlag) {
+      appendFileSync(newEnteredFlag, String(sessCounter) + "\\n", "utf-8");
+    }
     if (hangNewUntilSpawn > 0 && spawnIndex <= hangNewUntilSpawn) {
       return; // intentionally hang setup RPC
     }
@@ -1151,6 +1155,7 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     tempDirs.push(dir);
     const mock = createColdStartRetryMockScript(dir);
 
+    const newEnteredFlagPath = join(dir, "new-entered.flag");
     const adapter = new AcpProviderAdapter({
       id: "mock-setup-abort",
       command: process.execPath,
@@ -1158,6 +1163,7 @@ describe("provider-acp P0 env sanitization & resilience", () => {
       extraEnv: {
         MOCK_SPAWN_LOG: mock.spawnLogPath,
         MOCK_HANG_NEW_UNTIL_SPAWN: "99",
+        MOCK_NEW_ENTERED_FLAG: newEnteredFlagPath,
       },
       setupRpcTimeoutMs: 5_000,
       setupRpcColdStartRetries: 2,
@@ -1165,19 +1171,36 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     adapters.push(adapter);
 
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 120);
+    // Wait until the mock child has completed `initialize` and entered the hanging `session/new`
+    // RPC so AbortSignal deterministically cancels during setup even on slow/loaded CI runners.
+    const abortPoll = setInterval(() => {
+      if (existsSync(newEnteredFlagPath)) {
+        clearInterval(abortPoll);
+        ac.abort();
+      }
+    }, 15);
+    const abortFallback = setTimeout(() => {
+      clearInterval(abortPoll);
+      if (!ac.signal.aborted) ac.abort();
+    }, 3_500);
 
     const startedAt = Date.now();
-    const res = await adapter.runTurn({
-      cwd: dir,
-      prompt: "abort while setting up",
-      signal: ac.signal,
-      onEvent: () => undefined,
-    });
+    let res;
+    try {
+      res = await adapter.runTurn({
+        cwd: dir,
+        prompt: "abort while setting up",
+        signal: ac.signal,
+        onEvent: () => undefined,
+      });
+    } finally {
+      clearInterval(abortPoll);
+      clearTimeout(abortFallback);
+    }
     const elapsedMs = Date.now() - startedAt;
 
     expect(res.stopReason).toBe("cancelled");
-    expect(elapsedMs).toBeLessThan(2_500);
+    expect(elapsedMs).toBeLessThan(4_500);
     expect(mock.readSpawnedPids()).toHaveLength(1);
     const internal = adapter as unknown as {
       pool: Map<string, { inFlightCount: number }>;

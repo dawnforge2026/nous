@@ -64,7 +64,7 @@ interface HubAuthLike {
 }
 
 describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Anchor & Cross-CLI Model Switcher", () => {
-  it("preserves scroll position + highlights cited text when opening docked SideChat and switches live ACP providers (agy-acp <-> pi-acp) with honest effort tiers", async () => {
+  it("preserves scroll position + highlights cited text when opening docked SideChat and switches live ACP providers (agy-acp <-> pi-acp) with honest effort tiers", async (ctx) => {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDistDir = resolve(here, "..", "dist");
     const hubDistEntry = resolve(here, "..", "..", "hub", "dist", "hub-server.js");
@@ -88,6 +88,9 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       });
     } catch (err) {
       console.warn("[playwright test] Chromium unavailable, skipping browser E2E:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanupCallbacks.push(() => browser.close());
@@ -821,6 +824,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     const scPermMenu = page.getByTestId("sidechat-permission-menu");
     await scPermMenu.waitFor({ state: "visible" });
     await page.getByTestId("sidechat-permission-option-read_only").click();
+    await scPermMenu.waitFor({ state: "hidden", timeout: 5_000 });
     await page.waitForFunction(
       () =>
         document
@@ -831,7 +835,9 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     );
     expect((await scPermTriggerInteractive.textContent()) ?? "").toContain("Read Only");
     await scPermTriggerInteractive.click();
+    await scPermMenu.waitFor({ state: "visible", timeout: 5_000 });
     await page.getByTestId("sidechat-permission-option-inherit").click();
+    await scPermMenu.waitFor({ state: "hidden", timeout: 5_000 });
     await page.waitForFunction(
       () =>
         document

@@ -989,10 +989,11 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
 
   it(
     "verifies zero table/code clipping, zero approval badge overflow, anchored SettingsView, macOS fullscreen padding, and zero scroll-jump at 1920x1080 and 2560x1440",
-    async () => {
+    async (ctx) => {
       const { chromium } = await import("playwright-core");
       const executablePath = resolveChromiumExecutable(chromium.executablePath());
       if (!executablePath) {
+        ctx.skip();
         return;
       }
       const browser = await chromium.launch({ headless: true, executablePath });

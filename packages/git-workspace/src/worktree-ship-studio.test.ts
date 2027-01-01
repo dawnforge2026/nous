@@ -35,6 +35,7 @@ describe("@nous/git-workspace Git Ship Studio (commit, checkpoint-backed discard
     dirs.push(dir);
 
     git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "core.autocrlf", "false"]);
     git(dir, ["config", "user.email", "tester@example.com"]);
     git(dir, ["config", "user.name", "Ship Tester"]);
     git(dir, ["config", "core.hooksPath", join(dir, ".git", "hooks")]);

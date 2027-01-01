@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
@@ -119,7 +120,7 @@ const SAMPLE_SESSION: SessionSummary = {
 
 describe("Wave 4 · Mobile Web / PWA Overhaul (4A) & CI Regression Gates (4B)", () => {
   it("1. validates index.html viewport, Craft 3.0 Light/Dark theme-color, apple-touch-icon, manifest PNGs, and safe SW bypass rules", () => {
-    const indexHtml = readFileSync(join(WEB_ROOT, "index.html"), "utf8");
+    const indexHtml = readFileSync(join(WEB_ROOT, "index.html"), "utf8").replace(/\r\n/g, "\n");
     expect(indexHtml).toContain("viewport-fit=cover");
     expect(indexHtml).toContain("interactive-widget=resizes-content");
     expect(indexHtml).toContain('name="theme-color" media="(prefers-color-scheme: light)" content="#f8f8fa"');
@@ -156,7 +157,7 @@ describe("Wave 4 · Mobile Web / PWA Overhaul (4A) & CI Regression Gates (4B)", 
     expect(manifest.icons.some((i) => i.src === "/apple-touch-icon.png" && i.sizes === "180x180" && i.type === "image/png")).toBe(true);
 
     // Verify Service Worker strict bypass for /api/*, /ws/*, non-GET + network-first HTML + cache-first /assets/*
-    const swSrc = readFileSync(join(WEB_ROOT, "public", "sw.js"), "utf8");
+    const swSrc = readFileSync(join(WEB_ROOT, "public", "sw.js"), "utf8").replace(/\r\n/g, "\n");
     expect(swSrc).toContain('request.method !== "GET"');
     expect(swSrc).toContain('pathname.startsWith("/api/")');
     expect(swSrc).toContain('pathname.startsWith("/ws/")');
@@ -173,7 +174,11 @@ describe("Wave 4 · Mobile Web / PWA Overhaul (4A) & CI Regression Gates (4B)", 
   });
 
   it("2. verifies check-web-bundle-budget.mjs pass/fail behavior, package script, and single-line CI workflow wiring", async () => {
-    const budgetMod = (await import(pathToFileURL(BUDGET_SCRIPT_PATH).href)) as BundleBudgetModule;
+    // Load via Node's native createRequire (Node >= 22.12 supports require(esm) natively)
+    // to bypass Vitest's SSR dynamic-import transform, which fails on Windows file:/// URLs
+    // pointing to scripts with a `#!/usr/bin/env node` shebang.
+    const nodeRequire = createRequire(import.meta.url);
+    const budgetMod = nodeRequire(BUDGET_SCRIPT_PATH) as BundleBudgetModule;
     expect(budgetMod.DEFAULT_MAX_CRITICAL_GZIP_BYTES).toBe(320 * 1024);
     expect(budgetMod.DEFAULT_FORBIDDEN_EAGER_CHUNKS).toEqual([
       "vendor-markdown",
@@ -263,7 +268,10 @@ describe("Wave 4 · Mobile Web / PWA Overhaul (4A) & CI Regression Gates (4B)", 
     };
     expect(webPkg.scripts["check:budget"]).toBe("node ../../scripts/check-web-bundle-budget.mjs");
 
-    const ciYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8");
+    const ciYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8").replace(
+      /\r\n/g,
+      "\n",
+    );
     expect(ciYml).toContain("run: node scripts/check-web-bundle-budget.mjs");
   });
 
@@ -348,7 +356,10 @@ describe("Wave 4 · Mobile Web / PWA Overhaul (4A) & CI Regression Gates (4B)", 
     expect(moreHtml).toContain('data-testid="mobile-more-settings"');
 
     // Verify dedicated mobile-pwa-craft3.css covers safe areas, 100dvh, 16px inputs, >=44px targets, and shortcut suppression
-    const mobileCss = readFileSync(join(SRC_ROOT, "styles", "mobile-pwa-craft3.css"), "utf8");
+    const mobileCss = readFileSync(join(SRC_ROOT, "styles", "mobile-pwa-craft3.css"), "utf8").replace(
+      /\r\n/g,
+      "\n",
+    );
     expect(mobileCss).toContain("env(safe-area-inset-top");
     expect(mobileCss).toContain("env(safe-area-inset-bottom");
     expect(mobileCss).toContain("env(safe-area-inset-left");
@@ -361,7 +372,9 @@ describe("Wave 4 · Mobile Web / PWA Overhaul (4A) & CI Regression Gates (4B)", 
     expect(mobileCss).toContain(".nous-mobile-bottom-nav[data-keyboard-open=\"true\"]");
 
     // Verify App.tsx stays strictly under 700 lines
-    const appLines = readFileSync(join(SRC_ROOT, "App.tsx"), "utf8").split("\n").length;
+    const appLines = readFileSync(join(SRC_ROOT, "App.tsx"), "utf8")
+      .replace(/\r\n/g, "\n")
+      .split("\n").length;
     expect(appLines).toBeLessThan(700);
   });
 

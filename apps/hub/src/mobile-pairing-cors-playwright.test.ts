@@ -116,7 +116,7 @@ describe("@nous/hub + @nous/web: Cross-Origin CORS & Chromium Playwright Mobile 
     expect(denied.headers.get("access-control-allow-origin")).toBeNull();
   });
 
-  it("verifies Settings Mobile Devices & Pairing QR modal, countdown, device list, and Revoke flow in headless Chromium over cross-origin CORS", async () => {
+  it("verifies Settings Mobile Devices & Pairing QR modal, countdown, device list, and Revoke flow in headless Chromium over cross-origin CORS", async (ctx) => {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDistDir = resolve(here, "..", "..", "web", "dist");
     if (!existsSync(join(webDistDir, "index.html"))) {
@@ -135,6 +135,9 @@ describe("@nous/hub + @nous/web: Cross-Origin CORS & Chromium Playwright Mobile 
     } catch (err) {
       // Only skip if running in an environment without any Chromium binary installed
       console.warn("[playwright test] Chromium unavailable, skipping browser UI check:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanupCallbacks.push(() => browser.close());

@@ -170,10 +170,13 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     expect(expired.status).toBe("expired");
   });
 
-  it("drives real agent-browser + real Chrome multi-tab lease, Chinese insertText, and real ack stream when available", async () => {
+  it("drives real agent-browser + real Chrome multi-tab lease, Chinese insertText, and real ack stream when available", async (ctx) => {
     const abBin = resolveAgentBrowserBinary([join(REPO_ROOT, "spikes", "node_modules", ".bin")]);
     const chromeBin = findBrowserExecutable();
-    if (!abBin || !chromeBin) return;
+    if (!abBin || !chromeBin) {
+      ctx.skip();
+      return;
+    }
 
     const profilesDir = join(tmpdir(), `nous-bp-real-${Date.now()}`);
     cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
@@ -527,10 +530,13 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     expect(lease2.tabIndex).toBe(1);
   });
 
-  it("v0.7.3 B2 real Chrome hit-counter: first acquireTabLease loads startUrl strictly once with zero ghost blank tabs", async () => {
+  it("v0.7.3 B2 real Chrome hit-counter: first acquireTabLease loads startUrl strictly once with zero ghost blank tabs", async (ctx) => {
     const abBin = resolveAgentBrowserBinary();
     const chromeBin = findBrowserExecutable();
-    if (!abBin || !chromeBin) return;
+    if (!abBin || !chromeBin) {
+      ctx.skip();
+      return;
+    }
 
     const profilesDir = join(tmpdir(), `nous-bp-b2-real-${Date.now()}`);
     cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
@@ -2303,10 +2309,13 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     ]);
   });
 
-  it("real Chrome @eN ref lifecycle: snapshot -> fill @eN (Chinese) -> click @eM preserves refs without redundant tab switches", async () => {
+  it("real Chrome @eN ref lifecycle: snapshot -> fill @eN (Chinese) -> click @eM preserves refs without redundant tab switches", async (ctx) => {
     const abBin = resolveAgentBrowserBinary([join(REPO_ROOT, "spikes", "node_modules", ".bin")]);
     const chromeBin = findBrowserExecutable();
-    if (!abBin || !chromeBin) return;
+    if (!abBin || !chromeBin) {
+      ctx.skip();
+      return;
+    }
 
     const profilesDir = join(tmpdir(), `nous-bp-refs-real-${Date.now()}`);
     cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));

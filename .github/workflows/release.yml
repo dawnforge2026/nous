@@ -444,6 +444,7 @@ jobs:
     name: Runtime, CLI & AI Skills Bundle
     needs: [plan]
     if: needs.plan.outputs.run_runtime == 'true'
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -475,7 +476,7 @@ jobs:
           TAG_NAME="${PLAN_ARTIFACT_TAG:-${RAW_TAG//\//-}}"
           TAG_NAME="${TAG_NAME//\//-}"
           # 1. Complete compiled runtime + Web PWA + deploy templates + skills
-          tar -czf "release-out/nous-runtime-${TAG_NAME}.tar.gz" package.json pnpm-workspace.yaml pnpm-lock.yaml binary-manifest.json README.md deploy skills packages/*/package.json packages/*/dist apps/hub/package.json apps/hub/dist apps/node-agent/package.json apps/node-agent/dist apps/cli/package.json apps/cli/dist apps/web/package.json apps/web/dist
+          tar -czf "release-out/nous-runtime-${TAG_NAME}.tar.gz" package.json pnpm-workspace.yaml pnpm-lock.yaml binary-manifest.json README.md deploy skills packages/*/package.json packages/*/dist apps/hub/package.json apps/hub/dist apps/node-agent/package.json apps/node-agent/dist apps/cli/package.json apps/cli/dist apps/web/package.json apps/web/dist apps/desktop-tauri/package.json spikes/package.json
           # 2. Standalone agentskills.io Skill Pack for external AI agents (Claude Code / Codex / Antigravity / Cursor)
           tar -czf "release-out/nous-ai-skills-${TAG_NAME}.tar.gz" skills/
           ls -lh release-out/
@@ -801,6 +802,7 @@ jobs:
     name: Checksums & Publish GitHub Release
     needs: [plan, build-desktop, build-runtime-bundle, build-cua-helpers]
     if: needs.plan.outputs.run_publish == 'true'
+    timeout-minutes: 15
     permissions:
       contents: write
     runs-on: ubuntu-latest

@@ -815,8 +815,11 @@ describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
       }
     });
 
-    it("killProcessTree kills surviving PGID grandchildren ignoring SIGTERM even after group leader exits", async () => {
-      if (process.platform === "win32") return;
+    it("killProcessTree kills surviving PGID grandchildren ignoring SIGTERM even after group leader exits", async (ctx) => {
+      if (process.platform === "win32") {
+        ctx.skip();
+        return;
+      }
       const dir = makeDir("nous-pgid-grandchild");
       const pidFile = join(dir, "grandchild.pid");
 

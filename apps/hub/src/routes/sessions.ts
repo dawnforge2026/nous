@@ -1792,6 +1792,25 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         reqBaseUrl,
       );
       const rawText = typeof body.text === "string" ? body.text.trim() : "";
+      const targetSession = ctx.orchestrator.getSession(sessionId);
+      const cachedNativeCommands = targetSession
+        ? ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands
+        : undefined;
+      if (rawText) {
+        const earlyBlockedSlash = detectBlockedNativeSlashPrompt(rawText, cachedNativeCommands);
+        if (earlyBlockedSlash.blocked) {
+          return c.json(
+            {
+              error: "NATIVE_SLASH_BLOCKED",
+              command: earlyBlockedSlash.command,
+              message:
+                earlyBlockedSlash.message ??
+                `Native slash command "${earlyBlockedSlash.command ?? ""}" is blocked by Nous control-plane policy.`,
+            },
+            400,
+          );
+        }
+      }
 
       const active = ctx.orchestrator.getActiveRun(sessionId);
       if (!active) {
@@ -1848,10 +1867,6 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         return c.json({ error: "INVALID_STEER", message: "text or artifacts is required" }, 400);
       }
 
-      const targetSession = ctx.orchestrator.getSession(sessionId);
-      const cachedNativeCommands = targetSession
-        ? ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands
-        : undefined;
       const blockedSlash = detectBlockedNativeSlashPrompt(text, cachedNativeCommands);
       if (blockedSlash.blocked) {
         return c.json(

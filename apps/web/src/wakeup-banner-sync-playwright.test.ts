@@ -86,7 +86,7 @@ interface HubServerLike {
 }
 
 describe("@nous/web real-browser Playwright E2E: Wakeup Banner Live Sync via /api/v1/sync/delta", () => {
-  it("renders waiting_wakeup banner and clears it automatically without reload on wakeup fire+completion and on backend cancellation", async () => {
+  it("renders waiting_wakeup banner and clears it automatically without reload on wakeup fire+completion and on backend cancellation", async (ctx) => {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDistDir = resolve(here, "..", "dist");
     const hubDistEntry = resolve(here, "..", "..", "hub", "dist", "hub-server.js");
@@ -113,6 +113,9 @@ describe("@nous/web real-browser Playwright E2E: Wakeup Banner Live Sync via /ap
       });
     } catch (err) {
       console.warn("[playwright test] Chromium unavailable, skipping browser E2E:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanupCallbacks.push(() => browser.close());

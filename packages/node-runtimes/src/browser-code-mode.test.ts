@@ -576,10 +576,13 @@ describe("@nous/node-runtimes Browser Efficiency PR-1 (Code-Mode, Extract, Nativ
     }
   });
 
-  it("drives real Chrome: merged acquire+initialSnapshot, 1-turn Code-Mode script (modal + fill + click + wait + extract + delta_snapshot), and password redaction", async () => {
+  it("drives real Chrome: merged acquire+initialSnapshot, 1-turn Code-Mode script (modal + fill + click + wait + extract + delta_snapshot), and password redaction", async (ctx) => {
     const abBin = resolveAgentBrowserBinary();
     const chromeBin = findBrowserExecutable();
-    if (!abBin || !chromeBin) return;
+    if (!abBin || !chromeBin) {
+      ctx.skip();
+      return;
+    }
 
     const dir = makeTempDir("nous-cm-real");
     const server = createServer((_req, res) => {

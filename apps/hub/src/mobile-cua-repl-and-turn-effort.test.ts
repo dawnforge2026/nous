@@ -7,8 +7,8 @@ import { ArtifactRefSchema } from "@nous/protocol";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
 
-const HOST_PLATFORM: "macos" | "windows" | "linux" =
-  process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+const HOST_PLATFORM: "darwin" | "win32" | "linux" =
+  process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "win32" : "linux";
 
 const SMALL_PNG_BYTES = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8jQAAAAASUVORK5CYII=",

@@ -178,7 +178,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     const dir = join(tmpdir(), `nous-updater-manifest-${Date.now()}`);
     mkdirSync(dir, { recursive: true });
     try {
-      const fixtures = [
+      const fixtures: ReadonlyArray<readonly [string, string]> = [
         ["Nous_macos-arm64.app.tar.gz", "sig-mac-arm64"],
         ["Nous_macos-x64.app.tar.gz", "sig-mac-x64"],
         ["Nous_0.5.1_x64-setup.exe", "sig-win-x64"],
@@ -356,6 +356,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
       "verify-ubuntu-apps",
       "verify-ubuntu-node-agent",
       "verify-macos",
+      "verify-macos-swift",
       "verify-windows",
     ]);
     expect(ciYml).toContain('check_job "build-ubuntu" "${RUN_BUILD}" "${BUILD_UBUNTU_RESULT}"');
@@ -363,6 +364,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(ciYml).toContain('check_job "verify-ubuntu-apps" "${RUN_UBUNTU_APPS}" "${UBUNTU_APPS_RESULT}"');
     expect(ciYml).toContain('check_job "verify-ubuntu-node-agent" "${RUN_UBUNTU_NODE_AGENT}" "${UBUNTU_NODE_AGENT_RESULT}"');
     expect(ciYml).toContain('check_job "verify-macos" "${RUN_MACOS}" "${MACOS_RESULT}"');
+    expect(ciYml).toContain('check_job "verify-macos-swift" "${RUN_MACOS_SWIFT}" "${MACOS_SWIFT_RESULT}"');
     expect(ciYml).toContain('check_job "verify-windows" "${RUN_WINDOWS}" "${WINDOWS_RESULT}"');
 
     // Release workflow: no retired macos-15-intel, cross-compile arm64+x64 on macos-15, deduplicated web build,
@@ -551,16 +553,16 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     const webKeysMatch = webBridgeSrc.match(
       /export const WEB_PREFS_BRIDGE_KEYS[^=]*=\s*\[([\s\S]*?)\];/,
     );
-    expect(webKeysMatch).toBeTruthy();
-    const webKeys = Array.from(webKeysMatch![1].matchAll(/"([^"]+)"/g), (m) => m[1]);
+    expect(webKeysMatch?.[1]).toBeTruthy();
+    const webKeys = Array.from((webKeysMatch?.[1] ?? "").matchAll(/"([^"]+)"/g), (m) => m[1] ?? "");
     expect(webKeys.length).toBeGreaterThanOrEqual(18);
 
     const webBundleRs = readFileSync(join(TAURI_DIR, "src", "web_bundle.rs"), "utf-8");
     const rustKeysMatch = webBundleRs.match(
       /pub const ALLOWED_WEB_PREFS_KEYS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/,
     );
-    expect(rustKeysMatch).toBeTruthy();
-    const rustKeys = Array.from(rustKeysMatch![1].matchAll(/"([^"]+)"/g), (m) => m[1]);
+    expect(rustKeysMatch?.[1]).toBeTruthy();
+    const rustKeys = Array.from((rustKeysMatch?.[1] ?? "").matchAll(/"([^"]+)"/g), (m) => m[1] ?? "");
 
     for (const key of webKeys) {
       expect(rustKeys, `ALLOWED_WEB_PREFS_KEYS missing web key '${key}'`).toContain(key);

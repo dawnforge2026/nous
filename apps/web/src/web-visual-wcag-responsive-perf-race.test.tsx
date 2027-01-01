@@ -525,7 +525,7 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
     expect(store.getSessionMetaSnapshot(sid).hasLiveContent).toBe(true);
   });
 
-  it("React Profiler verifies 60 streaming frames + stopwatch ticks cause <= 2 commits on ConversationStage chrome", async () => {
+  it("React Profiler verifies 60 streaming frames + stopwatch ticks cause <= 2 commits on ConversationStage chrome", async (ctx) => {
     // Sanity-check fail-fast diagnostics on instrumentation helpers so anchor drift can never silently pass
     expect(() =>
       injectAtFunctionBodyStart("function Other() {}", "ConversationStageInner", "noop();", "test.tsx"),
@@ -554,6 +554,9 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
       });
     } catch (err) {
       console.warn("[profiler test] Chromium unavailable, skipping browser Profiler check:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanups.push(() => browser.close());

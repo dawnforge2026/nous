@@ -69,7 +69,7 @@ const MATRIX_VIEWPORTS = [
 const MATRIX_THEMES = ["light", "dark"] as const;
 
 describe("Wave 4B · Multi-Viewport (1440/1280/390) × Dual-Theme (Light/Dark) Playwright Matrix", () => {
-  it("verifies zero errors, zero horizontal overflow, mobile 52px header + 4-tab nav + 44px targets + 16px textarea, and clean desktop topbar/inspector", async () => {
+  it("verifies zero errors, zero horizontal overflow, mobile 52px header + 4-tab nav + 44px targets + 16px textarea, and clean desktop topbar/inspector", async (ctx) => {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDistDir = resolve(here, "..", "dist");
     const hubDistEntry = resolve(here, "..", "..", "hub", "dist", "hub-server.js");
@@ -93,6 +93,9 @@ describe("Wave 4B · Multi-Viewport (1440/1280/390) × Dual-Theme (Light/Dark) P
       });
     } catch (err) {
       console.warn("[wave4 playwright matrix] Chromium unavailable, skipping browser matrix:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanupCallbacks.push(() => browser.close());

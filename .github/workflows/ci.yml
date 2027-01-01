@@ -51,6 +51,7 @@ jobs:
       run_web_budget: ${{ steps.filter.outputs.run_web_budget }}
       run_ubuntu_node_agent: ${{ steps.filter.outputs.run_ubuntu_node_agent }}
       run_macos: ${{ steps.filter.outputs.run_macos }}
+      run_macos_swift: ${{ steps.filter.outputs.run_macos_swift }}
       run_windows: ${{ steps.filter.outputs.run_windows }}
       run_tauri_rust: ${{ steps.filter.outputs.run_tauri_rust }}
       run_win_cua_rust: ${{ steps.filter.outputs.run_win_cua_rust }}
@@ -92,7 +93,7 @@ jobs:
             local packages_ts_run packages_typecheck_filters packages_test_filters script_tests run_script_tests
             local run_ubuntu_packages_node run_ubuntu_packages
             local run_ubuntu_apps apps_typecheck_filters apps_test_filters run_web_budget
-            local run_ubuntu_node_agent
+            local run_ubuntu_node_agent plan_run_macos_swift
 
             ci_mode="$(printf '%s' "${plan_json}" | jq -r '.mode')"
             run_build="$(printf '%s' "${plan_json}" | jq -r '.ciShards.runBuild')"
@@ -107,6 +108,11 @@ jobs:
             apps_test_filters="$(printf '%s' "${plan_json}" | jq -r '.ciShards.apps.testFilters')"
             run_web_budget="$(printf '%s' "${plan_json}" | jq -r '.ciShards.apps.runWebBundleBudget')"
             run_ubuntu_node_agent="$(printf '%s' "${plan_json}" | jq -r '.ciShards.nodeAgent.run')"
+            plan_run_macos_swift="$(printf '%s' "${plan_json}" | jq -r '.ciShards.runMacosSwift // false')"
+
+            if [ "${plan_run_macos_swift}" = "true" ]; then
+              run_macos_swift="true"
+            fi
 
             run_ubuntu_packages_node="${packages_ts_run}"
             run_ubuntu_packages="false"
@@ -130,6 +136,7 @@ jobs:
               echo "run_web_budget=${run_web_budget}"
               echo "run_ubuntu_node_agent=${run_ubuntu_node_agent}"
               echo "run_macos=${run_macos}"
+              echo "run_macos_swift=${run_macos_swift}"
               echo "run_windows=${run_windows}"
               echo "run_tauri_rust=${run_tauri_rust}"
               echo "run_win_cua_rust=${run_win_cua_rust}"
@@ -139,10 +146,11 @@ jobs:
             } >> "${GITHUB_OUTPUT}"
 
             echo "CI shard plan: mode=${ci_mode} run_build=${run_build} packages=${run_ubuntu_packages} (node=${run_ubuntu_packages_node}) apps=${run_ubuntu_apps} (web_budget=${run_web_budget}) node_agent=${run_ubuntu_node_agent}"
-            echo "Cross-OS/Rust decisions: run_macos=${run_macos} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} run_linux_cua_rust=${run_linux_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
+            echo "Cross-OS/Rust decisions: run_macos=${run_macos} run_macos_swift=${run_macos_swift} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} run_linux_cua_rust=${run_linux_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
           }
 
           run_macos=false
+          run_macos_swift=false
           run_windows=false
           run_tauri_rust=false
           run_win_cua_rust=false
@@ -153,6 +161,7 @@ jobs:
           # Manual workflow_dispatch: always enforce full Ubuntu 3-shard CI + honor explicit opt-in flags.
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             run_macos="$(to_bool "${INPUT_RUN_MACOS:-false}")"
+            run_macos_swift="${run_macos}"
             run_windows="$(to_bool "${INPUT_RUN_WINDOWS:-false}")"
             run_rust="$(to_bool "${INPUT_RUN_RUST:-false}")"
             run_tauri_rust="${run_rust}"
@@ -208,6 +217,12 @@ jobs:
               case "${file}" in
                 native/nous-cua-macos/*)
                   touched_macos_cua=true
+                  run_macos_swift=true
+                  ;;
+              esac
+              case "${file}" in
+                apps/ios/*)
+                  run_macos_swift=true
                   ;;
               esac
               case "${file}" in
@@ -233,6 +248,7 @@ jobs:
           if [ "${has_cross_os_label}" = "true" ]; then
             force_full=true
             run_macos=true
+            run_macos_swift=true
             run_windows=true
             run_tauri_rust=true
             run_win_cua_rust=true
@@ -547,9 +563,30 @@ jobs:
         if: needs.changes.outputs.run_tauri_rust == 'true'
         run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
 
+  verify-macos-swift:
+    name: Verify macOS Swift (CUA & iOS Core)
+    needs: [changes]
+    if: needs.changes.outputs.run_macos_swift == 'true'
+    timeout-minutes: 15
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore SwiftPM build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            native/nous-cua-macos/.build
+            apps/ios/Packages/NousCore/.build
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('native/nous-cua-macos/Package.*', 'apps/ios/Packages/NousCore/Package.*') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-
+
       - name: Compile & test macOS native CUA helper (SwiftPM)
-        shell: bash
         run: swift test --package-path native/nous-cua-macos
+
+      - name: Compile & test iOS NousCore package (SwiftPM)
+        run: swift test --package-path apps/ios/Packages/NousCore
 
       - name: Build PR preview macOS CUA helper bundle (arm64)
         if: github.event_name == 'pull_request' && needs.changes.outputs.preview_macos_cua == 'true'
@@ -637,8 +674,10 @@ jobs:
       - verify-ubuntu-apps
       - verify-ubuntu-node-agent
       - verify-macos
+      - verify-macos-swift
       - verify-windows
     if: always()
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - name: Verify all applicable CI jobs succeeded
@@ -652,16 +691,18 @@ jobs:
           UBUNTU_APPS_RESULT: ${{ needs.verify-ubuntu-apps.result }}
           UBUNTU_NODE_AGENT_RESULT: ${{ needs.verify-ubuntu-node-agent.result }}
           MACOS_RESULT: ${{ needs.verify-macos.result }}
+          MACOS_SWIFT_RESULT: ${{ needs.verify-macos-swift.result }}
           WINDOWS_RESULT: ${{ needs.verify-windows.result }}
           RUN_BUILD: ${{ needs.changes.outputs.run_build }}
           RUN_UBUNTU_PACKAGES: ${{ needs.changes.outputs.run_ubuntu_packages }}
           RUN_UBUNTU_APPS: ${{ needs.changes.outputs.run_ubuntu_apps }}
           RUN_UBUNTU_NODE_AGENT: ${{ needs.changes.outputs.run_ubuntu_node_agent }}
           RUN_MACOS: ${{ needs.changes.outputs.run_macos }}
+          RUN_MACOS_SWIFT: ${{ needs.changes.outputs.run_macos_swift }}
           RUN_WINDOWS: ${{ needs.changes.outputs.run_windows }}
         run: |
           set -euo pipefail
-          echo "event=${EVENT_NAME} mode=${CI_MODE} changes=${CHANGES_RESULT} build-ubuntu=${BUILD_UBUNTU_RESULT} (expected=${RUN_BUILD}) packages=${UBUNTU_PACKAGES_RESULT} (expected=${RUN_UBUNTU_PACKAGES}) apps=${UBUNTU_APPS_RESULT} (expected=${RUN_UBUNTU_APPS}) node-agent=${UBUNTU_NODE_AGENT_RESULT} (expected=${RUN_UBUNTU_NODE_AGENT}) macos=${MACOS_RESULT} (expected=${RUN_MACOS}) windows=${WINDOWS_RESULT} (expected=${RUN_WINDOWS})"
+          echo "event=${EVENT_NAME} mode=${CI_MODE} changes=${CHANGES_RESULT} build-ubuntu=${BUILD_UBUNTU_RESULT} (expected=${RUN_BUILD}) packages=${UBUNTU_PACKAGES_RESULT} (expected=${RUN_UBUNTU_PACKAGES}) apps=${UBUNTU_APPS_RESULT} (expected=${RUN_UBUNTU_APPS}) node-agent=${UBUNTU_NODE_AGENT_RESULT} (expected=${RUN_UBUNTU_NODE_AGENT}) macos=${MACOS_RESULT} (expected=${RUN_MACOS}) macos-swift=${MACOS_SWIFT_RESULT} (expected=${RUN_MACOS_SWIFT}) windows=${WINDOWS_RESULT} (expected=${RUN_WINDOWS})"
 
           if [ "${CHANGES_RESULT}" != "success" ]; then
             echo "::error::changes job failed (result=${CHANGES_RESULT})."
@@ -705,6 +746,7 @@ jobs:
           check_job "verify-ubuntu-apps" "${RUN_UBUNTU_APPS}" "${UBUNTU_APPS_RESULT}"
           check_job "verify-ubuntu-node-agent" "${RUN_UBUNTU_NODE_AGENT}" "${UBUNTU_NODE_AGENT_RESULT}"
           check_job "verify-macos" "${RUN_MACOS}" "${MACOS_RESULT}"
+          check_job "verify-macos-swift" "${RUN_MACOS_SWIFT}" "${MACOS_SWIFT_RESULT}"
           check_job "verify-windows" "${RUN_WINDOWS}" "${WINDOWS_RESULT}"
 
           echo "All applicable CI checks passed (mode=${CI_MODE})."

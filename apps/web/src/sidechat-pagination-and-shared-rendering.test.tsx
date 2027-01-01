@@ -464,7 +464,7 @@ describe("Shared Turn Diagnostics & SidechatTurnItem Rendering Parity", () => {
 });
 
 describe("InspectorSidechatPane Runtime Pagination, Scroll Anchor & WS Refresh Isolation", () => {
-  it("loads >120-event SideChat via turnsLimit, paginates upward via button & scroll-top with preserved scroll anchor, and survives WS refresh without losing Turn 1", async () => {
+  it("loads >120-event SideChat via turnsLimit, paginates upward via button & scroll-top with preserved scroll anchor, and survives WS refresh without losing Turn 1", async (ctx) => {
     const { chromium } = await import("playwright-core");
     const executablePath = findChromiumExecutable();
     let browser;
@@ -476,6 +476,9 @@ describe("InspectorSidechatPane Runtime Pagination, Scroll Anchor & WS Refresh I
       });
     } catch (err) {
       console.warn("[sidechat pagination runtime test] Chromium unavailable, skipping:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanups.push(() => browser.close());

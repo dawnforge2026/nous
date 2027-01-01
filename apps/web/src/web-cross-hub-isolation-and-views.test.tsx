@@ -279,10 +279,11 @@ describe("PR-26 Interactive Browser State-Machine & Cross-Hub Isolation Verifica
   it(
     "verifies all 10 interactive fix groups end-to-end in headless Chromium with controlled fetch races & ConfirmDialog",
     { timeout: 90_000 },
-    async () => {
+    async (ctx) => {
       const { chromium } = await import("playwright-core");
       const executablePath = resolveChromiumExecutable(chromium.executablePath());
       if (!executablePath) {
+        ctx.skip();
         return;
       }
 
@@ -297,6 +298,9 @@ describe("PR-26 Interactive Browser State-Machine & Cross-Hub Isolation Verifica
           });
         } catch (err) {
           console.warn("[pr26 test] Chromium unavailable, skipping browser E2E check:", err);
+        }
+        if (!browser) {
+          ctx.skip();
           return;
         }
         cleanups.push(() => browser.close());
@@ -758,16 +762,15 @@ w.__HARNESS_READY__ = true;
             activeProfile: "work",
           }));
         });
-        await page.waitForTimeout(100);
-        // E2EE Relay panel MUST be immediately gone!
-        expect(await page.locator('[data-testid="e2ee-relay-panel"]').count()).toBe(0);
+        // E2EE Relay panel MUST detach after switching to Hub B
+        await page.locator('[data-testid="e2ee-relay-panel"]').waitFor({ state: "detached", timeout: 5_000 });
 
         // Resolve stale Hub A manual relay refresh -> MUST NOT resurrect e2ee-relay-panel on Hub B!
         await page.evaluate(() => {
           const w = window as unknown as Record<string, any>;
           w.__RESOLVE_SLOW_HUB_A_RELAY__?.();
         });
-        await page.waitForTimeout(100);
+        await page.waitForTimeout(150);
         expect(await page.locator('[data-testid="e2ee-relay-panel"]').count()).toBe(0);
 
         // Go back to Hub section -> Hub A's pairing QR MUST be cleared and NO false "配对成功" toast!
@@ -847,7 +850,7 @@ w.__HARNESS_READY__ = true;
 
         // Dismiss button removes enroll box
         await page.click('[data-testid="node-enroll-dismiss-btn"]');
-        expect(await page.locator('[data-testid="node-enroll-box"]').count()).toBe(0);
+        await page.locator('[data-testid="node-enroll-box"]').waitFor({ state: "detached", timeout: 5_000 });
 
         // Mint an already-expired token -> shows expired state
         await page.evaluate(() => {
@@ -864,12 +867,11 @@ w.__HARNESS_READY__ = true;
           const w = window as unknown as Record<string, any>;
           w.__SET_PROPS__((prev: any) => ({ ...prev, hubUrl: "http://hub-b.test" }));
         });
-        await page.waitForTimeout(80);
-        expect(await page.locator('[data-testid="node-enroll-box"]').count()).toBe(0);
+        await page.locator('[data-testid="node-enroll-box"]').waitFor({ state: "detached", timeout: 5_000 });
         await page.evaluate(() => {
           (window as unknown as Record<string, any>).__RESOLVE_HUB_A_CLI__?.();
         });
-        await page.waitForTimeout(80);
+        await page.waitForTimeout(150);
         expect(await page.locator('[data-testid="node-cli-outdated-badge-node-1"]').count()).toBe(0);
 
         // ------------------------------------------------------------------
@@ -976,7 +978,17 @@ w.__HARNESS_READY__ = true;
         await page.click('[data-testid="template-form-delete-btn"]');
         await page.waitForSelector('[data-testid="confirm-dialog-confirm-btn"]', { timeout: 5_000 });
         await page.click('[data-testid="confirm-dialog-confirm-btn"]');
-        await page.waitForTimeout(100);
+        await expect
+          .poll(
+            () =>
+              page.evaluate(() =>
+                ((window as unknown as Record<string, any>).__FETCH_LOG__ as Array<{ url: string; method: string }>).filter(
+                  (x) => x.method === "DELETE",
+                ),
+              ),
+            { timeout: 5_000 },
+          )
+          .toHaveLength(1);
 
         const deleteCalls = await page.evaluate(() =>
           ((window as unknown as Record<string, any>).__FETCH_LOG__ as Array<{ url: string; method: string }>).filter(

@@ -2,7 +2,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MobileCuaPolicySchema, type MobileCuaDeviceInfo } from "@nous/protocol";
 import {
   AdbWireClient,
@@ -54,9 +54,26 @@ function makeAndroidDevice(overrides: Partial<MobileCuaDeviceInfo> = {}): Mobile
   };
 }
 
+const AMBIENT_MOBILE_DRIVER_ENV_KEYS = [
+  "NOUS_HARMONY_AGENT_SO_PATH",
+  "NOUS_HARMONY_AGENT_SO_SHA256",
+  "NOUS_SCRCPY_SERVER_PATH",
+  "NOUS_SCRCPY_SERVER_SHA256",
+  "NOUS_SCRCPY_SERVER_VERSION",
+] as const;
+
 describe("DefaultMobileCuaDriverBackend AndroidScrcpyHotDriver Wiring", () => {
   const servers: Server[] = [];
   const tempDirs: string[] = [];
+  const savedEnv = new Map<string, string | undefined>();
+
+  beforeEach(() => {
+    savedEnv.clear();
+    for (const key of AMBIENT_MOBILE_DRIVER_ENV_KEYS) {
+      savedEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+  });
 
   afterEach(async () => {
     for (const srv of servers.splice(0)) {
@@ -65,6 +82,12 @@ describe("DefaultMobileCuaDriverBackend AndroidScrcpyHotDriver Wiring", () => {
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
     }
+    for (const key of AMBIENT_MOBILE_DRIVER_ENV_KEYS) {
+      const prev = savedEnv.get(key);
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+    savedEnv.clear();
   });
 
   async function startMockScrcpyServer(): Promise<{ port: number; received: Buffer[] }> {

@@ -5,11 +5,19 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CoreDatabase, CoreEventBus, CoreOrchestrator, GuardrailError } from "./index.js";
 
 describe("SideChat permission inheritance & P0 lifecycle/concurrency fixes (PR 2)", () => {
+  const dbs: CoreDatabase[] = [];
   const dirs: string[] = [];
 
   afterEach(() => {
+    for (const db of dbs.splice(0)) {
+      try {
+        db.close();
+      } catch {
+        // ignore double-close errors
+      }
+    }
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
+      rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
@@ -17,6 +25,7 @@ describe("SideChat permission inheritance & P0 lifecycle/concurrency fixes (PR 2
     const dir = mkdtempSync(join(tmpdir(), "nous-sidechat-v2-"));
     dirs.push(dir);
     const db = new CoreDatabase(join(dir, "core.db"));
+    dbs.push(db);
     const bus = new CoreEventBus();
     const orch = new CoreOrchestrator(db, bus);
     orch.upsertNode({

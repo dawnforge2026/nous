@@ -6,7 +6,7 @@
  * temp directory against a live ephemeral Hub process on a random free port (`0`).
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -127,8 +127,11 @@ async function run() {
     );
   }
 
-  const beforeTempEntries = snapshotNousTempEntries();
-  const workDir = mkdtempSync(join(tmpdir(), "nous-e2e-cli-"));
+  const tempPrefix = "nous-e2e-cli-";
+  const beforeTempEntries = snapshotNousTempEntries(tempPrefix);
+  const workDir = mkdtempSync(join(tmpdir(), tempPrefix));
+  const childTmpDir = join(workDir, "tmp");
+  mkdirSync(childTmpDir, { recursive: true });
   const profilesDir = join(workDir, "profiles");
   const symlinkDir = join(workDir, "bin");
   const symlinkPath = join(symlinkDir, "nous-link.mjs");
@@ -139,6 +142,9 @@ async function run() {
   try {
     const childEnv = buildIsolatedEnv({
       NOUS_PROFILES_DIR: profilesDir,
+      TMPDIR: childTmpDir,
+      TMP: childTmpDir,
+      TEMP: childTmpDir,
     });
 
     // 1. Direct execution: --help & schema
@@ -375,7 +381,7 @@ async function run() {
       await stopChildProcess(hubChild);
     }
     rmDirWithRetry(workDir);
-    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE);
+    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE, tempPrefix);
   }
 }
 

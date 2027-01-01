@@ -18,6 +18,7 @@ describe("@nous/git-workspace P0 #3: restoreCheckpoint preserves oversized untra
     mkdirSync(dir, { recursive: true });
     dirs.push(dir);
     await runGit(dir, ["init", "-b", "main"]);
+    await runGit(dir, ["config", "core.autocrlf", "false"]);
     await runGit(dir, ["config", "user.name", "Test"]);
     await runGit(dir, ["config", "user.email", "test@nous.local"]);
     writeFileSync(join(dir, "tracked.txt"), "v1\n", "utf8");
