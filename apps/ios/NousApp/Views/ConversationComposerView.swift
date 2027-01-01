@@ -117,12 +117,13 @@ struct ConversationComposerView: View {
     @State private var isSwitchingMode = false
     @State private var isUpdatingPermissionMode = false
 
-    // Voice hold-to-speak state (150ms hold gate + error toast + lifecycle cleanup)
+    // Voice tap-to-dictate & hold-to-speak state (150ms hold gate + error toast + lifecycle cleanup)
     @State private var voiceDispatcher = VoiceDispatcher()
-    @State private var isHoldingVoice = false
-    @State private var isCancellingVoiceDrag = false
-    @State private var voiceHoldStartedAt: Date? = nil
+    @State private var voiceInteraction = ComposerVoiceInteractionStateMachine()
+    @State private var voiceLatestDragHeight: Double = 0
+    @State private var voiceCaptureStartedAt: Date? = nil
     @State private var voiceHoldDelayTask: Task<Void, Never>? = nil
+    @State private var voiceStartGeneration: UInt64 = 0
     @State private var showVoiceConfirmBar = false
     @State private var voiceConfirmText: String = ""
     @State private var voiceErrorToast: String? = nil
@@ -196,9 +197,9 @@ struct ConversationComposerView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // Live Hold-to-Speak Recording HUD
-            if isHoldingVoice {
-                holdToSpeakHUD
+            // Live Voice Recording HUD (Tap-to-Dictate & Hold-to-Speak)
+            if voiceInteraction.isActive {
+                voiceCaptureHUD
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -258,10 +259,29 @@ struct ConversationComposerView: View {
         .onChange(of: voiceDispatcher.errorMessage) { _, err in
             guard let err, !err.isEmpty else { return }
             Haptics.error()
-            voiceErrorToast = err
+            voiceErrorToast = localizedVoiceErrorMessage(err)
+            if !voiceDispatcher.isListening && voiceInteraction.isActive {
+                voiceInteraction.handleCaptureStartFailed()
+                voiceCaptureStartedAt = nil
+            }
+        }
+        .onChange(of: voiceDispatcher.isListening) { wasListening, isNowListening in
+            // If an external audio interruption or recognizer error stopped capture while the HUD
+            // was still active (not triggered by our own finish/cancel), cleanly exit recording state
+            // and preserve any captured transcript in the confirm bar.
+            guard wasListening, !isNowListening, voiceInteraction.isActive else { return }
+            voiceInteraction.handleCaptureStartFailed()
+            voiceCaptureStartedAt = nil
+            let spoken = voiceDispatcher.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !spoken.isEmpty {
+                voiceConfirmText = spoken
+                showVoiceConfirmBar = true
+            }
         }
         .onChange(of: scenePhase) { _, nextPhase in
-            if nextPhase != .active {
+            // Only cancel when backgrounding or when leaving active while already recording;
+            // never abort during `.inactive` caused by iOS Microphone/Speech permission prompts.
+            if nextPhase == .background || (nextPhase != .active && voiceDispatcher.isListening) {
                 cancelActiveVoiceHold()
             }
         }
@@ -409,23 +429,31 @@ struct ConversationComposerView: View {
         .calmCard(cornerRadius: 12, fill: NousTheme.danger.opacity(0.08), border: NousTheme.danger.opacity(0.28))
         .padding(.horizontal, 12)
         .padding(.bottom, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-voice-error-banner")
     }
 
-    private var holdToSpeakHUD: some View {
-        VStack(spacing: 8) {
+    private var voiceCaptureHUD: some View {
+        let isTapMode = voiceInteraction.isTapDictating
+        let isCancelling = voiceInteraction.isCancellingHoldDrag
+        let partial = voiceDispatcher.partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.danger)
+                    .fill(isCancelling ? NousTheme.inkTertiary : NousTheme.danger)
                     .frame(width: 9, height: 9)
                 Text(
-                    isCancellingVoiceDrag
-                        ? L10n.t("Release to cancel", "松开手指取消录音")
-                        : L10n.t("Listening… slide up to cancel", "正在聆听… 上滑取消")
+                    isTapMode
+                        ? L10n.t("Listening… tap Done when finished", "正在聆听… 说完点击完成")
+                        : (isCancelling
+                            ? L10n.t("Release to cancel", "松开手指取消录音")
+                            : L10n.t("Listening… slide up to cancel", "正在聆听… 上滑取消"))
                 )
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isCancellingVoiceDrag ? NousTheme.danger : NousTheme.inkPrimary)
+                .foregroundStyle(isCancelling ? NousTheme.danger : NousTheme.inkPrimary)
                 Spacer()
-                if let started = voiceHoldStartedAt {
+                if let started = voiceCaptureStartedAt {
                     TimelineView(.periodic(from: .now, by: 0.2)) { ctx in
                         let secs = max(0, Int(ctx.date.timeIntervalSince(started)))
                         Text(String(format: "0:%02d", secs))
@@ -434,18 +462,72 @@ struct ConversationComposerView: View {
                     }
                 }
             }
+
+            if !partial.isEmpty {
+                Text(partial)
+                    .font(.subheadline)
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             AudioWaveformView(level: voiceDispatcher.audioLevel, isListening: voiceDispatcher.isListening)
                 .frame(height: 30)
+
+            if isTapMode {
+                HStack(spacing: 10) {
+                    Button {
+                        let action = voiceInteraction.cancelFromControl()
+                        applyVoiceTransitionAction(action)
+                    } label: {
+                        Label(L10n.t("Cancel", "取消"), systemImage: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(NousTheme.surfaceSubtle, in: Capsule())
+                            .frame(minHeight: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("conversation-voice-cancel-button")
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        let action = voiceInteraction.finishFromControl()
+                        applyVoiceTransitionAction(action)
+                    } label: {
+                        Label(
+                            store.voiceReleaseToSend
+                                ? L10n.t("Done & Send", "完成并发送")
+                                : L10n.t("Done", "完成"),
+                            systemImage: store.voiceReleaseToSend ? "arrow.up.circle.fill" : "checkmark.circle.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.primaryButtonFg)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(NousTheme.primaryButtonBg, in: Capsule())
+                        .frame(minHeight: 34)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("conversation-voice-done-button")
+                }
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .calmCard(
             cornerRadius: 14,
             fill: NousTheme.surface,
-            border: isCancellingVoiceDrag ? NousTheme.danger.opacity(0.45) : NousTheme.accent.opacity(0.35)
+            border: isCancelling ? NousTheme.danger.opacity(0.45) : NousTheme.accent.opacity(0.35)
         )
         .padding(.horizontal, 12)
         .padding(.bottom, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-voice-hud")
     }
 
     private var voiceConfirmBar: some View {
@@ -949,35 +1031,40 @@ struct ConversationComposerView: View {
                         .accessibilityLabel(isRunning ? L10n.t("Steer now", "立即插话") : L10n.t("Send", "发送"))
                         .accessibilityIdentifier("conversation-send-button")
                     } else {
-                        Image(systemName: isHoldingVoice ? "waveform.circle.fill" : "mic.circle.fill")
+                        let isVoiceActive = voiceInteraction.isActive
+                        let isCancellingHold = voiceInteraction.isCancellingHoldDrag
+                        Image(systemName: isVoiceActive ? "waveform.circle.fill" : "mic.circle.fill")
                             .resizable()
                             .scaledToFit()
                             .frame(width: 34, height: 34)
                             .foregroundStyle(
-                                isHoldingVoice
-                                    ? (isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.dangerButtonFill)
+                                isVoiceActive
+                                    ? (isCancellingHold ? NousTheme.inkTertiary : NousTheme.dangerButtonFill)
                                     : NousTheme.accent
                             )
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                             .padding(-5)
-                            .gesture(
+                            .highPriorityGesture(
                                 DragGesture(minimumDistance: 0)
                                     .onChanged { value in
                                         handleVoiceDragChanged(translationHeight: value.translation.height)
                                     }
-                                    .onEnded { _ in
-                                        handleVoiceDragEnded()
+                                    .onEnded { value in
+                                        handleVoiceDragEnded(
+                                            translationWidth: value.translation.width,
+                                            translationHeight: value.translation.height
+                                        )
                                     }
                             )
                             .accessibilityLabel(
-                                isHoldingVoice
-                                    ? L10n.t("Stop speaking", "结束语音输入")
-                                    : L10n.t("Hold to speak", "按住说话")
+                                isVoiceActive
+                                    ? L10n.t("Stop dictation", "结束语音输入")
+                                    : L10n.t("Tap to dictate or hold to speak", "轻点语音输入，或按住说话")
                             )
                             .accessibilityHint(L10n.t(
-                                "Hold to speak, or activate with VoiceOver to toggle dictation",
-                                "按住说话，旁白用户可直接双击开始或结束语音输入"
+                                "Tap to start hands-free dictation, or press and hold to speak and release to finish",
+                                "轻点开始免提语音输入，或按住说话、松开结束"
                             ))
                             .accessibilityAddTraits(.isButton)
                             .accessibilityAction {
@@ -991,7 +1078,7 @@ struct ConversationComposerView: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 20, coordinateSpace: .local)
                         .onEnded { value in
-                            guard isComposerFocused, !isHoldingVoice else { return }
+                            guard isComposerFocused, !voiceInteraction.isActive else { return }
                             if value.translation.height > 24
                                 && abs(value.translation.height) > abs(value.translation.width) * 1.4 {
                                 dismissComposerKeyboard()
@@ -1766,66 +1853,139 @@ struct ConversationComposerView: View {
         }
     }
 
-    private func handleVoiceDragChanged(translationHeight: CGFloat) {
-        if !isHoldingVoice && voiceHoldDelayTask == nil {
-            voiceErrorToast = nil
-            voiceHoldDelayTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled else { return }
-                Haptics.medium()
-                isHoldingVoice = true
-                isCancellingVoiceDrag = false
-                voiceHoldStartedAt = Date()
-                await voiceDispatcher.startListening(
-                    bots: store.snapshot.bots,
-                    projects: store.snapshot.projects,
-                    preferredBot: bot
-                )
-            }
+    private func localizedVoiceErrorMessage(_ raw: String?) -> String {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return L10n.t(
+                "Could not start voice dictation. Check Microphone and Speech Recognition permissions in Settings.",
+                "无法启动语音输入，请在系统设置中检查麦克风与语音识别权限。"
+            )
         }
-
-        if isHoldingVoice {
-            let nextCancel = translationHeight < -60
-            if nextCancel != isCancellingVoiceDrag {
-                Haptics.selection()
-                isCancellingVoiceDrag = nextCancel
-            }
+        let lower = raw.lowercased()
+        if lower.contains("microphone permission") {
+            return L10n.t(
+                "Microphone permission is required for voice input.",
+                "需要麦克风权限才能使用语音输入。"
+            )
         }
+        if lower.contains("speech recognition permission") {
+            return L10n.t(
+                "Speech recognition permission is required.",
+                "需要语音识别权限才能转写语音。"
+            )
+        }
+        if lower.contains("unavailable for the current locale") {
+            return L10n.t(
+                "Speech recognizer is unavailable for the current locale.",
+                "当前语言暂不支持系统语音识别。"
+            )
+        }
+        if lower.contains("audio input device is unavailable") {
+            return L10n.t(
+                "Audio input device is unavailable in this environment.",
+                "当前环境未检测到可用音频输入设备。"
+            )
+        }
+        return raw
     }
 
-    private func handleVoiceDragEnded() {
+    private func handleVoiceDragChanged(translationHeight: CGFloat) {
+        voiceLatestDragHeight = Double(translationHeight)
+        let action = voiceInteraction.handleTouchChanged(translationHeight: Double(translationHeight))
+        applyVoiceTransitionAction(action)
+    }
+
+    private func handleVoiceDragEnded(translationWidth: CGFloat, translationHeight: CGFloat) {
         voiceHoldDelayTask?.cancel()
         voiceHoldDelayTask = nil
+        let action = voiceInteraction.handleTouchEnded(
+            translationWidth: Double(translationWidth),
+            translationHeight: Double(translationHeight)
+        )
+        applyVoiceTransitionAction(action)
+    }
 
-        guard isHoldingVoice else {
-            return
-        }
+    private func applyVoiceTransitionAction(_ action: ComposerVoiceTransitionAction) {
+        switch action {
+        case .none:
+            break
 
-        let cancelled = isCancellingVoiceDrag
-        isHoldingVoice = false
-        isCancellingVoiceDrag = false
-        voiceHoldStartedAt = nil
+        case .scheduleHoldDelay:
+            voiceErrorToast = nil
+            voiceHoldDelayTask?.cancel()
+            voiceHoldDelayTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: ComposerVoiceInteractionStateMachine.holdThresholdNanoseconds)
+                guard !Task.isCancelled else { return }
+                voiceHoldDelayTask = nil
+                let holdAction = voiceInteraction.handleHoldTimerFired(
+                    currentTranslationHeight: voiceLatestDragHeight
+                )
+                applyVoiceTransitionAction(holdAction)
+            }
 
-        if cancelled {
+        case .startCapture:
+            voiceHoldDelayTask?.cancel()
+            voiceHoldDelayTask = nil
+            voiceErrorToast = nil
+            Haptics.medium()
+            voiceCaptureStartedAt = Date()
+            voiceStartGeneration &+= 1
+            let startGen = voiceStartGeneration
+            let bots = store.snapshot.bots
+            let projects = store.snapshot.projects
+            let preferredBot = bot
+            Task { @MainActor in
+                await voiceDispatcher.startListening(
+                    bots: bots,
+                    projects: projects,
+                    preferredBot: preferredBot
+                )
+                guard voiceStartGeneration == startGen, voiceInteraction.isActive else { return }
+                if !voiceDispatcher.isListening {
+                    voiceInteraction.handleCaptureStartFailed()
+                    voiceCaptureStartedAt = nil
+                    Haptics.error()
+                    voiceErrorToast = localizedVoiceErrorMessage(voiceDispatcher.errorMessage)
+                }
+            }
+
+        case .updateCancelHighlight:
+            Haptics.selection()
+
+        case .cancelCapture:
+            voiceHoldDelayTask?.cancel()
+            voiceHoldDelayTask = nil
+            voiceStartGeneration &+= 1
+            voiceCaptureStartedAt = nil
             Haptics.warning()
             voiceDispatcher.cancel()
-            return
-        }
 
-        Haptics.light()
-        Task {
-            let routed = await voiceDispatcher.stopListeningAndFinalize()
-            let spoken = routed?.prompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !spoken.isEmpty else { return }
-            if store.voiceReleaseToSend {
-                let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: spoken)
-                if !ok {
+        case .finishCapture:
+            voiceHoldDelayTask?.cancel()
+            voiceHoldDelayTask = nil
+            voiceStartGeneration &+= 1
+            voiceCaptureStartedAt = nil
+            Haptics.light()
+            let targetSessionId = sessionId
+            Task { @MainActor in
+                let routed = await voiceDispatcher.stopListeningAndFinalize()
+                let spoken = routed?.prompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !spoken.isEmpty else {
+                    if let err = voiceDispatcher.errorMessage, !err.isEmpty {
+                        Haptics.error()
+                        voiceErrorToast = localizedVoiceErrorMessage(err)
+                    }
+                    return
+                }
+                if store.voiceReleaseToSend {
+                    let ok = await store.sendTurnOrSteer(sessionId: targetSessionId, text: spoken)
+                    if !ok {
+                        voiceConfirmText = spoken
+                        showVoiceConfirmBar = true
+                    }
+                } else {
                     voiceConfirmText = spoken
                     showVoiceConfirmBar = true
                 }
-            } else {
-                voiceConfirmText = spoken
-                showVoiceConfirmBar = true
             }
         }
     }
@@ -1833,32 +1993,17 @@ struct ConversationComposerView: View {
     private func cancelActiveVoiceHold() {
         voiceHoldDelayTask?.cancel()
         voiceHoldDelayTask = nil
-        if isHoldingVoice || voiceDispatcher.isListening {
-            isHoldingVoice = false
-            isCancellingVoiceDrag = false
-            voiceHoldStartedAt = nil
+        voiceStartGeneration &+= 1
+        let action = voiceInteraction.cancelFromControl()
+        voiceCaptureStartedAt = nil
+        if action == .cancelCapture || voiceDispatcher.isListening {
             voiceDispatcher.cancel()
         }
     }
 
     private func toggleVoiceHoldForAccessibility() {
-        if isHoldingVoice || voiceDispatcher.isListening {
-            isCancellingVoiceDrag = false
-            handleVoiceDragEnded()
-            return
-        }
-        voiceErrorToast = nil
-        Haptics.medium()
-        isHoldingVoice = true
-        isCancellingVoiceDrag = false
-        voiceHoldStartedAt = Date()
-        Task {
-            await voiceDispatcher.startListening(
-                bots: store.snapshot.bots,
-                projects: store.snapshot.projects,
-                preferredBot: bot
-            )
-        }
+        let action = voiceInteraction.toggleForAccessibility()
+        applyVoiceTransitionAction(action)
     }
 
     // MARK: - Per-Session Draft Attachment Restoration, Clipboard Paste & 48MP ImageIO Downsampling
