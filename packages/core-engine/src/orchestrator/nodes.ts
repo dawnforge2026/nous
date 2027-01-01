@@ -67,6 +67,52 @@ function readNodeMetaFields(raw: string | null | undefined): {
   return { memoryTotalMb, readOnlyRoots, acpWarmPool };
 }
 
+const NODE_SELECT_COLUMNS = `id, name, platform, arch, public_key, status, capabilities, allowed_roots,
+                last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at, meta_json`;
+
+interface NodeRow {
+  id: string;
+  name: string;
+  platform: Platform;
+  arch: "x64" | "arm64";
+  public_key: string;
+  status: "online" | "offline" | "draining";
+  capabilities: string;
+  allowed_roots: string;
+  last_heartbeat: number;
+  cpu_load_pct: number | null;
+  memory_used_mb: number | null;
+  agent_version: string | null;
+  offline_dismissed_at: number | null;
+  meta_json?: string | null;
+}
+
+function mapNodeRow(row: NodeRow): NodeRecord {
+  const metaFields = readNodeMetaFields(row.meta_json);
+  return {
+    id: row.id,
+    name: row.name,
+    platform: row.platform,
+    arch: row.arch,
+    publicKey: row.public_key,
+    status: row.status,
+    capabilities: JSON.parse(row.capabilities) as NodeCapabilities,
+    allowedRoots: JSON.parse(row.allowed_roots) as string[],
+    readOnlyRoots: metaFields.readOnlyRoots,
+    lastHeartbeat: row.last_heartbeat,
+    cpuLoadPct: row.cpu_load_pct !== null && row.cpu_load_pct !== undefined ? Number(row.cpu_load_pct) : null,
+    memoryUsedMb:
+      row.memory_used_mb !== null && row.memory_used_mb !== undefined ? Number(row.memory_used_mb) : null,
+    memoryTotalMb: metaFields.memoryTotalMb,
+    agentVersion: row.agent_version ?? null,
+    ...(metaFields.acpWarmPool ? { acpWarmPool: metaFields.acpWarmPool } : {}),
+    offlineDismissedAt:
+      row.offline_dismissed_at !== null && row.offline_dismissed_at !== undefined
+        ? Number(row.offline_dismissed_at)
+        : null,
+  };
+}
+
 export class NodeService {
   constructor(
     private readonly ctx: OrchestratorContext,
@@ -168,58 +214,16 @@ export class NodeService {
 
   public getNode(nodeId: string): NodeRecord | null {
     const row = this.ctx.coreDb.db
-      .prepare(
-        `SELECT id, name, platform, arch, public_key, status, capabilities, allowed_roots,
-                last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at, meta_json
-         FROM nodes WHERE id = ?`,
-      )
-      .get(nodeId) as
-      | {
-          id: string;
-          name: string;
-          platform: Platform;
-          arch: "x64" | "arm64";
-          public_key: string;
-          status: "online" | "offline" | "draining";
-          capabilities: string;
-          allowed_roots: string;
-          last_heartbeat: number;
-          cpu_load_pct: number | null;
-          memory_used_mb: number | null;
-          agent_version: string | null;
-          offline_dismissed_at: number | null;
-          meta_json?: string | null;
-        }
-      | undefined;
-    if (!row) return null;
-    const metaFields = readNodeMetaFields(row.meta_json);
-    return {
-      id: row.id,
-      name: row.name,
-      platform: row.platform,
-      arch: row.arch,
-      publicKey: row.public_key,
-      status: row.status,
-      capabilities: JSON.parse(row.capabilities) as NodeCapabilities,
-      allowedRoots: JSON.parse(row.allowed_roots) as string[],
-      readOnlyRoots: metaFields.readOnlyRoots,
-      lastHeartbeat: row.last_heartbeat,
-      cpuLoadPct: row.cpu_load_pct !== null && row.cpu_load_pct !== undefined ? Number(row.cpu_load_pct) : null,
-      memoryUsedMb:
-        row.memory_used_mb !== null && row.memory_used_mb !== undefined ? Number(row.memory_used_mb) : null,
-      memoryTotalMb: metaFields.memoryTotalMb,
-      agentVersion: row.agent_version ?? null,
-      ...(metaFields.acpWarmPool ? { acpWarmPool: metaFields.acpWarmPool } : {}),
-      offlineDismissedAt:
-        row.offline_dismissed_at !== null && row.offline_dismissed_at !== undefined
-          ? Number(row.offline_dismissed_at)
-          : null,
-    };
+      .prepare(`SELECT ${NODE_SELECT_COLUMNS} FROM nodes WHERE id = ?`)
+      .get(nodeId) as NodeRow | undefined;
+    return row ? mapNodeRow(row) : null;
   }
 
   public listNodes(): NodeRecord[] {
-    const rows = this.ctx.coreDb.db.prepare("SELECT id FROM nodes ORDER BY id").all() as Array<{ id: string }>;
-    return rows.map((r) => this.getNode(r.id)!);
+    const rows = this.ctx.coreDb.db
+      .prepare(`SELECT ${NODE_SELECT_COLUMNS} FROM nodes ORDER BY id`)
+      .all() as unknown as NodeRow[];
+    return rows.map((row) => mapNodeRow(row));
   }
 
   /**
@@ -229,9 +233,14 @@ export class NodeService {
    */
   public listOfflineNodesForInbox(): NodeRecord[] {
     const rows = this.ctx.coreDb.db
-      .prepare("SELECT id FROM nodes WHERE status != 'online' AND offline_dismissed_at IS NULL ORDER BY id")
-      .all() as Array<{ id: string }>;
-    return rows.map((r) => this.getNode(r.id)!);
+      .prepare(
+        `SELECT ${NODE_SELECT_COLUMNS}
+         FROM nodes
+         WHERE status != 'online' AND offline_dismissed_at IS NULL
+         ORDER BY id`,
+      )
+      .all() as unknown as NodeRow[];
+    return rows.map((row) => mapNodeRow(row));
   }
 
   /**
@@ -553,20 +562,6 @@ export class NodeService {
           if (!retireMissingRuns) {
             continue;
           }
-          // Pre-dispatch retryable turns have `jobs.state = 'queued'` and a pending `node.run_turn`
-          // outbox effect — never retire them as `interrupted_unknown` on node reconnect.
-          if (job.state === "queued") {
-            const hasPendingRunOutbox = this.ctx.coreDb.db
-              .prepare(
-                `SELECT 1 FROM outbox_effects
-                 WHERE run_id = ? AND effect_type = 'node.run_turn' AND status = 'pending'
-                 LIMIT 1`,
-              )
-              .get(job.run_id);
-            if (hasPendingRunOutbox) {
-              continue;
-            }
-          }
 
           retiredRunIds.push(job.run_id);
           retiredRuns.push({
@@ -597,6 +592,7 @@ export class NodeService {
             )
             .run(now, job.session_id);
           this.ctx.clearLiveStepState(job.session_id);
+          this.ctx.clearMutatingToolCallsForRun(job.run_id);
 
           const refreshedSess = this.deps.getSession(job.session_id);
           if (refreshedSess) {
@@ -690,6 +686,7 @@ export class NodeService {
           isTerminalJob ||
           isStaleJobGen
         ) {
+          this.ctx.clearMutatingToolCallsForRun(live.runId);
           staleRunsToCancel.push({
             sessionId: live.sessionId,
             runId: live.runId,

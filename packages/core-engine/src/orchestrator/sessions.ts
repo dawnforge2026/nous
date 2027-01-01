@@ -21,6 +21,7 @@ import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
 import {
   deriveAutoSessionTitle,
+  normalizeComparableWorkspacePath,
   resolveNodeModelContextWindowTokens,
 } from "./helpers.js";
 import type { UpsertSessionWorktreeParams } from "./session-worktrees.js";
@@ -29,6 +30,7 @@ import {
   type AffectedBatchParent,
   type BotRecord,
   type ChannelBindingRecord,
+  type NodeRecord,
   type SessionRecord,
 } from "./types.js";
 
@@ -38,6 +40,7 @@ export interface SessionServiceDeps {
   clearPrimarySessionWorktreeInTx(sessionId: string): void;
   computeEffectiveToolGroups(bot: BotRecord): McpToolGroup[];
   getBot(botId: string): BotRecord | null;
+  getNode?(nodeId: string): NodeRecord | null;
   getProject(id: string): ProjectRecord | null;
   getSessionEffectivePermission(sessionId: string): PermissionLevel;
   getSessionEffectivePermissionMode(sessionId: string): SessionPermissionMode;
@@ -247,13 +250,6 @@ export class SessionService {
     return this.getSession(id)!;
   }
 
-  private normalizeComparableWorkspacePath(raw: string): string {
-    const normalized = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-    return process.platform === "win32" || process.platform === "darwin"
-      ? normalized.toLowerCase()
-      : normalized;
-  }
-
   public resolveActiveParentSession(parentSessionId: string): SessionRecord | null {
     let cursor = this.getSession(parentSessionId);
     const visited = new Set<string>();
@@ -275,9 +271,12 @@ export class SessionService {
       return true;
     }
     if (sidechat.worktreePath && parent.worktreePath) {
+      const nodePlatform =
+        this.deps.getNode?.(sidechat.nodeId)?.platform ??
+        this.deps.getNode?.(parent.nodeId)?.platform;
       if (
-        this.normalizeComparableWorkspacePath(sidechat.worktreePath) ===
-        this.normalizeComparableWorkspacePath(parent.worktreePath)
+        normalizeComparableWorkspacePath(sidechat.worktreePath, nodePlatform) ===
+        normalizeComparableWorkspacePath(parent.worktreePath, nodePlatform)
       ) {
         return true;
       }
@@ -1257,6 +1256,7 @@ export class SessionService {
     const delSession = this.ctx.coreDb.db.prepare("DELETE FROM sessions WHERE id = ?");
 
     for (const id of sessionIds) {
+      this.ctx.clearMutatingToolCallsForSessionInTx(id);
       delEvents.run(id);
       delJobs.run(id);
       delBindings.run(id);

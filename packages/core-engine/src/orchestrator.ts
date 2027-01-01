@@ -437,6 +437,7 @@ export {
 } from "./orchestrator/memory-stats.js";
 export {
   narrowPermissionLevel,
+  normalizeComparableWorkspacePath,
   cleanSessionPreviewText,
   sanitizeSessionTitle,
   deriveAutoSessionTitle,
@@ -536,6 +537,7 @@ export class CoreOrchestrator {
       clearPrimarySessionWorktreeInTx: (sessionId) => this.sessionWorktrees.clearPrimaryInTx(sessionId),
       computeEffectiveToolGroups: (bot) => this.botsProjects.computeEffectiveToolGroups(bot),
       getBot: (botId) => this.botsProjects.getBot(botId),
+      getNode: (nodeId) => this.nodes.getNode(nodeId),
       getProject: (id) => this.botsProjects.getProject(id),
       getSessionEffectivePermission: (sessionId) => this.turns.getSessionEffectivePermission(sessionId),
       getSessionEffectivePermissionMode: (sessionId) => this.turns.getSessionEffectivePermissionMode(sessionId),
@@ -580,6 +582,7 @@ export class CoreOrchestrator {
     this.turns = new TurnService(this.ctx, {
       assessRollover: (sessionId) => this.assessRollover(sessionId),
       getBot: (botId) => this.getBot(botId),
+      getNode: (nodeId) => this.nodes.getNode(nodeId),
       getRootTreeTokenUsage: (rootSessionId) => this.getRootTreeTokenUsage(rootSessionId),
       getSession: (sessionId) => this.getSession(sessionId),
       isNonOwnerLockedSession: (sessionId) => this.sessions.isNonOwnerLockedSession(sessionId),

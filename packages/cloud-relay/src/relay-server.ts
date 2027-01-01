@@ -39,6 +39,8 @@ export interface BlindRelayServerOptions {
   trustedProxyHops?: number;
   /** Maximum buffered bytes on target WebSocket before dropping forwarded frames (default 4 MiB; 0 disables). */
   maxTargetBufferedBytes?: number;
+  /** Maximum failed `register` attempts allowed per connection before closing (default 5). */
+  maxFailedRegisterAttempts?: number;
   /** Optional TLS credentials to serve `wss://` / `https://` directly. */
   tls?: { key: string | Buffer; cert: string | Buffer };
   /** Optional observer called with opaque forwarded wire frames (for auditing/testing). */
@@ -73,6 +75,7 @@ interface PendingChallenge {
   nonceB64: string;
   ip: string;
   issuedAt: number;
+  failedAttempts: number;
 }
 
 const DEFAULT_MAX_FRAME_BYTES = 1_048_576; // 1 MiB
@@ -85,6 +88,7 @@ const DEFAULT_RATE_LIMIT_PER_MINUTE = 600;
 const DEFAULT_MAX_RATE_LIMIT_ENTRIES = 10_000;
 const DEFAULT_TRUSTED_PROXY_HOPS = 1;
 const DEFAULT_MAX_TARGET_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB
+const DEFAULT_MAX_FAILED_REGISTER_ATTEMPTS = 5;
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 
 function normalizeIpCandidate(raw: string): string | null {
@@ -160,6 +164,10 @@ export function createBlindRelayServer(
   const maxTargetBufferedBytes = Math.max(
     0,
     opts.maxTargetBufferedBytes ?? DEFAULT_MAX_TARGET_BUFFERED_BYTES,
+  );
+  const maxFailedRegisterAttempts = Math.max(
+    1,
+    Math.floor(opts.maxFailedRegisterAttempts ?? DEFAULT_MAX_FAILED_REGISTER_ATTEMPTS),
   );
 
   let httpServer: Server | null = null;
@@ -381,13 +389,35 @@ export function createBlindRelayServer(
         const ip = ipArg ?? "unknown";
         const connectedAt = Date.now();
         let lastSeen = connectedAt;
+        let registrationBlocked = false;
 
         connectionsByIp.set(ip, (connectionsByIp.get(ip) ?? 0) + 1);
         const nonceB64 = randomBytes(32).toString("base64");
-        challengeBySocket.set(ws, { nonceB64, ip, issuedAt: connectedAt });
+        challengeBySocket.set(ws, { nonceB64, ip, issuedAt: connectedAt, failedAttempts: 0 });
         safeSend(ws, { type: "challenge", nonceB64 });
 
+        const failRegistrationAttempt = (pending: PendingChallenge, errorCode: string): void => {
+          droppedFrames += 1;
+          pending.failedAttempts += 1;
+          if (pending.failedAttempts >= maxFailedRegisterAttempts) {
+            registrationBlocked = true;
+            safeSend(ws, { type: "error", code: "TOO_MANY_FAILED_REGISTRATIONS" });
+            unregister(ws);
+            try {
+              ws.close(1008, "TOO_MANY_FAILED_REGISTRATIONS");
+            } catch {
+              // Best effort
+            }
+            return;
+          }
+          safeSend(ws, { type: "error", code: errorCode });
+        };
+
         ws.on("message", (rawData) => {
+          if (registrationBlocked) {
+            droppedFrames += 1;
+            return;
+          }
           const buf =
             typeof rawData === "string"
               ? Buffer.from(rawData, "utf8")
@@ -449,8 +479,7 @@ export function createBlindRelayServer(
               !publicKeyPem ||
               !signatureB64
             ) {
-              droppedFrames += 1;
-              safeSend(ws, { type: "error", code: "INVALID_REGISTRATION" });
+              failRegistrationAttempt(pending, "INVALID_REGISTRATION");
               return;
             }
 
@@ -463,8 +492,7 @@ export function createBlindRelayServer(
               signatureB64,
             });
             if (!verified.ok) {
-              droppedFrames += 1;
-              safeSend(ws, { type: "error", code: verified.reason });
+              failRegistrationAttempt(pending, verified.reason);
               return;
             }
 
@@ -472,8 +500,7 @@ export function createBlindRelayServer(
             if (!room && maxRooms > 0 && rooms.size >= maxRooms) {
               const freed = role === "hub" ? evictOldestHublessRoom() : false;
               if (!freed) {
-                droppedFrames += 1;
-                safeSend(ws, { type: "error", code: "MAX_ROOMS_EXCEEDED" });
+                failRegistrationAttempt(pending, "MAX_ROOMS_EXCEEDED");
                 return;
               }
             }
@@ -491,13 +518,11 @@ export function createBlindRelayServer(
                 }
               }
               if (peerCount >= maxPeersPerRoom) {
-                droppedFrames += 1;
-                safeSend(ws, { type: "error", code: "ROOM_FULL" });
+                failRegistrationAttempt(pending, "ROOM_FULL");
                 return;
               }
               if (maxPeersPerIpPerRoom > 0 && ipPeerCount >= maxPeersPerIpPerRoom) {
-                droppedFrames += 1;
-                safeSend(ws, { type: "error", code: "ROOM_IP_LIMIT_EXCEEDED" });
+                failRegistrationAttempt(pending, "ROOM_IP_LIMIT_EXCEEDED");
                 return;
               }
             }

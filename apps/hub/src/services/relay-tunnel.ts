@@ -14,6 +14,7 @@ import type { HubContext } from "../context.js";
 
 export const RELAY_TUNNEL_HTTP_CHUNK_BYTES = 256 * 1024; // 256 KiB
 export const RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES = 1 * 1024 * 1024; // 1 MiB
+export const RELAY_TUNNEL_HTTP_MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_VIRTUAL_WS_PER_PEER = 4;
 export const MAX_PENDING_BLOBS_PER_PEER = 4;
 export const MAX_PENDING_BLOBS_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB
@@ -55,9 +56,15 @@ interface PendingBlobUploadState {
  * - `blob_init` / `blob_chunk` / `blob_done` -> `blob_ack` / `blob_result` / `blob_error`
  * - `tunnel_ping` -> `tunnel_pong`
  */
+export interface RelayTunnelServiceOptions {
+  /** Maximum buffered proxied HTTP response body size in bytes (default 16 MiB). */
+  maxHttpResponseBytes?: number;
+}
+
 export class RelayTunnelService {
   private readonly virtualWsByKey = new Map<string, ActiveVirtualWsEntry>();
   private readonly pendingBlobsByKey = new Map<string, PendingBlobUploadState>();
+  private readonly maxHttpResponseBytes: number;
   private unsubscribeCloudPort: (() => void) | null = null;
   private unsubscribePeerReset: (() => void) | null = null;
   private blobSweepTimer: NodeJS.Timeout | null = null;
@@ -66,7 +73,13 @@ export class RelayTunnelService {
     private readonly ctx: HubContext,
     private readonly getApp: () => Hono,
     private readonly internalRelaySecret: string,
-  ) {}
+    opts?: RelayTunnelServiceOptions,
+  ) {
+    this.maxHttpResponseBytes = Math.max(
+      1,
+      Math.trunc(opts?.maxHttpResponseBytes ?? RELAY_TUNNEL_HTTP_MAX_RESPONSE_BYTES),
+    );
+  }
 
   public start(): void {
     if (this.unsubscribeCloudPort) return;
@@ -300,7 +313,12 @@ export class RelayTunnelService {
 
     const request = new Request(`http://127.0.0.1${path}`, reqInit);
     const response = await this.getApp().request(request);
-    const resBuf = Buffer.from(await response.arrayBuffer());
+    const bodyRead = await this.readResponseBodyWithLimit(response, method);
+    if (!bodyRead.ok) {
+      await this.sendHttpResponseTooLarge(identity.peerId, reqId, bodyRead.observedBytes);
+      return;
+    }
+    const resBuf = bodyRead.buffer;
     const resHeaders: Record<string, string> = {};
     response.headers.forEach((v, k) => {
       resHeaders[k] = v;
@@ -355,6 +373,86 @@ export class RelayTunnelService {
       });
       if (!sent) break;
     }
+  }
+
+  private async readResponseBodyWithLimit(
+    response: Response,
+    method: string,
+  ): Promise<{ ok: true; buffer: Buffer } | { ok: false; observedBytes: number }> {
+    const rawContentLength = response.headers.get("content-length");
+    if (method !== "HEAD" && rawContentLength !== null) {
+      const trimmed = rawContentLength.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const declaredBytes = Number(trimmed);
+        if (Number.isFinite(declaredBytes) && declaredBytes > this.maxHttpResponseBytes) {
+          try {
+            await response.body?.cancel();
+          } catch {
+            // Best-effort cancel
+          }
+          return { ok: false, observedBytes: declaredBytes };
+        }
+      }
+    }
+
+    if (!response.body) {
+      const ab = await response.arrayBuffer();
+      if (ab.byteLength > this.maxHttpResponseBytes) {
+        return { ok: false, observedBytes: ab.byteLength };
+      }
+      return { ok: true, buffer: Buffer.from(ab) };
+    }
+
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > this.maxHttpResponseBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false, observedBytes: totalBytes };
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    return {
+      ok: true,
+      buffer: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes),
+    };
+  }
+
+  private async sendHttpResponseTooLarge(
+    peerId: string,
+    reqId: string,
+    observedBytes: number,
+  ): Promise<void> {
+    const body = Buffer.from(
+      JSON.stringify({
+        error: "RELAY_RESPONSE_TOO_LARGE",
+        message: `Proxied HTTP response (${observedBytes} bytes) exceeds relay tunnel limit of ${this.maxHttpResponseBytes} bytes`,
+        maxBytes: this.maxHttpResponseBytes,
+      }),
+      "utf8",
+    );
+    await this.ctx.cloudPort.sendToPeer(peerId, {
+      type: "http_res",
+      id: reqId,
+      payload: {
+        status: 502,
+        headers: { "content-type": "application/json" },
+        bodyB64: body.toString("base64"),
+        chunked: false,
+        totalBytes: body.byteLength,
+      },
+      timestamp: Date.now(),
+    });
   }
 
   private async waitForBackpressureDrain(maxWaitMs = 10_000): Promise<boolean> {

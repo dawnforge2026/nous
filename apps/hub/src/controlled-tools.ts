@@ -248,6 +248,7 @@ export class ControlledToolGateway {
    * any pending Hub approvals belonging to a deleted or closed session.
    */
   public clearSessionState(sessionId: string): void {
+    if (!sessionId) return;
     this.mcpSessionReadiness.delete(sessionId);
     this.cachedSessionTokens.delete(sessionId);
     const prefix = `${sessionId}:`;

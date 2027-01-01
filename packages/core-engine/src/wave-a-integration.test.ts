@@ -4,6 +4,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
+  applyMigrationV15,
+  applyMigrationV16,
+  applyMigrationV17,
+  applyMigrationV18,
   applyMigrationV19,
   applyMigrationV20,
   applyMigrationV21,
@@ -24,6 +28,10 @@ describe("Wave A/B Integration: SQLite v18 -> v19 -> v20 -> v21 chain & A1-A4/B4
       try {
         seedDb.exec("PRAGMA foreign_keys = ON;");
         seedDb.exec(CORE_SCHEMA_SQL);
+        applyMigrationV15(seedDb);
+        applyMigrationV16(seedDb);
+        applyMigrationV17(seedDb);
+        applyMigrationV18(seedDb);
         seedDb
           .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '18')")
           .run();

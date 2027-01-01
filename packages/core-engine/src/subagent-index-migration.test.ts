@@ -116,10 +116,10 @@ describe("v30 subagent_id indexing, legacy backfill, pagination decoupling & eff
     );
     insertRaw.run("ev_final", sess.id, "assistant_final", JSON.stringify({ finalText: "Done" }), null, now - 5_000);
 
-    // Run v30 backfill twice -> first backfills 21 internal rows, second is 0 (idempotent)
-    const first = applyMigrationV30(db.db);
+    // Run v30 backfill twice as a v29 -> v30 upgrade -> first backfills 21 internal rows, second is 0 (idempotent)
+    const first = applyMigrationV30(db.db, { prevSchemaVersion: 29 });
     expect(first.backfilledRows).toBe(21);
-    const second = applyMigrationV30(db.db);
+    const second = applyMigrationV30(db.db, { prevSchemaVersion: 29 });
     expect(second.backfilledRows).toBe(0);
 
     // Main timeline excludes all 21 internal subagent rows, keeping user_msg, parent invoke_subagent, subagent_spawn, assistant_final!

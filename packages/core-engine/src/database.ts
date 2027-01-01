@@ -474,6 +474,8 @@ CREATE INDEX IF NOT EXISTS idx_pending_lifecycle_reports_status_consumed ON pend
 
 export class CoreDatabase {
   public readonly db: DatabaseSync;
+  private transactionDepth = 0;
+  private savepointSeq = 0;
 
   constructor(public readonly dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -893,84 +895,115 @@ export class CoreDatabase {
     }
 
     // Idempotent v15 migration: transactional sessions rebuild for edge_kind='fork' + lineage columns + worktrees.cloned_from_worktree_id
-    applyMigrationV15(this.db);
+    if (prevSchemaVersion < 15) applyMigrationV15(this.db);
     // Idempotent v16 migration: agent_anomalies + skill_drafts.{source_kind,anomaly_id}
-    applyMigrationV16(this.db);
+    if (prevSchemaVersion < 16) applyMigrationV16(this.db);
     // Idempotent v17 migration: terminal_attention for herdr-core terminal agent inbox
-    applyMigrationV17(this.db);
+    if (prevSchemaVersion < 17) applyMigrationV17(this.db);
     // Idempotent v18 migration: hub_hook_runs + relay_peers
-    applyMigrationV18(this.db);
+    if (prevSchemaVersion < 18) applyMigrationV18(this.db);
     // Idempotent v19 migration: approval_grants for scoped Soft L2 session/tree/bot grants
-    applyMigrationV19(this.db);
+    if (prevSchemaVersion < 19) applyMigrationV19(this.db);
     // Idempotent v20 migration: session_worktrees for dynamic multi-repo diff/worktree binding
-    applyMigrationV20(this.db);
+    if (prevSchemaVersion < 20) applyMigrationV20(this.db);
     // Idempotent v21 migration: external_delegations for cross-profile / cross-hub federation tracking
-    applyMigrationV21(this.db);
+    if (prevSchemaVersion < 21) applyMigrationV21(this.db);
     // Idempotent v22 migration: session_completion_callbacks for native target-Hub outbound callbacks
-    applyMigrationV22(this.db);
+    if (prevSchemaVersion < 22) applyMigrationV22(this.db);
     // Idempotent v23 migration: pending_steer_recoveries for exact-once recovery of unconsumed prompt_followup steers
-    applyMigrationV23(this.db);
+    // Gate at `< 24` to handle historical v23 databases from the mobile branch that shared schema_version=23 before v24 unified them.
+    if (prevSchemaVersion < 24) applyMigrationV23(this.db);
     // Idempotent v24 migration: client_devices, sync_changelog, device_push_channels for mobile clients
-    applyMigrationV24(this.db);
+    if (prevSchemaVersion < 24) applyMigrationV24(this.db);
     // Idempotent v25 migration: inline previews, approval_requests index, event dedup, hub_hooks & sync triggers
-    applyMigrationV25(this.db);
+    if (prevSchemaVersion < 25) applyMigrationV25(this.db);
     // Idempotent v26 migration: cost_budgets & pending_child_reports.meta_json
-    applyMigrationV26(this.db);
+    if (prevSchemaVersion < 26) applyMigrationV26(this.db);
     // Idempotent v27 migration: device_push_channels.preferences_json for quiet hours & muted sessions
-    applyMigrationV27(this.db);
+    if (prevSchemaVersion < 27) applyMigrationV27(this.db);
     // Idempotent v28 migration: memory_card_stats, memory_consolidation_runs & skill_drafts 'memory_promote'
-    applyMigrationV28(this.db);
+    if (prevSchemaVersion < 28) applyMigrationV28(this.db);
     // Idempotent v29 migration: agent_anomalies.alerted_at for durable cross-restart alert deduplication
-    applyMigrationV29(this.db);
+    if (prevSchemaVersion < 29) applyMigrationV29(this.db);
     // Idempotent v30 migration: session_events.subagent_id column, composite index & legacy backfill
-    applyMigrationV30(this.db);
+    if (prevSchemaVersion < 30) applyMigrationV30(this.db, { prevSchemaVersion });
     // Idempotent v31 migration: edge_kind='sidechat' + sidechat_can_run & sidechat_closed columns
-    applyMigrationV31(this.db);
+    if (prevSchemaVersion < 31) applyMigrationV31(this.db);
     // Idempotent v32 migration: cron_jobs cancellation audit columns (cancelled_at, cancelled_by_session_id, cancel_reason)
-    applyMigrationV32(this.db);
+    if (prevSchemaVersion < 32) applyMigrationV32(this.db);
     // Idempotent v33 migration: session_races, session_race_lanes, and sessions.{race_id,race_lane_id}
-    applyMigrationV33(this.db);
+    if (prevSchemaVersion < 33) applyMigrationV33(this.db);
     // Idempotent v34 migration: sessions.{current_mode_id,extra_config_options_json}
-    applyMigrationV34(this.db);
+    if (prevSchemaVersion < 34) applyMigrationV34(this.db);
     // Idempotent v35 migration: 6 hot composite indexes + external_delegations.remote_lane_session_ids_json
-    applyMigrationV35(this.db);
+    if (prevSchemaVersion < 35) applyMigrationV35(this.db);
     // Idempotent v36 migration: session_queued_turns + sessions.{queue_paused,queue_pause_reason}
-    applyMigrationV36(this.db);
+    if (prevSchemaVersion < 36) applyMigrationV36(this.db);
     // Idempotent v37 migration: sessions.tags_json + turn_bookmarks table
-    applyMigrationV37(this.db);
+    if (prevSchemaVersion < 37) applyMigrationV37(this.db);
     // Idempotent v38 migration: workflow_runs, workflow_stage_runs, and workflow_hook_cooldowns
-    applyMigrationV38(this.db);
+    if (prevSchemaVersion < 38) applyMigrationV38(this.db);
     // Idempotent v39 migration: Workflow Engine v2 polymorphic stage kinds, outputs, shared worktree, parent wakeup & loopBack iteration_count
-    applyMigrationV39(this.db);
+    if (prevSchemaVersion < 39) applyMigrationV39(this.db);
     // Idempotent v40 migration: projects.worktree_pool_root & worktrees.worktree_pool_slot for pooled worktree lifecycle
-    applyMigrationV40(this.db);
+    if (prevSchemaVersion < 40) applyMigrationV40(this.db);
     // Idempotent v41 migration: Knowledge & Memory OS v2 pack scope support in memory_card_stats
-    applyMigrationV41(this.db);
+    if (prevSchemaVersion < 41) applyMigrationV41(this.db);
     // Idempotent v42 migration: Knowledge & Memory OS v2 Phase 2 (hybrid index, embeddings, live state boards, skill seeds, decision category)
-    applyMigrationV42(this.db);
+    if (prevSchemaVersion < 42) applyMigrationV42(this.db);
     // Idempotent v43 migration: Knowledge & Memory OS v2 Phase 3 (sleep reflection runs, utility attribution events, draft quality metadata)
-    applyMigrationV43(this.db);
+    if (prevSchemaVersion < 43) applyMigrationV43(this.db);
     // Idempotent v44 migration: provider_quota_snapshots for instant <50ms SWR quota snapshots across Hub restarts
-    applyMigrationV44(this.db);
+    if (prevSchemaVersion < 44) applyMigrationV44(this.db);
     // Idempotent v45 migration: sync_changelog triggers for one-shot wakeups (cron_jobs) and delegation wait tables
-    applyMigrationV45(this.db);
+    if (prevSchemaVersion < 45) applyMigrationV45(this.db);
     // Idempotent v46 migration: sessions.{permission_mode,owner_locked_readonly} zero-downtime ALTER TABLE columns
-    applyMigrationV46(this.db);
+    if (prevSchemaVersion < 46) applyMigrationV46(this.db);
 
-    this.db
-      .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
-      .run(String(SCHEMA_VERSION));
+    if (prevSchemaVersion < SCHEMA_VERSION) {
+      this.db
+        .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
+        .run(String(SCHEMA_VERSION));
+    }
   }
 
   public transaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE;");
+    if (this.transactionDepth === 0) {
+      this.db.exec("BEGIN IMMEDIATE;");
+      this.transactionDepth = 1;
+      try {
+        const result = fn();
+        this.db.exec("COMMIT;");
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK;");
+        } catch {
+          // Ignore secondary rollback errors if SQLite already aborted the transaction
+        }
+        throw err;
+      } finally {
+        this.transactionDepth = 0;
+      }
+    }
+
+    const spName = `sp_${++this.savepointSeq}`;
+    this.db.exec(`SAVEPOINT ${spName};`);
+    this.transactionDepth += 1;
     try {
       const result = fn();
-      this.db.exec("COMMIT;");
+      this.db.exec(`RELEASE SAVEPOINT ${spName};`);
       return result;
     } catch (err) {
-      this.db.exec("ROLLBACK;");
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${spName};`);
+        this.db.exec(`RELEASE SAVEPOINT ${spName};`);
+      } catch {
+        // Ignore secondary savepoint rollback errors if the enclosing transaction aborted
+      }
       throw err;
+    } finally {
+      this.transactionDepth -= 1;
     }
   }
 

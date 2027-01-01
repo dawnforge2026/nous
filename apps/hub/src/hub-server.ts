@@ -407,6 +407,10 @@ export {
   type TrackedBrowserLease,
 };
 
+const DEVICE_LAST_SEEN_TOUCH_THROTTLE_MS = 30_000;
+const DEVICE_LAST_SEEN_CACHE_TTL_MS = 60 * 60_000; // 1 hour
+const MAX_DEVICE_LAST_SEEN_CACHE_ENTRIES = 1024;
+
 function parseEnvBoolean(raw: string | undefined): boolean | undefined {
   const norm = raw?.trim().toLowerCase();
   if (norm === "1" || norm === "true" || norm === "yes" || norm === "on") return true;
@@ -676,6 +680,15 @@ export class HubServer {
         : {}),
       redactSecrets,
     });
+    const origRevokeClientDevice = this.orchestrator.revokeClientDevice.bind(this.orchestrator);
+    this.orchestrator.revokeClientDevice = (deviceId, now) => {
+      const revoked = origRevokeClientDevice(deviceId, now);
+      this.deviceLastSeenTouchAt.delete(deviceId);
+      if (revoked) {
+        this.deviceLastSeenTouchAt.delete(revoked.deviceId);
+      }
+      return revoked;
+    };
     this.outbox = new OutboxWorker(this.orchestrator, {
       pollIntervalMs: opts.outboxPollMs ?? 300,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
@@ -1261,6 +1274,9 @@ export class HubServer {
     services.relayTunnel.start();
 
     this.unsubscribeSessionHooks = this.orchestrator.onSessionLifecycle((evt) => {
+      if (evt.kind === "session_closed") {
+        this.cleanupClosedSessionMemory(evt.sessionId);
+      }
       this.hooks.dispatchObserver(evt.kind, {
         sessionId: evt.sessionId,
         botId: evt.botId || undefined,
@@ -1482,11 +1498,53 @@ export class HubServer {
     return defaults.has(norm);
   }
 
+  private cleanupClosedSessionMemory(sessionId: string): void {
+    this.sessionLastCwd.delete(sessionId);
+    this.sessionBriefHashes.delete(sessionId);
+    this.sessionKnowledgeHashes.delete(sessionId);
+    this.injectedMemoryKeys.delete(sessionId);
+    this.pendingPitfallHints.delete(sessionId);
+    this.hintedPitfallKeysBySession.delete(sessionId);
+    this.toolCallCategoriesBySession.delete(sessionId);
+    this.childReportFlushInFlight.delete(sessionId);
+    this.takeoverResumeInFlight.delete(sessionId);
+    this.decisionResumeInFlight.delete(sessionId);
+    this.ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(sessionId);
+    this.ctx.services.failover.clearSessionFailoverState(sessionId);
+    this.tools.clearSessionState(sessionId);
+  }
+
+  public pruneDeviceLastSeenCache(now = Date.now()): number {
+    let removed = 0;
+    for (const [deviceId, touchedAt] of [...this.deviceLastSeenTouchAt.entries()]) {
+      if (now - touchedAt > DEVICE_LAST_SEEN_CACHE_TTL_MS) {
+        this.deviceLastSeenTouchAt.delete(deviceId);
+        removed += 1;
+        continue;
+      }
+      const device = this.orchestrator.getClientDevice(deviceId);
+      if (!device || device.status !== "active") {
+        this.deviceLastSeenTouchAt.delete(deviceId);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   private touchDeviceLastSeenThrottled(deviceId: string): void {
     const now = Date.now();
     const last = this.deviceLastSeenTouchAt.get(deviceId) ?? 0;
-    if (now - last >= 30_000) {
+    if (now - last >= DEVICE_LAST_SEEN_TOUCH_THROTTLE_MS) {
+      this.deviceLastSeenTouchAt.delete(deviceId);
       this.deviceLastSeenTouchAt.set(deviceId, now);
+      if (this.deviceLastSeenTouchAt.size > MAX_DEVICE_LAST_SEEN_CACHE_ENTRIES) {
+        this.pruneDeviceLastSeenCache(now);
+        while (this.deviceLastSeenTouchAt.size > MAX_DEVICE_LAST_SEEN_CACHE_ENTRIES) {
+          const oldest = this.deviceLastSeenTouchAt.keys().next().value;
+          if (oldest === undefined) break;
+          this.deviceLastSeenTouchAt.delete(oldest);
+        }
+      }
       try {
         this.orchestrator.touchClientDeviceLastSeen(deviceId, now);
       } catch {
@@ -1524,6 +1582,7 @@ export class HubServer {
           : this.orchestrator.getClientDeviceByFingerprint(peer.fingerprint);
         if (device) {
           if (device.status !== "active") {
+            this.deviceLastSeenTouchAt.delete(device.deviceId);
             return { authorized: false, kind: "none", scopes: [] };
           }
           this.touchDeviceLastSeenThrottled(device.deviceId);
@@ -1534,6 +1593,9 @@ export class HubServer {
             peerId: peer.peerId,
             scopes: device.scopes,
           };
+        }
+        if (headers.internalRelayDeviceId) {
+          this.deviceLastSeenTouchAt.delete(headers.internalRelayDeviceId);
         }
         return {
           authorized: true,
@@ -1684,6 +1746,7 @@ export class HubServer {
       this.dbMaintenanceTimer = setInterval(() => {
         try {
           this.orchestrator.runMaintenance();
+          this.pruneDeviceLastSeenCache();
         } catch {
           // Best-effort periodic DB maintenance
         }
@@ -1811,6 +1874,7 @@ export class HubServer {
     this.injectedMemoryKeys.clear();
     this.pendingPitfallHints.clear();
     this.hintedPitfallKeysBySession.clear();
+    this.deviceLastSeenTouchAt.clear();
 
     for (const e of this.ephemeralRunResolvers.values()) {
       clearTimeout(e.timer);

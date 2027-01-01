@@ -124,6 +124,21 @@ export class OrchestratorContext {
     this.liveStepFlushBySession.delete(sessionId);
   }
 
+  public clearMutatingToolCallsForRun(runId: string | null | undefined): void {
+    if (!runId) return;
+    this.mutatingToolCallsByRun.delete(runId);
+  }
+
+  public clearMutatingToolCallsForSessionInTx(sessionId: string): void {
+    if (this.mutatingToolCallsByRun.size === 0) return;
+    const rows = this.coreDb.db
+      .prepare("SELECT run_id FROM jobs WHERE session_id = ?")
+      .all(sessionId) as Array<{ run_id: string }>;
+    for (const row of rows) {
+      this.mutatingToolCallsByRun.delete(row.run_id);
+    }
+  }
+
   public onSessionMetricsUpdated(
     listener: (info: SessionMetricsUpdatedNotification) => void,
   ): () => void {
