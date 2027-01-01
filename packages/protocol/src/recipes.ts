@@ -386,13 +386,6 @@ export const WorkflowRecipeSchema = z
 export type WorkflowRecipe = z.infer<typeof WorkflowRecipeSchema>;
 export type WorkflowRecipeInput = z.input<typeof WorkflowRecipeSchema>;
 
-export const WorkflowRecipeRecordSchema = WorkflowRecipeSchema.and(
-  z.object({
-    builtin: z.boolean().optional(),
-    overridesBuiltin: z.boolean().optional(),
-    path: z.string().optional(),
-  }),
-);
 export type WorkflowRecipeRecord = Omit<WorkflowRecipe, "stages"> & {
   stages: Array<Omit<RecipeStage, "kind"> & { kind?: RecipeStageKind }>;
   builtin?: boolean;

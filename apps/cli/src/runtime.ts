@@ -225,8 +225,6 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     readOnlyRoots: opts.readOnlyRoots ?? profileCfg?.node.readOnlyRoots,
     sandbox: opts.sandbox ?? profileCfg?.node.sandbox,
     acpPermissionPolicy: profileCfg?.node.acpPermissionPolicy,
-    l2CommandPatterns: profileCfg?.node.l2CommandPatterns,
-    approvalRules: profileCfg?.node.approvalRules,
     mcpServers: profileCfg?.node.mcpServers,
     providers,
     acpWarmPool: profileCfg?.node.acpWarmPool,

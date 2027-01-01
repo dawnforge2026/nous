@@ -25,7 +25,6 @@ import {
   SessionNativeMetaPushSchema,
   type ActiveRunReport,
   type ApprovalRequest,
-  type ApprovalRulesConfig,
   type BrowserStreamEventRpc,
   type BrowserStreamFrame,
   type BrowserTabLease,
@@ -178,7 +177,6 @@ export interface NodeTransportBridge {
   hasControlRouteForNode?(nodeId: string): boolean;
   getNodeConnectionGeneration?(nodeId: string): number | undefined;
   listConnectedNodeIds(): string[];
-  getNodeApprovalRules?(nodeId: string): ApprovalRulesConfig | undefined;
   getNodeHandoverStatus?(nodeId: string): NodeHandoverStatus;
   initiateHandoverDrain?(
     nodeId: string,
@@ -311,17 +309,12 @@ export class NodeWsBridge implements NodeTransportBridge {
   private readonly runOwnerConn = new Map<string, ConnectedNode>();
   private readonly approvalOwnerConn = new Map<string, { conn: ConnectedNode; runId: string }>();
   private nextConnectionGen = 0;
-  private readonly nodeApprovalRules = new Map<string, ApprovalRulesConfig>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
   private readonly ingestedDurableEventKeys = new Set<string>();
   private nodeHealthTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly opts: NodeWsBridgeOptions) {}
-
-  public getNodeApprovalRules(nodeId: string): ApprovalRulesConfig | undefined {
-    return this.nodeApprovalRules.get(nodeId);
-  }
 
   public isNodeConnected(nodeId: string): boolean {
     return this.nodes.has(nodeId);
@@ -1298,11 +1291,6 @@ export class NodeWsBridge implements NodeTransportBridge {
             this.releaseConnOwnership(prevConn);
             prevConn.ws.close(4000, "Superseded by newer node connection");
           }
-        }
-        if (reg.data.approvalRules) {
-          this.nodeApprovalRules.set(authedNodeId, reg.data.approvalRules);
-        } else {
-          this.nodeApprovalRules.delete(authedNodeId);
         }
         const primaryConn: ConnectedNode = {
           nodeId: authedNodeId,

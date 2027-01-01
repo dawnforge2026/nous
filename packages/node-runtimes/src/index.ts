@@ -11,7 +11,6 @@ export * from "./browser-concurrency-gate.js";
 export * from "./browser-flow-compiler.js";
 export * from "./browser-flow-runner.js";
 export * from "./browser-script-runner.js";
-export * from "./browser-bench.js";
 export * from "./desktop-cua.js";
 export * from "./desktop-cua-script-runner.js";
 export * from "./desktop-cua-flow-compiler.js";

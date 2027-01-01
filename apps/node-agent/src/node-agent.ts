@@ -171,7 +171,6 @@ import {
   type ProviderNativeCapabilitiesSnapshot,
   type ApprovalRequest,
   type ApprovalRiskTier,
-  type ApprovalRulesConfig,
   type McpServerConfig,
   type NodeAcpWarmPoolConfigInput,
   type NodeCapabilities,
@@ -228,10 +227,6 @@ export interface NodeAgentOptions {
   sandbox?: NodeSandboxAllowlistOptions;
   /** Default Node-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). Defaults to `auto_l1`. */
   acpPermissionPolicy?: AcpPermissionPolicy;
-  /** Optional additional high-risk shell command patterns triggering L2 approval under `auto_l1`. */
-  l2CommandPatterns?: string[];
-  /** Optional Node-level fine-grained approval rules (`safeCleanRoots`, `protectedBranchPatterns`, `ruleOverrides`). */
-  approvalRules?: ApprovalRulesConfig;
   /** Optional machine-local static MCP servers merged into every ACP turn (never shadows `nous-hub`). */
   mcpServers?: McpServerConfig[];
   providers?: AcpServerLaunchConfig[];
@@ -717,8 +712,6 @@ export class NodeAgent {
   private readonly readOnlyRoots: string[];
   private readonly sandboxPolicy: NodeSandboxAllowlistOptions;
   private readonly acpPermissionPolicy: AcpPermissionPolicy;
-  private readonly l2CommandPatterns: string[];
-  private readonly approvalRules?: ApprovalRulesConfig;
   private readonly staticMcpServers: McpServerConfig[];
   private readonly name: string;
   private readonly agentVersion: string;
@@ -784,8 +777,6 @@ export class NodeAgent {
       allowWriteDirs: [...(opts.sandbox?.allowWriteDirs ?? [])],
     };
     this.acpPermissionPolicy = opts.acpPermissionPolicy ?? "auto_l1";
-    this.l2CommandPatterns = [...(opts.l2CommandPatterns ?? [])];
-    this.approvalRules = opts.approvalRules;
     this.staticMcpServers = [...(opts.mcpServers ?? [])];
     this.capabilitiesOverride = opts.capabilitiesOverride;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 10_000;
@@ -2000,7 +1991,6 @@ export class NodeAgent {
         capabilities,
         allowedRoots: this.allowedRoots,
         readOnlyRoots: this.readOnlyRoots,
-        ...(this.approvalRules ? { approvalRules: this.approvalRules } : {}),
         activeRuns,
         ...(bufferedEvents.length > 0 ? { bufferedEvents } : {}),
         ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),

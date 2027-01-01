@@ -755,10 +755,6 @@ export class CliVersionProbeCache {
 
 const defaultProbeCache = new CliVersionProbeCache();
 
-export function invalidateCliVersionCache(cliId?: string): void {
-  defaultProbeCache.invalidate(cliId);
-}
-
 export interface CliExecResult {
   stdout: string;
   stderr: string;

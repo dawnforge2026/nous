@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史基线文档（Historical Phase-0 Baseline）**：本文档记录项目 Phase-0 立项与早期架构基线，部分数据库 Schema 版本、权限模型与 CLI 命名已演进。当前最新规范与实现请参见 [`README.md`](../../README.md) 与 [`AGENTS.md`](../../AGENTS.md)。
+
 # 05 · 瘦身后的 4~6 周务实落地路线图、三端部署规范与启动清单
 
 由于 v2 将 **Provider 协议层（ACP）**、**PTY 保活层（`herdr-core`）**、**浏览器引擎（`vercel-labs/agent-browser`）**、**OS 沙箱（`srt`）** 与 **IM 底层 SDK（飞书官方 SDK / `grammY`）** 全面复用了成熟的 Apache-2.0/MIT 开源项目，原本需要 12~16 周的巨型工程被大幅收敛。

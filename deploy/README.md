@@ -68,7 +68,7 @@ Once running, Hubs and Nodes support cross-platform detached restarts and anti-b
 
 ```bash
 # Safe detached upgrade from an official GitHub Release (or --from-local <dir-or-ref>)
-nous lifecycle upgrade --from-release v0.8.0 --profile work --detached --health-timeout-sec 30 --json
+nous lifecycle upgrade --from-release v0.9.0 --profile work --detached --health-timeout-sec 30 --json
 
 # Detached restart across Linux (systemd-run --user), macOS, or Windows
 nous lifecycle restart --profile work --target all --detached --health-timeout-sec 30 --json

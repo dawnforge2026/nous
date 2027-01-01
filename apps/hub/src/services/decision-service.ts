@@ -55,27 +55,6 @@ export class DecisionService implements DecisionServiceFacade {
     }
   }
 
-  /**
-   * Persistent approval grants are deprecated and removed; returns an empty array
-   * after running validation for backward-compatible callers.
-   */
-  public mintDecisionGrantBundle(
-    decision: DecisionRequestRecord,
-    opts?: { skipGrantBundle?: boolean; now?: number },
-  ): ApprovalGrantRecord[] {
-    if (decision.status !== "answered" || opts?.skipGrantBundle) {
-      return [];
-    }
-    const selectedIds = decision.selectedOptionIds ?? [];
-    if (selectedIds.length === 0) return [];
-    const optionById = new Map(decision.options.map((o) => [o.id, o]));
-    const selectedOptions = selectedIds
-      .map((id) => optionById.get(id))
-      .filter((o): o is NonNullable<typeof o> => Boolean(o));
-    this.validateOptionGrantBundles(selectedOptions);
-    return [];
-  }
-
   public answerDecisionWithGrantBundle(
     decisionId: string,
     input: {
@@ -107,21 +86,13 @@ export class DecisionService implements DecisionServiceFacade {
       answeredBy: input.answeredBy ?? "owner",
     });
 
-    const mintedGrants = this.mintDecisionGrantBundle(resolved.decision, {
-      skipGrantBundle: input.skipGrantBundle,
-    });
-
-    this.broadcastDecisionsUpdated(
-      "answered",
-      resolved.decision,
-      mintedGrants.length > 0 ? { mintedGrants } : undefined,
-    );
+    this.broadcastDecisionsUpdated("answered", resolved.decision);
 
     return {
       decision: resolved.decision,
       shouldResume: resolved.shouldResume,
       ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
-      mintedGrants,
+      mintedGrants: [],
     };
   }
 

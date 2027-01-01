@@ -466,7 +466,7 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
       wsUrl: info.wsNodeUrl,
       nodeId: "node-linux",
       platform: "linux",
-      allowedRoots: ["/data00/work"],
+      allowedRoots: ["/workspace"],
       onRpc: (method, params) => {
         if (method === "fs.read_preview") {
           return {
@@ -602,7 +602,7 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
         defaultNodeId: "node-linux",
         defaultProvider: "codex-acp",
         defaultModel: "gpt-5.4",
-        homeDir: "/data00/work",
+        homeDir: "/workspace",
       }),
     });
     expect(botRes.status).toBe(201);

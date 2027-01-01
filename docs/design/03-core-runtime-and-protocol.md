@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史基线文档（Historical Phase-0 Baseline）**：本文档记录项目 Phase-0 立项与早期架构基线，部分数据库 Schema 版本、权限模型与 CLI 命名已演进。当前最新规范与实现请参见 [`README.md`](../../README.md) 与 [`AGENTS.md`](../../AGENTS.md)。
+
 # 03 · 核心引擎、数据模型、ACP 适配、RPC 协议与 L2 纵深安全
 
 本篇为可直接指导编码的底层技术规范（v2），已全面合入工程 Review 中的 P0/P1/P2 修复项。

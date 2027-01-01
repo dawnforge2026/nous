@@ -546,14 +546,6 @@ pub fn should_register_global_shortcut(test_instance: bool, shortcut: Option<&st
     shortcut.is_some_and(|s| !s.trim().is_empty())
 }
 
-/// Validates an optional click-to-jump OS notification `hash_route` via `validate_popout_hash_route`.
-pub fn validate_notification_hash_route(raw: Option<&str>) -> Result<Option<String>, String> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(None),
-        Some(route) => validate_popout_hash_route(route).map(Some),
-    }
-}
-
 /// Resolves the storage path for persisted global shortcut settings, preferring `NOUS_TEST_DATA_DIR`
 /// in isolated test-instance mode.
 pub fn resolve_global_shortcut_config_path(
@@ -1358,19 +1350,6 @@ pub fn build_inline_visual_http_response(
 /// Converts an RGB triple into a Win32 `COLORREF` (`0x00BBGGRR`).
 pub const fn rgb_to_win32_colorref(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
-}
-
-/// Parses a `#RRGGBB` (or `RRGGBB`) hex color into a Win32 `COLORREF` (`0x00BBGGRR`).
-pub fn hex_to_win32_colorref(hex: &str) -> Option<u32> {
-    let trimmed = hex.trim();
-    let clean = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if clean.len() != 6 || !clean.is_ascii() {
-        return None;
-    }
-    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
-    Some(rgb_to_win32_colorref(r, g, b))
 }
 
 /// Returns the Nous Win32 caption `COLORREF` for dark Obsidian (`#0e0f12`) or light Warm (`#ffffff`) chrome.
@@ -2520,14 +2499,6 @@ pub fn default_fallback_chrome_logical_for_os_with_mode(os: &str, frameless: boo
     }
 }
 
-/// Default logical non-client window chrome fallback matching Nous's default window mode per OS:
-/// frameless (`decorations(false)`) on Windows (`(0.0, 0.0)`), Overlay on macOS (`(0.0, 0.0)`),
-/// and decorated on Linux (`(0.0, 32.0)`).
-pub fn default_fallback_chrome_logical_for_os(os: &str) -> (f64, f64) {
-    let frameless = desktop_chrome_flags_for_os(os).custom_titlebar;
-    default_fallback_chrome_logical_for_os_with_mode(os, frameless)
-}
-
 /// Computes logical non-client window chrome `(chrome_w, chrome_h)` from physical
 /// `(outer_size, inner_size)` and `scale_factor`, falling back to `fallback_chrome` when
 /// measurements are unavailable, unsettled (`outer <= inner`), or outside sane bounds.
@@ -2582,21 +2553,6 @@ pub fn clamp_window_size_to_work_area_with_chrome(
         .max(effective_min_h)
         .min(avail_inner_h);
     (clamped_w.floor().max(1.0), clamped_h.floor().max(1.0))
-}
-
-/// Computes clamped logical window dimensions `(width, height)` that stay comfortably inside
-/// the monitor's usable work area assuming zero non-client chrome (e.g. macOS Overlay titlebar).
-pub fn clamp_window_size_to_work_area(
-    desired_w: f64,
-    desired_h: f64,
-    work_w: f64,
-    work_h: f64,
-    min_w: f64,
-    min_h: f64,
-) -> (f64, f64) {
-    clamp_window_size_to_work_area_with_chrome(
-        desired_w, desired_h, work_w, work_h, min_w, min_h, 0.0, 0.0,
-    )
 }
 
 /// Computes a centered physical outer top-left position `(x, y)` strictly inside `monitor.work_area()`,
@@ -2854,40 +2810,6 @@ pub fn discover_local_profiles_in(profiles_root: Option<&Path>) -> Vec<LocalProf
             .then_with(|| a.profile.cmp(&b.profile))
     });
     profiles
-}
-
-/// Legacy 16x16 RGBA circular status lamp helper (kept for backward compatibility).
-pub fn render_status_lamp_rgba(status: &str) -> Vec<u8> {
-    let size: usize = 16;
-    let mut rgba = vec![0u8; size * size * 4];
-    let (r, g, b) = match status {
-        "online" => (15u8, 118u8, 110u8), // Emerald-teal
-        "degraded" => (180u8, 83u8, 9u8), // Warm amber
-        _ => (185u8, 28u8, 28u8),         // Crimson offline
-    };
-
-    let center = 7.5f32;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * size + x) * 4;
-            if dist <= 5.4 {
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = 255;
-            } else if dist <= 6.6 {
-                // High-contrast obsidian ring readable on both light and dark OS taskbars
-                rgba[idx] = 28;
-                rgba[idx + 1] = 25;
-                rgba[idx + 2] = 23;
-                rgba[idx + 3] = 220;
-            }
-        }
-    }
-    rgba
 }
 
 fn point_in_convex_quad(px: f32, py: f32, quad: [(f32, f32); 4]) -> bool {
@@ -4593,27 +4515,6 @@ fn focus_main_with_route(
 }
 
 #[tauri::command]
-fn open_last_notification_route(
-    app: AppHandle,
-    caller: Webview,
-    state: State<'_, DesktopState>,
-) -> Result<Option<String>, String> {
-    ensure_trusted_cockpit_caller(caller.label(), "open_last_notification_route")?;
-    let stored = state
-        .last_notification_route
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let Some(raw) = stored else {
-        focus_main_window(&app);
-        return Ok(None);
-    };
-    let clean = validate_popout_hash_route(&raw)?;
-    let _ = dispatch_validated_hash_route(&app, &clean);
-    Ok(Some(clean))
-}
-
-#[tauri::command]
 async fn open_local_file_in_app(
     caller: Webview,
     path: String,
@@ -4672,14 +4573,6 @@ async fn save_and_open_remote_preview_file(
     })
     .await
     .map_err(|e| format!("Failed to save and open remote preview file: {}", e))?
-}
-
-#[tauri::command]
-fn list_local_profiles(caller: Webview) -> Result<Vec<LocalProfileSummary>, String> {
-    ensure_trusted_cockpit_caller(caller.label(), "list_local_profiles")?;
-    Ok(discover_local_profiles_in(
-        resolve_profiles_root_dir().as_deref(),
-    ))
 }
 
 #[tauri::command]
@@ -4759,12 +4652,6 @@ fn toggle_main_window_internal(app: &AppHandle) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[tauri::command]
-fn toggle_main_window(app: AppHandle, caller: Webview) -> Result<(), String> {
-    ensure_trusted_cockpit_caller(caller.label(), "toggle_main_window")?;
-    toggle_main_window_internal(&app)
 }
 
 #[tauri::command]
@@ -5018,30 +4905,6 @@ async fn load_hub_credential(
     })
     .await
     .unwrap_or(Ok(None))
-}
-
-#[tauri::command]
-async fn delete_hub_credential(
-    caller: Webview,
-    state: State<'_, DesktopState>,
-    hub_url: String,
-) -> Result<bool, String> {
-    ensure_trusted_cockpit_caller(caller.label(), "delete_hub_credential")?;
-    let Some(key) = normalize_hub_credential_key(&hub_url) else {
-        return Ok(false);
-    };
-    if should_skip_keyring(state.test_instance) {
-        return Ok(state.test_credentials.delete(&key));
-    }
-    tauri::async_runtime::spawn_blocking(move || match keyring::Entry::new(KEYRING_SERVICE, &key) {
-        Ok(entry) => match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(true),
-            Err(_) => Ok(false),
-        },
-        Err(_) => Ok(false),
-    })
-    .await
-    .unwrap_or(Ok(false))
 }
 
 #[tauri::command]
@@ -5515,18 +5378,6 @@ async fn install_update_impl(
 }
 
 #[tauri::command]
-async fn check_custom_updater(
-    app: AppHandle,
-    caller: Webview,
-    state: State<'_, DesktopState>,
-    endpoint: Option<String>,
-    timeout_ms: Option<u64>,
-) -> Result<Option<CustomUpdateInfo>, String> {
-    ensure_trusted_cockpit_caller(caller.label(), "check_custom_updater")?;
-    check_for_update_impl(app, state, endpoint, timeout_ms).await
-}
-
-#[tauri::command]
 async fn check_for_update(
     app: AppHandle,
     caller: Webview,
@@ -5536,19 +5387,6 @@ async fn check_for_update(
 ) -> Result<Option<CustomUpdateInfo>, String> {
     ensure_trusted_cockpit_caller(caller.label(), "check_for_update")?;
     check_for_update_impl(app, state, endpoint, timeout_ms).await
-}
-
-#[tauri::command]
-async fn install_pending_update(
-    app: AppHandle,
-    caller: Webview,
-    state: State<'_, DesktopState>,
-    endpoint: Option<String>,
-    timeout_ms: Option<u64>,
-    download_timeout_ms: Option<u64>,
-) -> Result<bool, String> {
-    ensure_trusted_cockpit_caller(caller.label(), "install_pending_update")?;
-    install_update_impl(app, state, endpoint, timeout_ms, download_timeout_ms).await
 }
 
 #[tauri::command]
@@ -5624,20 +5462,6 @@ async fn read_clipboard_text(app: AppHandle, caller: Webview) -> Result<Option<S
     })
     .await
     .unwrap_or(Ok(None))
-}
-
-#[tauri::command]
-async fn write_clipboard_text(
-    app: AppHandle,
-    caller: Webview,
-    text: String,
-) -> Result<(), String> {
-    ensure_trusted_cockpit_caller(caller.label(), "write_clipboard_text")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        app.clipboard().write_text(text).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -6660,11 +6484,8 @@ pub fn run() {
             hide_spotlight_hud,
             set_spotlight_pinned_or_busy,
             focus_main_with_route,
-            open_last_notification_route,
-            list_local_profiles,
             get_local_profile_credentials,
             set_tray_status,
-            toggle_main_window,
             open_external_url,
             allow_web_preview_url,
             clear_web_preview_allowlist,
@@ -6676,7 +6497,6 @@ pub fn run() {
             save_and_open_remote_preview_file,
             save_hub_credential,
             load_hub_credential,
-            delete_hub_credential,
             set_window_theme,
             set_window_theme_chrome,
             register_inline_visual,
@@ -6693,14 +6513,11 @@ pub fn run() {
             take_pending_deep_link,
             set_webview_zoom,
             collect_desktop_diagnostics,
-            check_custom_updater,
             check_for_update,
             check_local_binary_update,
-            install_pending_update,
             install_update,
             relaunch_desktop_app,
             read_clipboard_text,
-            write_clipboard_text,
             open_macos_privacy_pane,
             trigger_macos_cua_permission_prompt,
             reveal_cua_helper_in_finder,
@@ -7214,20 +7031,6 @@ mod tests {
     }
 
     #[test]
-    fn renders_16x16_rgba_status_lamps_with_distinct_colors() {
-        let online = render_status_lamp_rgba("online");
-        let degraded = render_status_lamp_rgba("degraded");
-        let offline = render_status_lamp_rgba("offline");
-        assert_eq!(online.len(), 16 * 16 * 4);
-        assert_eq!(degraded.len(), 16 * 16 * 4);
-        assert_eq!(offline.len(), 16 * 16 * 4);
-        let center = (8 * 16 + 8) * 4;
-        assert_eq!(&online[center..center + 4], &[15, 118, 110, 255]);
-        assert_eq!(&degraded[center..center + 4], &[180, 83, 9, 255]);
-        assert_eq!(&offline[center..center + 4], &[185, 28, 28, 255]);
-    }
-
-    #[test]
     fn escapes_windows_and_cjk_paths_safely_in_drop_js() {
         let paths = vec![
             r"C:\Users\dev\repo\中文文件's.ts".to_string(),
@@ -7247,61 +7050,23 @@ mod tests {
     }
 
     #[test]
-    fn clamps_window_size_to_work_area_for_windows_laptop_and_desktop() {
-        // Zero-chrome (macOS Overlay titlebar) clamping on 1279x727 work area
-        let (w, h) = clamp_window_size_to_work_area(
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
-            1279.0,
-            727.0,
-            MIN_WINDOW_WIDTH,
-            MIN_WINDOW_HEIGHT,
-        );
-        assert_eq!((w, h), (1247.0, 695.0));
-        assert!(w <= 1279.0 - WORK_AREA_MARGIN);
-        assert!(h <= 727.0 - WORK_AREA_MARGIN);
-        assert!(w >= MIN_WINDOW_WIDTH);
-        assert!(h >= MIN_WINDOW_HEIGHT);
-
-        // Large 1920x1040 desktop monitor retains full 1360x860 default
-        let (dw, dh) = clamp_window_size_to_work_area(
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
-            1920.0,
-            1040.0,
-            MIN_WINDOW_WIDTH,
-            MIN_WINDOW_HEIGHT,
-        );
-        assert_eq!((dw, dh), (1360.0, 860.0));
-
-        // Ultra-compact 800x600 display never overflows past work area
-        let (sw, sh) = clamp_window_size_to_work_area(
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
-            800.0,
-            600.0,
-            MIN_WINDOW_WIDTH,
-            MIN_WINDOW_HEIGHT,
-        );
-        assert!(sw <= 800.0);
-        assert!(sh <= 600.0);
-    }
-
-    #[test]
     fn computes_non_client_chrome_from_outer_minus_inner_with_os_fallbacks() {
         // Default Windows mode is frameless (`decorations(false)`) -> (0, 0) fallback;
         // explicit decorated mode retains conservative (16, 40) DWM fallback.
-        let win_frameless_fallback = default_fallback_chrome_logical_for_os("windows");
+        let win_frameless_fallback =
+            default_fallback_chrome_logical_for_os_with_mode("windows", true);
         assert_eq!(win_frameless_fallback, (0.0, 0.0));
-        assert_eq!(
-            default_fallback_chrome_logical_for_os_with_mode("windows", true),
-            (0.0, 0.0)
-        );
         let win_decorated_fallback =
             default_fallback_chrome_logical_for_os_with_mode("windows", false);
         assert_eq!(win_decorated_fallback, (16.0, 40.0));
-        assert_eq!(default_fallback_chrome_logical_for_os("macos"), (0.0, 0.0));
-        assert_eq!(default_fallback_chrome_logical_for_os("linux"), (0.0, 32.0));
+        assert_eq!(
+            default_fallback_chrome_logical_for_os_with_mode("macos", false),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            default_fallback_chrome_logical_for_os_with_mode("linux", false),
+            (0.0, 32.0)
+        );
         assert_eq!(
             default_fallback_chrome_logical_for_os_with_mode("linux", true),
             (0.0, 0.0)
@@ -7354,7 +7119,7 @@ mod tests {
                 Some((2720, 1720)),
                 Some((2720, 1720)),
                 2.0,
-                default_fallback_chrome_logical_for_os("macos"),
+                default_fallback_chrome_logical_for_os_with_mode("macos", false),
             ),
             (0.0, 0.0)
         );
@@ -7958,18 +7723,11 @@ mod tests {
     }
 
     #[test]
-    fn converts_theme_hex_colors_to_win32_colorref() {
-        assert_eq!(hex_to_win32_colorref("#0e0f12"), Some(0x00120F0E));
-        assert_eq!(hex_to_win32_colorref("#ffffff"), Some(0x00FFFFFF));
-        assert_eq!(hex_to_win32_colorref("0E0F12"), Some(0x00120F0E));
+    fn converts_theme_rgb_colors_to_win32_colorref() {
         assert_eq!(nous_caption_colorref(true), 0x00120F0E);
         assert_eq!(nous_caption_colorref(false), 0x00FFFFFF);
         assert_eq!(rgb_to_win32_colorref(0x0e, 0x0f, 0x12), 0x00120F0E);
         assert_eq!(rgb_to_win32_colorref(0xff, 0xff, 0xff), 0x00FFFFFF);
-
-        assert_eq!(hex_to_win32_colorref("#fff"), None);
-        assert_eq!(hex_to_win32_colorref("#zzzzzz"), None);
-        assert_eq!(hex_to_win32_colorref(""), None);
     }
 
     #[test]
@@ -9316,7 +9074,6 @@ mod tests {
             "toggle_spotlight_hud",
             "hide_spotlight_hud",
             "focus_main_with_route",
-            "open_last_notification_route",
         ] {
             assert!(ensure_trusted_cockpit_caller("main", cmd).is_ok());
             assert!(ensure_trusted_cockpit_caller(SPOTLIGHT_WINDOW_LABEL, cmd).is_ok());
@@ -9347,42 +9104,6 @@ mod tests {
         assert!(!should_hide_spotlight_on_blur(SPOTLIGHT_WINDOW_LABEL, true));
         assert!(!should_hide_spotlight_on_blur("main", false));
         assert!(build_spotlight_opened_dispatch_js().contains(SPOTLIGHT_OPENED_EVENT));
-    }
-
-    #[test]
-    fn validates_notification_hash_routes_strictly() {
-        assert_eq!(validate_notification_hash_route(None).unwrap(), None);
-        assert_eq!(validate_notification_hash_route(Some("  ")).unwrap(), None);
-        assert_eq!(
-            validate_notification_hash_route(Some("#/session/sess_123")).unwrap().as_deref(),
-            Some("#/session/sess_123")
-        );
-        assert_eq!(
-            validate_notification_hash_route(Some("#/inbox")).unwrap().as_deref(),
-            Some("#/inbox")
-        );
-        assert_eq!(
-            validate_notification_hash_route(Some("#/browser?node=n1&mode=interactive"))
-                .unwrap()
-                .as_deref(),
-            Some("#/browser?node=n1&mode=interactive")
-        );
-
-        for bad in [
-            "javascript:alert(1)",
-            "#/javascript:alert(1)",
-            "#//evil.com/phish",
-            "#/session/<script>alert(1)</script>",
-            "https://example.com/#/inbox",
-            "#/session/bad\\slash",
-            "#/session/bad\nline",
-        ] {
-            assert!(
-                validate_notification_hash_route(Some(bad)).is_err(),
-                "expected invalid notification route rejected: {:?}",
-                bad
-            );
-        }
     }
 
     #[test]
@@ -9426,8 +9147,8 @@ mod tests {
             .filter(|s| !s.is_empty())
             .collect();
         assert!(
-            commands.len() >= 66,
-            "expected >= 66 registered commands, found {}",
+            commands.len() >= 61,
+            "expected >= 61 registered commands, found {}",
             commands.len()
         );
 

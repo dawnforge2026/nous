@@ -88,7 +88,7 @@ nous skills install --target claude|codex|antigravity|cursor|agents|all [--inclu
 nous lifecycle restart --profile work --target all --detached --report-session <sessionId> --health-timeout-sec 30 --json
 
 # Detached self-upgrade from official GitHub Release (strict SHA256SUMS.txt verification + SQLite .backup() + 30s anti-brick auto-rollback)
-nous lifecycle upgrade --from-release v0.8.0 --profile work --detached --report-session <sessionId> --health-timeout-sec 30 --json
+nous lifecycle upgrade --from-release v0.9.0 --profile work --detached --report-session <sessionId> --health-timeout-sec 30 --json
 
 # Detached self-upgrade from local built runtime dir or Git ref
 nous lifecycle upgrade --from-local /path/to/built-nous --profile work --detached --report-session <sessionId> --json
@@ -221,11 +221,6 @@ nous decisions answer <decisionId> --option opt_1 [--option opt_2] [--text "Extr
 nous decisions dismiss <decisionId> --json
 nous approvals list [--session <sessionId>] --json
 nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json   # legacy allow_tree maps to allow_session
-# [deprecated] Legacy governance commands (replaced by canonical 4-mode SessionPermissionMode + 3 Hub redlines; return deprecated: true)
-nous approval-grants list --json
-nous approval-grants revoke <grantId> --json
-nous bots approval-rules <botIdOrName> --json
-nous bots simulate-policy <botIdOrSlug> --json
 nous jobs retry <jobId> --json
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json

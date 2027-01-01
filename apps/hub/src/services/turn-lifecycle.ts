@@ -1139,10 +1139,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     return resolved;
   }
 
-  public cleanupDeletedSessionMemory(
-    sessionId: string,
-    opts?: { preserveLaneGrants?: boolean },
-  ): void {
+  public cleanupDeletedSessionMemory(sessionId: string): void {
     this.ctx.sessionLastCwd.delete(sessionId);
     this.ctx.sessionBriefHashes.delete(sessionId);
     this.ctx.sessionKnowledgeHashes.delete(sessionId);

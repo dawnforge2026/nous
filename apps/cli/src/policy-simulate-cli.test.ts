@@ -11,7 +11,7 @@ import { CLI_SKILLS_MANUAL } from "./skills-doc.js";
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../../..");
 
-describe("@nous/cli permission v2 flags, deprecated governance stubs & Rule 6 docs sync", () => {
+describe("@nous/cli permission v2 flags, retired governance shims & Rule 6 docs sync", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
@@ -35,7 +35,7 @@ describe("@nous/cli permission v2 flags, deprecated governance stubs & Rule 6 do
     }
   }
 
-  it("handles bots --permission-mode, --allow-lifecycle, legacy aliases, session --permission-mode, and deprecated 410 stubs end-to-end against Hub", async () => {
+  it("handles bots --permission-mode, --allow-lifecycle, legacy aliases, and session --permission-mode end-to-end against Hub", async () => {
     const dir = join(
       tmpdir(),
       `nous-cli-perm-v2-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -213,67 +213,12 @@ describe("@nous/cli permission v2 flags, deprecated governance stubs & Rule 6 do
     ) as { session: { permissionMode: string | null } };
     expect(updatedSess.session.permissionMode).toBeNull();
 
-    // 6. Deprecated `bots simulate-policy` handles Hub 410 Gone gracefully (JSON + human)
-    const simJson = JSON.parse(
-      await runCli([
-        ...baseArgs,
-        "--json",
-        "bots",
-        "simulate-policy",
-        createdDefault.bot.id,
-        "--tool",
-        "run_command",
-        "--command",
-        "git push origin main",
-      ]),
-    ) as { ok: boolean; deprecated: boolean; error: string; message: string };
-    expect(simJson.ok).toBe(false);
-    expect(simJson.deprecated).toBe(true);
-    expect(simJson.error).toBe("DEPRECATED_ENDPOINT");
-
-    const simHuman = await runCli([
-      ...baseArgs,
-      "bots",
-      "simulate-policy",
-      createdDefault.bot.id,
-    ]);
-    expect(simHuman).toContain("[DEPRECATED]");
-
-    // 7. Deprecated `bots approval-rules` handles Hub 410 Gone gracefully (JSON + human)
-    const rulesJson = JSON.parse(
-      await runCli([...baseArgs, "--json", "bots", "approval-rules", createdDefault.bot.id]),
-    ) as { ok: boolean; deprecated: boolean; error: string };
-    expect(rulesJson.ok).toBe(false);
-    expect(rulesJson.deprecated).toBe(true);
-    expect(rulesJson.error).toBe("DEPRECATED_ENDPOINT");
-
-    const rulesHuman = await runCli([...baseArgs, "bots", "approval-rules", createdDefault.bot.id]);
-    expect(rulesHuman).toContain("[DEPRECATED]");
-
-    // 8. Deprecated `approval-grants list` and `revoke` surface deprecated: true cleanly
-    const grantsListJson = JSON.parse(
-      await runCli([...baseArgs, "--json", "approval-grants", "list"]),
-    ) as { grants: unknown[]; deprecated: boolean };
-    expect(grantsListJson.grants).toEqual([]);
-    expect(grantsListJson.deprecated).toBe(true);
-
-    const grantsListHuman = await runCli([...baseArgs, "approval-grants", "list"]);
-    expect(grantsListHuman).toContain("[DEPRECATED]");
-
-    const grantsRevokeJson = JSON.parse(
-      await runCli([...baseArgs, "--json", "approval-grants", "revoke", "grant_legacy_1"]),
-    ) as { ok: boolean; id: string; deprecated: boolean };
-    expect(grantsRevokeJson.ok).toBe(true);
-    expect(grantsRevokeJson.id).toBe("grant_legacy_1");
-    expect(grantsRevokeJson.deprecated).toBe(true);
-
-    const grantsRevokeHuman = await runCli([
-      ...baseArgs,
-      "approval-grants",
-      "revoke",
-      "grant_legacy_1",
-    ]);
-    expect(grantsRevokeHuman).toContain("[DEPRECATED]");
+    // 6. Retired legacy governance subcommands are no longer registered on the CLI
+    const cli = buildCli();
+    expect(cli.commands.some((c) => c.name() === "approval-grants")).toBe(false);
+    const botsCmd = cli.commands.find((c) => c.name() === "bots");
+    expect(botsCmd?.commands.some((c) => c.name() === "approval-rules")).toBe(false);
+    expect(botsCmd?.commands.some((c) => c.name() === "simulate-policy")).toBe(false);
   });
 
   it("sends permissionMode on `session send`, coerces legacy `allow_tree` -> `allow_session` on `approve`, and validates invalid values", async () => {
@@ -383,9 +328,9 @@ describe("@nous/cli permission v2 flags, deprecated governance stubs & Rule 6 do
       expect(doc).toContain("--allow-lifecycle");
       expect(doc).toContain("--allow-public-insecure-cua-transport");
       expect(doc).toContain("allow_once|allow_session|reject");
-      expect(doc).toContain("nous bots simulate-policy");
-      expect(doc).toContain("nous bots approval-rules");
-      expect(doc).toContain("nous approval-grants list");
+      expect(doc).not.toContain("nous bots simulate-policy");
+      expect(doc).not.toContain("nous bots approval-rules");
+      expect(doc).not.toContain("nous approval-grants");
       expect(doc).toContain("allowedRoots: []");
     }
 

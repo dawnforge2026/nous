@@ -1492,9 +1492,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             continuityBrief,
           });
         }
-        this.ctx.services.turnLifecycle.cleanupDeletedSessionMemory(evt.sessionId, {
-          preserveLaneGrants: true,
-        });
+        this.ctx.services.turnLifecycle.cleanupDeletedSessionMemory(evt.sessionId);
         return;
       }
 
@@ -2326,8 +2324,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         this.ctx.sessionLastCwd.set(effect.sessionId, payload.cwd);
       }
 
-      // Sync logical lane / root tree / workstream identity, Bot-level approvalRules, and active SQLite Soft L2 grants
-      // onto `session.run_turn` so grants survive Auto-Rollover, delegated child sessions, and NodeAgent restarts.
+      // Sync logical lane / root tree / workstream identity onto `session.run_turn`.
       let turnOverrides: ReturnType<typeof prepareTurnRuntimeOverridesForDispatch> | null = null;
       if (sess) {
         payload.logicalLaneId = sess.logicalLaneId || sess.id;

@@ -3,8 +3,8 @@ import { mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserFlow } from "@nous/protocol";
-import { BrowserBridge } from "./browser-bridge.js";
-import { findBrowserExecutable, resolveAgentBrowserBinary } from "./doctor.js";
+import { BrowserBridge } from "../src/browser-bridge.js";
+import { findBrowserExecutable, resolveAgentBrowserBinary } from "../src/doctor.js";
 
 export interface BrowserBenchWorkflowMetrics {
   mode:

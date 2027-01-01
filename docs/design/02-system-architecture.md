@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史基线文档（Historical Phase-0 Baseline）**：本文档记录项目 Phase-0 立项与早期架构基线，部分数据库 Schema 版本、权限模型与 CLI 命名已演进。当前最新规范与实现请参见 [`README.md`](../../README.md) 与 [`AGENTS.md`](../../AGENTS.md)。
+
 # 02 · 总体系统架构、部署拓扑、三端兼容矩阵与 Monorepo 结构
 
 ## 1. 五层总体架构（核心自研 + 复用顶级底座）

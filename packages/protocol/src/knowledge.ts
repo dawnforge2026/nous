@@ -1100,7 +1100,6 @@ export const KnowledgeDiagnosticsResultSchema = z.object({
   healthWarnings: z.array(z.string()).optional(),
 });
 export type KnowledgeDiagnosticsResult = z.infer<typeof KnowledgeDiagnosticsResultSchema>;
-export const KnowledgeDiagnosticsResponseSchema = KnowledgeDiagnosticsResultSchema;
 export type KnowledgeDiagnosticsResponse = KnowledgeDiagnosticsResult;
 
 export const KnowledgeVerifyInvariantInputSchema = z.object({
@@ -1129,7 +1128,6 @@ export type KnowledgeVerifyInvariantResult = z.infer<typeof KnowledgeVerifyInvar
 // ============================================================================
 
 export const MemoryCardKeyRegex = /^[a-z0-9][a-z0-9._-]{1,63}$/;
-export const MEMORY_CARD_KEY_REGEX = MemoryCardKeyRegex;
 
 export const MEMORY_CARD_MAX_BODY_BYTES = 2048;
 export const MEMORY_CARD_MAX_SUMMARY_CHARS = 160;

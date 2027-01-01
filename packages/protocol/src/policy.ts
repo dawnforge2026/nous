@@ -299,15 +299,3 @@ export const ApprovalResolutionSchema = z.object({
   rootSessionId: z.string().min(1).optional(),
 });
 export type ApprovalResolution = z.infer<typeof ApprovalResolutionSchema>;
-
-export const PolicyConfigSchema = z.object({
-  defaultLevel: PermissionLevelSchema.default("L1"),
-  nonOwnerMode: z.enum(["ignore", "read_only", "read_only_l0"]).default("ignore"),
-  maxDelegationDepth: z.number().int().min(0).max(10).default(3),
-  tokenBudgetPerRoot: z.number().int().nonnegative().default(10_000_000),
-  allowedDomains: z.array(z.string()).default([]),
-  l2CommandPatterns: z
-    .array(z.string())
-    .default(["git push", "git reset --hard", "rm -rf", "sudo "]),
-});
-export type PolicyConfig = z.infer<typeof PolicyConfigSchema>;

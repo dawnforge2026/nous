@@ -30,8 +30,7 @@
     "verify": "pnpm build && pnpm typecheck && pnpm test && pnpm test:rust",
     "verify:affected": "node scripts/verify-affected.mjs",
     "bench:desktop-cua": "node scripts/bench-desktop-cua.mjs",
-    "bench:mobile-cua": "node scripts/bench-mobile-cua.mjs",
-    "spike:all": "pnpm --filter @nous/spikes run spike:all"
+    "bench:mobile-cua": "node scripts/bench-mobile-cua.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

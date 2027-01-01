@@ -491,10 +491,7 @@ export interface TurnLifecycleServiceFacade {
     reqBaseUrl?: string,
     opts?: { skipUnknown?: boolean },
   ): ArtifactRef[];
-  cleanupDeletedSessionMemory(
-    sessionId: string,
-    opts?: { preserveLaneGrants?: boolean },
-  ): void;
+  cleanupDeletedSessionMemory(sessionId: string): void;
   buildProviderModelCatalog(): ProviderCatalogEntry[];
   clampEffortForModel(params: {
     nodeId?: string | null;
@@ -717,10 +714,6 @@ export interface DecisionServiceFacade {
   validateOptionGrantBundles(
     options: ReadonlyArray<Pick<DecisionOptionInput, "label" | "grantBundle">>,
   ): void;
-  mintDecisionGrantBundle(
-    decision: DecisionRequestRecord,
-    opts?: { skipGrantBundle?: boolean; now?: number },
-  ): ApprovalGrantRecord[];
   answerDecisionWithGrantBundle(
     decisionId: string,
     input: {

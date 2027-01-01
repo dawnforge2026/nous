@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史基线文档（Historical Phase-0 Baseline）**：本文档记录项目 Phase-0 立项与早期架构基线，部分数据库 Schema 版本、权限模型与 CLI 命名已演进。当前最新规范与实现请参见 [`README.md`](../../README.md) 与 [`AGENTS.md`](../../AGENTS.md)。
+
 # 自研多机 Agent OS 设计与交接文档（v2）
 
 > **文档定位**：面向云端 Coding Agent 的完整立项背景、架构决策与可执行工程规范（v2 审定版），用于构建一套 **Local-First、BYOS（自带订阅）、多机星型协作、全平台兼容（macOS / Windows / Linux）、可插拔渠道、面向公司与个人双实例通用** 的轻量化 AI Agent 控制平面与工作台。

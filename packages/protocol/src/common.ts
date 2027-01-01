@@ -941,7 +941,6 @@ export const SessionRecordSchema = z.object({
   updatedAt: z.number().int().positive(),
 });
 export const SessionSummarySchema = SessionRecordSchema;
-export const SessionSchema = SessionRecordSchema;
 export type SessionSummaryDto = z.infer<typeof SessionSummarySchema>;
 
 export const RollbackSkipReasonSchema = z.enum([

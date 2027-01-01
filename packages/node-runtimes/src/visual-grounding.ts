@@ -1156,10 +1156,6 @@ const TESSERACT_LANG_CODE_RE = /^[a-zA-Z0-9_-]{2,32}$/;
 
 let cachedTesseractLangProbe: { bin: string | null; langs: string[] } | null = null;
 
-export function resetTesseractLangCacheForTests(): void {
-  cachedTesseractLangProbe = null;
-}
-
 export function parseTesseractListLangsOutput(stdout: string, stderr = ""): string[] {
   const combined = `${stdout}\n${stderr}`;
   const seen = new Set<string>();

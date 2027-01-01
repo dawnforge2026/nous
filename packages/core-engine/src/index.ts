@@ -30,6 +30,7 @@ export * from "./migrations/v41-memory-pack-scope.js";
 export * from "./migrations/v42-knowledge-v2-index-boards-seeds.js";
 export * from "./migrations/v43-knowledge-v2-reflection-attribution.js";
 export * from "./migrations/v44-provider-quota-snapshots.js";
+export * from "./provider-quota-snapshots.js";
 export * from "./migrations/v45-wakeup-sync-triggers.js";
 export * from "./orchestrator/knowledge-v2.js";
 export * from "./event-bus.js";

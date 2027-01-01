@@ -11,12 +11,14 @@ import {
   BrowserGuardError,
   CdpNonLoopbackError,
   findBrowserExecutable,
-  formatBrowserBenchmarkMarkdown,
   isHotEligibleCssSelector,
   matchesBrowserUrlPattern,
   resolveAgentBrowserBinary,
-  runBrowserBenchmark,
 } from "./index.js";
+import {
+  formatBrowserBenchmarkMarkdown,
+  runBrowserBenchmark,
+} from "../scripts/browser-bench.js";
 import {
   CDP_INLINE_SCREENSHOT_BUDGET_BYTES,
   isHotEligibleLocator,

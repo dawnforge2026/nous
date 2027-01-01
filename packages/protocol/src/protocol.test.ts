@@ -157,7 +157,6 @@ import {
   PlanEntryPrioritySchema,
   PlanEntrySchema,
   PlanEntryStatusSchema,
-  PolicyConfigSchema,
   ProfileProviderConfigSchema,
   ProjectSessionCreateInputSchema,
   ProviderCapabilitiesSchema,
@@ -250,11 +249,7 @@ describe("@nous/protocol schemas", () => {
     ).toThrow();
   });
 
-  it("validates L2 approval requests and default non-owner policy guard", () => {
-    const policy = PolicyConfigSchema.parse({});
-    expect(policy.nonOwnerMode).toBe("ignore");
-    expect(policy.maxDelegationDepth).toBe(3);
-
+  it("validates L2 approval requests", () => {
     const req = ApprovalRequestSchema.parse({
       approvalId: "appr-1",
       sessionId: "sess-1",
@@ -652,14 +647,7 @@ describe("@nous/protocol schemas", () => {
     });
   });
 
-  it("v0.7.1: supports 10M default & unlimited (0) tokenBudgetPerRoot, RunTurnParams.systemContextUpdate, and WorkstreamSearchHit.snippet", () => {
-    // Default tokenBudgetPerRoot raised to 10_000_000; 0 disables budget cap; negative rejected
-    const defaultPolicy = PolicyConfigSchema.parse({});
-    expect(defaultPolicy.tokenBudgetPerRoot).toBe(10_000_000);
-    expect(PolicyConfigSchema.parse({ tokenBudgetPerRoot: 0 }).tokenBudgetPerRoot).toBe(0);
-    expect(PolicyConfigSchema.parse({ tokenBudgetPerRoot: 250_000 }).tokenBudgetPerRoot).toBe(250_000);
-    expect(() => PolicyConfigSchema.parse({ tokenBudgetPerRoot: -1 })).toThrow();
-
+  it("v0.7.1: supports RunTurnParams.systemContextUpdate and WorkstreamSearchHit.snippet", () => {
     // RunTurnParamsSchema accepts optional systemContextUpdate while keeping legacy payloads valid
     const withUpdate = RunTurnParamsSchema.parse({
       runId: "run-100",

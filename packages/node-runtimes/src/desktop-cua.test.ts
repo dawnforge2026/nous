@@ -1296,8 +1296,8 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     }
   });
 
-  it("supports per-profile 0700/0600 Unix socket transport with bearer auth handshake and redacted crash stderr on POSIX", async () => {
-    if (process.platform === "win32") return;
+  it("supports per-profile 0700/0600 Unix socket transport with bearer auth handshake and redacted crash stderr on POSIX", async (ctx) => {
+    if (process.platform === "win32") ctx.skip();
 
     // Exercise a deep >120-char profileRootDir so macOS 104-byte sun_path fallback is exercised live!
     const baseDir = makeTempDir("sock");
@@ -1519,8 +1519,8 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     expect(spec.args).not.toContain("--token");
   });
 
-  it("launches macOS .app bundles via LaunchServices socket transport (both daemon & probe), captures helper PID, scrubs tokens, and cleans up without orphans", async () => {
-    if (process.platform === "win32") return;
+  it("launches macOS .app bundles via LaunchServices socket transport (both daemon & probe), captures helper PID, scrubs tokens, and cleans up without orphans", async (ctx) => {
+    if (process.platform === "win32") ctx.skip();
 
     const dir = makeTempDir("macos-ls");
     const mockHelperScript = createMockHelperScript(dir);
@@ -1774,8 +1774,8 @@ server.listen(sockPath);
     });
   }, 25_000);
 
-  it("terminates wedged LaunchServices macOS .app helper PIDs on RPC timeout/recycle and dispose without leaving orphans", async () => {
-    if (process.platform === "win32") return;
+  it("terminates wedged LaunchServices macOS .app helper PIDs on RPC timeout/recycle and dispose without leaving orphans", async (ctx) => {
+    if (process.platform === "win32") ctx.skip();
 
     const dir = makeTempDir("desktop-cua-ls-timeout-");
     const appBundlePath = join(dir, "NousCuaHelper.app");
