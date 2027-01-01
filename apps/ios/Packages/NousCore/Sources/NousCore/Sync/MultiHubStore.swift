@@ -235,6 +235,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     private let biometricGuard: BiometricGuard
     private let userDefaults: UserDefaults
     private let syncEngineFactory: (@MainActor (HubProfile, String, NousIdentity?, any SyncEngineDelegate) -> SyncEngine)?
+    internal var pairingDirectTransportFactory: (@Sendable (URL) -> any HubTransport)? = nil
+    internal var pairingRelayTransportFactory: (@Sendable (PairingQrRelayInfo, NousIdentity, Bool) throws -> any HubTransport)? = nil
     internal var activeEngine: SyncEngine?
     private var connectTask: Task<Void, Never>?
     private var connectEpoch: Int = 0
@@ -801,10 +803,12 @@ public final class MultiHubStore: SyncEngineDelegate {
         let bodyData = try JSONEncoder().encode(input)
 
         let orderedUrls = payload.orderedDirectUrls
-        guard !orderedUrls.isEmpty else {
-            throw HubTransportError.disconnected("No reachable Hub URL in pairing payload")
+        let canUseRelayPairing = payload.relay != nil && payload.networkBoundary.allowsRelay
+        guard !orderedUrls.isEmpty || canUseRelayPairing else {
+            throw HubTransportError.disconnected("No reachable Hub URL or relay endpoint in pairing payload")
         }
 
+        let directTimeoutSeconds: TimeInterval = canUseRelayPairing ? 2.5 : 5.0
         var attemptDiagnostics: [String] = []
         var pairResponse: PairDeviceResponse?
 
@@ -813,21 +817,23 @@ public final class MultiHubStore: SyncEngineDelegate {
                 attemptDiagnostics.append("\(urlString) (invalid URL)")
                 continue
             }
-            let direct = DirectTransport(baseUrl: baseUrl, deviceToken: "")
+            let direct: any HubTransport = pairingDirectTransportFactory?(baseUrl)
+                ?? DirectTransport(baseUrl: baseUrl, deviceToken: "")
             do {
                 let res = try await direct.request(
                     method: "POST",
                     path: "/api/v1/devices/pair",
                     headers: ["content-type": "application/json"],
                     body: bodyData,
-                    timeoutSeconds: 5
+                    timeoutSeconds: directTimeoutSeconds
                 )
                 await direct.close()
                 if (200..<300).contains(res.status) {
                     pairResponse = try res.decode(PairDeviceResponse.self)
                     break
                 } else if res.status == 401 {
-                    // Distinguish pre-auth pairing ticket rejection from post-auth device revocation
+                    // Distinguish pre-auth pairing ticket rejection from post-auth device revocation;
+                    // fail immediately without falling back to relay.
                     let detail = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     throw HubTransportError.httpError(
                         status: 401,
@@ -851,9 +857,78 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
         }
 
+        let allowInsecureWs = payload.relay.map { PairingQrPayload.isLoopbackUrlString($0.url) } ?? false
+
+        // Automatic Zero-LAN / Off-VPN E2EE Relay-Bootstrap Pairing fallback
+        if pairResponse == nil, canUseRelayPairing, let relayInfo = payload.relay {
+            var relayTransport: (any HubTransport)?
+            do {
+                let transport: any HubTransport
+                if let factory = pairingRelayTransportFactory {
+                    transport = try factory(relayInfo, identity, allowInsecureWs)
+                } else {
+                    transport = try RelayTransport(
+                        relayUrl: relayInfo.url,
+                        roomId: relayInfo.roomId,
+                        peerIdentity: identity,
+                        hubPublicKeyPem: relayInfo.hubPublicKeyPem,
+                        allowLocalInsecureWs: allowInsecureWs,
+                        keepaliveIntervalSeconds: 0,
+                        pairingMode: true
+                    )
+                }
+                relayTransport = transport
+                let res = try await transport.request(
+                    method: "POST",
+                    path: "/api/v1/devices/pair",
+                    headers: ["content-type": "application/json"],
+                    body: bodyData,
+                    timeoutSeconds: 10
+                )
+                await transport.close()
+                relayTransport = nil
+                if (200..<300).contains(res.status) {
+                    pairResponse = try res.decode(PairDeviceResponse.self)
+                } else if res.status == 401 {
+                    let detail = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw HubTransportError.httpError(
+                        status: 401,
+                        body: detail.isEmpty
+                            ? "Pairing ticket is invalid or expired. Generate a fresh QR code on your Hub."
+                            : "Pairing ticket rejected: \(detail)"
+                    )
+                } else {
+                    let detail = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    attemptDiagnostics.append("relay \(relayInfo.url) (HTTP \(res.status)\(detail.isEmpty ? "" : ": \(detail.prefix(120))"))")
+                }
+            } catch let err as HubTransportError {
+                if let relayTransport {
+                    await relayTransport.close()
+                }
+                if case .httpError(let status, _) = err, status == 401 {
+                    throw err
+                }
+                if case .unauthorized = err {
+                    throw HubTransportError.httpError(
+                        status: 401,
+                        body: "Pairing ticket is invalid or expired. Generate a fresh QR code on your Hub."
+                    )
+                }
+                attemptDiagnostics.append("relay \(relayInfo.url) (\(err.localizedDescription))")
+            } catch {
+                if let relayTransport {
+                    await relayTransport.close()
+                }
+                attemptDiagnostics.append("relay \(relayInfo.url) (\(error.localizedDescription))")
+            }
+        }
+
         guard let response = pairResponse else {
             let summary = attemptDiagnostics.joined(separator: "; ")
-            throw HubTransportError.disconnected("Could not reach Hub on any direct URL: \(summary)")
+            let prefix = canUseRelayPairing
+                ? "Could not reach Hub via direct or E2EE relay"
+                : "Could not reach Hub on any direct URL"
+            throw HubTransportError.disconnected("\(prefix): \(summary)")
         }
 
         let responseHubId: String? = response.hubFingerprint.map { String($0.prefix(16)) }
@@ -862,9 +937,6 @@ public final class MultiHubStore: SyncEngineDelegate {
             ?? relayHubId
             ?? response.hubInstanceId
             ?? "hub_\(UUID().uuidString.prefix(12))"
-
-        let allowInsecureWs = payload.relay?.url.hasPrefix("ws://127.0.0.1") == true
-            || payload.relay?.url.hasPrefix("ws://localhost") == true
 
         let resolvedHubName: String = {
             if let serverName = response.hubName?.trimmingCharacters(in: .whitespacesAndNewlines),

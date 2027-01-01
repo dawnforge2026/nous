@@ -349,5 +349,114 @@ final class LiveNodeInteropTests: XCTestCase {
         await vws.close()
         await relayTransport.close()
     }
+
+    /// Live cross-runtime Zero-LAN / Off-VPN E2EE Relay-Bootstrap Pairing interop:
+    /// Swift `RelayTransport(pairingMode: true)` -> real Node Blind Relay + `HubServer` ->
+    /// `POST /api/v1/devices/pair` -> ticket consumed & `relay_peers` activated ->
+    /// subsequent normal paired `RelayTransport(pairingMode: false)` fetches `/api/v1/bootstrap?view=mobile`.
+    func testLiveSwiftNodeRelayBootstrapPairingZeroLan() async throws {
+        let root = repoRootURL()
+        let hubDist = root.appendingPathComponent("apps/hub/dist/hub-server.js")
+        let relayDist = root.appendingPathComponent("packages/cloud-relay/dist/index.js")
+        let requireLive = ProcessInfo.processInfo.environment["NOUS_REQUIRE_LIVE_INTEROP"] == "1"
+
+        guard FileManager.default.fileExists(atPath: hubDist.path),
+              FileManager.default.fileExists(atPath: relayDist.path),
+              let nodeBin = findNodeBinary() else {
+            if requireLive {
+                XCTFail("Live interop required but Node or compiled Hub/CloudRelay dist is missing at \(root.path)")
+            } else {
+                throw XCTSkip("Skipping live Node-Swift relay pairing interop (build packages/cloud-relay & apps/hub first or set NOUS_REQUIRE_LIVE_INTEROP=1)")
+            }
+            return
+        }
+
+        let harnessScript = root.appendingPathComponent("apps/ios/Scripts/live-interop-harness.mjs")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: nodeBin)
+        proc.arguments = [harnessScript.path]
+        proc.currentDirectoryURL = root
+
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+        try proc.run()
+
+        defer {
+            try? sendCommand(["op": "shutdown"], to: stdinPipe.fileHandleForWriting)
+            proc.terminate()
+            proc.waitUntilExit()
+        }
+
+        var readBuffer = Data()
+        let readyLine = try readLine(from: stdoutPipe.fileHandleForReading, buffer: &readBuffer)
+        let ready = try JSONDecoder().decode(HarnessReady.self, from: XCTUnwrap(readyLine.data(using: .utf8)))
+        XCTAssertTrue(ready.ready)
+        let relayInfo = try XCTUnwrap(ready.qrPayload.relay)
+
+        // 1. Pair 100% over Blind Relay (zero direct HTTP calls!) using RelayTransport(pairingMode: true)
+        let phoneIdentity = NousIdentity()
+        let pairSig = try phoneIdentity.signDevicePairing(
+            ticket: ready.qrPayload.ticket,
+            label: "Swift Zero-LAN iPad",
+            platform: "ios"
+        )
+        let pairBody = try JSONEncoder().encode(
+            PairDeviceInput(
+                ticket: ready.qrPayload.ticket,
+                label: "Swift Zero-LAN iPad",
+                platform: "ios",
+                publicKeyPem: phoneIdentity.publicKeyPem,
+                signatureB64: pairSig
+            )
+        )
+
+        let pairingTransport = try RelayTransport(
+            relayUrl: relayInfo.url,
+            roomId: relayInfo.roomId,
+            peerIdentity: phoneIdentity,
+            hubPublicKeyPem: relayInfo.hubPublicKeyPem,
+            allowLocalInsecureWs: true,
+            keepaliveIntervalSeconds: 0,
+            pairingMode: true
+        )
+        let pairResHttp = try await pairingTransport.request(
+            method: "POST",
+            path: "/api/v1/devices/pair",
+            headers: ["content-type": "application/json"],
+            body: pairBody,
+            timeoutSeconds: 10
+        )
+        await pairingTransport.close()
+
+        XCTAssertEqual(pairResHttp.status, 201, "Relay bootstrap pairing failed: \(pairResHttp.text)")
+        let pairRes = try pairResHttp.decode(PairDeviceResponse.self)
+        XCTAssertEqual(pairRes.device.label, "Swift Zero-LAN iPad")
+        XCTAssertEqual(pairRes.device.status, "active")
+        XCTAssertTrue(pairRes.deviceToken.hasPrefix("nous_dev_"))
+
+        // 2. Immediately open a normal paired E2EE RelayTransport session and fetch bootstrap!
+        let pairedTransport = try RelayTransport(
+            relayUrl: relayInfo.url,
+            roomId: relayInfo.roomId,
+            peerIdentity: phoneIdentity,
+            hubPublicKeyPem: relayInfo.hubPublicKeyPem,
+            allowLocalInsecureWs: true,
+            keepaliveIntervalSeconds: 0
+        )
+        let sid = try await pairedTransport.connect(timeoutSeconds: 8)
+        XCTAssertEqual(sid.count, 32)
+
+        let boot = try await pairedTransport.getJSON(
+            path: "/api/v1/bootstrap?view=mobile",
+            as: MobileBootstrapResponse.self
+        )
+        XCTAssertTrue(boot.authenticated)
+        XCTAssertTrue(boot.bots.contains(where: { $0.id == ready.botId }))
+        await pairedTransport.close()
+    }
 }
 #endif

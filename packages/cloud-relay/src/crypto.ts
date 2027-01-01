@@ -34,6 +34,10 @@ export interface HandshakeHelloMessage {
   ephemeralPublicKeyB64: string;
   nonceB64: string;
   signatureB64: string;
+  /** Opt-in ephemeral pairing bootstrap flag (strictly boolean `true` when requesting pairing-only tunnel). */
+  pairing?: boolean;
+  /** Self-presented Ed25519 SPKI PEM public key (required when `pairing === true`, bound to `fingerprint`). */
+  publicKeyPem?: string;
 }
 
 export interface LocalHandshakeState {
@@ -353,6 +357,7 @@ export function createSignedHandshakeHello(params: {
   role: RelayParticipantRole;
   roomId: string;
   expectedPeerFingerprint: string;
+  pairing?: boolean;
 }): LocalHandshakeState {
   const { publicKey: ephPub, privateKey: ephPriv } = generateKeyPairSync("x25519");
   const ephemeralPublicDer = Buffer.from(ephPub.export({ type: "spki", format: "der" }));
@@ -381,6 +386,9 @@ export function createSignedHandshakeHello(params: {
       ephemeralPublicKeyB64,
       nonceB64,
       signatureB64: signature.toString("base64"),
+      ...(params.pairing === true
+        ? { pairing: true, publicKeyPem: params.identity.publicKeyPem }
+        : {}),
     },
     ephemeralPrivateKey: ephPriv,
     ephemeralPublicDer,

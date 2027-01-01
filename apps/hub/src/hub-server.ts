@@ -475,6 +475,7 @@ export class HubServer {
   private anomalySweepTimer: NodeJS.Timeout | null = null;
   private readonly cookieSecret: string;
   private readonly internalRelayDispatchSecret: string;
+  private hasActivePairingTicketsFn: () => boolean = () => false;
   private readonly deviceLastSeenTouchAt = new Map<string, number>();
   private readonly extraAllowedOrigins: Set<string>;
   private readonly ephemeralTempDirs: string[] = [];
@@ -762,6 +763,7 @@ export class HubServer {
           this.orchestrator.getRelayPeer(idOrFp) ??
           this.orchestrator.getRelayPeerByFingerprint(idOrFp),
         listPeers: () => this.orchestrator.listRelayPeers(),
+        hasActivePairingTickets: () => this.cloudPortAllowed && this.hasActivePairingTicketsFn(),
         onPeerSeen: (peerId, now) => {
           this.orchestrator.touchRelayPeerLastSeen(peerId, now);
         },
@@ -1100,6 +1102,23 @@ export class HubServer {
         this.isControlRequestAuthorized(headers, queryToken),
       resolveControlAuth: (headers, queryToken) =>
         this.resolveControlAuth(headers, queryToken),
+      setActivePairingTicketsChecker: (checker) => {
+        this.hasActivePairingTicketsFn = checker;
+      },
+      hasActivePairingTickets: () => this.cloudPortAllowed && this.hasActivePairingTicketsFn(),
+      resolveTrustedRelayPairingFingerprint: (headers) => {
+        const secret = headers.internalRelaySecret?.trim();
+        const fp = headers.internalRelayPairingFingerprint?.trim().toLowerCase();
+        if (
+          !secret ||
+          !fp ||
+          !/^[a-f0-9]{64}$/.test(fp) ||
+          !timingSafeTokenEqual(secret, this.internalRelayDispatchSecret)
+        ) {
+          return null;
+        }
+        return fp;
+      },
       broadcastUi,
       broadcastWorkstreamUpdate: (workstreamId, action, extra) =>
         broadcastWorkstreamUpdate(broadcastUi, workstreamId, action, extra),

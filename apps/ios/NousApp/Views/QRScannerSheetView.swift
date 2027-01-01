@@ -296,12 +296,30 @@ struct QRScannerSheetView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(L10n.t("DIRECT ENDPOINTS", "直连地址"))
+            if !payload.orderedDirectUrls.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.t("DIRECT ENDPOINTS", "直连地址"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    ForEach(payload.orderedDirectUrls.prefix(3), id: \.self) { url in
+                        Text(url)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            if let relay = payload.relay, payload.networkBoundary.allowsRelay {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(
+                        payload.orderedDirectUrls.isEmpty
+                            ? L10n.t("E2EE RELAY ENDPOINT", "E2EE 中继地址")
+                            : L10n.t("E2EE RELAY FALLBACK", "E2EE 中继回退")
+                    )
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(NousTheme.inkTertiary)
-                ForEach(payload.orderedDirectUrls.prefix(3), id: \.self) { url in
-                    Text(url)
+                    Text(relay.url)
                         .font(.caption2.monospaced())
                         .foregroundStyle(NousTheme.inkSecondary)
                         .lineLimit(1)

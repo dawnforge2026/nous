@@ -1364,6 +1364,12 @@ export interface HubContext {
     headers: ControlAuthHeaders,
     queryToken?: string | null,
   ): ControlAuthResult;
+  setActivePairingTicketsChecker(checker: () => boolean): void;
+  hasActivePairingTickets(): boolean;
+  resolveTrustedRelayPairingFingerprint(headers: {
+    internalRelaySecret?: string | null;
+    internalRelayPairingFingerprint?: string | null;
+  }): string | null;
 
   // UI & domain broadcasters
   broadcastUi(payload: { scope: string; event: unknown }): void;

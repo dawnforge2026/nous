@@ -113,6 +113,7 @@ public actor RelayTransport: HubTransport {
     private let peerIdentity: NousIdentity
     private let hubPublicKeyPem: String
     private let hubFingerprint: String
+    private let pairingMode: Bool
     private let keepaliveIntervalSeconds: TimeInterval
     private let pingTimeoutSeconds: TimeInterval
     private let onRevoked: (@Sendable (String) -> Void)?
@@ -129,6 +130,7 @@ public actor RelayTransport: HubTransport {
     private var pendingHandshake: LocalHandshakeState?
     private var handshakeContinuation: CheckedContinuation<String, Error>?
     private var testEnvelopeSender: (@Sendable (CloudPortEnvelope) -> Void)?
+    private var testRawRelayTextSender: (@Sendable (String) -> Void)?
 
     private struct PendingHttp {
         var status: Int = 0
@@ -182,6 +184,7 @@ public actor RelayTransport: HubTransport {
         keepaliveIntervalSeconds: TimeInterval = 25,
         pingTimeoutSeconds: TimeInterval = 5,
         virtualWsPingIntervalSeconds: TimeInterval = 60,
+        pairingMode: Bool = false,
         onRevoked: (@Sendable (String) -> Void)? = nil
     ) throws {
         guard let parsed = URL(string: relayUrl), let scheme = parsed.scheme?.lowercased() else {
@@ -207,7 +210,8 @@ public actor RelayTransport: HubTransport {
         } else {
             self.roomId = self.hubFingerprint
         }
-        self.keepaliveIntervalSeconds = keepaliveIntervalSeconds
+        self.pairingMode = pairingMode
+        self.keepaliveIntervalSeconds = pairingMode ? 0 : keepaliveIntervalSeconds
         self.pingTimeoutSeconds = pingTimeoutSeconds
         self.virtualWsPingIntervalSeconds = virtualWsPingIntervalSeconds
         self.onRevoked = onRevoked
@@ -298,6 +302,16 @@ public actor RelayTransport: HubTransport {
         self.testEnvelopeSender = sender
     }
 
+    /// Test hook allowing unit tests to intercept raw outbound relay JSON frames without a live socket.
+    internal func installTestRawRelayTextSender(_ sender: (@Sendable (String) -> Void)?) {
+        self.testRawRelayTextSender = sender
+    }
+
+    /// Test hook allowing unit tests to inspect pending handshake state.
+    internal var pendingHandshakeHelloForTesting: HandshakeHelloMessage? {
+        pendingHandshake?.hello
+    }
+
     /// Test hook allowing unit tests to inject decrypted tunnel envelopes deterministically.
     internal func injectDecryptedEnvelopeForTesting(_ envelope: CloudPortEnvelope) {
         handleDecryptedEnvelope(envelope)
@@ -358,7 +372,9 @@ public actor RelayTransport: HubTransport {
 
             handshakeTimeoutTask?.cancel()
             handshakeTimeoutTask = nil
-            startKeepaliveLoop()
+            if !pairingMode {
+                startKeepaliveLoop()
+            }
             return sessionId
         } catch {
             cleanupConnectionResources()
@@ -423,12 +439,16 @@ public actor RelayTransport: HubTransport {
     }
 
     private func sendRawRelayJSON(_ dict: [String: Any]) throws {
-        guard wsTask != nil else {
-            throw HubTransportError.disconnected("RELAY_NOT_CONNECTED")
-        }
         let data = try JSONSerialization.data(withJSONObject: dict)
         guard let str = String(data: data, encoding: .utf8) else {
             throw HubTransportError.disconnected("JSON_ENCODING_FAILED")
+        }
+        if let testRawRelayTextSender {
+            testRawRelayTextSender(str)
+            return
+        }
+        guard wsTask != nil else {
+            throw HubTransportError.disconnected("RELAY_NOT_CONNECTED")
         }
         enqueueOutboundText(str)
     }
@@ -502,7 +522,8 @@ public actor RelayTransport: HubTransport {
                     identity: peerIdentity,
                     role: .peer,
                     roomId: roomId,
-                    expectedPeerFingerprint: hubFingerprint
+                    expectedPeerFingerprint: hubFingerprint,
+                    pairing: pairingMode
                 )
                 self.pendingHandshake = localHs
                 let helloData = try JSONEncoder().encode(localHs.hello)
@@ -723,7 +744,7 @@ public actor RelayTransport: HubTransport {
             if !chunked {
                 pendingHttp.removeValue(forKey: id)
                 entry.timeoutTask?.cancel()
-                if status == 401 {
+                if status == 401 && !pairingMode {
                     entry.continuation.resume(throwing: HubTransportError.unauthorized)
                 } else {
                     let rawBody = envelope.payload["bodyB64"]?.stringValue.flatMap { Data(base64Encoded: $0) } ?? Data()
@@ -751,7 +772,7 @@ public actor RelayTransport: HubTransport {
             if isFinal {
                 pendingHttp.removeValue(forKey: id)
                 entry.timeoutTask?.cancel()
-                if entry.status == 401 {
+                if entry.status == 401 && !pairingMode {
                     entry.continuation.resume(throwing: HubTransportError.unauthorized)
                 } else {
                     var rawBody = Data()

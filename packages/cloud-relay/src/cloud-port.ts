@@ -4,10 +4,14 @@ import { WebSocket, type ClientOptions } from "ws";
 import {
   isLoopbackHostname,
   RELAY_TUNNEL_ACCEPT_ENCODING_HEADER,
+  RelayHandshakeHelloSchema,
+  RelayTunnelHttpReqPayloadSchema,
+  type ClientDevicePlatform,
   type CloudPort,
   type CloudPortConnectionState,
   type CloudPortEnvelope,
   type CloudPortStatus,
+  type PairingTunnelMessageHandler,
   type RelayPeerRecord,
   type UiWsEphemeralMode,
 } from "@nous/protocol";
@@ -16,6 +20,7 @@ import {
   createSignedHandshakeHello,
   deriveSessionKeys,
   E2eeSessionCipher,
+  signDevicePairing,
   signRelayRegistration,
   verifySignedHandshakeHello,
   type EncryptedRelayFrame,
@@ -90,6 +95,10 @@ export class NullCloudPort implements CloudPort {
     return () => {};
   }
 
+  public onPairingMessage(_handler: PairingTunnelMessageHandler): () => void {
+    return () => {};
+  }
+
   public getBufferedAmount(): number {
     return 0;
   }
@@ -153,6 +162,16 @@ export interface E2eeRelayCloudPortOptions {
   /** Live lookup by peerId OR SHA-256 fingerprint (must reflect revocations immediately). */
   resolvePeer: (peerIdOrFingerprint: string) => RelayPeerRecord | null;
   listPeers: () => RelayPeerRecord[];
+  /** Live predicate indicating whether the Hub currently has at least one unexpired pairing ticket. */
+  hasActivePairingTickets?: () => boolean;
+  /** Ephemeral pairing tunnel auto-expiry TTL in ms (default 15_000). */
+  pairingTunnelTtlMs?: number;
+  /** Maximum concurrent ephemeral pairing tunnels (default 16). */
+  maxConcurrentPairingTunnels?: number;
+  /** Per-fingerprint pairing handshake rate limit per 60s window (default 10). */
+  pairingHandshakeRateLimitPerPeerPerMin?: number;
+  /** Global pairing handshake rate limit per 60s window (default 30). */
+  pairingHandshakeRateLimitGlobalPerMin?: number;
   onPeerSeen?: (peerId: string, now: number) => void;
   onSecurityRejection?: (info: { from: string; reason: string }) => void;
 }
@@ -164,11 +183,43 @@ interface ActivePeerTunnel {
   pendingCipher?: E2eeSessionCipher;
 }
 
+interface EphemeralPairingTunnel {
+  fingerprint: string;
+  publicKeyPem: string;
+  cipher: E2eeSessionCipher;
+  createdAt: number;
+  expiresAt: number;
+  consumed: boolean;
+  expiryTimer: NodeJS.Timeout;
+}
+
+export const PAIRING_TUNNEL_ALLOWED_PATH = "/api/v1/devices/pair" as const;
+export const DEFAULT_PAIRING_TUNNEL_TTL_MS = 15_000;
+export const DEFAULT_MAX_CONCURRENT_PAIRING_TUNNELS = 16;
+export const DEFAULT_PAIRING_HANDSHAKE_RATE_LIMIT_PER_PEER_PER_MIN = 10;
+export const DEFAULT_PAIRING_HANDSHAKE_RATE_LIMIT_GLOBAL_PER_MIN = 30;
+const PAIRING_RATE_LIMIT_WINDOW_MS = 60_000;
+const MAX_TRACKED_PAIRING_RATE_LIMIT_PEERS = 1024;
 export const DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS = 20_000;
 export const DEFAULT_RELAY_MAX_DECOMPRESSED_HTTP_BYTES = 16 * 1024 * 1024; // 16 MiB
 const DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_MISSED_PONGS = 2;
 const MAX_SEEN_HANDSHAKE_NONCES = 2048;
+
+function isAllowedPairingHttpRequest(envelope: CloudPortEnvelope): boolean {
+  if (envelope.type !== "http_req") return false;
+  const parsed = RelayTunnelHttpReqPayloadSchema.safeParse(envelope.payload);
+  if (!parsed.success) return false;
+  if (parsed.data.method !== "POST") return false;
+  const rawPath = parsed.data.path;
+  if (rawPath !== PAIRING_TUNNEL_ALLOWED_PATH) return false;
+  try {
+    const u = new URL(rawPath, "http://127.0.0.1");
+    return u.pathname === PAIRING_TUNNEL_ALLOWED_PATH && u.search === "" && u.hash === "";
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Self-hosted Zero-Knowledge E2EE `CloudPort` implementation for allowed Hubs.
@@ -193,6 +244,11 @@ export class E2eeRelayCloudPort implements CloudPort {
   private readonly maxMissedPongs: number;
   private readonly resolvePeer: E2eeRelayCloudPortOptions["resolvePeer"];
   private readonly listPeers: E2eeRelayCloudPortOptions["listPeers"];
+  private readonly hasActivePairingTickets?: E2eeRelayCloudPortOptions["hasActivePairingTickets"];
+  private readonly pairingTunnelTtlMs: number;
+  private readonly maxConcurrentPairingTunnels: number;
+  private readonly pairingHandshakeRateLimitPerPeerPerMin: number;
+  private readonly pairingHandshakeRateLimitGlobalPerMin: number;
   private readonly onPeerSeen?: E2eeRelayCloudPortOptions["onPeerSeen"];
   private readonly onSecurityRejection?: E2eeRelayCloudPortOptions["onSecurityRejection"];
 
@@ -206,11 +262,16 @@ export class E2eeRelayCloudPort implements CloudPort {
 
   private readonly tunnelsByPeerId = new Map<string, ActivePeerTunnel>();
   private readonly peerIdByFingerprint = new Map<string, string>();
+  /** Strictly isolated ephemeral pairing-only tunnels — NEVER mixed into `tunnelsByPeerId`. */
+  private readonly pairingTunnelsByFingerprint = new Map<string, EphemeralPairingTunnel>();
+  private readonly pairingHandshakeAttemptsByFp = new Map<string, number[]>();
+  private pairingHandshakeAttemptsGlobal: number[] = [];
   private readonly seenHandshakeNonces = new Set<string>();
   private readonly messageHandlers = new Set<
     (peerId: string, envelope: CloudPortEnvelope) => void
   >();
   private readonly tunnelResetHandlers = new Set<(peerId: string, reason: string) => void>();
+  private readonly pairingMessageHandlers = new Set<PairingTunnelMessageHandler>();
 
   constructor(opts: E2eeRelayCloudPortOptions) {
     this.targetProtocol = assertRelayUrlTransportAllowed(
@@ -234,6 +295,29 @@ export class E2eeRelayCloudPort implements CloudPort {
     this.maxMissedPongs = Math.max(1, Math.trunc(opts.maxMissedPongs ?? DEFAULT_MAX_MISSED_PONGS));
     this.resolvePeer = opts.resolvePeer;
     this.listPeers = opts.listPeers;
+    this.hasActivePairingTickets = opts.hasActivePairingTickets;
+    this.pairingTunnelTtlMs = Math.max(
+      200,
+      Math.trunc(opts.pairingTunnelTtlMs ?? DEFAULT_PAIRING_TUNNEL_TTL_MS),
+    );
+    this.maxConcurrentPairingTunnels = Math.max(
+      1,
+      Math.trunc(opts.maxConcurrentPairingTunnels ?? DEFAULT_MAX_CONCURRENT_PAIRING_TUNNELS),
+    );
+    this.pairingHandshakeRateLimitPerPeerPerMin = Math.max(
+      1,
+      Math.trunc(
+        opts.pairingHandshakeRateLimitPerPeerPerMin ??
+          DEFAULT_PAIRING_HANDSHAKE_RATE_LIMIT_PER_PEER_PER_MIN,
+      ),
+    );
+    this.pairingHandshakeRateLimitGlobalPerMin = Math.max(
+      1,
+      Math.trunc(
+        opts.pairingHandshakeRateLimitGlobalPerMin ??
+          DEFAULT_PAIRING_HANDSHAKE_RATE_LIMIT_GLOBAL_PER_MIN,
+      ),
+    );
     this.onPeerSeen = opts.onPeerSeen;
     this.onSecurityRejection = opts.onSecurityRejection;
   }
@@ -363,6 +447,18 @@ export class E2eeRelayCloudPort implements CloudPort {
     };
   }
 
+  public onPairingMessage(handler: PairingTunnelMessageHandler): () => void {
+    this.pairingMessageHandlers.add(handler);
+    return () => {
+      this.pairingMessageHandlers.delete(handler);
+    };
+  }
+
+  public getActivePairingTunnelCount(): number {
+    this.pruneExpiredPairingTunnels();
+    return this.pairingTunnelsByFingerprint.size;
+  }
+
   public getBufferedAmount(): number {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return 0;
     return this.ws.bufferedAmount;
@@ -420,6 +516,11 @@ export class E2eeRelayCloudPort implements CloudPort {
     }
     this.tunnelsByPeerId.clear();
     this.peerIdByFingerprint.clear();
+    for (const pairingTunnel of this.pairingTunnelsByFingerprint.values()) {
+      clearTimeout(pairingTunnel.expiryTimer);
+      pairingTunnel.cipher.destroy();
+    }
+    this.pairingTunnelsByFingerprint.clear();
     for (const peerId of activePeerIds) {
       this.emitPeerTunnelReset(peerId, reason);
     }
@@ -613,6 +714,353 @@ export class E2eeRelayCloudPort implements CloudPort {
     return true;
   }
 
+  private pruneExpiredPairingTunnels(now = Date.now()): void {
+    for (const [fp, tunnel] of this.pairingTunnelsByFingerprint.entries()) {
+      if (tunnel.expiresAt <= now) {
+        clearTimeout(tunnel.expiryTimer);
+        tunnel.cipher.destroy();
+        this.pairingTunnelsByFingerprint.delete(fp);
+      }
+    }
+  }
+
+  private destroyPairingTunnel(
+    fingerprint: string,
+    reason: string,
+    notifyPeerDisconnect = false,
+  ): void {
+    const tunnel = this.pairingTunnelsByFingerprint.get(fingerprint);
+    if (!tunnel) return;
+    this.pairingTunnelsByFingerprint.delete(fingerprint);
+    clearTimeout(tunnel.expiryTimer);
+    tunnel.cipher.destroy();
+    if (notifyPeerDisconnect && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: "forward",
+          to: fingerprint,
+          data: { type: "peer_disconnected", reason },
+        }),
+      );
+    }
+  }
+
+  private sendPairingResponseAndDestroy(
+    fingerprint: string,
+    tunnel: EphemeralPairingTunnel,
+    envelope: CloudPortEnvelope,
+  ): boolean {
+    let sent = false;
+    try {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        const encrypted = tunnel.cipher.encryptEnvelope(envelope);
+        this.ws.send(
+          JSON.stringify({
+            type: "forward",
+            to: fingerprint,
+            data: encrypted,
+          }),
+        );
+        sent = true;
+      }
+    } finally {
+      if (this.pairingTunnelsByFingerprint.get(fingerprint) === tunnel) {
+        this.pairingTunnelsByFingerprint.delete(fingerprint);
+      }
+      clearTimeout(tunnel.expiryTimer);
+      tunnel.cipher.destroy();
+    }
+    return sent;
+  }
+
+  private checkAndRecordPairingHandshakeRateLimit(fingerprint: string, now = Date.now()): boolean {
+    const cutoff = now - PAIRING_RATE_LIMIT_WINDOW_MS;
+    this.pairingHandshakeAttemptsGlobal = this.pairingHandshakeAttemptsGlobal.filter(
+      (ts) => ts > cutoff,
+    );
+    if (
+      this.pairingHandshakeAttemptsGlobal.length >= this.pairingHandshakeRateLimitGlobalPerMin
+    ) {
+      return false;
+    }
+
+    const existing = this.pairingHandshakeAttemptsByFp.get(fingerprint);
+    const peerKept = existing ? existing.filter((ts) => ts > cutoff) : [];
+    if (peerKept.length >= this.pairingHandshakeRateLimitPerPeerPerMin) {
+      this.pairingHandshakeAttemptsByFp.set(fingerprint, peerKept);
+      return false;
+    }
+
+    if (
+      !this.pairingHandshakeAttemptsByFp.has(fingerprint) &&
+      this.pairingHandshakeAttemptsByFp.size >= MAX_TRACKED_PAIRING_RATE_LIMIT_PEERS
+    ) {
+      for (const [k, stamps] of this.pairingHandshakeAttemptsByFp.entries()) {
+        if (stamps.every((ts) => ts <= cutoff)) {
+          this.pairingHandshakeAttemptsByFp.delete(k);
+        }
+      }
+      if (this.pairingHandshakeAttemptsByFp.size >= MAX_TRACKED_PAIRING_RATE_LIMIT_PEERS) {
+        const oldestKey = this.pairingHandshakeAttemptsByFp.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.pairingHandshakeAttemptsByFp.delete(oldestKey);
+        }
+      }
+    }
+
+    peerKept.push(now);
+    this.pairingHandshakeAttemptsByFp.set(fingerprint, peerKept);
+    this.pairingHandshakeAttemptsGlobal.push(now);
+    return true;
+  }
+
+  private handlePairingHandshakeHello(from: string, rawData: Record<string, unknown>): void {
+    // Gate 1: Zero attack surface while idle — Hub must have >=1 unexpired active pairing ticket
+    if (!this.hasActivePairingTickets?.()) {
+      this.rejectPeerFrame(from, "PAIRING_UNAVAILABLE");
+      return;
+    }
+
+    const now = Date.now();
+    // Gate 2: Per-fingerprint & global pairing handshake rate limiting
+    if (!this.checkAndRecordPairingHandshakeRateLimit(from, now)) {
+      this.rejectPeerFrame(from, "PAIRING_RATE_LIMITED");
+      return;
+    }
+
+    // Gate 3: Strict schema validation + self-presented publicKeyPem required
+    const parsedHello = RelayHandshakeHelloSchema.safeParse(rawData);
+    if (!parsedHello.success || parsedHello.data.pairing !== true || !parsedHello.data.publicKeyPem) {
+      this.rejectPeerFrame(from, "INVALID_PAIRING_HANDSHAKE");
+      return;
+    }
+    const peerHello = parsedHello.data as HandshakeHelloMessage & {
+      pairing: true;
+      publicKeyPem: string;
+    };
+
+    // Gate 4: Cryptographic binding `computePublicKeyFingerprint(publicKeyPem) === peerHello.fingerprint === from`
+    let computedFp: string;
+    try {
+      computedFp = computePublicKeyFingerprint(peerHello.publicKeyPem);
+    } catch {
+      this.rejectPeerFrame(from, "INVALID_PAIRING_PUBLIC_KEY");
+      return;
+    }
+    if (computedFp !== peerHello.fingerprint || computedFp !== from) {
+      this.rejectPeerFrame(from, "SENDER_FINGERPRINT_MISMATCH");
+      return;
+    }
+
+    // Gate 5: Strict nonce replay protection
+    const nonceKey = `${peerHello.fingerprint}:${peerHello.nonceB64}`;
+    if (this.seenHandshakeNonces.has(nonceKey)) {
+      this.rejectPeerFrame(from, "HANDSHAKE_NONCE_REPLAY");
+      return;
+    }
+
+    // Gate 6: Bounded concurrent ephemeral pairing tunnels
+    this.pruneExpiredPairingTunnels(now);
+    if (
+      !this.pairingTunnelsByFingerprint.has(from) &&
+      this.pairingTunnelsByFingerprint.size >= this.maxConcurrentPairingTunnels
+    ) {
+      this.rejectPeerFrame(from, "PAIRING_CAPACITY_EXCEEDED");
+      return;
+    }
+
+    // Gate 7: Verify Ed25519 signature over peerHello using self-presented publicKeyPem (bound to `from`)
+    const verified = verifySignedHandshakeHello({
+      hello: peerHello,
+      expectedRole: "peer",
+      expectedRoomId: this.roomId,
+      expectedLocalFingerprint: this.identity.fingerprint,
+      remoteIdentityPublicKeyPem: peerHello.publicKeyPem,
+    });
+    if (!verified.ok) {
+      this.rejectPeerFrame(from, verified.reason);
+      return;
+    }
+
+    // Record nonce ONLY after Ed25519 signature verification passes
+    this.recordSeenHandshakeNonce(nonceKey);
+
+    const hubHandshake = createSignedHandshakeHello({
+      identity: this.identity,
+      role: "hub",
+      roomId: this.roomId,
+      expectedPeerFingerprint: from,
+    });
+
+    const keys = deriveSessionKeys({
+      localRole: "hub",
+      roomId: this.roomId,
+      hubHello: hubHandshake.hello,
+      peerHello,
+      localEphemeralPrivateKey: hubHandshake.ephemeralPrivateKey,
+      remoteEphemeralPublicKey: verified.remoteEphemeralPublicKey,
+    });
+
+    const cipher = new E2eeSessionCipher(keys);
+    // Replace any stale ephemeral pairing tunnel for this fingerprint without touching `tunnelsByPeerId`
+    this.destroyPairingTunnel(from, "PAIRING_REPLACED", false);
+
+    const expiresAt = now + this.pairingTunnelTtlMs;
+    const expiryTimer = setTimeout(() => {
+      const current = this.pairingTunnelsByFingerprint.get(from);
+      if (current && current.cipher === cipher) {
+        this.destroyPairingTunnel(from, "PAIRING_TUNNEL_EXPIRED", true);
+      }
+    }, this.pairingTunnelTtlMs);
+    expiryTimer.unref?.();
+
+    this.pairingTunnelsByFingerprint.set(from, {
+      fingerprint: from,
+      publicKeyPem: peerHello.publicKeyPem,
+      cipher,
+      createdAt: now,
+      expiresAt,
+      consumed: false,
+      expiryTimer,
+    });
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: "forward",
+          to: from,
+          data: hubHandshake.hello,
+        }),
+      );
+    }
+  }
+
+  private handlePairingCipherFrame(
+    from: string,
+    tunnel: EphemeralPairingTunnel,
+    frame: EncryptedRelayFrame,
+  ): void {
+    const now = Date.now();
+    if (now >= tunnel.expiresAt) {
+      this.destroyPairingTunnel(from, "PAIRING_TUNNEL_EXPIRED", true);
+      return;
+    }
+    if (tunnel.consumed) {
+      this.onSecurityRejection?.({ from, reason: "PAIRING_TUNNEL_CONSUMED" });
+      this.destroyPairingTunnel(from, "PAIRING_TUNNEL_CONSUMED", true);
+      return;
+    }
+
+    let envelope: CloudPortEnvelope;
+    try {
+      envelope = tunnel.cipher.decryptEnvelope(frame);
+    } catch (err) {
+      this.onSecurityRejection?.({
+        from,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      this.destroyPairingTunnel(from, "PAIRING_DECRYPT_FAILED", false);
+      return;
+    }
+
+    // One-shot enforcement: mark consumed synchronously on the very first decrypted frame
+    tunnel.consumed = true;
+
+    // Hard single-route allowlist: ONLY `http_req` `POST /api/v1/devices/pair` (exact match)
+    if (envelope.type !== "http_req") {
+      this.onSecurityRejection?.({ from, reason: "PAIRING_ENVELOPE_FORBIDDEN" });
+      this.destroyPairingTunnel(from, "PAIRING_ENVELOPE_FORBIDDEN", true);
+      return;
+    }
+
+    if (!isAllowedPairingHttpRequest(envelope)) {
+      this.onSecurityRejection?.({ from, reason: "PAIRING_ROUTE_FORBIDDEN" });
+      const body = Buffer.from(
+        JSON.stringify({
+          error: "PAIRING_ROUTE_FORBIDDEN",
+          message: `Ephemeral pairing tunnel only permits POST ${PAIRING_TUNNEL_ALLOWED_PATH}`,
+        }),
+        "utf8",
+      );
+      this.sendPairingResponseAndDestroy(from, tunnel, {
+        type: "http_res",
+        ...(envelope.id ? { id: envelope.id } : {}),
+        payload: {
+          status: 403,
+          headers: { "content-type": "application/json" },
+          bodyB64: body.toString("base64"),
+          chunked: false,
+          totalBytes: body.byteLength,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.pairingMessageHandlers.values().next().value;
+    if (!handler) {
+      const body = Buffer.from(
+        JSON.stringify({
+          error: "PAIRING_UNAVAILABLE",
+          message: "Hub pairing handler is not attached",
+        }),
+        "utf8",
+      );
+      this.sendPairingResponseAndDestroy(from, tunnel, {
+        type: "http_res",
+        ...(envelope.id ? { id: envelope.id } : {}),
+        payload: {
+          status: 503,
+          headers: { "content-type": "application/json" },
+          bodyB64: body.toString("base64"),
+          chunked: false,
+          totalBytes: body.byteLength,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    let replied = false;
+    const reply = async (resEnvelope: CloudPortEnvelope): Promise<boolean> => {
+      if (replied) return false;
+      replied = true;
+      return this.sendPairingResponseAndDestroy(from, tunnel, resEnvelope);
+    };
+
+    void Promise.resolve()
+      .then(() => handler(from, envelope, reply))
+      .catch(() => {
+        if (!replied) {
+          replied = true;
+          const body = Buffer.from(
+            JSON.stringify({
+              error: "PAIRING_INTERNAL_ERROR",
+              message: "Failed to process relay pairing request",
+            }),
+            "utf8",
+          );
+          this.sendPairingResponseAndDestroy(from, tunnel, {
+            type: "http_res",
+            ...(envelope.id ? { id: envelope.id } : {}),
+            payload: {
+              status: 500,
+              headers: { "content-type": "application/json" },
+              bodyB64: body.toString("base64"),
+              chunked: false,
+              totalBytes: body.byteLength,
+            },
+            timestamp: Date.now(),
+          });
+        }
+      })
+      .finally(() => {
+        if (!replied) {
+          this.destroyPairingTunnel(from, "PAIRING_NO_RESPONSE", false);
+        }
+      });
+  }
+
   private handleForwardedFromPeer(from: string, rawData: unknown): void {
     if (!rawData || typeof rawData !== "object") return;
     const data = rawData as Record<string, unknown>;
@@ -624,6 +1072,19 @@ export class E2eeRelayCloudPort implements CloudPort {
         this.rejectPeerFrame(from, "SENDER_FINGERPRINT_MISMATCH");
         return;
       }
+
+      // Ephemeral pairing bootstrap gate (strictly isolated from paired `tunnelsByPeerId`)
+      if (data.pairing !== undefined) {
+        if (typeof data.pairing !== "boolean") {
+          this.rejectPeerFrame(from, "INVALID_PAIRING_HANDSHAKE");
+          return;
+        }
+        if (data.pairing === true) {
+          this.handlePairingHandshakeHello(from, data);
+          return;
+        }
+      }
+
       const peer = this.resolvePeer(peerHello.fingerprint);
       if (!peer) {
         this.rejectPeerFrame(from, "PEER_NOT_PAIRED");
@@ -702,6 +1163,17 @@ export class E2eeRelayCloudPort implements CloudPort {
     }
 
     if (data.type === "cipher") {
+      const frame = data as unknown as EncryptedRelayFrame;
+      // Route ephemeral pairing tunnel frames strictly to isolated pairing handler
+      const pairingTunnel = this.pairingTunnelsByFingerprint.get(from);
+      if (
+        pairingTunnel &&
+        (frame.sessionId === pairingTunnel.cipher.sessionId || !this.peerIdByFingerprint.has(from))
+      ) {
+        this.handlePairingCipherFrame(from, pairingTunnel, frame);
+        return;
+      }
+
       const mappedPeerId = this.peerIdByFingerprint.get(from);
       if (!mappedPeerId) {
         this.rejectPeerFrame(from, "NO_ACTIVE_SESSION");
@@ -719,7 +1191,6 @@ export class E2eeRelayCloudPort implements CloudPort {
         return;
       }
 
-      const frame = data as unknown as EncryptedRelayFrame;
       let envelope: CloudPortEnvelope;
       let promotedPending = false;
       try {
@@ -777,6 +1248,8 @@ export interface E2eeRelayPeerClientOptions {
   keepaliveIntervalMs?: number;
   /** Maximum allowed decompressed HTTP tunnel response body in bytes (default 16 MiB). */
   maxDecompressedHttpBytes?: number;
+  /** Opt-in ephemeral E2EE pairing bootstrap handshake mode (single-shot `POST /api/v1/devices/pair`). */
+  pairingMode?: boolean;
 }
 
 export interface RelayTunnelHttpResponse {
@@ -869,6 +1342,7 @@ export class E2eeRelayPeerClient {
   private readonly handshakeTimeoutMs: number;
   private readonly keepaliveIntervalMs: number;
   private readonly maxDecompressedHttpBytes: number;
+  private readonly pairingMode: boolean;
   private readonly maxMissedPongs = DEFAULT_MAX_MISSED_PONGS;
 
   private ws: WebSocket | null = null;
@@ -898,10 +1372,13 @@ export class E2eeRelayPeerClient {
     this.hubFingerprint = computePublicKeyFingerprint(opts.hubPublicKeyPem);
     this.roomId = opts.roomId?.trim() || this.hubFingerprint;
     this.handshakeTimeoutMs = Math.max(500, opts.handshakeTimeoutMs ?? 5_000);
+    this.pairingMode = opts.pairingMode === true;
     this.keepaliveIntervalMs =
       opts.keepaliveIntervalMs !== undefined
         ? Math.max(0, Math.trunc(opts.keepaliveIntervalMs))
-        : DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS;
+        : this.pairingMode
+          ? 0
+          : DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS;
     this.maxDecompressedHttpBytes = Math.max(
       1,
       Math.trunc(opts.maxDecompressedHttpBytes ?? DEFAULT_RELAY_MAX_DECOMPRESSED_HTTP_BYTES),
@@ -1047,6 +1524,7 @@ export class E2eeRelayPeerClient {
             role: "peer",
             roomId: this.roomId,
             expectedPeerFingerprint: this.hubFingerprint,
+            pairing: this.pairingMode,
           });
           this.pendingHandshake = localHs;
           ws.send(
@@ -1075,7 +1553,20 @@ export class E2eeRelayPeerClient {
         const data = msg.data as Record<string, unknown>;
 
         if (data.type === "handshake_reject") {
-          finishErr(new Error(`HANDSHAKE_REJECTED:${String(data.reason ?? "UNKNOWN")}`));
+          const rawReason = String(data.reason ?? "UNKNOWN");
+          const reason = `HANDSHAKE_REJECTED:${rawReason}`;
+          if (!settled) {
+            finishErr(new Error(reason));
+          } else if (
+            rawReason === "NO_ACTIVE_SESSION" ||
+            rawReason === "PEER_REVOKED" ||
+            rawReason === "DEVICE_REVOKED" ||
+            rawReason.startsWith("PAIRING_")
+          ) {
+            this.cipher?.destroy();
+            this.cipher = null;
+            this.failAllPendingRequests(reason);
+          }
           return;
         }
 
@@ -1793,5 +2284,68 @@ export class E2eeRelayPeerClient {
       this.pendingPings.delete(id);
       pending.reject(err);
     }
+  }
+}
+
+export interface PairDeviceViaRelayOptions {
+  relayUrl: string;
+  roomId?: string;
+  hubPublicKeyPem: string;
+  peerIdentity: IdentityKeyPair;
+  ticket: string;
+  label: string;
+  platform: ClientDevicePlatform;
+  allowLocalInsecureWs?: boolean;
+  proxyUrl?: string;
+  rejectUnauthorized?: boolean;
+  timeoutMs?: number;
+}
+
+/**
+ * Performs a single-shot zero-LAN E2EE Relay-Bootstrap Device Pairing (`POST /api/v1/devices/pair`)
+ * over the Blind Relay using an ephemeral pairing-only handshake verified against the QR-pinned Hub public key.
+ * Always closes the temporary pairing client before returning.
+ */
+export async function pairDeviceViaRelay(
+  opts: PairDeviceViaRelayOptions,
+): Promise<RelayTunnelHttpResponse> {
+  const timeoutMs = Math.max(500, opts.timeoutMs ?? 10_000);
+  const client = new E2eeRelayPeerClient({
+    relayUrl: opts.relayUrl,
+    roomId: opts.roomId,
+    hubPublicKeyPem: opts.hubPublicKeyPem,
+    peerIdentity: opts.peerIdentity,
+    allowLocalInsecureWs: opts.allowLocalInsecureWs,
+    proxyUrl: opts.proxyUrl,
+    rejectUnauthorized: opts.rejectUnauthorized,
+    handshakeTimeoutMs: timeoutMs,
+    keepaliveIntervalMs: 0,
+    pairingMode: true,
+  });
+
+  const signatureB64 = signDevicePairing({
+    identity: opts.peerIdentity,
+    ticket: opts.ticket,
+    label: opts.label,
+    platform: opts.platform,
+  });
+
+  const body = JSON.stringify({
+    ticket: opts.ticket,
+    label: opts.label,
+    platform: opts.platform,
+    publicKeyPem: opts.peerIdentity.publicKeyPem,
+    signatureB64,
+  });
+
+  try {
+    await client.connect();
+    return await client.requestHttp("POST", PAIRING_TUNNEL_ALLOWED_PATH, {
+      headers: { "content-type": "application/json" },
+      body,
+      timeoutMs,
+    });
+  } finally {
+    await client.close();
   }
 }
