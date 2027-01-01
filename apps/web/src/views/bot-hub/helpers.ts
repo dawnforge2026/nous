@@ -6,6 +6,7 @@ import {
   type BotSummary,
   type CronJobRecord,
   type FailoverPolicy,
+  type EffortLevel,
   type FallbackProviderTarget,
   type NodeSummary,
   type ProjectSummary,
@@ -239,10 +240,8 @@ export const SKILL_SCOPE_LABELS: Record<SkillCatalogItem["scope"], string> = {
   external: "外部",
 };
 
-export type FallbackEffortLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-export type EditableFallbackProviderTarget = Omit<FallbackProviderTarget, "effort"> & {
-  effort?: FallbackEffortLevel;
-};
+export type FallbackEffortLevel = EffortLevel;
+export type EditableFallbackProviderTarget = FallbackProviderTarget;
 
 export interface BotConfigDraft {
   name: string;

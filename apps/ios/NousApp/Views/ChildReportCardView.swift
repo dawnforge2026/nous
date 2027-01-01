@@ -276,26 +276,3 @@ struct ChildReportCardView: View {
         return "\(count) tok"
     }
 }
-
-/// Convenience stack rendering a complete `ParsedChildReportBatch` (optional `[BATCH_OVERRIDE]` card
-/// followed by all grouped `ChildReportCardView` items).
-struct ChildReportBatchView: View {
-    let batch: ParsedChildReportBatch
-    var store: MultiHubStore? = nil
-    var onOpenChildSession: ((String) -> Void)? = nil
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let overrideEnv = batch.batchOverride {
-                SystemEventCardView(envelope: .batchOverride(overrideEnv), store: store)
-            }
-            ForEach(batch.reports) { report in
-                ChildReportCardView(
-                    report: report,
-                    store: store,
-                    onOpenChildSession: onOpenChildSession
-                )
-            }
-        }
-    }
-}

@@ -61,28 +61,6 @@ export function shouldAllowNativeTouchPinchZoom(
   return Boolean(isNarrowMobile && (isHoverNone || "ontouchstart" in win));
 }
 
-/**
- * Returns `true` when running on a coarse-pointer touch layout without a desktop hover cursor
- * (used to suppress desktop-only keyboard shortcut hints like Ctrl+V / ⌘K / Alt+Enter).
- */
-export function isTouchOnlyViewport(targetWindow?: TouchPinchCapableWindow | null): boolean {
-  const win = targetWindow ?? (typeof window !== "undefined" ? window : null);
-  if (!win) return false;
-  if (typeof win.matchMedia === "function") {
-    if (win.matchMedia("(pointer: coarse)").matches && win.matchMedia("(hover: none)").matches) {
-      return true;
-    }
-    if (
-      win.matchMedia("(pointer: coarse)").matches &&
-      typeof win.innerWidth === "number" &&
-      win.innerWidth <= PHONE_VIEWPORT_MAX_WIDTH_PX
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 interface ClosestCapableNode {
   closest?: (selector: string) => unknown;
   parentElement?: ClosestCapableNode | null;

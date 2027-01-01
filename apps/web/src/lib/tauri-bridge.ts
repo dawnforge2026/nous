@@ -418,16 +418,6 @@ export async function openRouteWindow(
   return res.ok ? res.label : null;
 }
 
-export async function listLocalProfiles(): Promise<LocalProfileSummary[]> {
-  const internals = getTauriInternals();
-  if (!internals?.invoke) return [];
-  try {
-    return await internals.invoke<LocalProfileSummary[]>("list_local_profiles");
-  } catch {
-    return [];
-  }
-}
-
 export async function getLocalProfileCredentials(profile: string): Promise<LocalProfileCredentials | null> {
   const internals = getTauriInternals();
   if (!internals?.invoke) return null;
@@ -781,23 +771,6 @@ export async function loadHubCredential(hubUrl: string): Promise<string | null> 
     return token && token.trim().length > 0 ? token : null;
   } catch {
     return null;
-  }
-}
-
-/**
- * Removes a stored Hub API token from the OS native credential store.
- */
-export async function deleteHubCredential(hubUrl: string): Promise<boolean> {
-  const internals = getTauriInternals();
-  if (!internals?.invoke) return false;
-  const normalizedUrl = hubUrl.trim();
-  if (!normalizedUrl) return false;
-  try {
-    return await internals.invoke<boolean>("delete_hub_credential", {
-      hubUrl: normalizedUrl,
-    });
-  } catch {
-    return false;
   }
 }
 
@@ -1326,20 +1299,6 @@ export async function focusDesktopMainWithRoute(hashRoute: string): Promise<bool
 }
 
 /**
- * Fallback helper to focus `"main"` and jump to the last stored OS notification route.
- */
-export async function openLastDesktopNotificationRoute(): Promise<string | null> {
-  const internals = getTauriInternals();
-  if (!internals?.invoke) return null;
-  try {
-    const route = await internals.invoke<string | null>("open_last_notification_route");
-    return typeof route === "string" && isValidPopoutHashRoute(route) ? route : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Subscribes to `"nous:spotlight-opened"` events emitted when Spotlight HUD is summoned.
  */
 export function subscribeSpotlightOpened(onOpened: () => void): () => void {
@@ -1549,30 +1508,6 @@ export async function readDesktopClipboardText(): Promise<string | null> {
     }
   }
   return null;
-}
-
-/**
- * Writes plain text to the native OS clipboard on Tauri desktop, falling back to `navigator.clipboard.writeText` on Web.
- */
-export async function writeDesktopClipboardText(text: string): Promise<boolean> {
-  const internals = getTauriInternals();
-  if (internals?.invoke) {
-    try {
-      await internals.invoke("write_clipboard_text", { text });
-      return true;
-    } catch {
-      // Fall through to Web clipboard API
-    }
-  }
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 export interface MacOsCuaActionResult {

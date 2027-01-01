@@ -441,7 +441,10 @@ public extension SyncEngine {
 public extension MultiHubStore {
     /// Hydrates Races and Hub Drain status on connect / pull-to-refresh, silently ignoring 404 on older Hubs.
     func refreshArenaAndGovernanceAuxiliary() async {
-        guard !isShowcaseMode, let engine = currentActiveEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = currentActiveEngine else { return }
         if let fetchedRaces = try? await engine.fetchRaces(limit: 25) {
             self.races = fetchedRaces
         }
@@ -458,6 +461,7 @@ public extension MultiHubStore {
         }
     }
 
+    #if DEBUG
     /// Populates deterministic Arena & Hub Maintenance fixtures in `#if DEBUG` showcase mode.
     func loadArenaAndGovernanceShowcaseFixtures(
         races: [SessionRaceRecord],
@@ -471,6 +475,7 @@ public extension MultiHubStore {
         self.hubLifecycleStatus = hubLifecycleStatus
         self.isLifecycleUnsupported = false
     }
+    #endif
 
     // MARK: Multi-Lane Races
 
@@ -481,9 +486,11 @@ public extension MultiHubStore {
         parentSessionId: String? = nil,
         workstreamId: String? = nil
     ) async -> [SessionRaceRecord] {
+        #if DEBUG
         if isShowcaseMode {
             return races
         }
+        #endif
         guard let engine = currentActiveEngine else { return races }
         do {
             let list = try await engine.fetchRaces(
@@ -503,9 +510,11 @@ public extension MultiHubStore {
     }
 
     func fetchRaceDetail(raceId: String) async -> SessionRaceRecord? {
+        #if DEBUG
         if isShowcaseMode {
             return races.first(where: { $0.id == raceId })
         }
+        #endif
         guard let engine = currentActiveEngine else {
             return races.first(where: { $0.id == raceId })
         }
@@ -523,6 +532,7 @@ public extension MultiHubStore {
 
     @discardableResult
     func revealRace(raceId: String) async -> SessionRaceRecord? {
+        #if DEBUG
         if isShowcaseMode {
             guard let idx = races.firstIndex(where: { $0.id == raceId }) else { return nil }
             let existing = races[idx]
@@ -549,6 +559,7 @@ public extension MultiHubStore {
             races[idx] = revealed
             return revealed
         }
+        #endif
         guard let engine = currentActiveEngine else {
             setLastErrorMessage("Hub is offline")
             return nil
@@ -570,6 +581,7 @@ public extension MultiHubStore {
         laneId: String,
         notes: String? = nil
     ) async -> SessionRaceRecord? {
+        #if DEBUG
         if isShowcaseMode {
             guard let idx = races.firstIndex(where: { $0.id == raceId }) else { return nil }
             let existing = races[idx]
@@ -638,6 +650,7 @@ public extension MultiHubStore {
             races[idx] = decided
             return decided
         }
+        #endif
         guard let engine = currentActiveEngine else {
             setLastErrorMessage("Hub is offline")
             return nil
@@ -655,6 +668,7 @@ public extension MultiHubStore {
 
     @discardableResult
     func cancelRace(raceId: String) async -> SessionRaceRecord? {
+        #if DEBUG
         if isShowcaseMode {
             guard let idx = races.firstIndex(where: { $0.id == raceId }) else { return nil }
             let existing = races[idx]
@@ -722,6 +736,7 @@ public extension MultiHubStore {
             races[idx] = cancelled
             return cancelled
         }
+        #endif
         guard let engine = currentActiveEngine else {
             setLastErrorMessage("Hub is offline")
             return nil
@@ -753,6 +768,7 @@ public extension MultiHubStore {
         sessionId: String? = nil,
         botId: String? = nil
     ) async -> [ApprovalGrantRecord] {
+        #if DEBUG
         if isShowcaseMode {
             return activeApprovalGrants.filter { grant in
                 if let sessionId, !sessionId.isEmpty {
@@ -766,6 +782,7 @@ public extension MultiHubStore {
                 return true
             }
         }
+        #endif
         guard let engine = currentActiveEngine else { return [] }
         do {
             let grants = try await engine.fetchApprovalGrants(sessionId: sessionId, botId: botId)
@@ -783,10 +800,12 @@ public extension MultiHubStore {
 
     @discardableResult
     func revokeApprovalGrant(grantId: String) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             activeApprovalGrants.removeAll(where: { $0.id == grantId })
             return true
         }
+        #endif
         guard let engine = currentActiveEngine else {
             setLastErrorMessage("Hub is offline")
             return false
@@ -808,9 +827,11 @@ public extension MultiHubStore {
 
     @discardableResult
     func fetchHubDrainStatus() async -> HubDrainStatus? {
+        #if DEBUG
         if isShowcaseMode {
             return hubDrainStatus
         }
+        #endif
         guard let engine = currentActiveEngine else { return hubDrainStatus }
         do {
             let status = try await engine.fetchHubDrainStatus()
@@ -828,9 +849,11 @@ public extension MultiHubStore {
 
     @discardableResult
     func fetchLifecycleStatus() async -> HubLifecycleStatusResponse? {
+        #if DEBUG
         if isShowcaseMode {
             return hubLifecycleStatus
         }
+        #endif
         guard let engine = currentActiveEngine else { return hubLifecycleStatus }
         do {
             let status = try await engine.fetchLifecycleStatus()
@@ -860,6 +883,7 @@ public extension MultiHubStore {
             }
         }
 
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let updated = HubDrainStatus(
@@ -877,6 +901,7 @@ public extension MultiHubStore {
             self.hubDrainStatus = updated
             return updated
         }
+        #endif
 
         guard let engine = currentActiveEngine else {
             throw HubMaintenanceError.offline
@@ -899,6 +924,7 @@ public extension MultiHubStore {
 
     /// Exits Hub Drain Mode (`POST /api/v1/lifecycle/undrain`) and resumes queued turns.
     func exitHubDrainMode() async throws -> HubUndrainResponse {
+        #if DEBUG
         if isShowcaseMode {
             let resumed = hubDrainStatus?.queuedTurns ?? 0
             self.hubDrainStatus = HubDrainStatus(
@@ -913,6 +939,7 @@ public extension MultiHubStore {
             )
             return HubUndrainResponse(ok: true, draining: false, resumedQueuedTurns: resumed)
         }
+        #endif
 
         guard let engine = currentActiveEngine else {
             throw HubMaintenanceError.offline
@@ -959,6 +986,7 @@ public extension MultiHubStore {
             }
         }
 
+        #if DEBUG
         if isShowcaseMode {
             let activeJobs = hubDrainStatus?.activeJobs ?? []
             if !force && !activeJobs.isEmpty {
@@ -986,6 +1014,7 @@ public extension MultiHubStore {
                 detached: true
             )
         }
+        #endif
 
         guard let engine = currentActiveEngine else {
             throw HubMaintenanceError.offline

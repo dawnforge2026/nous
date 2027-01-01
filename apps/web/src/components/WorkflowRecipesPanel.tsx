@@ -33,6 +33,7 @@ import {
   type RecipeInputField,
   type RecipeInputFieldType,
   type RecipeStage,
+  type RecipeStageKind,
   type WorkflowRecipeRecord,
   type WorkflowRunRecord,
   type WorkflowRunStatus,
@@ -156,6 +157,7 @@ function StageStatusIcon({ status }: { status: WorkflowStageRunStatus }) {
 interface StageDraft {
   id: string;
   name: string;
+  kind: RecipeStageKind;
   botSlug: string;
   promptTemplate: string;
   contextMode: "standard" | "minimal";
@@ -178,6 +180,7 @@ function makeEmptyStageDraft(index: number, prevStageId?: string): StageDraft {
   return {
     id: `stage-${index + 1}`,
     name: `阶段 ${index + 1}`,
+    kind: "bot",
     botSlug: "",
     promptTemplate: prevStageId
       ? "基于上一阶段结果继续推进：\n\n{{prev.summary}}"
@@ -321,8 +324,9 @@ export function WorkflowRecipesPanel({
       recipe.stages.map((st) => ({
         id: st.id,
         name: st.name,
+        kind: st.kind ?? "bot",
         botSlug: st.botSlug ?? st.botId ?? "",
-        promptTemplate: st.promptTemplate,
+        promptTemplate: st.promptTemplate ?? "",
         contextMode: st.contextMode ?? "standard",
         approvalGate: Boolean(st.approvalGate),
         approvalPrompt: st.approvalPrompt ?? "",
@@ -377,6 +381,7 @@ export function WorkflowRecipesPanel({
       return {
         id: st.id.trim() || `stage-${idx + 1}`,
         name: st.name.trim() || `阶段 ${idx + 1}`,
+        kind: st.kind,
         ...(st.botSlug.trim() ? { botSlug: st.botSlug.trim() } : {}),
         promptTemplate: st.promptTemplate.trim(),
         contextMode: st.contextMode,

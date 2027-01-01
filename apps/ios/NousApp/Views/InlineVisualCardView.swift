@@ -14,13 +14,23 @@ import WebKit
 @MainActor
 @Observable
 final class InlineVisualWebViewPool {
+    static let defaultMaxCachedHeights = 128
+    static let defaultMaxCachedDocuments = 64
+
     static let shared = InlineVisualWebViewPool(maxActiveWebViews: 2)
 
     let maxActiveWebViews: Int
+    let maxCachedHeights: Int
+    let maxCachedDocuments: Int
     /// Ordered from oldest (index 0) to most-recently-activated (last).
     private(set) var activeCardIds: [String] = []
-    /// Per-card measured height remembered across freeze/reactivation cycles to prevent layout jump.
+    /// Per-card measured height remembered across freeze/reactivation cycles to prevent layout jump (LRU-bounded).
     @ObservationIgnored private var heightByCardId: [String: CGFloat] = [:]
+    @ObservationIgnored private var heightAccessOrder: [String] = []
+    /// Bounded LRU cache of sandboxed HTML documents keyed by content signature so activating one visual
+    /// card never forces mounted siblings to re-run HTML/CSP regex transforms on SwiftUI re-renders.
+    @ObservationIgnored private var sandboxedDocumentByKey: [String: (rawHtml: String, document: String)] = [:]
+    @ObservationIgnored private var documentAccessOrder: [String] = []
 
     #if canImport(UIKit)
     @ObservationIgnored private let snapshotCache: NSCache<NSString, UIImage> = {
@@ -31,8 +41,14 @@ final class InlineVisualWebViewPool {
     }()
     #endif
 
-    init(maxActiveWebViews: Int = 2) {
+    init(
+        maxActiveWebViews: Int = 2,
+        maxCachedHeights: Int = InlineVisualWebViewPool.defaultMaxCachedHeights,
+        maxCachedDocuments: Int = InlineVisualWebViewPool.defaultMaxCachedDocuments
+    ) {
         self.maxActiveWebViews = max(1, maxActiveWebViews)
+        self.maxCachedHeights = max(1, maxCachedHeights)
+        self.maxCachedDocuments = max(1, maxCachedDocuments)
     }
 
     func isActive(_ cardId: String) -> Bool {
@@ -71,10 +87,48 @@ final class InlineVisualWebViewPool {
 
     func recordHeight(_ height: CGFloat, for cardId: String) {
         heightByCardId[cardId] = height
+        if let existingIdx = heightAccessOrder.firstIndex(of: cardId) {
+            heightAccessOrder.remove(at: existingIdx)
+        }
+        heightAccessOrder.append(cardId)
+        while heightAccessOrder.count > maxCachedHeights {
+            let evicted = heightAccessOrder.removeFirst()
+            heightByCardId.removeValue(forKey: evicted)
+        }
     }
 
     func cachedHeight(for cardId: String) -> CGFloat? {
-        heightByCardId[cardId]
+        guard let height = heightByCardId[cardId] else { return nil }
+        if let existingIdx = heightAccessOrder.firstIndex(of: cardId) {
+            heightAccessOrder.remove(at: existingIdx)
+            heightAccessOrder.append(cardId)
+        }
+        return height
+    }
+
+    func sandboxedDocument(
+        forSignature signature: String,
+        rawHtml: String,
+        theme: MermaidRenderTheme
+    ) -> String {
+        if let cached = sandboxedDocumentByKey[signature], cached.rawHtml == rawHtml {
+            if let existingIdx = documentAccessOrder.firstIndex(of: signature) {
+                documentAccessOrder.remove(at: existingIdx)
+                documentAccessOrder.append(signature)
+            }
+            return cached.document
+        }
+        let built = SvgDiagramHelper.buildSandboxedInlineVisualHTML(rawHtml: rawHtml, theme: theme)
+        sandboxedDocumentByKey[signature] = (rawHtml: rawHtml, document: built)
+        if let existingIdx = documentAccessOrder.firstIndex(of: signature) {
+            documentAccessOrder.remove(at: existingIdx)
+        }
+        documentAccessOrder.append(signature)
+        while documentAccessOrder.count > maxCachedDocuments {
+            let evicted = documentAccessOrder.removeFirst()
+            sandboxedDocumentByKey.removeValue(forKey: evicted)
+        }
+        return built
     }
 
     #if canImport(UIKit)
@@ -117,7 +171,7 @@ struct InlineVisualCardView: View {
     }
 
     private var sandboxedDocument: String {
-        SvgDiagramHelper.buildSandboxedInlineVisualHTML(rawHtml: html, theme: renderTheme)
+        pool.sandboxedDocument(forSignature: contentSignature, rawHtml: html, theme: renderTheme)
     }
 
     private var isWebViewActive: Bool {
@@ -397,8 +451,16 @@ private struct InlineVisualFullscreenSheet: View {
         colorScheme == .dark ? .dark : .light
     }
 
+    private var contentSignature: String {
+        "\(CodeHighlightCache.fnv1a64(html))-\(html.utf8.count)-\(renderTheme.rawValue)"
+    }
+
     private var sandboxedDocument: String {
-        SvgDiagramHelper.buildSandboxedInlineVisualHTML(rawHtml: html, theme: renderTheme)
+        InlineVisualWebViewPool.shared.sandboxedDocument(
+            forSignature: contentSignature,
+            rawHtml: html,
+            theme: renderTheme
+        )
     }
 
     var body: some View {

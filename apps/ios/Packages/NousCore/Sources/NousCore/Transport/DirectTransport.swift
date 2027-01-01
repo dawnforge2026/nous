@@ -1,4 +1,54 @@
 import Foundation
+#if canImport(os)
+import os
+#endif
+
+/// Sanitized diagnostic payload emitted whenever an incoming `/ws/ui` WebSocket frame fails to decode.
+/// Never contains raw frame content, device tokens, or secrets.
+public struct DirectTransportFrameDecodeError: Sendable, Equatable {
+    public let byteCount: Int
+    public let reason: String
+
+    public init(byteCount: Int, reason: String) {
+        self.byteCount = byteCount
+        self.reason = reason
+    }
+}
+
+/// Internal seam over `URLSessionWebSocketTask` enabling deterministic unit tests for
+/// initial `subscribe` error propagation and `/ws/ui` frame decode error reporting.
+internal protocol DirectWebSocketTask: AnyObject, Sendable {
+    var closeCodeRawValue: Int { get }
+    var closeReasonData: Data? { get }
+    func resume()
+    func send(_ message: URLSessionWebSocketTask.Message) async throws
+    func receive() async throws -> URLSessionWebSocketTask.Message
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+internal struct DirectWebSocketConnection: Sendable {
+    let task: any DirectWebSocketTask
+    let invalidate: @Sendable () -> Void
+}
+
+internal typealias DirectWebSocketFactory = @Sendable (URLRequest, WebSocketCloseDelegate) -> DirectWebSocketConnection
+
+private final class URLSessionWebSocketTaskAdapter: DirectWebSocketTask, @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+
+    init(_ task: URLSessionWebSocketTask) {
+        self.task = task
+    }
+
+    var closeCodeRawValue: Int { task.closeCode.rawValue }
+    var closeReasonData: Data? { task.closeReason }
+    func resume() { task.resume() }
+    func send(_ message: URLSessionWebSocketTask.Message) async throws { try await task.send(message) }
+    func receive() async throws -> URLSessionWebSocketTask.Message { try await task.receive() }
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        task.cancel(with: closeCode, reason: reason)
+    }
+}
 
 /// WebSocket delegate capturing exact RFC 6455 close codes (including `4001 DEVICE_REVOKED`).
 final class WebSocketCloseDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
@@ -15,6 +65,14 @@ final class WebSocketCloseDelegate: NSObject, URLSessionWebSocketDelegate, @unch
         _onOpen = onOpen
         _onClose = onClose
         closedReported = false
+        lock.unlock()
+    }
+
+    func suppressClose() {
+        lock.lock()
+        closedReported = true
+        _onClose = nil
+        _onOpen = nil
         lock.unlock()
     }
 
@@ -56,6 +114,10 @@ final class WebSocketCloseDelegate: NSObject, URLSessionWebSocketDelegate, @unch
 
 /// Direct LAN/VPN Hub transport over HTTP(S) REST + `/ws/ui` WebSocket.
 public final class DirectTransport: HubTransport, @unchecked Sendable {
+    #if canImport(os)
+    private static let logger = Logger(subsystem: "org.nous.ios.core", category: "DirectTransport")
+    #endif
+
     public let baseUrl: URL
     public let deviceToken: String
     public let transportKind: ConnectionBadge
@@ -65,14 +127,37 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
     private let stateLock = NSLock()
     private var isClosed = false
     private let onRevoked: (@Sendable (String) -> Void)?
+    private let onFrameDecodeError: (@Sendable (DirectTransportFrameDecodeError) -> Void)?
     private let heartbeatIntervalSeconds: TimeInterval
+    private let webSocketFactory: DirectWebSocketFactory?
 
-    public init(
+    public convenience init(
         baseUrl: URL,
         deviceToken: String,
         transportKind: ConnectionBadge = .directLan,
         heartbeatIntervalSeconds: TimeInterval = 25,
-        onRevoked: (@Sendable (String) -> Void)? = nil
+        onRevoked: (@Sendable (String) -> Void)? = nil,
+        onFrameDecodeError: (@Sendable (DirectTransportFrameDecodeError) -> Void)? = nil
+    ) {
+        self.init(
+            baseUrl: baseUrl,
+            deviceToken: deviceToken,
+            transportKind: transportKind,
+            heartbeatIntervalSeconds: heartbeatIntervalSeconds,
+            onRevoked: onRevoked,
+            onFrameDecodeError: onFrameDecodeError,
+            webSocketFactory: nil
+        )
+    }
+
+    internal init(
+        baseUrl: URL,
+        deviceToken: String,
+        transportKind: ConnectionBadge = .directLan,
+        heartbeatIntervalSeconds: TimeInterval = 25,
+        onRevoked: (@Sendable (String) -> Void)? = nil,
+        onFrameDecodeError: (@Sendable (DirectTransportFrameDecodeError) -> Void)? = nil,
+        webSocketFactory: DirectWebSocketFactory? = nil
     ) {
         self.baseUrl = baseUrl
         self.deviceToken = deviceToken
@@ -80,11 +165,45 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
         self.endpointDescription = baseUrl.absoluteString
         self.heartbeatIntervalSeconds = heartbeatIntervalSeconds
         self.onRevoked = onRevoked
+        self.onFrameDecodeError = onFrameDecodeError
+        self.webSocketFactory = webSocketFactory
 
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 20
         self.session = URLSession(configuration: config)
+    }
+
+    private static func codingPathString(_ path: [any CodingKey]) -> String {
+        guard !path.isEmpty else { return "<root>" }
+        return path.map { key in
+            if let intVal = key.intValue {
+                return "[\(intVal)]"
+            }
+            return key.stringValue
+        }.joined(separator: ".")
+    }
+
+    internal static func sanitizedDecodeErrorReason(_ error: Error) -> String {
+        switch error {
+        case DecodingError.typeMismatch(let expectedType, let context):
+            return "typeMismatch(\(expectedType)) at \(codingPathString(context.codingPath))"
+        case DecodingError.valueNotFound(let expectedType, let context):
+            return "valueNotFound(\(expectedType)) at \(codingPathString(context.codingPath))"
+        case DecodingError.keyNotFound(let key, let context):
+            return "keyNotFound(\(key.stringValue)) at \(codingPathString(context.codingPath))"
+        case DecodingError.dataCorrupted(let context):
+            // Omit context.debugDescription so malformed payloads containing tokens/secrets are never logged.
+            return "dataCorrupted at \(codingPathString(context.codingPath))"
+        default:
+            return "decodeError(\(String(describing: type(of: error))))"
+        }
+    }
+
+    private static func logFrameDecodeError(_ error: DirectTransportFrameDecodeError) {
+        #if canImport(os)
+        logger.error("Failed to decode /ws/ui frame (bytes=\(error.byteCount, privacy: .public), reason=\(error.reason, privacy: .public))")
+        #endif
     }
 
     deinit {
@@ -248,13 +367,25 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
         }
 
         let delegate = WebSocketCloseDelegate()
-        let wsConfig = URLSessionConfiguration.ephemeral
-        wsConfig.waitsForConnectivity = false
-        let wsSession = URLSession(configuration: wsConfig, delegate: delegate, delegateQueue: nil)
-        let task = wsSession.webSocketTask(with: req)
+        let connection: DirectWebSocketConnection
+        if let customFactory = webSocketFactory {
+            connection = customFactory(req, delegate)
+        } else {
+            let wsConfig = URLSessionConfiguration.ephemeral
+            wsConfig.waitsForConnectivity = false
+            let wsSession = URLSession(configuration: wsConfig, delegate: delegate, delegateQueue: nil)
+            let urlTask = wsSession.webSocketTask(with: req)
+            connection = DirectWebSocketConnection(
+                task: URLSessionWebSocketTaskAdapter(urlTask),
+                invalidate: { wsSession.invalidateAndCancel() }
+            )
+        }
+        let task = connection.task
+        let invalidateSession = connection.invalidate
 
         let heartbeatTracker = HeartbeatTracker()
         let revokedCallback = self.onRevoked
+        let decodeErrorCallback = self.onFrameDecodeError
         let hbInterval = self.heartbeatIntervalSeconds
 
         let heartbeatTask = Task {
@@ -278,7 +409,7 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
                     revokedCallback?(reason.isEmpty ? "DEVICE_REVOKED" : reason)
                 }
                 onClose(code, reason)
-                wsSession.invalidateAndCancel()
+                invalidateSession()
             }
         )
 
@@ -289,54 +420,85 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
                 do {
                     let message = try await task.receive()
                     heartbeatTracker.markAlive()
-                    let text: String?
+                    let frameData: Data?
                     switch message {
-                    case .string(let s): text = s
-                    case .data(let d): text = String(data: d, encoding: .utf8)
-                    @unknown default: text = nil
+                    case .string(let s):
+                        frameData = Data(s.utf8)
+                    case .data(let d):
+                        frameData = d
+                    @unknown default:
+                        frameData = nil
                     }
-                    if let text, let data = text.data(using: .utf8),
-                       let frame = try? decoder.decode(UiWsFrame.self, from: data) {
-                        onFrame(frame)
+                    if let data = frameData {
+                        do {
+                            let frame = try decoder.decode(UiWsFrame.self, from: data)
+                            onFrame(frame)
+                        } catch {
+                            let diagnostic = DirectTransportFrameDecodeError(
+                                byteCount: data.count,
+                                reason: Self.sanitizedDecodeErrorReason(error)
+                            )
+                            Self.logFrameDecodeError(diagnostic)
+                            decodeErrorCallback?(diagnostic)
+                        }
+                    } else {
+                        let diagnostic = DirectTransportFrameDecodeError(
+                            byteCount: 0,
+                            reason: "unsupportedWebSocketMessageKind"
+                        )
+                        Self.logFrameDecodeError(diagnostic)
+                        decodeErrorCallback?(diagnostic)
                     }
                 } catch {
-                    let closeCode = task.closeCode.rawValue
-                    let closeReason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? error.localizedDescription
+                    let closeCode = task.closeCodeRawValue
+                    let closeReason = task.closeReasonData.flatMap { String(data: $0, encoding: .utf8) } ?? error.localizedDescription
                     delegate.reportClose(code: closeCode > 0 ? closeCode : 1006, reason: closeReason)
                     break
                 }
             }
         }
 
+        let teardownOnce = TeardownOnceFlag()
+        let teardownBeforeReturningHandle: @Sendable (URLSessionWebSocketTask.CloseCode, String) -> Void = { closeCode, reason in
+            guard teardownOnce.claim() else { return }
+            delegate.suppressClose()
+            heartbeatTask.cancel()
+            receiveTask.cancel()
+            task.cancel(with: closeCode, reason: Data(reason.utf8))
+            invalidateSession()
+        }
+
         task.resume()
 
         // If caller was cancelled while opening, clean up immediately so wsSession/tasks never leak
         if Task.isCancelled {
-            heartbeatTask.cancel()
-            receiveTask.cancel()
-            task.cancel(with: .normalClosure, reason: Data("CLIENT_CANCELLED".utf8))
-            wsSession.invalidateAndCancel()
+            teardownBeforeReturningHandle(.normalClosure, "CLIENT_CANCELLED")
             throw CancellationError()
         }
 
-        // Send initial selective subscription frame
+        // Send initial selective subscription frame; propagate failures and tear down cleanly so callers retry.
         let subMsg = UiWsSubscribeMessage(activeSessionId: activeSessionId, ephemeralMode: ephemeralMode)
-        if let encoded = try? JSONEncoder().encode(subMsg), let subText = String(data: encoded, encoding: .utf8) {
-            try? await withTaskCancellationHandler {
+        do {
+            let encoded = try JSONEncoder().encode(subMsg)
+            guard let subText = String(data: encoded, encoding: .utf8) else {
+                throw HubTransportError.disconnected("Failed to encode initial /ws/ui subscribe frame")
+            }
+            try await withTaskCancellationHandler {
                 try await task.send(.string(subText))
             } onCancel: {
-                heartbeatTask.cancel()
-                receiveTask.cancel()
-                task.cancel(with: .normalClosure, reason: Data("CLIENT_CANCELLED".utf8))
-                wsSession.invalidateAndCancel()
+                teardownBeforeReturningHandle(.normalClosure, "CLIENT_CANCELLED")
             }
+        } catch {
+            let isCancelled = error is CancellationError || Task.isCancelled
+            teardownBeforeReturningHandle(
+                isCancelled ? .normalClosure : .goingAway,
+                isCancelled ? "CLIENT_CANCELLED" : "SUBSCRIBE_FAILED"
+            )
+            throw error
         }
 
         if Task.isCancelled {
-            heartbeatTask.cancel()
-            receiveTask.cancel()
-            task.cancel(with: .normalClosure, reason: Data("CLIENT_CANCELLED".utf8))
-            wsSession.invalidateAndCancel()
+            teardownBeforeReturningHandle(.normalClosure, "CLIENT_CANCELLED")
             throw CancellationError()
         }
 
@@ -351,7 +513,7 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
                 heartbeatTask.cancel()
                 receiveTask.cancel()
                 task.cancel(with: .normalClosure, reason: Data("CLIENT_CLOSED".utf8))
-                wsSession.invalidateAndCancel()
+                invalidateSession()
             }
         )
     }
@@ -413,6 +575,19 @@ private final class CancellableDataTaskState: @unchecked Sendable {
             return task
         }
         existing?.cancel()
+    }
+}
+
+private final class TeardownOnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
     }
 }
 

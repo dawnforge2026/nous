@@ -291,7 +291,6 @@ export const CANONICAL_EFFORT_LEVELS = [
 const CANONICAL_EFFORT_SET: ReadonlySet<string> = new Set<string>(CANONICAL_EFFORT_LEVELS);
 export const STANDARD_EFFORT_LEVELS = ["low", "medium", "high", "xhigh"] as const;
 export const PI_EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high"] as const;
-export const ALL_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 export function normalizeCanonicalEffort(raw?: string | null): string | null {
   const lower = (raw ?? "").trim().toLowerCase();

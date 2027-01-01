@@ -3102,7 +3102,7 @@ export function buildConversationTimeline(
                     : { targetScope: "*" }),
                   ...(typeof g.ttlMs === "number" && Number.isFinite(g.ttlMs)
                     ? { ttlMs: Math.trunc(g.ttlMs) }
-                    : {}),
+                    : { ttlMs: 86_400_000 }),
                   ...(typeof g.label === "string" && g.label.trim() ? { label: g.label.trim() } : {}),
                 };
               })

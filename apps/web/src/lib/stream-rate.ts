@@ -234,19 +234,6 @@ export function areStreamRateSnapshotsEqual(
   );
 }
 
-export function areStreamRateMapsEqual(
-  a: Record<string, LiveStreamRateSnapshot>,
-  b: Record<string, LiveStreamRateSnapshot>,
-): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (const k of keysA) {
-    if (!areStreamRateSnapshotsEqual(a[k], b[k])) return false;
-  }
-  return true;
-}
-
 /**
  * Computes accurate post-turn pure LLM generation throughput (`tok/s`) using ONLY
  * `outputTokens` and active `generationMs` (excluding tool calls & approval waits).

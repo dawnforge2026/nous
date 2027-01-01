@@ -314,7 +314,9 @@ export function useHubConnection({
             approval: new Set(),
             decision: new Set(),
             takeover: new Set(),
-            anomaly: new Set(),
+            terminal_attention: new Set(),
+            job: new Set(),
+            draft: new Set(),
           };
           for (const del of delta.deletes ?? []) {
             deletedByType[del.entityType]?.add(del.entityId);

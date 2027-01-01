@@ -124,7 +124,7 @@ export function ImChannelsConsoleCard({
       const res = await updateChannelsConfig(hubUrl, { nonOwnerMode: nextMode });
       setConfig(res.config);
       toast.success(
-        nextMode === "read_only_l0"
+        nextMode === "read_only_l0" || nextMode === "read_only"
           ? "已实时切换非主人消息策略为 L0 只读"
           : "已实时切换非主人消息策略为忽略非主人消息",
       );
@@ -393,8 +393,8 @@ export function ImChannelsConsoleCard({
               type="button"
               role="radio"
               data-testid="im-channels-non-owner-read_only_l0"
-              aria-checked={config.nonOwnerMode === "read_only_l0"}
-              data-active={config.nonOwnerMode === "read_only_l0"}
+              aria-checked={config.nonOwnerMode === "read_only_l0" || config.nonOwnerMode === "read_only"}
+              data-active={config.nonOwnerMode === "read_only_l0" || config.nonOwnerMode === "read_only"}
               className="nous-segmented-item"
               disabled={savingConfig}
               onClick={() => void handleChangeNonOwnerMode("read_only_l0")}

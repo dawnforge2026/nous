@@ -37,13 +37,6 @@ import { DiffFile } from "@git-diff-view/react";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-
-vi.hoisted(() => {
-  // `@xterm/addon-fit` UMD bundle references `self` at module evaluation time (browser global missing in Node Vitest).
-  if (typeof globalThis.self === "undefined") {
-    (globalThis as unknown as Record<string, unknown>).self = globalThis;
-  }
-});
 import {
   authenticateHubSession,
   classifyWorktreeHealth,

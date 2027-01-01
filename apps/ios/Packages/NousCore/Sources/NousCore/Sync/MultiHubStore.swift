@@ -200,8 +200,13 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var pendingVoiceSheetRequest: VoiceSheetRequest?
     /// Populated when `nous://share` or the iOS Share Extension hands off text/URL/image into NousApp.
     public var pendingShareHandoff: ShareHandoffRequest?
+    #if DEBUG
     /// True when booted via `#if DEBUG -nous-showcase` so connectActiveHub() does not overwrite fixture state.
     public private(set) var isShowcaseMode: Bool = false
+    #else
+    /// Compile-time constant `false` in Release builds (all showcase storage and mock paths are stripped).
+    public var isShowcaseMode: Bool { false }
+    #endif
     public var isDemoMode: Bool { isShowcaseMode }
 
     /// App-layer hook invoked whenever a new deduplicated alert arrives over live WS or delta sync.
@@ -241,6 +246,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     private var alertTracker = MobileAlertTracker()
     private let artifactCache = NSCache<NSString, NSData>()
     private let fileRawCache = NSCache<NSString, NSData>()
+    #if DEBUG
     private var showcaseEventsBySessionId: [String: [SessionEvent]] = [:]
     private var showcaseEarlierPagesBySessionId: [String: [[SessionEvent]]] = [:]
     private var showcaseWorkstreamDetailsById: [String: WorkstreamDetail] = [:]
@@ -253,6 +259,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     internal var showcasePromptTemplates: [PromptTemplateDetail] = []
     internal var showcaseMemoryCards: [MemoryCardDetail] = []
     internal var showcaseMemoryQuotas: MemoryQuotasSnapshot? = nil
+    #endif
 
     public init(
         keychain: KeychainStore = KeychainStore(),
@@ -414,6 +421,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         NousIntentBotResolver.matchBot(query: query, in: snapshot.bots)
     }
 
+    #if DEBUG
     // MARK: - Deterministic Showcase Hydration (`#if DEBUG -nous-showcase`)
 
     public func loadShowcaseState(
@@ -502,6 +510,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.lastErrorMessage = nil
         self.revokedNotice = nil
     }
+    #endif
 
     // MARK: - Persistence (Non-Secret Hub Metadata Only)
 
@@ -522,7 +531,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     private func savePersistedHubs() {
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         if let encoded = try? JSONEncoder().encode(hubs) {
             userDefaults.set(encoded, forKey: Self.hubsStorageKey)
         }
@@ -538,7 +549,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     private func savePersistedNavigationMap(_ map: [String: PersistedHubNavigationState]) {
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         if map.isEmpty {
             userDefaults.removeObject(forKey: Self.navigationStateByHubKey)
         } else if let encoded = try? JSONEncoder().encode(map) {
@@ -548,14 +561,19 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     private func clearPersistedNavigationState(for hubId: String) {
         pendingRestoreSessionIdByHub.removeValue(forKey: hubId)
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         var map = loadPersistedNavigationMap()
         guard map.removeValue(forKey: hubId) != nil else { return }
         savePersistedNavigationMap(map)
     }
 
     private func persistActiveHubNavigationState() {
-        guard !isShowcaseMode, let hub = activeHub else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let hub = activeHub else { return }
         // Honor `.memoryOnly` privacy policy: NEVER write session IDs or navigation breadcrumbs to disk
         if hub.storagePolicy == .memoryOnly {
             clearPersistedNavigationState(for: hub.id)
@@ -599,8 +617,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     private func restorePendingSessionIfEligible(from snapshot: CachedHubSnapshot) {
-        guard !isShowcaseMode,
-              pendingDeepLinkRoute == nil,
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard pendingDeepLinkRoute == nil,
               selectedSessionId == nil,
               let hub = activeHub,
               hub.storagePolicy != .memoryOnly,
@@ -772,7 +792,9 @@ public final class MultiHubStore: SyncEngineDelegate {
         hubs.removeAll(where: { $0.id == hubId })
         hubs.insert(profile, at: 0)
         activeHubId = hubId
+        #if DEBUG
         isShowcaseMode = false
+        #endif
         savePersistedHubs()
 
         await connectActiveHub(force: true)
@@ -825,7 +847,9 @@ public final class MultiHubStore: SyncEngineDelegate {
         resetActiveHubRuntimeState(for: hubId)
         prepareNavigationRestoreForActiveHub()
         savePersistedHubs()
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         await reloadPendingOfflineMutations()
         await connectActiveHub(force: true)
     }
@@ -865,7 +889,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     /// When `force == false` and a connection attempt is already in flight, awaits the existing task
     /// instead of tearing down and racing an active transport.
     public func connectActiveHub(force: Bool = false) async {
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         if !force, let existingTask = connectTask {
             await existingTask.value
             return
@@ -971,7 +997,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func refreshActiveHub() async {
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         guard let engine = activeEngine else {
             await connectActiveHub()
             return
@@ -989,12 +1017,14 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     /// Reconnects immediately when the active Hub is offline, or refreshes delta state if already connected.
     public func reconnectActiveHub() async {
+        #if DEBUG
         if isShowcaseMode {
             if connectionStatus.badge == .offline {
                 connectionStatus = ConnectionStatus(badge: .directLan, rttMs: 9, endpointDescription: activeHub?.directUrls.first)
             }
             return
         }
+        #endif
         if activeEngine == nil || connectionStatus.badge == .offline {
             await connectActiveHub()
         } else {
@@ -1003,7 +1033,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func refreshAuxiliaryData() async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         if let jobs = try? await engine.fetchCronJobs() {
             self.cronJobs = jobs
         }
@@ -1074,14 +1107,18 @@ public final class MultiHubStore: SyncEngineDelegate {
 
         case .background:
             self.isAppActive = false
+            #if DEBUG
             guard !isShowcaseMode else { return }
+            #endif
             if backgroundEnteredAt == nil {
                 backgroundEnteredAt = Date()
             }
 
         case .active:
             self.isAppActive = true
+            #if DEBUG
             guard !isShowcaseMode else { return }
+            #endif
             guard let enteredAt = backgroundEnteredAt else {
                 // Initial cold-launch `.active` or return from `.inactive` (Face ID / alert) -> no-op
                 return
@@ -1258,6 +1295,7 @@ public final class MultiHubStore: SyncEngineDelegate {
 
         let effectivePrompt = resolution.effectivePrompt.isEmpty ? cleanPrompt : resolution.effectivePrompt
 
+        #if DEBUG
         if isShowcaseMode {
             await startNewSession(
                 botId: bot.id,
@@ -1271,6 +1309,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 prompt: effectivePrompt
             )
         }
+        #endif
 
         guard let engine = activeEngine else {
             return .hubOffline(hubName: hub.name)
@@ -1303,9 +1342,11 @@ public final class MultiHubStore: SyncEngineDelegate {
         guard let hub = activeHub else {
             return .noHubPaired
         }
+        #if DEBUG
         if isShowcaseMode {
             return .ready(hubName: hub.name, inbox: snapshot.inbox, fromCache: false)
         }
+        #endif
         if activeEngine == nil || connectionStatus.badge == .offline {
             await connectActiveHub()
         } else {
@@ -1390,6 +1431,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             lastHistoryLoadError = nil
         }
 
+        #if DEBUG
         if isShowcaseMode {
             isLoadingSessionId = nil
             let events = showcaseEventsBySessionId[sessionId] ?? []
@@ -1399,6 +1441,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             hasMoreSessionEvents = !activeSessionEvents.isEmpty
             return
         }
+        #endif
 
         guard let engine = activeEngine else {
             if openSessionEpoch == myEpoch {
@@ -1524,7 +1567,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     /// Quietly fetches any missed events for an already-open session without clearing streaming buffers
     /// or clobbering `hasMoreSessionEvents` from an `afterSeq` incremental sync.
     private func refreshOpenSessionEvents(_ sessionId: String) async {
-        guard !isShowcaseMode, let engine = activeEngine, selectedSessionId == sessionId else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine, selectedSessionId == sessionId else { return }
         let myEpoch = openSessionEpoch
         let afterSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).max()
         if let res = try? await engine.fetchSessionEvents(sessionId: sessionId, afterSeq: afterSeq) {
@@ -1554,6 +1600,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public func loadEarlierSessionEvents(sessionId: String) async {
         guard !isLoadingEarlierEvents, hasMoreSessionEvents else { return }
         lastHistoryLoadError = nil
+        #if DEBUG
         if isShowcaseMode {
             isLoadingEarlierEvents = true
             defer { isLoadingEarlierEvents = false }
@@ -1568,6 +1615,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         let myEpoch = openSessionEpoch
         guard let startEarliest = earliestLoadedSeq ?? activeSessionEvents.filter({ $0.seq > 0 }).map(\.seq).min(),
@@ -1726,6 +1774,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return ws
         }()
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let newId = "sess_demo_\(Int.random(in: 100...999))"
@@ -1764,6 +1813,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             await openSession(newId)
             return true
         }
+        #endif
 
         guard let engine = activeEngine else { return false }
         do {
@@ -1819,6 +1869,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         includeSubtree: Bool? = nil,
         cancelPendingWakeups: Bool? = nil
     ) async {
+        #if DEBUG
         if isShowcaseMode {
             if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
                 if let title { snapshot.sessions[idx].title = title }
@@ -1830,6 +1881,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             _ = try await engine.updateSession(
@@ -1856,11 +1908,13 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func deleteSession(sessionId: String) async {
+        #if DEBUG
         if isShowcaseMode {
             snapshot.sessions.removeAll(where: { $0.id == sessionId })
             if selectedSessionId == sessionId { selectedSessionId = nil }
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.deleteSession(sessionId: sessionId)
@@ -1875,6 +1929,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func fetchArchivePreview(sessionId: String) async -> ArchiveLeakGuardSummary {
+        #if DEBUG
         if isShowcaseMode {
             let s = snapshot.sessions.first(where: { $0.id == sessionId })
             let wakeups = s?.pendingWakeupsCount ?? 0
@@ -1887,6 +1942,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 pendingApprovalsCount: 0
             )
         }
+        #endif
         guard let engine = activeEngine else { return ArchiveLeakGuardSummary() }
         return (try? await engine.fetchArchivePreview(sessionId: sessionId)) ?? ArchiveLeakGuardSummary()
     }
@@ -1909,6 +1965,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             return ProviderNativeCapabilitiesSnapshot.normalizeProviderId(nextProv)
                 != ProviderNativeCapabilitiesSnapshot.normalizeProviderId(prevProv)
         }()
+        #if DEBUG
         if isShowcaseMode {
             if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
                 if let provider { snapshot.sessions[idx].provider = provider }
@@ -1922,6 +1979,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             _ = try await engine.switchSessionModel(sessionId: sessionId, provider: provider, model: model, effort: effectiveEffort)
@@ -1977,10 +2035,12 @@ public final class MultiHubStore: SyncEngineDelegate {
             activeSessionEvents.append(optimisticEvent)
         }
 
+        #if DEBUG
         if isShowcaseMode {
             showcaseEventsBySessionId[sessionId, default: []].append(optimisticEvent)
             return true
         }
+        #endif
 
         // Offline Outbox: when offline (or no engine yet) and no binary attachments,
         // persist into EncryptedOfflineOutbox instead of dropping the user's message.
@@ -2043,6 +2103,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func cancelSession(_ sessionId: String) async {
+        #if DEBUG
         if isShowcaseMode {
             liveStream.clearStream(for: sessionId, selectedSessionId: selectedSessionId)
             if sessionId == selectedSessionId {
@@ -2050,6 +2111,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.cancelSession(sessionId: sessionId)
@@ -2061,6 +2123,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func rollbackAndEdit(sessionId: String, targetTurnIndex: Int) async {
+        #if DEBUG
         if isShowcaseMode {
             activeSessionEvents.removeAll(where: { $0.turnIndex > targetTurnIndex })
             showcaseEventsBySessionId[sessionId] = activeSessionEvents
@@ -2068,6 +2131,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             activeTurnStartedAtMs = nil
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.rollbackSession(sessionId: sessionId, targetTurnIndex: targetTurnIndex, chatOnly: true)
@@ -2078,6 +2142,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func resolveApproval(_ approval: ApprovalRequest, decision: ApprovalDecision) async {
+        #if DEBUG
         if isShowcaseMode {
             let remaining = snapshot.inbox.pendingApprovals.filter { $0.approvalId != approval.approvalId }
             snapshot.inbox = InboxPayload(
@@ -2092,6 +2157,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             )
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.resolveApproval(
@@ -2159,10 +2225,12 @@ public final class MultiHubStore: SyncEngineDelegate {
             onBadgeCountChanged?(snapshot.inbox.actionableCount)
         }
 
+        #if DEBUG
         if isShowcaseMode {
             removeOptimisticallyAndSyncBadge()
             return true
         }
+        #endif
 
         if let hub = activeHub, (activeEngine == nil || connectionStatus.badge == .offline) {
             let queued = await enqueueOfflineMutation(
@@ -2249,10 +2317,12 @@ public final class MultiHubStore: SyncEngineDelegate {
             onBadgeCountChanged?(snapshot.inbox.actionableCount)
         }
 
+        #if DEBUG
         if isShowcaseMode {
             removeOptimisticallyAndSyncBadge()
             return true
         }
+        #endif
 
         if let hub = activeHub, (activeEngine == nil || connectionStatus.badge == .offline) {
             let queued = await enqueueOfflineMutation(
@@ -2314,7 +2384,13 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func reloadPendingOfflineMutations() async {
-        guard !isShowcaseMode, let hub = activeHub else {
+        #if DEBUG
+        if isShowcaseMode {
+            pendingOfflineMutations = []
+            return
+        }
+        #endif
+        guard let hub = activeHub else {
             pendingOfflineMutations = []
             return
         }
@@ -2338,7 +2414,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     /// Replays all queued offline mutations for the active Hub strictly FIFO using each item's
     /// stable `Idempotency-Key` header via `SyncEngine`'s shared transport & revocation guard.
     public func flushOfflineOutboxIfOnline() async {
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         guard !isFlushingOfflineOutbox else { return }
         guard let hub = activeHub, let engine = activeEngine else { return }
         guard connectionStatus.badge != .offline && connectionStatus.badge != .connecting else { return }
@@ -2407,10 +2485,12 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func cancelOfflineMutation(id: UUID) async {
         guard let hub = activeHub else { return }
+        #if DEBUG
         if isShowcaseMode {
             pendingOfflineMutations.removeAll(where: { $0.id == id })
             return
         }
+        #endif
         let remaining = (try? await offlineOutbox.remove(id: id, hubId: hub.id, policy: hub.storagePolicy)) ?? []
         if activeHub?.id == hub.id {
             pendingOfflineMutations = remaining
@@ -2418,7 +2498,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func retryOfflineOutboxNow() async {
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         if activeEngine == nil || connectionStatus.badge == .offline {
             await reconnectActiveHub()
         }
@@ -2469,6 +2551,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func dismissDecision(_ decision: DecisionRequest, reason: String? = nil) async {
+        #if DEBUG
         if isShowcaseMode {
             let remaining = snapshot.inbox.pendingDecisions.filter { $0.id != decision.id }
             snapshot.inbox = InboxPayload(
@@ -2483,6 +2566,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             )
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.dismissDecision(decisionId: decision.id, reason: reason)
@@ -2493,6 +2577,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func retryFailedJob(_ job: FailedJob) async {
+        #if DEBUG
         if isShowcaseMode {
             let remaining = snapshot.inbox.failedJobs.filter { $0.jobId != job.jobId }
             snapshot.inbox = InboxPayload(
@@ -2507,6 +2592,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             )
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.retryFailedJob(jobId: job.jobId)
@@ -2563,6 +2649,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func reviewDraft(_ draft: SkillDraftSummary, approve: Bool, scope: String? = nil) async {
+        #if DEBUG
         if isShowcaseMode {
             let remaining = snapshot.inbox.pendingDrafts.filter { $0.id != draft.id }
             snapshot.inbox = InboxPayload(
@@ -2577,6 +2664,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             )
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.reviewDraft(id: draft.id, approve: approve, scope: scope)
@@ -2587,7 +2675,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func replyTerminalAttention(_ item: TerminalAttention, text: String) async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         do {
             try await engine.replyTerminalAttention(id: item.id, text: text)
             lastErrorMessage = nil
@@ -2597,7 +2688,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func dismissTerminalAttention(_ item: TerminalAttention) async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         do {
             try await engine.dismissTerminalAttention(id: item.id)
             lastErrorMessage = nil
@@ -2607,7 +2701,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func completeBrowserTakeover(_ takeover: BrowserTakeover, note: String? = nil) async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         do {
             try await engine.completeBrowserTakeover(id: takeover.id, note: note)
             lastErrorMessage = nil
@@ -2617,7 +2714,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func cancelBrowserTakeover(_ takeover: BrowserTakeover, reason: String? = nil) async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         do {
             try await engine.cancelBrowserTakeover(id: takeover.id, reason: reason)
             lastErrorMessage = nil
@@ -2627,7 +2727,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func dismissOfflineNode(_ node: NodeSummary) async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         do {
             try await engine.dismissOfflineNode(nodeId: node.id)
             lastErrorMessage = nil
@@ -2637,7 +2740,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func dismissAllFailedJobs() async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         do {
             try await engine.dismissAllFailedJobs()
             lastErrorMessage = nil
@@ -2653,7 +2759,10 @@ public final class MultiHubStore: SyncEngineDelegate {
         cloneWorktree: Bool? = nil,
         includeUncommitted: Bool? = nil
     ) async -> SessionSummary? {
-        guard !isShowcaseMode, let engine = activeEngine else { return nil }
+        #if DEBUG
+        guard !isShowcaseMode else { return nil }
+        #endif
+        guard let engine = activeEngine else { return nil }
         do {
             let res = try await engine.forkSession(
                 sessionId: sessionId,
@@ -2693,7 +2802,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func updateDeviceLabel(deviceId: String, label: String) async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         do {
             let updated = try await engine.updateDeviceLabel(deviceId: deviceId, label: label)
             if let idx = pairedDevices.firstIndex(where: { $0.id == updated.id }) {
@@ -2706,7 +2818,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func rotateDeviceToken(deviceId: String) async -> Bool {
-        guard !isShowcaseMode, let engine = activeEngine, let hub = activeHub else { return false }
+        #if DEBUG
+        guard !isShowcaseMode else { return false }
+        #endif
+        guard let engine = activeEngine, let hub = activeHub else { return false }
         do {
             let res = try await engine.rotateDeviceToken(deviceId: deviceId)
             if deviceId == hub.deviceId {
@@ -2722,6 +2837,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func dismissFailedJob(_ job: FailedJob) async {
+        #if DEBUG
         if isShowcaseMode {
             let remaining = snapshot.inbox.failedJobs.filter { $0.jobId != job.jobId }
             snapshot.inbox = InboxPayload(
@@ -2736,6 +2852,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             )
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.dismissFailedJob(jobId: job.jobId)
@@ -2746,6 +2863,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func fetchWorkstreamDetail(workstreamId: String) async throws -> WorkstreamDetail {
+        #if DEBUG
         if isShowcaseMode {
             if let cached = showcaseWorkstreamDetailsById[workstreamId] {
                 return cached
@@ -2756,6 +2874,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             throw HubTransportError.httpError(status: 404, body: "Unknown workstream: \(workstreamId)")
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Offline")
         }
@@ -2763,6 +2882,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func fetchWorkstreamDoc(workstreamId: String, slug: String) async throws -> WorkstreamDoc {
+        #if DEBUG
         if isShowcaseMode {
             let key = "\(workstreamId):\(slug)"
             if let doc = showcaseWorkstreamDocsByKey[key] {
@@ -2770,6 +2890,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             throw HubTransportError.httpError(status: 404, body: "Unknown workstream doc: \(slug)")
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Offline")
         }
@@ -2778,6 +2899,7 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     @discardableResult
     public func createCronJob(_ input: CreateCronJobInput) async throws -> CronJobRecord {
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let resolvedRunAt: Int64? = input.runAt ?? input.delaySeconds.map { nowMs + Int64($0) * 1000 }
@@ -2802,6 +2924,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             lastErrorMessage = nil
             return created
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Offline")
         }
@@ -2814,6 +2937,7 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     @discardableResult
     public func updateCronJob(id: String, patch: UpdateCronJobInput) async throws -> CronJobRecord {
+        #if DEBUG
         if isShowcaseMode {
             if let idx = cronJobs.firstIndex(where: { $0.id == id }) {
                 let old = cronJobs[idx]
@@ -2840,6 +2964,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             throw HubTransportError.httpError(status: 404, body: "Cron job not found")
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Offline")
         }
@@ -2860,6 +2985,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         phase: String? = nil,
         briefMd: String? = nil
     ) async throws -> WorkstreamSummary {
+        #if DEBUG
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         if isShowcaseMode {
             if let idx = snapshot.workstreams.firstIndex(where: { $0.id == id }) {
@@ -2892,6 +3018,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             throw HubTransportError.httpError(status: 404, body: "Workstream not found")
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Offline")
         }
@@ -2904,6 +3031,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func toggleWorkstreamArchive(id: String, archive: Bool) async throws {
+        #if DEBUG
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         if isShowcaseMode {
             if let idx = snapshot.workstreams.firstIndex(where: { $0.id == id }) {
@@ -2935,6 +3063,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Offline")
         }
@@ -2947,6 +3076,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func runNodeDoctor(nodeId: String) async throws -> JSONValue {
+        #if DEBUG
         if isShowcaseMode {
             return .object([
                 "ok": .bool(true),
@@ -2957,6 +3087,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 ]),
             ])
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("Offline")
         }
@@ -2967,12 +3098,14 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func toggleCronJobEnabled(_ job: CronJobRecord) async {
         let nextEnabled = !job.enabled
+        #if DEBUG
         if isShowcaseMode {
             if let idx = cronJobs.firstIndex(where: { $0.id == job.id }) {
                 cronJobs[idx].enabled = nextEnabled
             }
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             let updated = try await engine.updateCronJob(
@@ -2989,6 +3122,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func runCronJob(_ job: CronJobRecord) async {
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             if let idx = cronJobs.firstIndex(where: { $0.id == job.id }) {
@@ -2996,6 +3130,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.runCronJob(id: job.id)
@@ -3007,6 +3142,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func revokeDevice(_ device: ClientDeviceRecord) async {
+        #if DEBUG
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             if let idx = pairedDevices.firstIndex(where: { $0.id == device.id }) {
@@ -3015,6 +3151,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             let revoked = try await engine.revokeDevice(deviceId: device.deviceId)
@@ -3030,10 +3167,12 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func deleteCronJob(_ job: CronJobRecord) async {
+        #if DEBUG
         if isShowcaseMode {
             cronJobs.removeAll(where: { $0.id == job.id })
             return
         }
+        #endif
         guard let engine = activeEngine else { return }
         do {
             try await engine.deleteCronJob(id: job.id)
@@ -3047,6 +3186,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public func searchSessions(query: String) async -> [SessionSearchHit] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
+        #if DEBUG
         if isShowcaseMode {
             return snapshot.sessions.compactMap { s in
                 let title = s.displayTitle
@@ -3065,11 +3205,13 @@ public final class MultiHubStore: SyncEngineDelegate {
                 return nil
             }
         }
+        #endif
         guard let engine = activeEngine else { return [] }
         return (try? await engine.searchSessions(query: q)) ?? []
     }
 
     public func uploadAttachment(data: Data, mimeType: String, sessionId: String?, filename: String?) async throws -> ArtifactRef {
+        #if DEBUG
         if isShowcaseMode {
             let syntheticId = "art_showcase_\(UUID().uuidString.prefix(8))"
             artifactCache.setObject(data as NSData, forKey: syntheticId as NSString, cost: data.count)
@@ -3082,6 +3224,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 downloadUrl: nil
             )
         }
+        #endif
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("No active Hub connection")
         }
@@ -3116,6 +3259,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         target: FilePreviewTarget,
         path: String
     ) async throws -> FilePreviewResponse {
+        #if DEBUG
         if isShowcaseMode {
             let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
             if let hit = showcaseFilePreviewsByPath[trimmed] {
@@ -3136,6 +3280,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 message: "Showcase fixture file not found: \(path)"
             )
         }
+        #endif
         guard let engine = activeEngine else {
             throw FilePreviewError(
                 code: .nodeOffline,
@@ -3155,6 +3300,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         if !bypassCache, let cached = fileRawCache.object(forKey: cacheKey) {
             return cached as Data
         }
+        #if DEBUG
         if isShowcaseMode {
             if let data = showcaseFileRawDataByPath[path] {
                 fileRawCache.setObject(data as NSData, forKey: cacheKey, cost: data.count)
@@ -3173,6 +3319,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 message: "Raw showcase data unavailable for \(path)"
             )
         }
+        #endif
         guard let engine = activeEngine else {
             throw FilePreviewError(
                 code: .nodeOffline,
@@ -3192,6 +3339,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         line: Int? = nil,
         column: Int? = nil
     ) async throws -> FilePreviewOpenExternalResponse {
+        #if DEBUG
         if isShowcaseMode {
             return FilePreviewOpenExternalResponse(
                 ok: true,
@@ -3201,6 +3349,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 command: app == "vscode" ? "code -g \(path)" : "open \(path)"
             )
         }
+        #endif
         guard let engine = activeEngine else {
             throw FilePreviewError(
                 code: .nodeOffline,
@@ -3223,6 +3372,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         relPath: String = "",
         maxEntries: Int = 200
     ) async throws -> WorkspaceTreeResponse {
+        #if DEBUG
         if isShowcaseMode {
             let trimmedRel = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
             if let hit = showcaseWorkspaceTreesByKey[trimmedRel] {
@@ -3230,6 +3380,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return WorkspaceTreeResponse(relPath: trimmedRel, entries: [], truncated: false)
         }
+        #endif
         guard let engine = activeEngine else {
             throw FilePreviewError(
                 code: .nodeOffline,
@@ -3444,7 +3595,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func syncEngineDidReceiveCronUpdated() {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let engine = activeEngine else { return }
         Task { [weak self] in
             guard let self, let jobs = try? await engine.fetchCronJobs() else { return }
             self.cronJobs = jobs
@@ -3452,7 +3606,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func syncEngineDidReceiveRaceUpdated() {
+        #if DEBUG
         guard !isShowcaseMode else { return }
+        #endif
         Task { [weak self] in
             guard let self else { return }
             _ = await self.fetchRaces()
@@ -3532,9 +3688,11 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     @discardableResult
     public func fetchSessionNativeCapabilities(sessionId: String) async -> ProviderNativeCapabilitiesSnapshot? {
+        #if DEBUG
         if isShowcaseMode {
             return nativeCapabilitiesBySessionId[sessionId]
         }
+        #endif
         guard let engine = activeEngine else { return nativeCapabilitiesBySessionId[sessionId] }
         do {
             let snap = try await engine.fetchSessionNativeCapabilities(sessionId: sessionId)
@@ -3551,6 +3709,7 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     @discardableResult
     public func setSessionMode(sessionId: String, modeId: String) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
                 snapshot.sessions[idx].currentModeId = modeId
@@ -3561,6 +3720,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return true
         }
+        #endif
         guard let engine = activeEngine else {
             lastErrorMessage = "Hub is offline"
             return false
@@ -3583,6 +3743,7 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     @discardableResult
     public func setSessionConfigOption(sessionId: String, configId: String, value: String) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
                 var extra = snapshot.sessions[idx].extraConfigOptions ?? [:]
@@ -3600,6 +3761,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return true
         }
+        #endif
         guard let engine = activeEngine else {
             lastErrorMessage = "Hub is offline"
             return false
@@ -3624,9 +3786,11 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     @discardableResult
     public func triggerSessionCompact(sessionId: String) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             return true
         }
+        #endif
         guard let engine = activeEngine else {
             lastErrorMessage = "Hub is offline"
             return false

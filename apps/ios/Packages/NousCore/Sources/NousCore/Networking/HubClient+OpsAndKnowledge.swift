@@ -457,12 +457,14 @@ public extension MultiHubStore {
         botId: String? = nil
     ) async -> ObservatoryOverview? {
         observatoryRange = range
+        #if DEBUG
         if isShowcaseMode {
             let overview = showcaseObservatoryByRange[range] ?? showcaseObservatoryByRange[.h24]
             observatoryOverview = overview
             observatoryUnsupportedByHub = false
             return overview
         }
+        #endif
         guard let engine = activeEngine else { return observatoryOverview }
         do {
             if let overview = try await engine.fetchObservatoryOverview(range: range, botId: botId) {
@@ -486,6 +488,7 @@ public extension MultiHubStore {
         botId: String? = nil,
         sessionId: String? = nil
     ) async -> [AgentAnomalyRecord] {
+        #if DEBUG
         if isShowcaseMode {
             var filtered = showcaseAnomalies
             if let status, status != "all" {
@@ -505,6 +508,7 @@ public extension MultiHubStore {
             anomaliesUnsupportedByHub = false
             return filtered
         }
+        #endif
         guard let engine = activeEngine else { return anomalies }
         do {
             let response = try await engine.fetchAnomalies(
@@ -524,6 +528,7 @@ public extension MultiHubStore {
 
     @discardableResult
     func triggerAnomalyScan() async -> AgentAnomalyScanResponse? {
+        #if DEBUG
         if isShowcaseMode {
             let summary = AgentAnomalySummary.computed(from: showcaseAnomalies)
             anomalies = showcaseAnomalies
@@ -538,6 +543,7 @@ public extension MultiHubStore {
                 summary: summary
             )
         }
+        #endif
         guard let engine = activeEngine else {
             lastErrorMessage = "Hub is offline"
             return nil
@@ -568,11 +574,14 @@ public extension MultiHubStore {
         // Optimistic update for snappy UI feedback
         let previousAnomalies = anomalies
         let previousSummary = anomalySummary
+        #if DEBUG
         let previousShowcase = showcaseAnomalies
+        #endif
 
         if let idx = anomalies.firstIndex(where: { $0.id == id }) {
             anomalies[idx].status = status
         }
+        #if DEBUG
         if isShowcaseMode {
             if let idx = showcaseAnomalies.firstIndex(where: { $0.id == id }) {
                 showcaseAnomalies[idx].status = status
@@ -580,12 +589,15 @@ public extension MultiHubStore {
             anomalySummary = AgentAnomalySummary.computed(from: showcaseAnomalies)
             return true
         }
+        #endif
         anomalySummary = AgentAnomalySummary.computed(from: anomalies)
 
         guard let engine = activeEngine else {
             anomalies = previousAnomalies
             anomalySummary = previousSummary
+            #if DEBUG
             showcaseAnomalies = previousShowcase
+            #endif
             lastErrorMessage = "Hub is offline"
             return false
         }
@@ -618,6 +630,7 @@ public extension MultiHubStore {
         botId: String? = nil,
         category: PromptTemplateCategory? = nil
     ) async -> [PromptTemplateSummary] {
+        #if DEBUG
         if isShowcaseMode {
             var filtered = showcasePromptTemplates.map { $0.toSummary() }
             if let category {
@@ -627,6 +640,7 @@ public extension MultiHubStore {
             promptTemplatesUnsupportedByHub = false
             return filtered
         }
+        #endif
         guard let engine = activeEngine else { return promptTemplates }
         do {
             let response = try await engine.fetchPromptTemplates(botId: botId, category: category)
@@ -642,9 +656,11 @@ public extension MultiHubStore {
         slug: String,
         botId: String? = nil
     ) async -> PromptTemplateDetail? {
+        #if DEBUG
         if isShowcaseMode {
             return showcasePromptTemplates.first(where: { $0.slug == slug })
         }
+        #endif
         if let existing = promptTemplates.first(where: { $0.slug == slug })?.toDetail() {
             // Still try live refresh if connected, fall back cleanly to cached body
             if let engine = activeEngine,
@@ -666,6 +682,7 @@ public extension MultiHubStore {
         projectId: String? = nil,
         category: MemoryCardCategory? = nil
     ) async -> [MemoryCardSummary] {
+        #if DEBUG
         if isShowcaseMode {
             var filtered = showcaseMemoryCards.map { $0.summaryRecord }
             if let scope {
@@ -685,6 +702,7 @@ public extension MultiHubStore {
             memoryCardsUnsupportedByHub = false
             return filtered
         }
+        #endif
         guard let engine = activeEngine else { return memoryCards }
         do {
             let response = try await engine.fetchMemoryCards(
@@ -709,6 +727,7 @@ public extension MultiHubStore {
         botId: String? = nil,
         projectId: String? = nil
     ) async -> MemoryCardDetail? {
+        #if DEBUG
         if isShowcaseMode {
             return showcaseMemoryCards.first {
                 $0.scope == scope
@@ -718,6 +737,7 @@ public extension MultiHubStore {
                     && (scope != .project || projectId == nil || $0.projectId == projectId || $0.scopeId == projectId)
             }
         }
+        #endif
         guard let engine = activeEngine else { return nil }
         return try? await engine.fetchMemoryCardDetail(
             scope: scope,
@@ -730,6 +750,7 @@ public extension MultiHubStore {
 
     @discardableResult
     func upsertMemoryCard(_ input: MemoryCardUpsertRequest) async -> MemoryCardDetail? {
+        #if DEBUG
         if isShowcaseMode {
             let fmt = ISO8601DateFormatter()
             fmt.formatOptions = [.withFullDate]
@@ -775,6 +796,7 @@ public extension MultiHubStore {
             memoryCards = showcaseMemoryCards.map { $0.summaryRecord }
             return detail
         }
+        #endif
         guard let engine = activeEngine else {
             lastErrorMessage = "Hub is offline"
             return nil
@@ -806,6 +828,7 @@ public extension MultiHubStore {
         projectId: String? = nil,
         reason: String? = nil
     ) async -> Bool {
+        #if DEBUG
         if isShowcaseMode {
             showcaseMemoryCards.removeAll {
                 $0.scope == scope
@@ -817,6 +840,7 @@ public extension MultiHubStore {
             memoryCards = showcaseMemoryCards.map { $0.summaryRecord }
             return true
         }
+        #endif
         guard let engine = activeEngine else {
             lastErrorMessage = "Hub is offline"
             return false
