@@ -3,6 +3,7 @@ import NousCore
 import Observation
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -42,6 +43,14 @@ final class ConversationComposerBridge {
 
     func dismissFocus() {
         pendingAction = .dismissFocus(id: UUID())
+        #if canImport(UIKit)
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        #endif
     }
 
     func clearPendingAction() {
@@ -62,6 +71,7 @@ private struct DownsampledPhotoPayload: Sendable {
     let mimeType: String
     let fileExtension: String
     let thumbnailCGImage: CGImage?
+    let thumbnailData: Data?
 }
 
 // MARK: - Isolated Conversation Composer View (Zero Timeline Re-evaluation While Typing)
@@ -87,10 +97,16 @@ struct ConversationComposerView: View {
     @State private var pendingAttachments: [PendingPhotoAttachment] = []
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var showPhotoPicker = false
-    @State private var isUploadingAttachment = false
+    @State private var activeUploadCount: Int = 0
     @State private var isSendingTurn = false
     @State private var isQueueActionBusy = false
-    @FocusState private var isComposerFocused: Bool
+    @State private var isComposerFocused: Bool = false
+    @State private var composerFeedbackToast: String? = nil
+    @State private var composerFeedbackDismissTask: Task<Void, Never>? = nil
+
+    private var isUploadingAttachment: Bool {
+        activeUploadCount > 0
+    }
 
     // Slash hub & native commands state
     @State private var showNativeSlashSheet = false
@@ -168,6 +184,12 @@ struct ConversationComposerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Dismissible Composer Feedback Toast (e.g. clipboard empty notice)
+            if let feedback = composerFeedbackToast, !feedback.isEmpty {
+                composerFeedbackBanner(feedback)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             // Dismissible Voice Error Toast
             if let voiceErr = voiceErrorToast, !voiceErr.isEmpty {
                 voiceErrorBanner(voiceErr)
@@ -192,22 +214,20 @@ struct ConversationComposerView: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: voiceErrorToast)
+        .animation(.easeInOut(duration: 0.18), value: composerFeedbackToast)
+        .animation(.easeInOut(duration: 0.16), value: isComposerFocused)
         .onChange(of: sessionId) { oldId, newId in
             store.setComposerDraft(composerText, for: oldId)
             activeNativeCommand = nil
-            pendingAttachments = []
             cancelActiveVoiceHold()
-            composerText = store.composerDraft(for: newId)
+            restoreDraftState(for: newId)
             consumePendingShareHandoffIfNeeded()
         }
         .onChange(of: composerText) { _, newValue in
             store.setComposerDraft(newValue, for: sessionId)
         }
         .onAppear {
-            let saved = store.composerDraft(for: sessionId)
-            if composerText.isEmpty && !saved.isEmpty {
-                composerText = saved
-            }
+            restoreDraftState(for: sessionId)
             consumePendingShareHandoffIfNeeded()
         }
         .onChange(of: store.pendingShareHandoff) { _, _ in
@@ -247,6 +267,8 @@ struct ConversationComposerView: View {
         }
         .onDisappear {
             cancelActiveVoiceHold()
+            composerFeedbackDismissTask?.cancel()
+            composerFeedbackDismissTask = nil
         }
         .onChange(of: selectedPhotoItem) { _, item in
             guard let item else { return }
@@ -314,7 +336,52 @@ struct ConversationComposerView: View {
         }
     }
 
-    // MARK: - Voice Error Toast, Hold-to-Speak HUD & Confirm Bar
+    // MARK: - Composer Feedback Banner, Voice Error Toast, Hold-to-Speak HUD & Confirm Bar
+
+    private func composerFeedbackBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.inkSecondary)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(NousTheme.inkPrimary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                composerFeedbackDismissTask?.cancel()
+                composerFeedbackToast = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .calmCard(cornerRadius: 12, fill: NousTheme.surfaceElevated, border: NousTheme.hairline)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+        .accessibilityIdentifier("conversation-composer-feedback-banner")
+    }
+
+    private func showComposerFeedback(_ message: String) {
+        composerFeedbackDismissTask?.cancel()
+        composerFeedbackToast = message
+        composerFeedbackDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            composerFeedbackToast = nil
+        }
+    }
+
+    private func dismissComposerKeyboard() {
+        isComposerFocused = false
+        bridge.dismissFocus()
+    }
 
     private func voiceErrorBanner(_ message: String) -> some View {
         HStack(spacing: 8) {
@@ -604,6 +671,7 @@ struct ConversationComposerView: View {
                                 Button {
                                     Haptics.light()
                                     pendingAttachments.removeAll(where: { $0.id == item.id })
+                                    store.removeComposerDraftAttachment(id: item.id, for: sessionId)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption)
@@ -615,37 +683,57 @@ struct ConversationComposerView: View {
                                 .buttonStyle(.plain)
                                 .offset(x: 14, y: -14)
                                 .accessibilityLabel(L10n.t("Remove attachment", "移除附件"))
+                                .accessibilityIdentifier("conversation-pending-attachment-remove-\(item.id)")
                             }
                             .padding(.top, 8)
                             .padding(.trailing, 8)
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("conversation-pending-attachment-\(item.id)")
                         }
                     }
                     .padding(.horizontal, 14)
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("conversation-pending-attachments-strip")
             }
 
             // Apple-Native Concentric Floating Pill Composer (outer R=26pt, inner 34pt circles @ 9pt inset: 17+9=26)
             VStack(spacing: 4) {
+                let placeholderText = activeNativeCommand.map { cmd in
+                    if let hint = cmd.inputHint, !hint.isEmpty {
+                        return hint
+                    }
+                    return L10n.t("Arguments for /\(cmd.name)…", "输入 /\(cmd.name) 参数…")
+                } ?? (isRunning
+                    ? L10n.t("Follow up or steer… or type /", "追问或插话，或输入 / 呼出指令")
+                    : L10n.t("Message… or type /", "发消息，或输入 / 呼出指令"))
+
+                #if canImport(UIKit)
+                ComposerMultilineTextView(
+                    text: $composerText,
+                    isFocused: $isComposerFocused,
+                    placeholder: placeholderText,
+                    maxLines: 6,
+                    colorScheme: colorScheme,
+                    onPasteImages: { payloads in
+                        handlePastedClipboardImages(payloads)
+                    }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #else
                 TextField(
-                    activeNativeCommand.map { cmd in
-                        if let hint = cmd.inputHint, !hint.isEmpty {
-                            return hint
-                        }
-                        return L10n.t("Arguments for /\(cmd.name)…", "输入 /\(cmd.name) 参数…")
-                    } ?? (isRunning
-                        ? L10n.t("Follow up or steer… or type /", "追问或插话，或输入 / 呼出指令")
-                        : L10n.t("Message… or type /", "发消息，或输入 / 呼出指令")),
+                    placeholderText,
                     text: $composerText,
                     axis: .vertical
                 )
                 .font(.body)
                 .lineLimit(1...6)
-                .focused($isComposerFocused)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 2)
                 .accessibilityIdentifier("conversation-composer-input")
+                #endif
 
                 HStack(alignment: .center, spacing: 6) {
                     // Unified [+] Composer Action Menu (34pt concentric circle with >=44pt touch target)
@@ -660,6 +748,19 @@ struct ConversationComposerView: View {
                             )
                         }
                         .accessibilityIdentifier("composer-menu-photos")
+
+                        #if canImport(UIKit)
+                        Button {
+                            Haptics.light()
+                            pasteClipboardImagesFromMenu()
+                        } label: {
+                            Label(
+                                L10n.t("Paste Clipboard Image", "粘贴剪贴板图片"),
+                                systemImage: "doc.on.clipboard"
+                            )
+                        }
+                        .accessibilityIdentifier("composer-menu-paste-image")
+                        #endif
 
                         Button {
                             Haptics.light()
@@ -742,7 +843,30 @@ struct ConversationComposerView: View {
                     // Canonical 4-mode SessionPermissionMode Picker (Cleanly Orthogonal to /plan)
                     permissionModeControl
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 4)
+
+                    if isComposerFocused {
+                        Button {
+                            Haptics.light()
+                            dismissComposerKeyboard()
+                        } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .frame(width: 34, height: 34)
+                                .background(NousTheme.surfaceSubtle.opacity(0.9), in: Circle())
+                                .overlay(
+                                    Circle().strokeBorder(NousTheme.hairline.opacity(0.6), lineWidth: 0.5)
+                                )
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .padding(-5)
+                        .buttonStyle(CalmPressButtonStyle())
+                        .accessibilityLabel(L10n.t("Dismiss keyboard", "收起键盘"))
+                        .accessibilityIdentifier("conversation-dismiss-keyboard-button")
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    }
 
                     if isRunning {
                         Button {
@@ -864,6 +988,16 @@ struct ConversationComposerView: View {
                 }
                 .padding(.horizontal, 9)
                 .padding(.bottom, 9)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 20, coordinateSpace: .local)
+                        .onEnded { value in
+                            guard isComposerFocused, !isHoldingVoice else { return }
+                            if value.translation.height > 24
+                                && abs(value.translation.height) > abs(value.translation.width) * 1.4 {
+                                dismissComposerKeyboard()
+                            }
+                        }
+                )
             }
             .background(
                 NousTheme.cardBackground,
@@ -1504,19 +1638,23 @@ struct ConversationComposerView: View {
 
         Haptics.selection()
         isQueueActionBusy = true
+        let targetSessionId = sessionId
         let payloadText = text.isEmpty ? "[Attached image]" : text
         Task {
             let ok = await store.enqueueSessionTurn(
-                sessionId: sessionId,
+                sessionId: targetSessionId,
                 userPrompt: payloadText,
                 artifacts: refs,
                 dispatchIfIdle: true
             )
             isQueueActionBusy = false
             if ok {
-                composerText = ""
-                activeNativeCommand = nil
-                pendingAttachments = []
+                store.clearComposerDraft(for: targetSessionId)
+                if sessionId == targetSessionId {
+                    composerText = ""
+                    activeNativeCommand = nil
+                    pendingAttachments = []
+                }
                 Haptics.success()
             } else {
                 Haptics.error()
@@ -1606,18 +1744,22 @@ struct ConversationComposerView: View {
 
         Haptics.medium()
         isSendingTurn = true
+        let targetSessionId = sessionId
         let payloadText = text.isEmpty ? "[Attached image]" : text
         Task {
             let ok = await store.sendTurnOrSteer(
-                sessionId: sessionId,
+                sessionId: targetSessionId,
                 text: payloadText,
                 artifacts: refs
             )
             isSendingTurn = false
             if ok {
-                composerText = ""
-                activeNativeCommand = nil
-                pendingAttachments = []
+                store.clearComposerDraft(for: targetSessionId)
+                if sessionId == targetSessionId {
+                    composerText = ""
+                    activeNativeCommand = nil
+                    pendingAttachments = []
+                }
             } else {
                 Haptics.error()
             }
@@ -1719,7 +1861,108 @@ struct ConversationComposerView: View {
         }
     }
 
-    // MARK: - 48MP Memory-Safe ImageIO Photo Downsampling & Upload
+    // MARK: - Per-Session Draft Attachment Restoration, Clipboard Paste & 48MP ImageIO Downsampling
+
+    private func restoreDraftState(for targetSessionId: String) {
+        composerText = store.composerDraft(for: targetSessionId)
+        let savedAttachments = store.composerDraftAttachments(for: targetSessionId)
+        #if canImport(UIKit)
+        pendingAttachments = savedAttachments.map { draft in
+            let thumb = draft.thumbnailData.flatMap { UIImage(data: $0) }
+            return PendingPhotoAttachment(id: draft.id, ref: draft.ref, thumbnail: thumb)
+        }
+        // Gracefully hydrate missing thumbnails via Hub artifact cache/fetch
+        let missingThumbs = savedAttachments.filter { $0.thumbnailData == nil }
+        if !missingThumbs.isEmpty {
+            Task { @MainActor in
+                for draft in missingThumbs {
+                    guard let rawData = try? await store.fetchArtifactData(
+                        artifactId: draft.ref.artifactId,
+                        downloadUrl: draft.ref.downloadUrl
+                    ), !rawData.isEmpty else { continue }
+                    let processed = await Task.detached(priority: .utility) {
+                        Self.downsamplePhotoWithImageIO(rawData: rawData)
+                    }.value
+                    guard let thumbBytes = processed.thumbnailData else { continue }
+                    let updated = ComposerDraftAttachment(
+                        id: draft.id,
+                        ref: draft.ref,
+                        thumbnailData: thumbBytes
+                    )
+                    // Only re-persist if the attachment still exists in the draft
+                    if store.composerDraftAttachments(for: targetSessionId).contains(where: { $0.id == draft.id }) {
+                        store.appendComposerDraftAttachment(updated, for: targetSessionId)
+                        if sessionId == targetSessionId,
+                           let idx = pendingAttachments.firstIndex(where: { $0.id == draft.id }) {
+                            let img = processed.thumbnailCGImage.map { UIImage(cgImage: $0) } ?? UIImage(data: thumbBytes)
+                            pendingAttachments[idx] = PendingPhotoAttachment(id: draft.id, ref: draft.ref, thumbnail: img)
+                        }
+                    }
+                }
+            }
+        }
+        #else
+        pendingAttachments = savedAttachments.map { draft in
+            PendingPhotoAttachment(id: draft.id, ref: draft.ref)
+        }
+        #endif
+    }
+
+    #if canImport(UIKit)
+    private func handlePastedClipboardImages(_ payloads: [ClipboardImagePayload]) {
+        guard !payloads.isEmpty else { return }
+        Haptics.light()
+        let targetSessionId = sessionId
+        Task {
+            for payload in payloads {
+                await uploadRawImageData(
+                    payload.data,
+                    filename: payload.filename,
+                    targetSessionId: targetSessionId
+                )
+            }
+        }
+    }
+
+    private func pasteClipboardImagesFromMenu() {
+        let pasteboard = UIPasteboard.general
+        guard pasteboard.hasImages else {
+            Haptics.warning()
+            showComposerFeedback(L10n.t(
+                "No image found on clipboard",
+                "剪贴板中暂无图片"
+            ))
+            return
+        }
+        let providers = pasteboard.itemProviders
+        let fallbackItems = PasteAwareComposerTextView.extractSynchronousFallbackItems(
+            from: pasteboard,
+            onlyWhenProvidersLackImages: providers
+        )
+        let targetSessionId = sessionId
+        Task { @MainActor in
+            let payloads = await PasteAwareComposerTextView.extractClipboardImagePayloads(
+                itemProviders: providers,
+                synchronousFallback: fallbackItems
+            )
+            guard !payloads.isEmpty else {
+                Haptics.warning()
+                showComposerFeedback(L10n.t(
+                    "Could not read image from clipboard",
+                    "无法读取剪贴板中的图片"
+                ))
+                return
+            }
+            for payload in payloads {
+                await uploadRawImageData(
+                    payload.data,
+                    filename: payload.filename,
+                    targetSessionId: targetSessionId
+                )
+            }
+        }
+    }
+    #endif
 
     private func consumePendingShareHandoffIfNeeded() {
         guard !isSessionReadOnly, let handoff = store.pendingShareHandoff else { return }
@@ -1733,19 +1976,26 @@ struct ConversationComposerView: View {
             }
         }
         if let imageData = handoff.imageData, !imageData.isEmpty {
+            let targetSessionId = sessionId
             Task {
                 await uploadRawImageData(
                     imageData,
-                    filename: handoff.imageFilename
+                    filename: handoff.imageFilename,
+                    targetSessionId: targetSessionId
                 )
             }
         }
         isComposerFocused = true
     }
 
-    private func uploadRawImageData(_ rawData: Data, filename: String? = nil) async {
-        isUploadingAttachment = true
-        defer { isUploadingAttachment = false }
+    private func uploadRawImageData(
+        _ rawData: Data,
+        filename: String? = nil,
+        targetSessionId explicitSessionId: String? = nil
+    ) async {
+        let targetSessionId = explicitSessionId ?? sessionId
+        activeUploadCount += 1
+        defer { activeUploadCount = max(0, activeUploadCount - 1) }
         let processed = await Task.detached(priority: .userInitiated) {
             Self.downsamplePhotoWithImageIO(rawData: rawData)
         }.value
@@ -1753,15 +2003,28 @@ struct ConversationComposerView: View {
             let uploaded = try await store.uploadAttachment(
                 data: processed.uploadData,
                 mimeType: processed.mimeType,
-                sessionId: sessionId,
+                sessionId: targetSessionId,
                 filename: filename ?? "shared-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
             )
-            #if canImport(UIKit)
-            let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
-            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
-            #else
-            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
-            #endif
+            let draft = ComposerDraftAttachment(
+                id: uploaded.id,
+                ref: uploaded,
+                thumbnailData: processed.thumbnailData
+            )
+            store.appendComposerDraftAttachment(draft, for: targetSessionId)
+            if sessionId == targetSessionId {
+                #if canImport(UIKit)
+                let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
+                    ?? processed.thumbnailData.flatMap { UIImage(data: $0) }
+                if !pendingAttachments.contains(where: { $0.id == uploaded.id }) {
+                    pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
+                }
+                #else
+                if !pendingAttachments.contains(where: { $0.id == uploaded.id }) {
+                    pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
+                }
+                #endif
+            }
             Haptics.success()
         } catch {
             Haptics.error()
@@ -1769,8 +2032,9 @@ struct ConversationComposerView: View {
     }
 
     private func uploadPickedPhoto(_ item: PhotosPickerItem) async {
-        isUploadingAttachment = true
-        defer { isUploadingAttachment = false }
+        let targetSessionId = sessionId
+        activeUploadCount += 1
+        defer { activeUploadCount = max(0, activeUploadCount - 1) }
         guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else { return }
 
         let processed = await Task.detached(priority: .userInitiated) {
@@ -1781,15 +2045,28 @@ struct ConversationComposerView: View {
             let uploaded = try await store.uploadAttachment(
                 data: processed.uploadData,
                 mimeType: processed.mimeType,
-                sessionId: sessionId,
+                sessionId: targetSessionId,
                 filename: "photo-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
             )
-            #if canImport(UIKit)
-            let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
-            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
-            #else
-            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
-            #endif
+            let draft = ComposerDraftAttachment(
+                id: uploaded.id,
+                ref: uploaded,
+                thumbnailData: processed.thumbnailData
+            )
+            store.appendComposerDraftAttachment(draft, for: targetSessionId)
+            if sessionId == targetSessionId {
+                #if canImport(UIKit)
+                let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
+                    ?? processed.thumbnailData.flatMap { UIImage(data: $0) }
+                if !pendingAttachments.contains(where: { $0.id == uploaded.id }) {
+                    pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
+                }
+                #else
+                if !pendingAttachments.contains(where: { $0.id == uploaded.id }) {
+                    pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
+                }
+                #endif
+            }
             Haptics.success()
         } catch {
             Haptics.error()
@@ -1802,7 +2079,8 @@ struct ConversationComposerView: View {
                 uploadData: rawData,
                 mimeType: detectImageMime(from: rawData),
                 fileExtension: "jpg",
-                thumbnailCGImage: nil
+                thumbnailCGImage: nil,
+                thumbnailData: nil
             )
         }
 
@@ -1813,6 +2091,7 @@ struct ConversationComposerView: View {
             kCGImageSourceShouldCacheImmediately: true,
         ]
         let thumbCG = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+        let thumbJPEG = thumbCG.flatMap { encodeCGImageToJPEG($0, quality: 0.72) }
 
         let uploadOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -1826,7 +2105,8 @@ struct ConversationComposerView: View {
                 uploadData: jpegData,
                 mimeType: "image/jpeg",
                 fileExtension: "jpg",
-                thumbnailCGImage: thumbCG
+                thumbnailCGImage: thumbCG,
+                thumbnailData: thumbJPEG
             )
         }
 
@@ -1840,7 +2120,8 @@ struct ConversationComposerView: View {
             uploadData: rawData,
             mimeType: mime,
             fileExtension: ext,
-            thumbnailCGImage: thumbCG
+            thumbnailCGImage: thumbCG,
+            thumbnailData: thumbJPEG
         )
     }
 
@@ -2331,3 +2612,384 @@ private struct NativeSlashCommandsSheet: View {
         }
     }
 }
+
+#if canImport(UIKit)
+// MARK: - UIKit Paste-Aware Multiline Composer Input (1...6 Lines, CJK IME Safe, Image Paste)
+
+private struct ComposerMultilineTextView: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    let placeholder: String
+    let maxLines: Int
+    let colorScheme: ColorScheme
+    let onPasteImages: ([ClipboardImagePayload]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, isFocused: $isFocused)
+    }
+
+    func makeUIView(context: Context) -> PasteAwareComposerTextView {
+        let textView = PasteAwareComposerTextView()
+        textView.backgroundColor = .clear
+        textView.font = UIFont.preferredFont(forTextStyle: .body)
+        textView.adjustsFontForContentSizeCategory = true
+        textView.textColor = UIColor(NousTheme.inkPrimary)
+        textView.tintColor = UIColor(NousTheme.accent)
+        textView.textContainerInset = UIEdgeInsets(top: 12, left: 16, bottom: 2, right: 16)
+        textView.textContainer.lineFragmentPadding = 0
+        textView.isScrollEnabled = true
+        textView.alwaysBounceVertical = false
+        textView.showsHorizontalScrollIndicator = false
+        textView.showsVerticalScrollIndicator = false
+        textView.keyboardDismissMode = .interactive
+        textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textView.setContentHuggingPriority(.required, for: .vertical)
+        textView.accessibilityIdentifier = "conversation-composer-input"
+        textView.accessibilityHint = placeholder
+        textView.placeholder = placeholder
+        textView.maxLines = maxLines
+        textView.onPasteImagePayloads = onPasteImages
+        textView.delegate = context.coordinator
+        textView.text = text
+        textView.updatePlaceholderVisibility()
+        return textView
+    }
+
+    func updateUIView(_ uiView: PasteAwareComposerTextView, context: Context) {
+        context.coordinator.text = $text
+        context.coordinator.isFocused = $isFocused
+
+        uiView.onPasteImagePayloads = onPasteImages
+        uiView.maxLines = maxLines
+        if uiView.placeholder != placeholder {
+            uiView.placeholder = placeholder
+            uiView.accessibilityHint = placeholder
+        }
+        if context.coordinator.lastColorScheme != colorScheme {
+            context.coordinator.lastColorScheme = colorScheme
+            uiView.textColor = UIColor(NousTheme.inkPrimary)
+            uiView.tintColor = UIColor(NousTheme.accent)
+            uiView.updatePlaceholderAppearance()
+        }
+
+        // Preserve CJK / IME markedTextRange composition; only sync external programmatic changes
+        if uiView.text != text {
+            if text.isEmpty {
+                uiView.unmarkText()
+                uiView.text = ""
+                uiView.invalidateIntrinsicContentSize()
+            } else if uiView.markedTextRange == nil {
+                uiView.text = text
+                let endOffset = (text as NSString).length
+                uiView.selectedRange = NSRange(location: endOffset, length: 0)
+                uiView.invalidateIntrinsicContentSize()
+            }
+        }
+        uiView.updatePlaceholderVisibility()
+
+        // Race-free bidirectional focus sync
+        if isFocused != context.coordinator.lastObservedFocus {
+            context.coordinator.lastObservedFocus = isFocused
+            if isFocused {
+                if !uiView.isFirstResponder {
+                    DispatchQueue.main.async { [weak uiView] in
+                        guard let uiView, uiView.window != nil, !uiView.isFirstResponder else { return }
+                        uiView.becomeFirstResponder()
+                    }
+                }
+            } else if uiView.isFirstResponder {
+                DispatchQueue.main.async { [weak uiView] in
+                    guard let uiView, uiView.isFirstResponder else { return }
+                    uiView.resignFirstResponder()
+                }
+            }
+        }
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: PasteAwareComposerTextView,
+        context: Context
+    ) -> CGSize? {
+        let fallbackWidth = uiView.bounds.width > 1 ? uiView.bounds.width : 320
+        let targetWidth = max(1, proposal.width ?? fallbackWidth)
+        let lineHeight = uiView.font?.lineHeight ?? UIFont.preferredFont(forTextStyle: .body).lineHeight
+        let verticalInsets = uiView.textContainerInset.top + uiView.textContainerInset.bottom
+        let minHeight = ceil(lineHeight + verticalInsets)
+        let maxHeight = ceil(lineHeight * CGFloat(max(1, maxLines)) + verticalInsets)
+        let fitted = uiView.sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude)).height
+        let clamped = min(max(ceil(fitted), minHeight), maxHeight)
+        return CGSize(width: targetWidth, height: clamped)
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var text: Binding<String>
+        var isFocused: Binding<Bool>
+        var lastObservedFocus: Bool = false
+        var lastColorScheme: ColorScheme? = nil
+
+        init(text: Binding<String>, isFocused: Binding<Bool>) {
+            self.text = text
+            self.isFocused = isFocused
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            lastObservedFocus = true
+            if !isFocused.wrappedValue {
+                isFocused.wrappedValue = true
+            }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            lastObservedFocus = false
+            if isFocused.wrappedValue {
+                isFocused.wrappedValue = false
+            }
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            if let pasteTextView = textView as? PasteAwareComposerTextView {
+                pasteTextView.updatePlaceholderVisibility()
+            }
+            let updated = textView.text ?? ""
+            if text.wrappedValue != updated {
+                text.wrappedValue = updated
+            }
+            textView.invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+private struct SendableItemProviderBox: @unchecked Sendable {
+    let provider: NSItemProvider
+}
+
+/// Custom `UITextView` subclass enabling native iOS screenshot / clipboard image paste (`paste(_:)` and
+/// `paste(itemProviders:)`) without passively reading `UIPasteboard.general` contents on render.
+final class PasteAwareComposerTextView: UITextView {
+    var onPasteImagePayloads: (([ClipboardImagePayload]) -> Void)?
+    var maxLines: Int = 6
+    var placeholder: String = "" {
+        didSet {
+            placeholderLabel.text = placeholder
+            updatePlaceholderVisibility()
+        }
+    }
+
+    private let placeholderLabel: UILabel = {
+        let label = UILabel()
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.isUserInteractionEnabled = false
+        label.isAccessibilityElement = false
+        label.adjustsFontForContentSizeCategory = true
+        label.font = UIFont.preferredFont(forTextStyle: .body)
+        label.textColor = UIColor(NousTheme.inkTertiary)
+        return label
+    }()
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        addSubview(placeholderLabel)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        addSubview(placeholderLabel)
+    }
+
+    func updatePlaceholderAppearance() {
+        placeholderLabel.font = font ?? UIFont.preferredFont(forTextStyle: .body)
+        placeholderLabel.textColor = UIColor(NousTheme.inkTertiary)
+    }
+
+    func updatePlaceholderVisibility() {
+        let hasText = !(text ?? "").isEmpty || markedTextRange != nil
+        placeholderLabel.isHidden = hasText
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let left = textContainerInset.left + textContainer.lineFragmentPadding
+        let right = textContainerInset.right + textContainer.lineFragmentPadding
+        let width = max(0, bounds.width - left - right)
+        let height = ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight)
+        placeholderLabel.frame = CGRect(
+            x: left,
+            y: textContainerInset.top,
+            width: width,
+            height: height
+        )
+
+        let overflows = contentSize.height > bounds.height + 2
+        if showsVerticalScrollIndicator != overflows {
+            showsVerticalScrollIndicator = overflows
+        }
+        if bounces != overflows {
+            bounces = overflows
+        }
+        if !overflows && contentOffset.y != 0 {
+            setContentOffset(.zero, animated: false)
+        }
+    }
+
+    // Metadata-only check (`hasImages`) NEVER triggers iOS 16+ paste permission prompts
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            if UIPasteboard.general.hasImages {
+                return true
+            }
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
+        if itemProviders.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) {
+            return true
+        }
+        return super.canPaste(itemProviders)
+    }
+
+    override func paste(_ sender: Any?) {
+        let pasteboard = UIPasteboard.general
+        if pasteboard.hasImages {
+            let pastedText = pasteboard.hasStrings ? pasteboard.string : nil
+            let providers = pasteboard.itemProviders
+            let fallbackItems = Self.extractSynchronousFallbackItems(
+                from: pasteboard,
+                onlyWhenProvidersLackImages: providers
+            )
+
+            Task { @MainActor [weak self] in
+                let payloads = await Self.extractClipboardImagePayloads(
+                    itemProviders: providers,
+                    synchronousFallback: fallbackItems
+                )
+                if !payloads.isEmpty {
+                    self?.onPasteImagePayloads?(payloads)
+                }
+            }
+
+            // Preserve text on mixed image+text clipboards without inserting raw NSTextAttachment blobs
+            if let pastedText,
+               !pastedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                insertText(pastedText)
+            }
+            return
+        }
+        super.paste(sender)
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        let imageProviders = itemProviders.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        }
+        let nonImageProviders = itemProviders.filter {
+            !$0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        }
+
+        if !imageProviders.isEmpty {
+            Task { @MainActor [weak self] in
+                let payloads = await Self.extractClipboardImagePayloads(
+                    itemProviders: imageProviders,
+                    synchronousFallback: []
+                )
+                if !payloads.isEmpty {
+                    self?.onPasteImagePayloads?(payloads)
+                }
+            }
+        }
+
+        if !nonImageProviders.isEmpty {
+            super.paste(itemProviders: nonImageProviders)
+        } else if imageProviders.isEmpty {
+            super.paste(itemProviders: itemProviders)
+        }
+    }
+
+    /// Synchronously captures `UIPasteboard.images` ONLY during an authorized user paste gesture when
+    /// `itemProviders` exposes no image UTIs (e.g. legacy or synthetic pasteboard payloads).
+    @MainActor
+    static func extractSynchronousFallbackItems(
+        from pasteboard: UIPasteboard,
+        onlyWhenProvidersLackImages providers: [NSItemProvider]
+    ) -> [RawClipboardImageItem] {
+        let hasImageProvider = providers.contains {
+            $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        }
+        guard !hasImageProvider else { return [] }
+        guard let images = pasteboard.images, !images.isEmpty else { return [] }
+        return images.compactMap { image in
+            if let png = image.pngData(), !png.isEmpty {
+                return RawClipboardImageItem(data: png, suggestedTypeIdentifier: UTType.png.identifier)
+            }
+            if let jpg = image.jpegData(compressionQuality: 0.92), !jpg.isEmpty {
+                return RawClipboardImageItem(data: jpg, suggestedTypeIdentifier: UTType.jpeg.identifier)
+            }
+            return nil
+        }
+    }
+
+    @MainActor
+    static func extractClipboardImagePayloads(
+        itemProviders: [NSItemProvider],
+        synchronousFallback: [RawClipboardImageItem]
+    ) async -> [ClipboardImagePayload] {
+        let boxes = itemProviders
+            .filter { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
+            .map { SendableItemProviderBox(provider: $0) }
+        var rawItems: [RawClipboardImageItem] = []
+        for box in boxes {
+            if let item = await loadImageItem(from: box) {
+                rawItems.append(item)
+            }
+        }
+        if rawItems.isEmpty {
+            rawItems = synchronousFallback
+        }
+        return ClipboardImagePayloadExtractor.normalizePayloads(rawItems)
+    }
+
+    /// Runs `nonisolated` because `NSItemProvider` invokes Objective-C completion handlers on arbitrary
+    /// background dispatch queues, which would trip Swift 6's `@MainActor` runtime executor assertion.
+    private nonisolated static func loadImageItem(from box: SendableItemProviderBox) async -> RawClipboardImageItem? {
+        let provider = box.provider
+        let suggestedName = provider.suggestedName
+        for typeId in ClipboardImagePayloadExtractor.preferredImageTypeIdentifiers {
+            if provider.hasItemConformingToTypeIdentifier(typeId) {
+                let data: Data? = await withCheckedContinuation { continuation in
+                    _ = provider.loadDataRepresentation(forTypeIdentifier: typeId) { data, _ in
+                        continuation.resume(returning: data)
+                    }
+                }
+                if let data, !data.isEmpty {
+                    return RawClipboardImageItem(
+                        data: data,
+                        suggestedTypeIdentifier: typeId,
+                        suggestedName: suggestedName
+                    )
+                }
+            }
+        }
+
+        if provider.canLoadObject(ofClass: UIImage.self) {
+            let imageData: Data? = await withCheckedContinuation { continuation in
+                _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    let image = object as? UIImage
+                    let bytes = image?.pngData() ?? image?.jpegData(compressionQuality: 0.92)
+                    continuation.resume(returning: bytes)
+                }
+            }
+            if let imageData, !imageData.isEmpty {
+                return RawClipboardImageItem(
+                    data: imageData,
+                    suggestedTypeIdentifier: UTType.png.identifier,
+                    suggestedName: suggestedName
+                )
+            }
+        }
+
+        return nil
+    }
+}
+#endif

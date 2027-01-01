@@ -15,6 +15,65 @@ struct iPadCockpitView: View {
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showNewSessionSheet = false
+    @State private var customNewSessionInitialBotId: String? = nil
+    @State private var isCreatingQuickSession = false
+
+    private var emptyComposeAction: SmartNewSessionPlanner.ComposeAction {
+        SmartNewSessionPlanner.resolveComposeAction(
+            filter: .all,
+            bots: store.snapshot.bots,
+            lastCreatedBotId: store.lastCreatedBotId
+        )
+    }
+
+    private func quickCreateSession(
+        botId: String,
+        projectId: String? = nil,
+        workstreamId: String? = nil
+    ) {
+        guard !isCreatingQuickSession else { return }
+        Haptics.medium()
+        isCreatingQuickSession = true
+        Task {
+            let ok = await store.startNewSession(
+                botId: botId,
+                projectId: projectId,
+                workstreamId: workstreamId
+            )
+            isCreatingQuickSession = false
+            if !ok {
+                Haptics.error()
+            }
+        }
+    }
+
+    private func openCustomNewSessionSheet(preferredBotId: String? = nil) {
+        Haptics.light()
+        customNewSessionInitialBotId = preferredBotId ?? store.lastCreatedBotId
+        showNewSessionSheet = true
+    }
+
+    private func handleCommandNNewSession() {
+        let activeSession = store.selectedSessionId.flatMap { sid in
+            store.snapshot.sessions.first(where: { $0.id == sid })
+        }
+        if let target = SmartNewSessionPlanner.resolveInConversationNewSession(
+            session: activeSession,
+            bots: store.snapshot.bots
+        ) {
+            quickCreateSession(
+                botId: target.botId,
+                projectId: target.projectId,
+                workstreamId: target.workstreamId
+            )
+            return
+        }
+        if case .directCreate(let botId) = emptyComposeAction {
+            quickCreateSession(botId: botId)
+            return
+        }
+        openCustomNewSessionSheet()
+    }
 
     private var quickSidebarSessions: [SessionSummary] {
         let nonArchived = store.snapshot.sessions.filter {
@@ -95,8 +154,7 @@ struct iPadCockpitView: View {
             // Hardware keyboard shortcuts: ⌘N New Session, ⌘K Switch Hub, ⌘1/2/3 Tabs, ⌘R Refresh, ⇧⌘V Voice, Esc Dismiss
             Group {
                 Button("") {
-                    Haptics.light()
-                    showNewSessionSheet = true
+                    handleCommandNNewSession()
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
@@ -149,8 +207,13 @@ struct iPadCockpitView: View {
             .opacity(0)
             .accessibilityHidden(true)
         }
-        .sheet(isPresented: $showNewSessionSheet) {
-            NewSessionSheetView(store: store)
+        .sheet(isPresented: $showNewSessionSheet, onDismiss: {
+            customNewSessionInitialBotId = nil
+        }) {
+            NewSessionSheetView(
+                store: store,
+                initialBotId: customNewSessionInitialBotId ?? store.lastCreatedBotId
+            )
         }
         .onChange(of: store.selectedSessionId) { _, nextSessionId in
             if nextSessionId != nil {
@@ -523,17 +586,7 @@ struct iPadCockpitView: View {
                         .accessibilityIdentifier("ipad-empty-open-latest")
                     }
 
-                    Button {
-                        Haptics.light()
-                        showNewSessionSheet = true
-                    } label: {
-                        Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("ipad-empty-new-session")
+                    emptyDetailNewSessionControl
                 }
                 .padding(.top, 4)
             }
@@ -541,6 +594,89 @@ struct iPadCockpitView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ipad-empty-detail-state")
+    }
+
+    @ViewBuilder
+    private var emptyDetailNewSessionControl: some View {
+        switch emptyComposeAction {
+        case .directCreate(let botId):
+            Button {
+                quickCreateSession(botId: botId)
+            } label: {
+                HStack(spacing: 6) {
+                    if isCreatingQuickSession {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    Text(L10n.t("New Session", "新建会话"))
+                        .font(.subheadline.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.bordered)
+            .disabled(isCreatingQuickSession)
+            .contextMenu {
+                Button {
+                    openCustomNewSessionSheet(preferredBotId: botId)
+                } label: {
+                    Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
+                }
+            }
+            .accessibilityIdentifier("ipad-empty-new-session")
+
+        case .showBotMenu(let orderedBots):
+            Menu {
+                Section(L10n.t("Start Session With", "选择智能体直接新建")) {
+                    ForEach(orderedBots) { bot in
+                        Button {
+                            quickCreateSession(botId: bot.id)
+                        } label: {
+                            Label(
+                                bot.name,
+                                systemImage: bot.id == store.lastCreatedBotId ? "sparkles" : "bubble.left.and.bubble.right"
+                            )
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    openCustomNewSessionSheet()
+                } label: {
+                    Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isCreatingQuickSession {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    Text(L10n.t("New Session", "新建会话"))
+                        .font(.subheadline.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.bordered)
+            .disabled(isCreatingQuickSession)
+            .accessibilityIdentifier("ipad-empty-new-session")
+
+        case .openCustomSheet(let initialBotId):
+            Button {
+                openCustomNewSessionSheet(preferredBotId: initialBotId)
+            } label: {
+                Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("ipad-empty-new-session")
+        }
     }
 
     private func metricPill(icon: String, tint: Color, label: String) -> some View {

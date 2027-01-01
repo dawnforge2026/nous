@@ -107,6 +107,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     private static let hubsStorageKey = "nous.ios.hubs.v1"
     private static let activeHubKey = "nous.ios.activeHubId.v1"
     private static let navigationStateByHubKey = "nous.ios.navigationStateByHub.v1"
+    private static let lastCreatedBotIdByHubKey = "nous.ios.lastCreatedBotIdByHub.v1"
     private static let voiceReleaseToSendKey = "nous.ios.voice.releaseToSend.v1"
     private static let requireFaceIdKey = "nous.ios.security.requireFaceIdHardL2.v1"
     private static let appearanceModeKey = "nous.ios.ui.appearanceMode.v1"
@@ -131,6 +132,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var selectedWorkstreamId: String?
     public var pendingHighlightTurnIndex: Int? = nil
     public var pendingSidechatRoute: PendingSidechatRoute? = nil
+    /// Most recently used Bot ID for new sessions on the active Hub (persisted per Hub when not `.memoryOnly`).
+    public private(set) var lastCreatedBotId: String? = nil
 
     public private(set) var snapshot: CachedHubSnapshot = CachedHubSnapshot()
     /// Monotonic revision incremented ONLY when `snapshot` is replaced/mutated by authoritative sync/state transitions.
@@ -243,6 +246,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     private var pendingRestoreSessionIdByHub: [String: String] = [:]
     /// Per-session unsent composer drafts isolated across iPhone back-navigation and iPad split switching.
     @ObservationIgnored private var composerDraftsBySessionId: [String: String] = [:]
+    /// Per-session uploaded draft attachments retained across navigation and session switches.
+    @ObservationIgnored private var composerDraftAttachmentsBySessionId: [String: [ComposerDraftAttachment]] = [:]
     private var alertTracker = MobileAlertTracker()
     private let artifactCache = NSCache<NSString, NSData>()
     private let fileRawCache = NSCache<NSString, NSData>()
@@ -339,6 +344,64 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func clearComposerDraft(for sessionId: String) {
         composerDraftsBySessionId.removeValue(forKey: sessionId)
+        composerDraftAttachmentsBySessionId.removeValue(forKey: sessionId)
+    }
+
+    public func composerDraftAttachments(for sessionId: String) -> [ComposerDraftAttachment] {
+        guard !sessionId.isEmpty else { return [] }
+        return composerDraftAttachmentsBySessionId[sessionId] ?? []
+    }
+
+    public func setComposerDraftAttachments(_ attachments: [ComposerDraftAttachment], for sessionId: String) {
+        guard !sessionId.isEmpty else { return }
+        if attachments.isEmpty {
+            composerDraftAttachmentsBySessionId.removeValue(forKey: sessionId)
+        } else {
+            composerDraftAttachmentsBySessionId[sessionId] = attachments
+        }
+    }
+
+    public func appendComposerDraftAttachment(_ attachment: ComposerDraftAttachment, for sessionId: String) {
+        guard !sessionId.isEmpty else { return }
+        var current = composerDraftAttachmentsBySessionId[sessionId] ?? []
+        if let existingIdx = current.firstIndex(where: { $0.id == attachment.id }) {
+            current[existingIdx] = attachment
+        } else {
+            current.append(attachment)
+        }
+        composerDraftAttachmentsBySessionId[sessionId] = current
+    }
+
+    public func removeComposerDraftAttachment(id: String, for sessionId: String) {
+        guard !sessionId.isEmpty else { return }
+        guard var current = composerDraftAttachmentsBySessionId[sessionId] else { return }
+        current.removeAll(where: { $0.id == id })
+        if current.isEmpty {
+            composerDraftAttachmentsBySessionId.removeValue(forKey: sessionId)
+        } else {
+            composerDraftAttachmentsBySessionId[sessionId] = current
+        }
+    }
+
+    public var orderedBotsForNewSession: [BotSummary] {
+        SmartNewSessionPlanner.orderedBots(snapshot.bots, lastCreatedBotId: lastCreatedBotId)
+    }
+
+    public func recordLastCreatedBotId(_ botId: String) {
+        let trimmed = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lastCreatedBotId = trimmed
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        guard let hub = activeHub else { return }
+        if hub.storagePolicy == .memoryOnly {
+            clearPersistedLastCreatedBotId(for: hub.id)
+            return
+        }
+        var map = loadPersistedLastCreatedBotIdMap()
+        map[hub.id] = trimmed
+        savePersistedLastCreatedBotIdMap(map)
     }
 
     public func disconnectActiveHub() async {
@@ -492,6 +555,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.loadedSessionId = selectedSessionId
         self.isLoadingSessionId = nil
         self.composerDraftsBySessionId.removeAll()
+        self.composerDraftAttachmentsBySessionId.removeAll()
+        self.lastCreatedBotId = nil
         self.selectedWorkstreamId = selectedWorkstreamId
         if let sid = selectedSessionId {
             self.activeSessionEvents = eventsBySessionId[sid] ?? []
@@ -587,7 +652,49 @@ public final class MultiHubStore: SyncEngineDelegate {
         savePersistedNavigationMap(map)
     }
 
+    private func loadPersistedLastCreatedBotIdMap() -> [String: String] {
+        guard let data = userDefaults.data(forKey: Self.lastCreatedBotIdByHubKey),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func savePersistedLastCreatedBotIdMap(_ map: [String: String]) {
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        if map.isEmpty {
+            userDefaults.removeObject(forKey: Self.lastCreatedBotIdByHubKey)
+        } else if let encoded = try? JSONEncoder().encode(map) {
+            userDefaults.set(encoded, forKey: Self.lastCreatedBotIdByHubKey)
+        }
+    }
+
+    private func clearPersistedLastCreatedBotId(for hubId: String) {
+        #if DEBUG
+        guard !isShowcaseMode else { return }
+        #endif
+        var map = loadPersistedLastCreatedBotIdMap()
+        guard map.removeValue(forKey: hubId) != nil else { return }
+        savePersistedLastCreatedBotIdMap(map)
+    }
+
+    private func loadLastCreatedBotIdForActiveHub() {
+        guard let hub = activeHub else {
+            lastCreatedBotId = nil
+            return
+        }
+        if hub.storagePolicy == .memoryOnly {
+            clearPersistedLastCreatedBotId(for: hub.id)
+            lastCreatedBotId = nil
+            return
+        }
+        lastCreatedBotId = loadPersistedLastCreatedBotIdMap()[hub.id]
+    }
+
     private func prepareNavigationRestoreForActiveHub() {
+        loadLastCreatedBotIdForActiveHub()
         withSuppressedNavigationPersistence {
             guard let hub = activeHub else {
                 selectedTab = .sessions
@@ -810,6 +917,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         loadedSessionId = nil
         isLoadingSessionId = nil
         composerDraftsBySessionId.removeAll()
+        composerDraftAttachmentsBySessionId.removeAll()
+        lastCreatedBotId = nil
         earliestLoadedSeq = nil
         selectedWorkstreamId = nil
         pendingHighlightTurnIndex = nil
@@ -1056,6 +1165,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         try? await cacheStore.selfDestruct(hubId: hubId)
         try? await offlineOutbox.wipe(hubId: hubId)
         clearPersistedNavigationState(for: hubId)
+        clearPersistedLastCreatedBotId(for: hubId)
         hubs.removeAll(where: { $0.id == hubId })
         if activeHubId == hubId {
             activeHubId = hubs.first?.id
@@ -1072,6 +1182,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         savePersistedHubs()
         if policy == .memoryOnly {
             clearPersistedNavigationState(for: hubId)
+            clearPersistedLastCreatedBotId(for: hubId)
             try? await cacheStore.clearCache(hubId: hubId)
             try? await offlineOutbox.enforceMemoryOnly(hubId: hubId)
         }
@@ -1138,6 +1249,8 @@ public final class MultiHubStore: SyncEngineDelegate {
                     self.activeSessionEvents = []
                     self.pendingOfflineMutations = []
                     self.composerDraftsBySessionId.removeAll()
+                    self.composerDraftAttachmentsBySessionId.removeAll()
+                    self.lastCreatedBotId = nil
                 }
                 if self.activeEngine == nil || self.connectionStatus.badge == .offline {
                     await self.connectActiveHub()
@@ -1809,6 +1922,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                     )
                 ]
             }
+            recordLastCreatedBotId(botId)
             selectedTab = .sessions
             await openSession(newId)
             return true
@@ -1848,6 +1962,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                     workstreamId: normalizedWorkstreamId
                 )
             }
+            recordLastCreatedBotId(botId)
             selectedTab = .sessions
             await openSession(created.id)
             if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
@@ -1911,6 +2026,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         #if DEBUG
         if isShowcaseMode {
             snapshot.sessions.removeAll(where: { $0.id == sessionId })
+            clearComposerDraft(for: sessionId)
             if selectedSessionId == sessionId { selectedSessionId = nil }
             return
         }
@@ -1918,6 +2034,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         guard let engine = activeEngine else { return }
         do {
             try await engine.deleteSession(sessionId: sessionId)
+            clearComposerDraft(for: sessionId)
             if selectedSessionId == sessionId {
                 selectedSessionId = nil
                 activeSessionEvents = []

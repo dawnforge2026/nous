@@ -1495,4 +1495,145 @@ final class NousAppUITests: XCTestCase {
         let lockScreenCategories = settingsApp.descendants(matching: .any)["settings-apns-lockscreen-categories"]
         XCTAssertTrue(ensureExists(lockScreenCategories, timeout: 4), "Lock-screen interactive categories summary should appear")
     }
+
+    // MARK: - 22. Composer Keyboard Dismiss, Clipboard Image Paste, Draft Attachment Persistence & 1-Tap New Session
+
+    func testComposerKeyboardDismissClipboardPasteDraftPersistenceAndOneTapNewSession() {
+        let app = launchShowcase(route: "sessions", theme: "light", locale: "en")
+
+        let sessionsList = app.descendants(matching: .any)["sessions-list"]
+        XCTAssertTrue(ensureExists(sessionsList, timeout: 8), "Sessions list should load")
+
+        // 1. Multi-bot Hub under All filter: tapping thumb-zone compose FAB opens lightweight 1-tap Bot menu + Custom
+        let thumbComposeFab = app.buttons["sessions-thumb-compose-fab"]
+        XCTAssertTrue(ensureExists(thumbComposeFab, timeout: 4), "Thumb-zone compose FAB should exist")
+        thumbComposeFab.tap()
+
+        let customOption = app.buttons["sessions-quick-new-custom"].waitForExistence(timeout: 2)
+            ? app.buttons["sessions-quick-new-custom"]
+            : app.buttons["Custom New Session…"]
+        XCTAssertTrue(ensureExists(customOption, timeout: 4), "Multi-bot compose menu should expose Custom New Session…")
+        // Dismiss menu by tapping Custom New Session -> verify NewSessionSheetView opens -> Cancel
+        customOption.tap()
+        let createBtn = app.buttons["new-session-create-button"]
+        XCTAssertTrue(ensureExists(createBtn, timeout: 4), "Custom New Session… should open NewSessionSheetView")
+        app.navigationBars.buttons["Cancel"].tap()
+        XCTAssertTrue(createBtn.waitForNonExistence(timeout: 4), "NewSessionSheetView should dismiss on Cancel")
+
+        // 2. Active Bot filter chip -> tapping compose FAB directly creates & enters a new empty session in 1 tap (ZERO modal sheet!)
+        let verifierChip = app.buttons["sessions-filter-bot-verifier"]
+        XCTAssertTrue(ensureExists(verifierChip, timeout: 4), "Bot filter chip for Verifier should exist")
+        verifierChip.tap()
+
+        thumbComposeFab.tap()
+        let emptyState = app.descendants(matching: .any)["conversation-empty-state"]
+        XCTAssertTrue(
+            ensureExists(emptyState, timeout: 6),
+            "Tapping compose FAB with active Bot filter must 1-tap create and enter an empty session with zero modal sheet"
+        )
+        XCTAssertFalse(
+            app.buttons["new-session-create-button"].exists,
+            "1-tap Bot-filtered compose must NOT open NewSessionSheetView"
+        )
+
+        // 3. Focus composer in empty session -> explicit keyboard dismiss button appears -> 1-tap dismiss works
+        let composerInput = app.descendants(matching: .any)["conversation-composer-input"]
+        XCTAssertTrue(ensureExists(composerInput, timeout: 4), "UIKit-backed composer input should exist")
+        composerInput.tap()
+
+        let dismissKeyboardBtn = app.buttons["conversation-dismiss-keyboard-button"]
+        XCTAssertTrue(
+            ensureExists(dismissKeyboardBtn, timeout: 4),
+            "Explicit 1-tap dismiss-keyboard button must appear inside composer action row while focused"
+        )
+        dismissKeyboardBtn.tap()
+        XCTAssertTrue(
+            dismissKeyboardBtn.waitForNonExistence(timeout: 4),
+            "Tapping dismiss-keyboard button must dismiss keyboard focus"
+        )
+
+        // 4. Focus again and tap empty conversation canvas -> keyboard dismisses cleanly
+        composerInput.tap()
+        XCTAssertTrue(ensureExists(dismissKeyboardBtn, timeout: 4), "Dismiss button should reappear on refocus")
+        emptyState.tap()
+        XCTAssertTrue(
+            dismissKeyboardBtn.waitForNonExistence(timeout: 4),
+            "Tapping empty conversation canvas must dismiss keyboard focus"
+        )
+
+        // 5. Clipboard image paste via [+] menu & draft attachment persistence across back-navigation
+        //    Seed a valid 1x1 PNG onto the Simulator pasteboard, paste via [+] menu, navigate back, and re-enter!
+        let attachMenu = app.buttons["conversation-attach-button"]
+        XCTAssertTrue(ensureExists(attachMenu, timeout: 4), "Unified [+] menu should exist")
+
+        // First verify empty-clipboard feedback gracefully when pasteboard has no image
+        UIPasteboard.general.items = []
+        attachMenu.tap()
+        let pasteImageMenuBtn = app.buttons["composer-menu-paste-image"].waitForExistence(timeout: 2)
+            ? app.buttons["composer-menu-paste-image"]
+            : app.buttons["Paste Clipboard Image"]
+        XCTAssertTrue(ensureExists(pasteImageMenuBtn, timeout: 4), "Paste Clipboard Image entry should appear in [+] menu")
+        pasteImageMenuBtn.tap()
+
+        let feedbackBanner = app.descendants(matching: .any)["conversation-composer-feedback-banner"]
+        XCTAssertTrue(ensureExists(feedbackBanner, timeout: 4), "Empty clipboard paste should show clear feedback banner")
+
+        // Now place a PNG image on clipboard, paste via [+] menu -> verify pending attachment chip renders
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24))
+        let testImage = renderer.image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+        }
+        UIPasteboard.general.image = testImage
+
+        attachMenu.tap()
+        let pasteImageMenuBtn2 = app.buttons["composer-menu-paste-image"].waitForExistence(timeout: 2)
+            ? app.buttons["composer-menu-paste-image"]
+            : app.buttons["Paste Clipboard Image"]
+        XCTAssertTrue(ensureExists(pasteImageMenuBtn2, timeout: 4), "Paste Clipboard Image entry should appear in [+] menu")
+        pasteImageMenuBtn2.tap()
+
+        // On iOS 16+, reading a pasteboard populated by the XCUITest runner process may present a
+        // SpringBoard paste-permission alert localized to the Simulator's OS language (independent of `-nous-locale`).
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let pasteAlert = springboard.alerts.firstMatch
+        if pasteAlert.waitForExistence(timeout: 2.5) {
+            let localizedAllowLabels = ["Allow Paste", "允许粘贴", "允許貼上"]
+            if let matched = localizedAllowLabels
+                .map({ pasteAlert.buttons[$0] })
+                .first(where: { $0.exists && $0.isHittable }) {
+                matched.tap()
+            } else if pasteAlert.buttons.count >= 2 {
+                // iOS paste alert layout: button 0 = "Don't Allow Paste", button 1 = "Allow Paste"
+                pasteAlert.buttons.element(boundBy: 1).tap()
+            } else if pasteAlert.buttons.firstMatch.exists {
+                pasteAlert.buttons.firstMatch.tap()
+            }
+        }
+
+        let attachmentsStrip = app.descendants(matching: .any)["conversation-pending-attachments-strip"]
+        XCTAssertTrue(
+            ensureExists(attachmentsStrip, timeout: 6),
+            "Pasting a clipboard image must upload and render thumbnail preview chip in composer"
+        )
+
+        // Type draft text too, navigate back to Sessions, then re-enter the newly created session -> BOTH text & image must persist!
+        composerInput.tap()
+        composerInput.typeText("Keep draft image")
+        dismissKeyboardBtn.tap()
+
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(ensureExists(sessionsList, timeout: 5), "Should return to Sessions list")
+
+        let createdRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'session-row-sess_demo_'")).firstMatch
+        XCTAssertTrue(ensureExists(createdRow, timeout: 4), "Newly created session row should appear in Sessions list")
+        createdRow.tap()
+
+        XCTAssertTrue(
+            ensureExists(attachmentsStrip, timeout: 5),
+            "Uploaded draft image attachment MUST persist after leaving the session and returning"
+        )
+        let restoredDraft = (app.descendants(matching: .any)["conversation-composer-input"].value as? String) ?? ""
+        XCTAssertTrue(restoredDraft.contains("Keep draft image"), "Draft text must also persist alongside draft attachment")
+    }
 }

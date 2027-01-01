@@ -61,6 +61,7 @@ struct ConversationDetailView: View {
     @State private var inspectedToolCall: PairedToolCall? = nil
     @State private var showModelSwitcher = false
     @State private var showNewSessionSheet = false
+    @State private var isCreatingQuickSession = false
     @State private var showRenameSessionAlert = false
     @State private var renameSessionDraft: String = ""
     @State private var showSessionInspector = false
@@ -547,12 +548,41 @@ struct ConversationDetailView: View {
         composerBridge.appendQuotedText(quoted)
     }
 
+    private func dismissConversationKeyboard() {
+        if isFindFieldFocused {
+            isFindFieldFocused = false
+        }
+        if composerBridge.isFocused {
+            composerBridge.dismissFocus()
+        }
+    }
+
     private func presentSlashAction(_ action: ConversationSlashSheetRequest) {
         switch action {
         case .modelSwitcher:
             showModelSwitcher = true
         case .newSession:
-            showNewSessionSheet = true
+            if let target = SmartNewSessionPlanner.resolveInConversationNewSession(
+                session: session,
+                bots: store.snapshot.bots
+            ) {
+                guard !isCreatingQuickSession else { return }
+                Haptics.medium()
+                isCreatingQuickSession = true
+                Task {
+                    let ok = await store.startNewSession(
+                        botId: target.botId,
+                        projectId: target.projectId,
+                        workstreamId: target.workstreamId
+                    )
+                    isCreatingQuickSession = false
+                    if !ok {
+                        Haptics.error()
+                    }
+                }
+            } else {
+                showNewSessionSheet = true
+            }
         case .renameSession:
             renameSessionDraft = session?.title ?? ""
             showRenameSessionAlert = true
@@ -747,6 +777,9 @@ struct ConversationDetailView: View {
             topContentMargin: 7,
             bottomContentMargin: 25,
             accessibilityId: "conversation-scroll-view",
+            onBackgroundTapDismiss: {
+                dismissConversationKeyboard()
+            },
             onTriggerLoadMore: {
                 triggerLoadEarlierHistory(proxy: proxy, isManualTap: false)
             }
@@ -1156,8 +1189,12 @@ struct ConversationDetailView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(NousTheme.inkSecondary)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 72)
+        .frame(maxWidth: .infinity, minHeight: 220)
+        .padding(.vertical, 32)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            dismissConversationKeyboard()
+        }
     }
 
     private var emptyConversationView: some View {
@@ -1182,8 +1219,14 @@ struct ConversationDetailView: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: 280)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 64)
+        .frame(maxWidth: .infinity, minHeight: 220)
+        .padding(.vertical, 32)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            dismissConversationKeyboard()
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-empty-state")
     }
 
     // MARK: - Streamlined 3-Item Sticky Compact Status Bar

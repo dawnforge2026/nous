@@ -50,6 +50,8 @@ struct SessionsListView: View {
     @State private var inspectedSearchWorkstream: (workstreamId: String, docSlug: String?)? = nil
 
     @State private var showNewSessionSheet = false
+    @State private var newSessionSheetInitialBotId: String? = nil
+    @State private var isCreatingQuickSession = false
     @State private var selectedRace: SessionRaceRecord? = nil
     @State private var renamingSession: SessionSummary? = nil
     @State private var renameDraft: String = ""
@@ -63,6 +65,47 @@ struct SessionsListView: View {
 
     private var botsById: [String: BotSummary] {
         Dictionary(store.snapshot.bots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var filterContext: SmartNewSessionPlanner.SessionFilterContext {
+        switch selectedFilter {
+        case .all: return .all
+        case .active: return .active
+        case .archived: return .archived
+        case .bot(let botId): return .bot(botId)
+        }
+    }
+
+    private var composeAction: SmartNewSessionPlanner.ComposeAction {
+        SmartNewSessionPlanner.resolveComposeAction(
+            filter: filterContext,
+            bots: store.snapshot.bots,
+            lastCreatedBotId: store.lastCreatedBotId
+        )
+    }
+
+    private func quickCreateSession(botId: String) {
+        guard !isCreatingQuickSession else { return }
+        Haptics.medium()
+        isCreatingQuickSession = true
+        Task {
+            let ok = await store.startNewSession(botId: botId)
+            isCreatingQuickSession = false
+            if !ok {
+                Haptics.error()
+            }
+        }
+    }
+
+    private func openCustomNewSessionSheet(preferredBotId: String? = nil) {
+        Haptics.light()
+        newSessionSheetInitialBotId = preferredBotId
+            ?? SmartNewSessionPlanner.preferredInitialBotId(
+                filter: filterContext,
+                bots: store.snapshot.bots,
+                lastCreatedBotId: store.lastCreatedBotId
+            )
+        showNewSessionSheet = true
     }
 
     /// Single-pass O(N) filter & section partitioner (eliminates repeated chained filters/sorts).
@@ -231,16 +274,7 @@ struct SessionsListView: View {
         .toolbar {
             if !useInlineNavigationDestination {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Haptics.light()
-                        showNewSessionSheet = true
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                    }
-                    .accessibilityLabel(L10n.t("New Session", "新建会话"))
-                    .accessibilityIdentifier("sessions-new-button")
+                    toolbarComposeControl
                 }
             }
         }
@@ -284,8 +318,18 @@ struct SessionsListView: View {
         .refreshable {
             await store.refreshActiveHub()
         }
-        .sheet(isPresented: $showNewSessionSheet) {
-            NewSessionSheetView(store: store)
+        .sheet(isPresented: $showNewSessionSheet, onDismiss: {
+            newSessionSheetInitialBotId = nil
+        }) {
+            NewSessionSheetView(
+                store: store,
+                initialBotId: newSessionSheetInitialBotId
+                    ?? SmartNewSessionPlanner.preferredInitialBotId(
+                        filter: filterContext,
+                        bots: store.snapshot.bots,
+                        lastCreatedBotId: store.lastCreatedBotId
+                    )
+            )
         }
         .sheet(item: $selectedRace) { race in
             RaceArenaSheetView(store: store, initialRace: race)
@@ -414,19 +458,7 @@ struct SessionsListView: View {
                 .fill(Color.white.opacity(0.24))
                 .frame(width: 1, height: 22)
 
-            Button {
-                Haptics.light()
-                showNewSessionSheet = true
-            } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(NousTheme.primaryButtonFg)
-                    .frame(minWidth: 46, minHeight: 48)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(CalmPressButtonStyle())
-            .accessibilityLabel(L10n.t("Quick New Session", "快速新建会话"))
-            .accessibilityIdentifier("sessions-thumb-compose-fab")
+            thumbZoneComposeControl
         }
         .background(NousTheme.primaryButtonBg, in: Capsule())
         .overlay(
@@ -436,6 +468,211 @@ struct SessionsListView: View {
         .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 5)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sessions-thumb-fab-capsule")
+    }
+
+    @ViewBuilder
+    private var thumbZoneComposeControl: some View {
+        switch composeAction {
+        case .directCreate(let botId):
+            Button {
+                quickCreateSession(botId: botId)
+            } label: {
+                thumbComposeIconLabel
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .disabled(isCreatingQuickSession)
+            .contextMenu {
+                Button {
+                    openCustomNewSessionSheet(preferredBotId: botId)
+                } label: {
+                    Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
+                }
+                .accessibilityIdentifier("sessions-quick-new-custom")
+            }
+            .accessibilityLabel(L10n.t("Quick New Session", "快速新建会话"))
+            .accessibilityIdentifier("sessions-thumb-compose-fab")
+
+        case .showBotMenu(let orderedBots):
+            Menu {
+                quickBotMenuContent(orderedBots: orderedBots)
+            } label: {
+                thumbComposeIconLabel
+            }
+            .disabled(isCreatingQuickSession)
+            .accessibilityLabel(L10n.t("Quick New Session", "快速新建会话"))
+            .accessibilityIdentifier("sessions-thumb-compose-fab")
+
+        case .openCustomSheet(let initialBotId):
+            Button {
+                openCustomNewSessionSheet(preferredBotId: initialBotId)
+            } label: {
+                thumbComposeIconLabel
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .accessibilityLabel(L10n.t("Quick New Session", "快速新建会话"))
+            .accessibilityIdentifier("sessions-thumb-compose-fab")
+        }
+    }
+
+    private var thumbComposeIconLabel: some View {
+        Group {
+            if isCreatingQuickSession {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(NousTheme.primaryButtonFg)
+            } else {
+                Image(systemName: "square.and.pencil")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NousTheme.primaryButtonFg)
+            }
+        }
+        .frame(minWidth: 46, minHeight: 48)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var toolbarComposeControl: some View {
+        switch composeAction {
+        case .directCreate(let botId):
+            Button {
+                quickCreateSession(botId: botId)
+            } label: {
+                toolbarComposeIconLabel
+            }
+            .disabled(isCreatingQuickSession)
+            .contextMenu {
+                Button {
+                    openCustomNewSessionSheet(preferredBotId: botId)
+                } label: {
+                    Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
+                }
+                .accessibilityIdentifier("sessions-quick-new-custom")
+            }
+            .accessibilityLabel(L10n.t("New Session", "新建会话"))
+            .accessibilityIdentifier("sessions-new-button")
+
+        case .showBotMenu(let orderedBots):
+            Menu {
+                quickBotMenuContent(orderedBots: orderedBots)
+            } label: {
+                toolbarComposeIconLabel
+            }
+            .disabled(isCreatingQuickSession)
+            .accessibilityLabel(L10n.t("New Session", "新建会话"))
+            .accessibilityIdentifier("sessions-new-button")
+
+        case .openCustomSheet(let initialBotId):
+            Button {
+                openCustomNewSessionSheet(preferredBotId: initialBotId)
+            } label: {
+                toolbarComposeIconLabel
+            }
+            .accessibilityLabel(L10n.t("New Session", "新建会话"))
+            .accessibilityIdentifier("sessions-new-button")
+        }
+    }
+
+    private var toolbarComposeIconLabel: some View {
+        Group {
+            if isCreatingQuickSession {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(NousTheme.accent)
+            } else {
+                Image(systemName: "square.and.pencil")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func quickBotMenuContent(orderedBots: [BotSummary]) -> some View {
+        Section(L10n.t("Start Session With", "选择智能体直接新建")) {
+            ForEach(orderedBots) { bot in
+                Button {
+                    quickCreateSession(botId: bot.id)
+                } label: {
+                    Label(
+                        bot.name,
+                        systemImage: bot.id == store.lastCreatedBotId ? "sparkles" : "bubble.left.and.bubble.right"
+                    )
+                }
+                .accessibilityIdentifier("sessions-quick-new-bot-\(bot.slug)")
+            }
+        }
+        Divider()
+        Button {
+            openCustomNewSessionSheet()
+        } label: {
+            Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
+        }
+        .accessibilityIdentifier("sessions-quick-new-custom")
+    }
+
+    @ViewBuilder
+    private var smartEmptyStateNewSessionControl: some View {
+        switch composeAction {
+        case .directCreate(let botId):
+            Button {
+                quickCreateSession(botId: botId)
+            } label: {
+                HStack(spacing: 6) {
+                    if isCreatingQuickSession {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(NousTheme.primaryButtonFg)
+                    } else {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    Text(L10n.t("New Session", "新建会话"))
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(NousTheme.primaryButtonBg)
+            .disabled(isCreatingQuickSession)
+            .contextMenu {
+                Button {
+                    openCustomNewSessionSheet(preferredBotId: botId)
+                } label: {
+                    Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
+                }
+            }
+            .accessibilityIdentifier("sessions-empty-new-session-button")
+
+        case .showBotMenu(let orderedBots):
+            Menu {
+                quickBotMenuContent(orderedBots: orderedBots)
+            } label: {
+                HStack(spacing: 6) {
+                    if isCreatingQuickSession {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(NousTheme.primaryButtonFg)
+                    } else {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    Text(L10n.t("New Session", "新建会话"))
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(NousTheme.primaryButtonBg)
+            .disabled(isCreatingQuickSession)
+            .accessibilityIdentifier("sessions-empty-new-session-button")
+
+        case .openCustomSheet(let initialBotId):
+            Button {
+                openCustomNewSessionSheet(preferredBotId: initialBotId)
+            } label: {
+                Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(NousTheme.primaryButtonBg)
+            .accessibilityIdentifier("sessions-empty-new-session-button")
+        }
     }
 
     // MARK: - Actionable Needs You Banner
@@ -571,15 +808,7 @@ struct SessionsListView: View {
                         .buttonStyle(.bordered)
                         .tint(NousTheme.accent)
 
-                        Button {
-                            Haptics.medium()
-                            showNewSessionSheet = true
-                        } label: {
-                            Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(NousTheme.primaryButtonBg)
+                        smartEmptyStateNewSessionControl
                     }
                     .padding(.top, 4)
 
@@ -609,15 +838,7 @@ struct SessionsListView: View {
                         .buttonStyle(.bordered)
                         .tint(NousTheme.accent)
 
-                        Button {
-                            Haptics.medium()
-                            showNewSessionSheet = true
-                        } label: {
-                            Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(NousTheme.primaryButtonBg)
+                        smartEmptyStateNewSessionControl
                     }
                     .padding(.top, 4)
 
@@ -642,16 +863,8 @@ struct SessionsListView: View {
                     .font(.footnote)
                     .foregroundStyle(NousTheme.inkSecondary)
                     .multilineTextAlignment(.center)
-                    Button {
-                        Haptics.medium()
-                        showNewSessionSheet = true
-                    } label: {
-                        Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(NousTheme.primaryButtonBg)
-                    .padding(.top, 4)
+                    smartEmptyStateNewSessionControl
+                        .padding(.top, 4)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -1210,7 +1423,7 @@ struct NewSessionSheetView: View {
                         }
                         .padding(.vertical, 4)
                     } else {
-                        ForEach(store.snapshot.bots) { bot in
+                        ForEach(store.orderedBotsForNewSession) { bot in
                             let isSelected = (selectedBot?.id == bot.id)
                             Button {
                                 Haptics.selection()
@@ -1330,6 +1543,8 @@ struct NewSessionSheetView: View {
             }
             .onAppear {
                 let preferredBot = initialBotId.flatMap { bid in
+                    store.snapshot.bots.first(where: { $0.id == bid })
+                } ?? store.lastCreatedBotId.flatMap { bid in
                     store.snapshot.bots.first(where: { $0.id == bid })
                 } ?? store.snapshot.bots.first
                 if let bot = preferredBot {
