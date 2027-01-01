@@ -139,15 +139,58 @@ async function verifyWorkflowsYamlAndStructure() {
     assert(job, `ci.yml must define '${jobId}' job`);
     assert(typeof job["timeout-minutes"] === "number" && job["timeout-minutes"] > 0, `ci.yml '${jobId}' must set timeout-minutes`);
     const steps = job.steps ?? [];
-    const testStep = steps.find((s) => typeof s.run === "string" && s.run.includes("test"));
-    assert(testStep, `ci.yml job '${jobId}' must have a test step`);
+    const testStep = steps.find(
+      (s) => typeof s.run === "string" && s.run.includes("scripts/run-workspace-tests-collect-all.mjs"),
+    );
+    assert(testStep, `ci.yml job '${jobId}' must invoke scripts/run-workspace-tests-collect-all.mjs`);
     assert(
-      testStep.run.includes("pnpm -r --workspace-concurrency=1 --if-present test --maxWorkers=2"),
-      `ci.yml job '${jobId}' must bound workspace concurrency & vitest workers`,
+      /\bnode\s+scripts\/run-workspace-tests-collect-all\.mjs\b/.test(testStep.run) &&
+        /--max-workers(?:=|\s+)2\b/.test(testStep.run),
+      `ci.yml job '${jobId}' must run collect-all runner with bounded vitest workers (--max-workers 2)`,
     );
     const hasTypecheck = steps.some((s) => typeof s.run === "string" && s.run.includes("pnpm typecheck"));
     assert(!hasTypecheck, `ci.yml ${jobId} must not run redundant pnpm typecheck`);
   }
+
+  // Verify scripts/run-workspace-tests-collect-all.mjs bounds workspace concurrency to 1 and forwards --maxWorkers
+  const collectAllRunnerPath = join(REPO_ROOT, "scripts", "run-workspace-tests-collect-all.mjs");
+  assert(existsSync(collectAllRunnerPath), "scripts/run-workspace-tests-collect-all.mjs must exist");
+  const collectAllRunnerRaw = readFileSync(collectAllRunnerPath, "utf8");
+  assert(
+    collectAllRunnerRaw.includes("--maxWorkers=${opts.maxWorkers}"),
+    "scripts/run-workspace-tests-collect-all.mjs must forward bounded --maxWorkers to pnpm test",
+  );
+  const { parseCliArgs: parseCollectAllArgs, runWorkspaceTestsCollectAll } = await import(
+    pathToFileURL(collectAllRunnerPath).href
+  );
+  assertEqual(
+    parseCollectAllArgs(["--max-workers", "2"]).maxWorkers,
+    2,
+    "collect-all runner must parse --max-workers 2",
+  );
+  let activeWorkspaces = 0;
+  let peakWorkspaceConcurrency = 0;
+  const seenMaxWorkers = [];
+  const collectAllCheck = await runWorkspaceTestsCollectAll({
+    workspaces: [
+      { name: "@nous/check-a", dir: "packages/check-a" },
+      { name: "@nous/check-b", dir: "packages/check-b" },
+    ],
+    cwd: REPO_ROOT,
+    maxWorkers: 2,
+    quiet: true,
+    runOne: async (_ws, runOpts) => {
+      activeWorkspaces += 1;
+      peakWorkspaceConcurrency = Math.max(peakWorkspaceConcurrency, activeWorkspaces);
+      seenMaxWorkers.push(runOpts.maxWorkers);
+      await new Promise((resolveTick) => setImmediate(resolveTick));
+      activeWorkspaces -= 1;
+      return { exitCode: 0, signal: null, durationMs: 1, output: "" };
+    },
+  });
+  assert(collectAllCheck.ok, "collect-all runner sequential concurrency check must succeed");
+  assertEqual(peakWorkspaceConcurrency, 1, "collect-all runner must bound workspace concurrency to 1");
+  assertEqual(seenMaxWorkers.join(","), "2,2", "collect-all runner must forward maxWorkers=2 to every workspace");
 
   // ci-gate validation
   const ciGateJob = ciDoc.jobs?.["ci-gate"];
