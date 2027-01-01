@@ -12,7 +12,9 @@ import {
   pairRelayPeer,
   revokeClientDevice,
   revokeRelayPeer,
+  updateClientDevice,
   updateProviderQuotaPolicy,
+  updateRelayPeer,
   type ClientDeviceRecord,
   type HubHookRecord,
   type HubHookRunRecord,
@@ -34,6 +36,7 @@ import {
 } from "../../lib/tauri-bridge.js";
 import { useConfirm } from "../../components/ConfirmDialog.js";
 import {
+  computeToggledAdminScopes,
   detectNewlyPairedDevice,
   formatGlobalShortcutLabel,
   formatKeyboardEventToShortcutSpec,
@@ -100,6 +103,7 @@ export function useSettingsHubData({
   const [relayPeers, setRelayPeers] = useState<RelayPeerRecord[]>(() => initialRelayPeers ?? []);
   const [relayLoading, setRelayLoading] = useState(false);
   const [relayRevokingId, setRelayRevokingId] = useState<string | null>(null);
+  const [relayUpdatingAdminId, setRelayUpdatingAdminId] = useState<string | null>(null);
   const [showPairPeerForm, setShowPairPeerForm] = useState(false);
   const [pairLabelDraft, setPairLabelDraft] = useState("");
   const [pairKeyDraft, setPairKeyDraft] = useState("");
@@ -110,6 +114,8 @@ export function useSettingsHubData({
   );
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [deviceRevokingId, setDeviceRevokingId] = useState<string | null>(null);
+  const [deviceUpdatingAdminId, setDeviceUpdatingAdminId] = useState<string | null>(null);
+  const [pairingGrantAdmin, setPairingGrantAdmin] = useState(false);
   const [pairingTicket, setPairingTicket] = useState<PairingTicketResponse | null>(null);
   const [pairingTicketBusy, setPairingTicketBusy] = useState(false);
   const [pairingSecondsLeft, setPairingSecondsLeft] = useState<number>(0);
@@ -159,11 +165,13 @@ export function useSettingsHubData({
     setPairingSecondsLeft(0);
     setPairingUriCopied(false);
     setPairingTicketBusy(false);
+    setPairingGrantAdmin(false);
     pairingBaselineDeviceIdsRef.current = new Set();
 
     setClientDevices([]);
     setDevicesLoading(false);
     setDeviceRevokingId(null);
+    setDeviceUpdatingAdminId(null);
 
     setHooksList([]);
     setHookRuns([]);
@@ -173,6 +181,7 @@ export function useSettingsHubData({
     setRelayPeers([]);
     setRelayLoading(false);
     setRelayRevokingId(null);
+    setRelayUpdatingAdminId(null);
     setShowPairPeerForm(false);
     setPairLabelDraft("");
     setPairKeyDraft("");
@@ -448,7 +457,8 @@ export function useSettingsHubData({
       const baseline = new Set(
         clientDevicesRef.current.filter((d) => d.status === "active").map((d) => d.deviceId),
       );
-      const ticketRes = await createDevicePairingTicket(targetHubUrl, { ttlSec: 60 });
+      const scopes = pairingGrantAdmin ? ["full", "admin"] : ["full"];
+      const ticketRes = await createDevicePairingTicket(targetHubUrl, { ttlSec: 60, scopes });
       if (seq !== pairingTicketSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
       pairingBaselineDeviceIdsRef.current = baseline;
       setPairingTicket(ticketRes);
@@ -458,6 +468,44 @@ export function useSettingsHubData({
     } finally {
       if (seq === pairingTicketSeqRef.current && hubUrlRef.current === targetHubUrl) {
         setPairingTicketBusy(false);
+      }
+    }
+  }
+
+  async function handleToggleClientDeviceAdmin(device: ClientDeviceRecord) {
+    const targetHubUrl = hubUrl;
+    const { hasAdmin, nextScopes } = computeToggledAdminScopes(device.scopes);
+    const ok = await confirm({
+      title: hasAdmin
+        ? `撤销设备「${device.label}」的 Admin 权限？`
+        : `授予设备「${device.label}」Admin 权限？`,
+      description: hasAdmin
+        ? "撤销后该设备将无法执行 CLI 升级、配对管理或 Hub 生命周期操作，仅保留常规会话权限。"
+        : "授予 Admin 权限后，该设备可执行 CLI 升级、配对管理与 Hub 生命周期操作，请仅对受信任的本人设备开启。",
+      detail: `${device.deviceId} · scopes: ${nextScopes.join(", ")}`,
+      confirmLabel: hasAdmin ? "确认撤销 (Revoke Admin)" : "确认授予 (Grant Admin)",
+      variant: hasAdmin ? "default" : "danger",
+    });
+    if (!ok || hubUrlRef.current !== targetHubUrl) return;
+    setDeviceUpdatingAdminId(device.deviceId);
+    try {
+      const res = await updateClientDevice(targetHubUrl, device.deviceId, { scopes: nextScopes });
+      if (hubUrlRef.current !== targetHubUrl) return;
+      setClientDevices((prev) =>
+        prev.map((d) => (d.deviceId === res.device.deviceId ? res.device : d)),
+      );
+      toast.success(
+        hasAdmin
+          ? `已撤销设备「${device.label}」的 Admin 权限`
+          : `已授予设备「${device.label}」Admin 权限`,
+      );
+      await refreshClientDevices();
+    } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
+      toast.error(err instanceof Error ? err.message : "更新设备权限失败");
+    } finally {
+      if (hubUrlRef.current === targetHubUrl) {
+        setDeviceUpdatingAdminId(null);
       }
     }
   }
@@ -513,6 +561,43 @@ export function useSettingsHubData({
     } finally {
       if (hubUrlRef.current === targetHubUrl) {
         setPairingPeer(false);
+      }
+    }
+  }
+
+  async function handleToggleRelayPeerAdmin(peer: RelayPeerRecord) {
+    const targetHubUrl = hubUrl;
+    const { hasAdmin, nextScopes } = computeToggledAdminScopes(peer.scopes);
+    const ok = await confirm({
+      title: hasAdmin
+        ? `撤销远端设备「${peer.label}」的 Admin 权限？`
+        : `授予远端设备「${peer.label}」Admin 权限？`,
+      description: hasAdmin
+        ? "撤销后该 E2EE 中继节点将无法执行 CLI 升级、配对管理或 Hub 生命周期操作。"
+        : "授予 Admin 权限后，该 E2EE 中继节点可执行 CLI 升级、配对管理与 Hub 生命周期操作，请仅对受信任的本人设备开启。",
+      detail: `${peer.peerId} · scopes: ${nextScopes.join(", ")}`,
+      confirmLabel: hasAdmin ? "确认撤销 (Revoke Admin)" : "确认授予 (Grant Admin)",
+      variant: hasAdmin ? "default" : "danger",
+    });
+    if (!ok || hubUrlRef.current !== targetHubUrl) return;
+    setRelayUpdatingAdminId(peer.peerId);
+    try {
+      const res = await updateRelayPeer(targetHubUrl, peer.peerId, { scopes: nextScopes });
+      if (hubUrlRef.current !== targetHubUrl) return;
+      setRelayPeers((prev) =>
+        prev.map((p) => (p.peerId === res.peer.peerId ? res.peer : p)),
+      );
+      toast.success(
+        hasAdmin
+          ? `已撤销远端设备 "${peer.label}" 的 Admin 权限`
+          : `已授予远端设备 "${peer.label}" Admin 权限`,
+      );
+    } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
+      toast.error(err instanceof Error ? err.message : "更新远端设备权限失败");
+    } finally {
+      if (hubUrlRef.current === targetHubUrl) {
+        setRelayUpdatingAdminId(null);
       }
     }
   }
@@ -717,6 +802,7 @@ export function useSettingsHubData({
     relayPeers,
     relayLoading,
     relayRevokingId,
+    relayUpdatingAdminId,
     showPairPeerForm,
     setShowPairPeerForm,
     pairLabelDraft,
@@ -727,6 +813,9 @@ export function useSettingsHubData({
     clientDevices,
     devicesLoading,
     deviceRevokingId,
+    deviceUpdatingAdminId,
+    pairingGrantAdmin,
+    setPairingGrantAdmin,
     pairingTicket,
     setPairingTicket,
     pairingTicketBusy,
@@ -737,8 +826,10 @@ export function useSettingsHubData({
     refreshRelayState,
     refreshClientDevices,
     handleGeneratePairingTicket,
+    handleToggleClientDeviceAdmin,
     handleRevokeClientDevice,
     handlePairRelayPeer,
+    handleToggleRelayPeerAdmin,
     handleRevokeRelayPeer,
     handleToggleClaudeOAuthManualCheck,
     handleToggleAutostart,

@@ -1619,7 +1619,7 @@ export class HubServer {
           authorized: true,
           kind: "device",
           peerId: peer.peerId,
-          scopes: ["full"],
+          scopes: peer.scopes && peer.scopes.length > 0 ? peer.scopes : ["full"],
         };
       }
       return { authorized: false, kind: "none", scopes: [] };

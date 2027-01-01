@@ -54,6 +54,7 @@ describe("@nous/cli Wave 3B: `nous hooks` and `nous relay` commands", () => {
       "identity",
       "peers",
       "pair-peer",
+      "update-peer",
       "revoke",
       "proxy",
       "server",

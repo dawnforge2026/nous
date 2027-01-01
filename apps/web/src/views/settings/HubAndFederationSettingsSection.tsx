@@ -9,6 +9,8 @@ import {
   QrCode,
   RefreshCw,
   Server,
+  Shield,
+  ShieldOff,
   Smartphone,
   Trash2,
   Wifi,
@@ -24,6 +26,7 @@ import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
 import { FederationDashboardPanel } from "../../components/FederationDashboardPanel.js";
 import { HubMaintenancePanel } from "../../components/HubMaintenancePanel.js";
 import { QrCodeSvg } from "../../components/QrCodeSvg.js";
+import { getScopeBadgeClass, normalizePeerScopes } from "./helpers.js";
 
 export interface HubAndFederationSettingsSectionProps {
   hubUrl: string;
@@ -40,6 +43,8 @@ export interface HubAndFederationSettingsSectionProps {
   clientDevices: ClientDeviceRecord[];
   devicesLoading: boolean;
   deviceRevokingId: string | null;
+  deviceUpdatingAdminId: string | null;
+  pairingGrantAdmin: boolean;
   pairingTicket: PairingTicketResponse | null;
   pairingTicketBusy: boolean;
   pairingSecondsLeft: number;
@@ -50,10 +55,12 @@ export interface HubAndFederationSettingsSectionProps {
   onToggleAddBookmark: () => void;
   onConnectSavedHub: (bookmark: SavedHubBookmark) => Promise<void>;
   onRemoveBookmark: (bookmark: SavedHubBookmark) => void | Promise<void>;
+  onChangePairingGrantAdmin: (grantAdmin: boolean) => void;
   onGeneratePairingTicket: () => void | Promise<void>;
   onRefreshClientDevices: () => void | Promise<void>;
   onClosePairingTicket: () => void;
   onCopyPairingUri: (uri: string) => void | Promise<void>;
+  onToggleClientDeviceAdmin: (device: ClientDeviceRecord) => void | Promise<void>;
   onRevokeClientDevice: (device: ClientDeviceRecord) => void | Promise<void>;
   onOpenSession?: (sessionId: string) => void;
 }
@@ -73,6 +80,8 @@ export function HubAndFederationSettingsSection({
   clientDevices,
   devicesLoading,
   deviceRevokingId,
+  deviceUpdatingAdminId,
+  pairingGrantAdmin,
   pairingTicket,
   pairingTicketBusy,
   pairingSecondsLeft,
@@ -83,10 +92,12 @@ export function HubAndFederationSettingsSection({
   onToggleAddBookmark,
   onConnectSavedHub,
   onRemoveBookmark,
+  onChangePairingGrantAdmin,
   onGeneratePairingTicket,
   onRefreshClientDevices,
   onClosePairingTicket,
   onCopyPairingUri,
+  onToggleClientDeviceAdmin,
   onRevokeClientDevice,
   onOpenSession,
 }: HubAndFederationSettingsSectionProps) {
@@ -287,6 +298,47 @@ export function HubAndFederationSettingsSection({
             通过 60 秒一次性 Ed25519 二维码凭据配对原生移动端客户端。每台设备拥有独立作用域凭据，支持随时即时吊销。
           </div>
 
+          <label
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: 8,
+              padding: "8px 10px",
+              borderRadius: "var(--radius-sm)",
+              border: pairingGrantAdmin
+                ? "1px solid color-mix(in srgb, var(--status-warn) 45%, var(--border-hairline))"
+                : "1px solid var(--border-hairline)",
+              background: pairingGrantAdmin ? "var(--status-warn-bg)" : "var(--bg-subtle)",
+              cursor: "pointer",
+              fontSize: 12,
+            }}
+          >
+            <input
+              type="checkbox"
+              data-testid="pairing-grant-admin-toggle"
+              checked={pairingGrantAdmin}
+              onChange={(e) => onChangePairingGrantAdmin(e.target.checked)}
+              style={{ marginTop: 2, accentColor: "var(--accent-primary)", cursor: "pointer" }}
+            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontWeight: 600 }}>
+                <span>Grant Admin Scope（授予管理员权限）</span>
+                <span className={`ui-badge mono ${pairingGrantAdmin ? "ui-badge-warn" : ""}`}>
+                  {pairingGrantAdmin ? "full + admin" : "full"}
+                </span>
+              </div>
+              <div
+                style={{
+                  fontSize: 11.5,
+                  lineHeight: 1.45,
+                  color: pairingGrantAdmin ? "var(--status-warn)" : "var(--text-muted)",
+                }}
+              >
+                默认关闭（仅 <code className="mono">full</code> 会话权限）。开启后允许该设备执行 CLI 升级、设备配对与 Hub 生命周期操作。
+              </div>
+            </div>
+          </label>
+
           {pairingTicket && (() => {
             const pairingUri = encodePairingUri(pairingTicket.qrPayload);
             const hasRelay = Boolean(pairingTicket.qrPayload.relay);
@@ -437,62 +489,96 @@ export function HubAndFederationSettingsSection({
               data-testid="mobile-devices-list"
               style={{ display: "flex", flexDirection: "column", gap: 6 }}
             >
-              {clientDevices.map((dev) => (
-                <div
-                  key={dev.deviceId}
-                  data-testid={`mobile-device-row-${dev.deviceId}`}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    padding: "8px 10px",
-                    borderRadius: "var(--radius-sm)",
-                    border: "1px solid var(--border-hairline)",
-                    fontSize: 12,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <strong>{dev.label}</strong>
-                      <span className="ui-badge mono">{dev.platform}</span>
-                      <span
-                        data-testid={`mobile-device-status-${dev.deviceId}`}
-                        data-status={dev.status}
-                        className={`ui-badge mono ${dev.status === "active" ? "ui-badge-ok" : ""}`}
-                      >
-                        {dev.status === "active" ? "活跃" : "已吊销"}
-                      </span>
-                      <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {dev.deviceId}
-                      </code>
+              {clientDevices.map((dev) => {
+                const scopes = normalizePeerScopes(dev.scopes);
+                const hasAdmin = scopes.includes("admin");
+                const isBusy =
+                  deviceRevokingId === dev.deviceId || deviceUpdatingAdminId === dev.deviceId;
+                return (
+                  <div
+                    key={dev.deviceId}
+                    data-testid={`mobile-device-row-${dev.deviceId}`}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "8px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border-hairline)",
+                      fontSize: 12,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <strong>{dev.label}</strong>
+                        <span className="ui-badge mono">{dev.platform}</span>
+                        <span
+                          data-testid={`mobile-device-status-${dev.deviceId}`}
+                          data-status={dev.status}
+                          className={`ui-badge mono ${dev.status === "active" ? "ui-badge-ok" : ""}`}
+                        >
+                          {dev.status === "active" ? "活跃" : "已吊销"}
+                        </span>
+                        <span
+                          data-testid={`device-scopes-${dev.deviceId}`}
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}
+                        >
+                          {scopes.map((scope) => (
+                            <span key={scope} className={getScopeBadgeClass(scope)}>
+                              {scope}
+                            </span>
+                          ))}
+                        </span>
+                        <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {dev.deviceId}
+                        </code>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        最近活跃：
+                        {dev.lastSeenAt
+                          ? new Date(dev.lastSeenAt).toLocaleString()
+                          : "从未上线"}
+                      </div>
                     </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                      最近活跃：
-                      {dev.lastSeenAt
-                        ? new Date(dev.lastSeenAt).toLocaleString()
-                        : "从未上线"}
-                    </div>
+                    {dev.status === "active" && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          data-testid={`device-toggle-admin-${dev.deviceId}`}
+                          className="ui-btn ui-btn-subtle ui-btn-xs"
+                          disabled={isBusy}
+                          onClick={() => void onToggleClientDeviceAdmin(dev)}
+                        >
+                          {deviceUpdatingAdminId === dev.deviceId ? (
+                            <Loader2 size={12} className="nous-spin" />
+                          ) : hasAdmin ? (
+                            <ShieldOff size={12} />
+                          ) : (
+                            <Shield size={12} />
+                          )}
+                          <span>{hasAdmin ? "Revoke Admin" : "Grant Admin"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`revoke-device-btn-${dev.deviceId}`}
+                          className="ui-btn ui-btn-subtle ui-btn-xs"
+                          disabled={isBusy}
+                          onClick={() => void onRevokeClientDevice(dev)}
+                        >
+                          {deviceRevokingId === dev.deviceId ? (
+                            <Loader2 size={12} className="nous-spin" />
+                          ) : (
+                            <Trash2 size={12} />
+                          )}
+                          <span>吊销</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {dev.status === "active" && (
-                    <button
-                      type="button"
-                      data-testid={`revoke-device-btn-${dev.deviceId}`}
-                      className="ui-btn ui-btn-subtle ui-btn-xs"
-                      disabled={deviceRevokingId === dev.deviceId}
-                      onClick={() => void onRevokeClientDevice(dev)}
-                    >
-                      {deviceRevokingId === dev.deviceId ? (
-                        <Loader2 size={12} className="nous-spin" />
-                      ) : (
-                        <Trash2 size={12} />
-                      )}
-                      <span>吊销</span>
-                    </button>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

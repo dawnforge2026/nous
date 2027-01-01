@@ -287,6 +287,7 @@ describe("RelayTunnelService conditional inner gzip compression", () => {
       label: "E2E Gzip Peer",
       publicKeyPem: peerId.publicKeyPem,
       fingerprint: peerId.fingerprint,
+      scopes: ["full"],
       status: "active",
       pairedAt: Date.now(),
       lastSeenAt: null,

@@ -34,8 +34,9 @@ import { applyMigrationV43 } from "./migrations/v43-knowledge-v2-reflection-attr
 import { applyMigrationV44 } from "./migrations/v44-provider-quota-snapshots.js";
 import { applyMigrationV45 } from "./migrations/v45-wakeup-sync-triggers.js";
 import { applyMigrationV46 } from "./migrations/v46-permission-mode.js";
+import { applyMigrationV47 } from "./migrations/v47-relay-peer-scopes.js";
 
-export const SCHEMA_VERSION = 46;
+export const SCHEMA_VERSION = 47;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -959,6 +960,8 @@ export class CoreDatabase {
     if (prevSchemaVersion < 45) applyMigrationV45(this.db);
     // Idempotent v46 migration: sessions.{permission_mode,owner_locked_readonly} zero-downtime ALTER TABLE columns
     if (prevSchemaVersion < 46) applyMigrationV46(this.db);
+    // Idempotent v47 migration: relay_peers.scopes_json for opt-in E2EE relay peer scopes
+    if (prevSchemaVersion < 47) applyMigrationV47(this.db);
 
     if (prevSchemaVersion < SCHEMA_VERSION) {
       this.db

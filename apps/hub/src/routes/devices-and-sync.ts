@@ -400,6 +400,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
         label: input.label,
         publicKeyPem: input.publicKeyPem,
         fingerprint: verified.fingerprint,
+        scopes: entry.scopes,
         pairedAt: now,
       });
     }

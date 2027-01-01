@@ -594,6 +594,8 @@ export function SettingsView({
               clientDevices={hubData.clientDevices}
               devicesLoading={hubData.devicesLoading}
               deviceRevokingId={hubData.deviceRevokingId}
+              deviceUpdatingAdminId={hubData.deviceUpdatingAdminId}
+              pairingGrantAdmin={hubData.pairingGrantAdmin}
               pairingTicket={hubData.pairingTicket}
               pairingTicketBusy={hubData.pairingTicketBusy}
               pairingSecondsLeft={hubData.pairingSecondsLeft}
@@ -608,10 +610,12 @@ export function SettingsView({
               }}
               onConnectSavedHub={onConnectSavedHub}
               onRemoveBookmark={handleRemoveBookmark}
+              onChangePairingGrantAdmin={hubData.setPairingGrantAdmin}
               onGeneratePairingTicket={hubData.handleGeneratePairingTicket}
               onRefreshClientDevices={() => hubData.refreshClientDevices()}
               onClosePairingTicket={() => hubData.setPairingTicket(null)}
               onCopyPairingUri={handleCopyPairingUri}
+              onToggleClientDeviceAdmin={hubData.handleToggleClientDeviceAdmin}
               onRevokeClientDevice={hubData.handleRevokeClientDevice}
               onOpenSession={onOpenSession}
             />
@@ -681,6 +685,7 @@ export function SettingsView({
               relayPeers={hubData.relayPeers}
               relayLoading={hubData.relayLoading}
               relayRevokingId={hubData.relayRevokingId}
+              relayUpdatingAdminId={hubData.relayUpdatingAdminId}
               showPairPeerForm={hubData.showPairPeerForm}
               pairLabelDraft={hubData.pairLabelDraft}
               pairKeyDraft={hubData.pairKeyDraft}
@@ -691,6 +696,7 @@ export function SettingsView({
               onChangePairKeyDraft={hubData.setPairKeyDraft}
               onPairRelayPeer={hubData.handlePairRelayPeer}
               onRefreshRelay={() => hubData.refreshRelayState()}
+              onToggleRelayPeerAdmin={hubData.handleToggleRelayPeerAdmin}
               onRevokeRelayPeer={hubData.handleRevokeRelayPeer}
             />
           )}

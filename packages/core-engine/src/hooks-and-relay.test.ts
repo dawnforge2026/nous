@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
   applyMigrationV18,
+  applyMigrationV47,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -204,6 +205,91 @@ describe("@nous/core-engine Wave 3B: SQLite v18, hub_hook_runs, and relay_peers"
         "session_closed",
       ]);
       expect(lifecycleEvents[0]?.sessionId).toBe(sess.id);
+    } finally {
+      coreDb.close();
+    }
+  });
+
+  it("applies v47 migration idempotently, preserves existing relay_peers as ['full'], and supports updateRelayPeer + revocation guards", () => {
+    // 1. Standalone v47 upgrade on top of pre-v47 v18 table preserves existing rows as ["full"]
+    const bareDb = new DatabaseSync(":memory:");
+    try {
+      applyMigrationV18(bareDb);
+      const legacyFp = "c".repeat(64);
+      bareDb
+        .prepare(
+          `INSERT INTO relay_peers (
+             peer_id, label, public_key_pem, fingerprint, status, paired_at, last_seen_at, revoked_at
+           ) VALUES (?, ?, ?, ?, 'active', ?, NULL, NULL)`,
+        )
+        .run("peer_legacy", "Legacy Proxy", "-----BEGIN PUBLIC KEY-----\nLEG\n-----END PUBLIC KEY-----", legacyFp, 1_700_000_000_000);
+
+      applyMigrationV47(bareDb);
+      // Second call must be 100% idempotent
+      applyMigrationV47(bareDb);
+
+      const migratedRow = bareDb
+        .prepare("SELECT scopes_json FROM relay_peers WHERE peer_id = ?")
+        .get("peer_legacy") as { scopes_json: string };
+      expect(JSON.parse(migratedRow.scopes_json)).toEqual(["full"]);
+    } finally {
+      bareDb.close();
+    }
+
+    // 2. Full orchestrator CRUD: default ["full"], explicit opt-in scopes, updateRelayPeer, and revoked guard
+    const coreDb = new CoreDatabase(":memory:");
+    const eventBus = new CoreEventBus();
+    const orch = new CoreOrchestrator(coreDb, eventBus);
+
+    try {
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(47);
+
+      const fpDefault = "d".repeat(64);
+      const defaultPeer = orch.pairRelayPeer({
+        peerId: "peer_default",
+        label: "Default Proxy Peer",
+        publicKeyPem: "-----BEGIN PUBLIC KEY-----\nDEF\n-----END PUBLIC KEY-----",
+        fingerprint: fpDefault,
+      });
+      expect(defaultPeer.scopes).toEqual(["full"]);
+      expect(orch.getRelayPeer("peer_default")?.scopes).toEqual(["full"]);
+
+      const fpAdmin = "e".repeat(64);
+      const adminPeer = orch.pairRelayPeer({
+        peerId: "peer_admin",
+        label: "Opt-In Admin Proxy",
+        publicKeyPem: "-----BEGIN PUBLIC KEY-----\nADM\n-----END PUBLIC KEY-----",
+        fingerprint: fpAdmin,
+        scopes: ["full", "admin", "admin"],
+      });
+      expect(adminPeer.scopes).toEqual(["full", "admin"]);
+
+      // Update label + scopes via updateRelayPeer
+      const updated = orch.updateRelayPeer("peer_default", {
+        label: "Trusted Admin Proxy",
+        scopes: ["full", "admin"],
+      });
+      expect(updated?.label).toBe("Trusted Admin Proxy");
+      expect(updated?.scopes).toEqual(["full", "admin"]);
+      expect(orch.getRelayPeer("peer_default")?.scopes).toEqual(["full", "admin"]);
+
+      // Downgrade back to ["full"]
+      const downgraded = orch.updateRelayPeer("peer_default", {
+        scopes: ["full"],
+      });
+      expect(downgraded?.label).toBe("Trusted Admin Proxy");
+      expect(downgraded?.scopes).toEqual(["full"]);
+
+      // Unknown peer returns null
+      expect(orch.updateRelayPeer("peer_missing", { label: "Nope" })).toBeNull();
+
+      // Revoked peer cannot be updated
+      const revoked = orch.revokeRelayPeer("peer_default");
+      expect(revoked?.status).toBe("revoked");
+      expect(revoked?.scopes).toEqual(["full"]);
+      expect(() =>
+        orch.updateRelayPeer("peer_default", { scopes: ["full", "admin"] }),
+      ).toThrow(/RELAY_PEER_REVOKED|revoked/i);
     } finally {
       coreDb.close();
     }

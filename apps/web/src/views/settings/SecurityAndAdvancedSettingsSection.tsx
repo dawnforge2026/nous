@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Save,
   Shield,
+  ShieldOff,
   Trash2,
 } from "lucide-react";
 import type {
@@ -29,7 +30,11 @@ import { CustomQuotaProvidersSection } from "../../components/CustomQuotaProvide
 import { LifecycleHooksStudio } from "../../components/LifecycleHooksStudio.js";
 import { SecurityGovernancePanel } from "../../components/SecurityGovernancePanel.js";
 import { WEB_APP_VERSION } from "../../components/UpdateBanner.js";
-import { formatBundleBuiltAt } from "./helpers.js";
+import {
+  formatBundleBuiltAt,
+  getScopeBadgeClass,
+  normalizePeerScopes,
+} from "./helpers.js";
 
 const LazyBotKnowledgeEditor = lazy(() =>
   import("../../components/BotKnowledgeEditor.js").then((m) => ({
@@ -125,6 +130,7 @@ export interface AdvancedSettingsSectionProps {
   relayPeers: RelayPeerRecord[];
   relayLoading: boolean;
   relayRevokingId: string | null;
+  relayUpdatingAdminId: string | null;
   showPairPeerForm: boolean;
   pairLabelDraft: string;
   pairKeyDraft: string;
@@ -135,6 +141,7 @@ export interface AdvancedSettingsSectionProps {
   onChangePairKeyDraft: (value: string) => void;
   onPairRelayPeer: (e: FormEvent) => void | Promise<void>;
   onRefreshRelay: () => void | Promise<void>;
+  onToggleRelayPeerAdmin: (peer: RelayPeerRecord) => void | Promise<void>;
   onRevokeRelayPeer: (peer: RelayPeerRecord) => void | Promise<void>;
 }
 
@@ -169,6 +176,7 @@ export function AdvancedSettingsSection({
   relayPeers,
   relayLoading,
   relayRevokingId,
+  relayUpdatingAdminId,
   showPairPeerForm,
   pairLabelDraft,
   pairKeyDraft,
@@ -179,6 +187,7 @@ export function AdvancedSettingsSection({
   onChangePairKeyDraft,
   onPairRelayPeer,
   onRefreshRelay,
+  onToggleRelayPeerAdmin,
   onRevokeRelayPeer,
 }: AdvancedSettingsSectionProps) {
   const isHotReloadActive =
@@ -508,50 +517,84 @@ export function AdvancedSettingsSection({
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {relayPeers.map((peer) => (
-                  <div
-                    key={peer.peerId}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      padding: "8px 10px",
-                      borderRadius: "var(--radius-sm)",
-                      border: "1px solid var(--border-hairline)",
-                      fontSize: 12,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <strong>{peer.label}</strong>
-                        <code className="ui-badge mono">{peer.peerId}</code>
-                        <span className={`ui-badge mono ${peer.status === "active" ? "ui-badge-ok" : ""}`}>
-                          {peer.status}
-                        </span>
+                {relayPeers.map((peer) => {
+                  const scopes = normalizePeerScopes(peer.scopes);
+                  const hasAdmin = scopes.includes("admin");
+                  const isBusy =
+                    relayRevokingId === peer.peerId || relayUpdatingAdminId === peer.peerId;
+                  return (
+                    <div
+                      key={peer.peerId}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        fontSize: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong>{peer.label}</strong>
+                          <code className="ui-badge mono">{peer.peerId}</code>
+                          <span className={`ui-badge mono ${peer.status === "active" ? "ui-badge-ok" : ""}`}>
+                            {peer.status}
+                          </span>
+                          <span
+                            data-testid={`relay-peer-scopes-${peer.peerId}`}
+                            style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}
+                          >
+                            {scopes.map((scope) => (
+                              <span key={scope} className={getScopeBadgeClass(scope)}>
+                                {scope}
+                              </span>
+                            ))}
+                          </span>
+                        </div>
+                        <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                          {peer.fingerprint}
+                        </code>
                       </div>
-                      <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                        {peer.fingerprint}
-                      </code>
+                      {peer.status === "active" && (
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            data-testid={`relay-peer-toggle-admin-${peer.peerId}`}
+                            className="ui-btn ui-btn-subtle ui-btn-xs"
+                            disabled={isBusy}
+                            onClick={() => void onToggleRelayPeerAdmin(peer)}
+                          >
+                            {relayUpdatingAdminId === peer.peerId ? (
+                              <Loader2 size={12} className="nous-spin" />
+                            ) : hasAdmin ? (
+                              <ShieldOff size={12} />
+                            ) : (
+                              <Shield size={12} />
+                            )}
+                            <span>{hasAdmin ? "Revoke Admin" : "Grant Admin"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-subtle ui-btn-xs"
+                            disabled={isBusy}
+                            onClick={() => void onRevokeRelayPeer(peer)}
+                          >
+                            {relayRevokingId === peer.peerId ? (
+                              <Loader2 size={12} className="nous-spin" />
+                            ) : (
+                              <Trash2 size={12} />
+                            )}
+                            <span>Revoke</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    {peer.status === "active" && (
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-subtle ui-btn-xs"
-                        disabled={relayRevokingId === peer.peerId}
-                        onClick={() => void onRevokeRelayPeer(peer)}
-                      >
-                        {relayRevokingId === peer.peerId ? (
-                          <Loader2 size={12} className="nous-spin" />
-                        ) : (
-                          <Trash2 size={12} />
-                        )}
-                        <span>Revoke</span>
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
