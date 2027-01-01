@@ -348,7 +348,10 @@ export function probeLinuxUserSystemdAvailable(): boolean {
     const res = spawnSync(systemctl, ["--user", "is-system-running"], {
       timeout: 1500,
       encoding: "utf-8",
+      shell: false,
+      windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
+      env: sanitizeSubprocessEnv(process.env),
     });
     const out = (res.stdout ?? "").trim();
     return res.status === 0 || out === "running" || out === "degraded";

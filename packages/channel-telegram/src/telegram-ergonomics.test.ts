@@ -1,4 +1,4 @@
-import type { ArtifactBridge } from "@nous/channel-sdk";
+import { ChannelGateway, type ArtifactBridge } from "@nous/channel-sdk";
 import type { InboundEnvelope } from "@nous/protocol";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -6,6 +6,7 @@ import {
   decodeCompactTelegramCallback,
   encodeCompactTelegramCallback,
   MAX_TELEGRAM_TEXT_LENGTH,
+  sanitizeTelegramError,
   TelegramChannelAdapter,
   type TelegramButtonSpec,
   type TelegramRawMessage,
@@ -508,5 +509,300 @@ describe("@nous/channel-telegram P1 ergonomics & resilience", () => {
     expect(pollingErrors).toEqual([{ attempt: 1, backoffMs: 20 }]);
 
     await transport.stop();
+  });
+
+  it("redacts botToken from sendMessage, editMessage, deleteMessage, sendPhoto, sendDocument errors and adapter/gateway lastError telemetry while preserving 429 retry metadata", async () => {
+    const secretToken = "7766554433:AAH_TOP_SECRET_BOT_KEY_987";
+    const encodedToken = encodeURIComponent(secretToken);
+
+    // 1. Direct sanitizeTelegramError checks: Error, string, grammY description/error, nested cause, retry metadata
+    const grammyLikeErr = Object.assign(
+      new Error(`Call to https://api.telegram.org/bot${secretToken}/sendMessage failed (429)`),
+      {
+        error_code: 429,
+        description: `Too Many Requests at bot${secretToken} (encoded ${encodedToken})`,
+        parameters: { retry_after: 5 },
+        error: new Error(`socket hang up bot${secretToken}`),
+      },
+    );
+    const sanitized = sanitizeTelegramError(grammyLikeErr, secretToken) as Error & {
+      error_code?: number;
+      description?: string;
+      parameters?: { retry_after?: number };
+    };
+    expect(sanitized.message).not.toContain(secretToken);
+    expect(sanitized.message).toContain("bot[REDACTED]");
+    expect(sanitized.description).not.toContain(secretToken);
+    expect(sanitized.description).not.toContain(encodedToken);
+    expect(sanitized.error_code).toBe(429);
+    expect(sanitized.parameters).toEqual({ retry_after: 5 });
+    expect((sanitized.cause as Error).message).not.toContain(secretToken);
+
+    const fromPlainString = sanitizeTelegramError(
+      `network failure on bot123456:OTHER_SECRET_TOKEN/getUpdates`,
+      secretToken,
+    );
+    expect(fromPlainString.message).not.toContain("OTHER_SECRET_TOKEN");
+    expect(fromPlainString.message).toContain("bot[REDACTED]");
+
+    // 2. All outbound createGrammyTransport methods redact botToken in thrown errors
+    const makeSecretErr = (method: string) =>
+      new Error(`Request to https://api.telegram.org/bot${secretToken}/${method} failed`, {
+        cause: new Error(`ECONNRESET bot${secretToken}`),
+      });
+
+    const fakeBot = {
+      on: vi.fn(),
+      start: vi.fn(async () => undefined),
+      stop: vi.fn(async () => undefined),
+      api: {
+        sendMessage: vi.fn<() => Promise<{ message_id: number }>>(async () => {
+          throw makeSecretErr("sendMessage");
+        }),
+        editMessageText: vi.fn(async () => {
+          throw makeSecretErr("editMessageText");
+        }),
+        deleteMessage: vi.fn(async () => {
+          throw makeSecretErr("deleteMessage");
+        }),
+        sendPhoto: vi.fn(async () => {
+          throw makeSecretErr("sendPhoto");
+        }),
+        sendDocument: vi.fn(async () => {
+          throw makeSecretErr("sendDocument");
+        }),
+        getFile: vi.fn(),
+      },
+    };
+
+    const transport = createGrammyTransport(secretToken, {
+      bot: fakeBot as never,
+      maxRateLimitRetries: 0,
+    });
+
+    const ops: Array<() => Promise<unknown>> = [
+      () => transport.sendMessage({ chatId: "100", text: "hi" }),
+      () => transport.editMessage({ chatId: "100", messageId: "100:1", text: "edit" }),
+      () => transport.deleteMessage({ chatId: "100", messageId: "100:1" }),
+      () =>
+        transport.sendPhoto!({
+          chatId: "100",
+          data: Buffer.from("img"),
+          mimeType: "image/png",
+          filename: "a.png",
+        }),
+      () =>
+        transport.sendDocument!({
+          chatId: "100",
+          data: Buffer.from("doc"),
+          mimeType: "application/pdf",
+          filename: "a.pdf",
+        }),
+    ];
+
+    for (const op of ops) {
+      let thrown: Error | undefined;
+      try {
+        await op();
+      } catch (err) {
+        thrown = err as Error;
+      }
+      expect(thrown).toBeDefined();
+      expect(thrown?.message).not.toContain(secretToken);
+      expect(thrown?.message).toContain("bot[REDACTED]");
+      const causeMsg =
+        thrown?.cause instanceof Error ? thrown.cause.message : String(thrown?.cause ?? "");
+      expect(causeMsg).not.toContain(secretToken);
+    }
+
+    // 3. ChannelGateway + TelegramChannelAdapter health snapshot & lastError never leak botToken
+    const artifactBridge: ArtifactBridge = {
+      async upload() {
+        return { artifactId: "art_1", mimeType: "image/png", byteSize: 3 };
+      },
+      async download(id) {
+        return id === "art_img"
+          ? { data: Buffer.from("img"), mimeType: "image/png" }
+          : { data: Buffer.from("doc"), mimeType: "application/pdf" };
+      },
+    };
+
+    const adapter = new TelegramChannelAdapter({
+      id: "tg-sec",
+      botToken: secretToken,
+      ownerUserIds: ["100"],
+      transport,
+      artifactBridge,
+      editThrottleMs: 0,
+    });
+
+    const gateway = new ChannelGateway({
+      claimIdempotency: () => false,
+      resolveOrCreateSession: async () => ({ sessionId: "s1", cwd: "/tmp" }),
+      submitTurn: async () => undefined,
+      resolveApproval: async () => undefined,
+      reviewSkillDraft: async () => ({ status: "ok" }),
+      cancelSession: async () => undefined,
+    });
+    gateway.register(adapter);
+    await gateway.startAll();
+
+    // Failing sendMessage
+    await expect(
+      gateway.send("tg-sec", { conversationKey: "100", markdown: "hello" }),
+    ).rejects.toThrow(/bot\[REDACTED\]/);
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secretToken);
+    expect(adapter.getHealthSnapshot().lastError).toContain("bot[REDACTED]");
+    expect(gateway.getAdapterStatuses()[0]?.lastError).not.toContain(secretToken);
+    expect(gateway.getAdapterStatuses()[0]?.lastError).toContain("bot[REDACTED]");
+
+    // Failing editMessage
+    await expect(
+      gateway.send("tg-sec", {
+        conversationKey: "100",
+        editMessageId: "100:1",
+        markdown: "updated",
+        isFinal: true,
+      }),
+    ).rejects.toThrow(/bot\[REDACTED\]/);
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secretToken);
+    expect(gateway.getAdapterStatuses()[0]?.lastError).not.toContain(secretToken);
+
+    // Failing recall (deleteMessage)
+    await expect(adapter.recall("100:1")).rejects.toThrow(/bot\[REDACTED\]/);
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secretToken);
+
+    // Failing sendPhoto / sendDocument during outbound artifact delivery records redacted lastError
+    fakeBot.api.sendMessage.mockImplementationOnce(async () => ({ message_id: 99 }));
+    await gateway.send("tg-sec", {
+      conversationKey: "100",
+      markdown: "with photo",
+      artifactIds: ["art_img"],
+    });
+    expect(adapter.getHealthSnapshot().lastError).toContain("sendPhoto");
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secretToken);
+    expect(gateway.getAdapterStatuses()[0]?.lastError).not.toContain(secretToken);
+
+    fakeBot.api.sendMessage.mockImplementationOnce(async () => ({ message_id: 100 }));
+    await gateway.send("tg-sec", {
+      conversationKey: "100",
+      markdown: "with doc",
+      artifactIds: ["art_doc"],
+    });
+    expect(adapter.getHealthSnapshot().lastError).toContain("sendDocument");
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secretToken);
+    expect(gateway.getAdapterStatuses()[0]?.lastError).not.toContain(secretToken);
+
+    await gateway.stopAll();
+  });
+
+  it("isolates attachment downloadFile and artifactBridge.upload errors so user text/caption is still delivered", async () => {
+    const secretToken = "5544332211:AAH_MEDIA_ERR_SECRET";
+    let onMessageCb: ((evt: TelegramRawMessage) => Promise<void>) | undefined;
+    let downloadMode: "oversized" | "ok" = "oversized";
+    let uploadShouldThrow = false;
+
+    const transport: TelegramTransport = {
+      async start(h) {
+        onMessageCb = h.onMessage;
+      },
+      async stop() {},
+      async sendMessage() {
+        return { messageId: "100:1" };
+      },
+      async editMessage() {},
+      async deleteMessage() {},
+      async downloadFile(fileId) {
+        if (downloadMode === "oversized") {
+          throw new Error(
+            `Telegram file ${fileId} at https://api.telegram.org/file/bot${secretToken}/big.bin exceeds maximum size cap`,
+          );
+        }
+        return { data: Buffer.from("media-bytes"), mimeType: "image/jpeg" };
+      },
+    };
+
+    const artifactBridge: ArtifactBridge = {
+      async upload() {
+        if (uploadShouldThrow) {
+          throw new Error(`Artifact upload timeout for bot${secretToken}`);
+        }
+        return { artifactId: "art_ok", mimeType: "image/jpeg", byteSize: 11 };
+      },
+      async download() {
+        return { data: Buffer.alloc(0), mimeType: "image/jpeg" };
+      },
+    };
+
+    const adapter = new TelegramChannelAdapter({
+      botToken: secretToken,
+      ownerUserIds: ["100"],
+      transport,
+      artifactBridge,
+    });
+    const received: InboundEnvelope[] = [];
+    await adapter.start(async (env) => {
+      received.push(env);
+    });
+
+    // 1. downloadFile throws oversized error -> caption text STILL delivered, lastError sanitized
+    await expect(
+      onMessageCb!({
+        messageId: "tg_100_10",
+        chatId: "100",
+        fromUserId: "100",
+        fromName: "owner",
+        text: "Please check this huge screenshot",
+        fileId: "file_huge",
+        fileKind: "image",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(received).toHaveLength(1);
+    expect(received[0]?.text).toBe("Please check this huge screenshot");
+    expect(received[0]?.attachments).toEqual([]);
+    expect(adapter.getHealthSnapshot().lastError).toContain("exceeds maximum size cap");
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secretToken);
+
+    // 2. artifactBridge.upload throws -> caption text STILL delivered, lastError sanitized
+    downloadMode = "ok";
+    uploadShouldThrow = true;
+    await expect(
+      onMessageCb!({
+        messageId: "tg_100_11",
+        chatId: "100",
+        fromUserId: "100",
+        fromName: "owner",
+        text: "Analyze attached log",
+        fileId: "file_log",
+        fileKind: "file",
+        filename: "app.log",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(received).toHaveLength(2);
+    expect(received[1]?.text).toBe("Analyze attached log");
+    expect(received[1]?.attachments).toEqual([]);
+    expect(adapter.getHealthSnapshot().lastError).toContain("Artifact upload timeout");
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(secretToken);
+
+    // 3. Empty text with failed attachment still dispatches cleanly without throwing
+    await expect(
+      onMessageCb!({
+        messageId: "tg_100_12",
+        chatId: "100",
+        fromUserId: "100",
+        fromName: "owner",
+        text: "",
+        fileId: "file_empty_caption",
+        fileKind: "image",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(received).toHaveLength(3);
+    expect(received[2]?.text).toBe("");
+    expect(received[2]?.attachments).toEqual([]);
+
+    await adapter.stop();
   });
 });

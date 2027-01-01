@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import Darwin
 import CoreGraphics
 import ImageIO
 @testable import NousCuaCore
@@ -1943,5 +1944,146 @@ final class NousCuaCoreTests: XCTestCase {
         )
         XCTAssertTrue(guardState.status(supported: true).preempted)
         XCTAssertEqual(guardState.status(supported: true).reason, .escapeKey)
+    }
+
+    func testParseCliArgumentsSupportsTokenFileAndLegacyToken() {
+        let separate = parseCliArguments([
+            "nous-cua-macos",
+            "--socket", "/tmp/nous-cua/cua.sock",
+            "--token-file", "/tmp/nous-cua/helper.token",
+            "--parent-pid", "12345",
+        ])
+        XCTAssertEqual(separate.socketPath, "/tmp/nous-cua/cua.sock")
+        XCTAssertEqual(separate.socketTokenFile, "/tmp/nous-cua/helper.token")
+        XCTAssertNil(separate.socketToken)
+        XCTAssertEqual(separate.parentPid, 12345)
+
+        let equalsForm = parseCliArguments([
+            "nous-cua-macos",
+            "--socket=/tmp/nous-cua/cua2.sock",
+            "--token-file=/tmp/nous-cua/helper2.token",
+            "--token=legacy-fallback",
+            "--parent-pid=9876",
+        ])
+        XCTAssertEqual(equalsForm.socketPath, "/tmp/nous-cua/cua2.sock")
+        XCTAssertEqual(equalsForm.socketTokenFile, "/tmp/nous-cua/helper2.token")
+        XCTAssertEqual(equalsForm.socketToken, "legacy-fallback")
+        XCTAssertEqual(equalsForm.parentPid, 9876)
+    }
+
+    func testSocketAuthTokenLoaderConsumesAndImmediatelyUnlinksTokenFile() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent(
+            "nous-cua-token-test-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. Valid token file is read, trimmed, and immediately unlinked.
+        let validFile = tempDir.appendingPathComponent("valid.token")
+        try "  tok_single_use_abc123 \r\n".write(to: validFile, atomically: true, encoding: .utf8)
+        let resolved = try SocketAuthTokenLoader.resolveSocketToken(
+            tokenFilePath: validFile.path,
+            legacyToken: "should-not-be-used"
+        )
+        XCTAssertEqual(resolved, "tok_single_use_abc123")
+        XCTAssertFalse(fm.fileExists(atPath: validFile.path), "Token file must be unlinked immediately after reading")
+
+        // 2. Whitespace-only token file throws emptyToken and is STILL immediately unlinked.
+        let emptyFile = tempDir.appendingPathComponent("empty.token")
+        try "   \n\t  ".write(to: emptyFile, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(
+            try SocketAuthTokenLoader.resolveSocketToken(
+                tokenFilePath: emptyFile.path,
+                legacyToken: "legacy-ignored-when-token-file-provided"
+            )
+        ) { err in
+            XCTAssertEqual(err as? SocketAuthTokenError, .emptyToken)
+        }
+        XCTAssertFalse(fm.fileExists(atPath: emptyFile.path), "Empty token file must still be unlinked")
+
+        // 3. Invalid UTF-8 token file throws unreadableTokenFile and is STILL immediately unlinked.
+        let binaryFile = tempDir.appendingPathComponent("invalid-utf8.token")
+        try Data([0xFF, 0xFE, 0x80, 0x81]).write(to: binaryFile)
+        XCTAssertThrowsError(
+            try SocketAuthTokenLoader.consumeTokenFile(atPath: binaryFile.path)
+        ) { err in
+            XCTAssertEqual(err as? SocketAuthTokenError, .unreadableTokenFile(binaryFile.path))
+        }
+        XCTAssertFalse(fm.fileExists(atPath: binaryFile.path), "Unreadable token file must still be unlinked")
+
+        // 4. Legacy --token fallback works ONLY when --token-file was not provided.
+        let legacy = try SocketAuthTokenLoader.resolveSocketToken(
+            tokenFilePath: nil,
+            legacyToken: "  legacy_tok_456\n"
+        )
+        XCTAssertEqual(legacy, "legacy_tok_456")
+
+        // 5. Missing both throws missingToken.
+        XCTAssertThrowsError(
+            try SocketAuthTokenLoader.resolveSocketToken(tokenFilePath: nil, legacyToken: nil)
+        ) { err in
+            XCTAssertEqual(err as? SocketAuthTokenError, .missingToken)
+        }
+        XCTAssertThrowsError(
+            try SocketAuthTokenLoader.resolveSocketToken(tokenFilePath: nil, legacyToken: "   ")
+        ) { err in
+            XCTAssertEqual(err as? SocketAuthTokenError, .missingToken)
+        }
+    }
+
+    func testSocketPermissionGuardRestrictsUmaskAtomicallyAndRestoresOnReturnAndThrow() throws {
+        let fm = FileManager.default
+        let sockPath = "/tmp/nous-cua-umask-\(Darwin.getpid())-\(UUID().uuidString.prefix(8)).sock"
+        defer { _ = Darwin.unlink(sockPath) }
+
+        let savedUmask = Darwin.umask(0o022)
+        defer { _ = Darwin.umask(savedUmask) }
+
+        let serverFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFd, 0)
+        defer {
+            if serverFd >= 0 {
+                Darwin.close(serverFd)
+            }
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let pathBytes = Array(sockPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            for i in 0..<pathBytes.count {
+                rawBuf[i] = pathBytes[i]
+            }
+            rawBuf[pathBytes.count] = 0
+        }
+
+        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let bindStatus: Int32 = SocketPermissionGuard.withRestrictedUmask(0o077) {
+            withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(serverFd, sockPtr, addrLen)
+                }
+            }
+        }
+        XCTAssertEqual(bindStatus, 0, "Binding test Unix domain socket should succeed")
+
+        let attrs = try fm.attributesOfItem(atPath: sockPath)
+        let posixMode = try XCTUnwrap(attrs[.posixPermissions] as? NSNumber).uint16Value
+        XCTAssertEqual(posixMode & 0o077, 0, "Socket created under 0o077 umask must not grant group/other permissions")
+
+        let umaskAfterReturn = Darwin.umask(0o022)
+        XCTAssertEqual(umaskAfterReturn, 0o022, "Previous umask must be restored after normal return")
+
+        enum SyntheticError: Error { case boom }
+        XCTAssertThrowsError(
+            try SocketPermissionGuard.withRestrictedUmask(0o077) { () throws -> Int in
+                throw SyntheticError.boom
+            }
+        )
+        let umaskAfterThrow = Darwin.umask(0o022)
+        XCTAssertEqual(umaskAfterThrow, 0o022, "Previous umask must be restored after throwing")
     }
 }

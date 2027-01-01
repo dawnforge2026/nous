@@ -928,6 +928,7 @@ export class CodexAppServerQuotaAdapter implements QuotaProviderAdapter {
       "app-server",
     ];
     const env = sanitizeSubprocessEnv(process.env, {
+      ...resolved.extraEnv,
       ...execCfg.env,
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
     });
@@ -1172,7 +1173,12 @@ async function readLocalClaudeOAuthCredential(
       const { stdout } = await execFileAsync(
         "security",
         ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
-        { timeout: 5_000, shell: false },
+        {
+          timeout: 5_000,
+          shell: false,
+          windowsHide: true,
+          env: sanitizeSubprocessEnv(process.env),
+        },
       );
       const raw = String(stdout ?? "").trim();
       if (raw) {
@@ -2817,6 +2823,7 @@ export class GenericCommandQuotaAdapter implements QuotaProviderAdapter {
       };
     }
     const env = sanitizeSubprocessEnv(process.env, {
+      ...unwrapped.extraEnv,
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
     });
 
@@ -3031,13 +3038,15 @@ async function defaultExecQuotaCli(
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   try {
     const resolved = unwrapWindowsCommandShim(binary, { rejectUnwrappedBatch: true });
+    const env = resolved.extraEnv ? sanitizeSubprocessEnv(resolved.extraEnv, opts.env) : opts.env;
     const { stdout, stderr } = await execFileAsync(
       resolved.command,
       [...resolved.argsPrefix, ...args],
       {
         timeout: opts.timeoutMs,
         shell: false,
-        env: opts.env,
+        windowsHide: true,
+        env,
         maxBuffer: 2 * 1024 * 1024,
       },
     );

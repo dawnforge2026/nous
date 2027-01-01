@@ -6,6 +6,7 @@ import {
   createLarkSdkTransport,
   FeishuChannelAdapter,
   MAX_INBOUND_FILE_BYTES,
+  sanitizeFeishuError,
   type FeishuRawMessageEvent,
   type FeishuTransport,
   type LarkSdkClientLike,
@@ -491,6 +492,345 @@ describe("@nous/channel-feishu P1 hardening", () => {
       contentJson: JSON.stringify({ image_key: "img_real_1" }),
     });
     expect(downloadCalls).toBe(1);
+
+    await adapter.stop();
+  });
+
+  it("redacts appSecret, URL-encoded secrets, tenant_access_token, and Bearer tokens from transport errors and adapter/gateway lastError telemetry", async () => {
+    const appSecret = "lark_sec/super+secret=42!";
+    const encodedSecret = encodeURIComponent(appSecret);
+
+    // 1. Direct sanitizeFeishuError checks (exact secret, URL-encoded secret, JSON/KV token fields, Bearer, Axios config stripping)
+    const axiosLikeErr = Object.assign(
+      new Error(
+        `Request failed: app_secret=${appSecret} encoded=${encodedSecret} Authorization: Bearer t-g104secretTokenXYZ {"tenant_access_token":"t-jsonSecret999"}`,
+      ),
+      {
+        status: 500,
+        config: {
+          headers: { Authorization: "Bearer t-g104secretTokenXYZ" },
+          data: JSON.stringify({ app_id: "cli_1", app_secret: appSecret }),
+        },
+        cause: new Error(`inner failure app_secret="${appSecret}"`),
+      },
+    );
+    const sanitized = sanitizeFeishuError(axiosLikeErr, appSecret) as Error & Record<string, unknown>;
+    expect(sanitized.message).not.toContain(appSecret);
+    expect(sanitized.message).not.toContain(encodedSecret);
+    expect(sanitized.message).not.toContain("t-g104secretTokenXYZ");
+    expect(sanitized.message).not.toContain("t-jsonSecret999");
+    expect(sanitized.message).toContain("Bearer [REDACTED]");
+    expect(sanitized.config).toBeUndefined();
+    expect((sanitized.cause as Error).message).not.toContain(appSecret);
+
+    // 2. All createLarkSdkTransport outbound/API methods redact appSecret & Bearer tokens
+    const makeErr = (op: string) =>
+      new Error(
+        `${op} failed with app_secret=${appSecret} Bearer t-liveToken12345`,
+        { cause: new Error(`cause ${encodedSecret}`) },
+      );
+
+    const fakeClient: LarkSdkClientLike = {
+      im: {
+        message: {
+          reply: async () => {
+            throw makeErr("reply");
+          },
+          create: async () => {
+            throw makeErr("create");
+          },
+          patch: async () => {
+            throw makeErr("patch");
+          },
+          delete: async () => {
+            throw makeErr("delete");
+          },
+          get: async () => {
+            throw makeErr("get");
+          },
+        },
+        image: {
+          create: async () => {
+            throw makeErr("image.create");
+          },
+        },
+        messageResource: {
+          get: async () => {
+            throw makeErr("resource.get");
+          },
+        },
+      },
+    };
+
+    const transport = createLarkSdkTransport({
+      appId: "cli_sec",
+      appSecret,
+      client: fakeClient,
+      maxRateLimitRetries: 0,
+      wsClientFactory: () => ({
+        async start() {},
+        close() {},
+      }),
+    });
+
+    const transportOps: Array<() => Promise<unknown>> = [
+      () => transport.sendInteractiveCard({ chatId: "oc_1", cardJson: "{}" }),
+      () => transport.patchInteractiveCard({ messageId: "om_1", cardJson: "{}" }),
+      () => transport.deleteMessage("om_1"),
+      () =>
+        transport.sendImageBuffer!({
+          chatId: "oc_1",
+          data: Buffer.from("png"),
+          mimeType: "image/png",
+        }),
+      () => transport.downloadResource!({ messageId: "om_1", fileKey: "k1", type: "image" }),
+      () => transport.getMessageText!("om_1"),
+      () => transport.listMergeForwardMessages!("om_1"),
+    ];
+
+    for (const op of transportOps) {
+      let thrown: Error | undefined;
+      try {
+        await op();
+      } catch (err) {
+        thrown = err as Error;
+      }
+      expect(thrown).toBeDefined();
+      expect(thrown?.message).not.toContain(appSecret);
+      expect(thrown?.message).not.toContain("t-liveToken12345");
+      expect(thrown?.message).toContain("[REDACTED]");
+      const causeMsg =
+        thrown?.cause instanceof Error ? thrown.cause.message : String(thrown?.cause ?? "");
+      expect(causeMsg).not.toContain(encodedSecret);
+    }
+
+    // 3. FeishuChannelAdapter + ChannelGateway lastError telemetry never leaks appSecret
+    const adapter = new FeishuChannelAdapter({
+      id: "feishu-sec",
+      appId: "cli_sec",
+      appSecret,
+      ownerOpenIds: ["ou_owner"],
+      transport,
+      patchThrottleMs: 0,
+    });
+    const gateway = new ChannelGateway({
+      claimIdempotency: () => false,
+      resolveOrCreateSession: async () => ({ sessionId: "s1", cwd: "/tmp" }),
+      submitTurn: async () => undefined,
+      resolveApproval: async () => undefined,
+      reviewSkillDraft: async () => ({ status: "ok" }),
+      cancelSession: async () => undefined,
+    });
+    gateway.register(adapter);
+    await gateway.startAll();
+
+    await expect(
+      gateway.send("feishu-sec", { conversationKey: "oc_1", markdown: "hello" }),
+    ).rejects.toThrow(/\[REDACTED\]/);
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(appSecret);
+    expect(adapter.getHealthSnapshot().lastError).not.toContain("t-liveToken12345");
+    expect(gateway.getAdapterStatuses()[0]?.lastError).not.toContain(appSecret);
+
+    await expect(
+      gateway.send("feishu-sec", {
+        conversationKey: "oc_1",
+        editMessageId: "om_1",
+        markdown: "patch",
+        isFinal: true,
+      }),
+    ).rejects.toThrow(/\[REDACTED\]/);
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(appSecret);
+    expect(gateway.getAdapterStatuses()[0]?.lastError).not.toContain(appSecret);
+
+    await expect(adapter.recall("om_1")).rejects.toThrow(/\[REDACTED\]/);
+    expect(adapter.getHealthSnapshot().lastError).not.toContain(appSecret);
+
+    await gateway.stopAll();
+  });
+
+  it("bounds streamingPatches to maxStreamingPatchEntries and clears timers on evicted entries", async () => {
+    const patchedIds: string[] = [];
+    const transport: FeishuTransport = {
+      async start() {},
+      async stop() {},
+      async sendInteractiveCard() {
+        return { messageId: "om_card" };
+      },
+      async patchInteractiveCard({ messageId }) {
+        patchedIds.push(messageId);
+      },
+      async deleteMessage() {},
+    };
+
+    const adapter = new FeishuChannelAdapter({
+      ownerOpenIds: ["ou_owner"],
+      transport,
+      patchThrottleMs: 120,
+      patchStateTtlMs: 60_000,
+      maxStreamingPatchEntries: 3,
+    });
+    await adapter.start(async () => undefined);
+
+    // Create 3 active entries with trailing throttle timers pending
+    for (let i = 1; i <= 3; i += 1) {
+      await adapter.send({
+        conversationKey: "oc_chat",
+        editMessageId: `om_m${i}`,
+        markdown: `first ${i}`,
+      });
+      await adapter.send({
+        conversationKey: "oc_chat",
+        editMessageId: `om_m${i}`,
+        markdown: `pending ${i}`,
+      });
+    }
+    expect(adapter.trackedStreamingPatchCount).toBe(3);
+
+    // Inserting 2 more busy entries MUST evict oldest busy entries (om_m1, om_m2) and clear their pending timers
+    for (const id of ["om_m4", "om_m5"]) {
+      await adapter.send({
+        conversationKey: "oc_chat",
+        editMessageId: id,
+        markdown: `first ${id}`,
+      });
+      await adapter.send({
+        conversationKey: "oc_chat",
+        editMessageId: id,
+        markdown: `pending ${id}`,
+      });
+    }
+    expect(adapter.trackedStreamingPatchCount).toBe(3);
+
+    // Wait past patchThrottleMs -> evicted om_m1 and om_m2 pending trailing PATCHes MUST NOT fire!
+    const countBeforeWait = patchedIds.length;
+    await new Promise((r) => setTimeout(r, 170));
+    const firedAfterWait = patchedIds.slice(countBeforeWait);
+    expect(firedAfterWait).not.toContain("om_m1");
+    expect(firedAfterWait).not.toContain("om_m2");
+    expect(firedAfterWait.sort()).toEqual(["om_m3", "om_m4", "om_m5"]);
+    expect(adapter.trackedStreamingPatchCount).toBeLessThanOrEqual(3);
+
+    await adapter.stop();
+  });
+
+  it("gates getMessageText, listMergeForwardMessages, and downloadResource behind owner/policy checks for ignored non-owners", async () => {
+    let onMsg: ((evt: FeishuRawMessageEvent) => Promise<void>) | undefined;
+    let getMessageTextCalls = 0;
+    let listMergeForwardCalls = 0;
+    let downloadResourceCalls = 0;
+
+    const transport: FeishuTransport = {
+      async start(h) {
+        onMsg = h.onMessage;
+      },
+      async stop() {},
+      async sendInteractiveCard() {
+        return { messageId: "om_1" };
+      },
+      async patchInteractiveCard() {},
+      async deleteMessage() {},
+      async getMessageText() {
+        getMessageTextCalls += 1;
+        return "Sensitive parent message";
+      },
+      async listMergeForwardMessages() {
+        listMergeForwardCalls += 1;
+        return [
+          {
+            messageId: "om_child_1",
+            chatId: "oc_chat",
+            senderOpenId: "ou_owner",
+            messageType: "text",
+            contentJson: JSON.stringify({ text: "Private forwarded item" }),
+          },
+        ];
+      },
+      async downloadResource() {
+        downloadResourceCalls += 1;
+        return { data: Buffer.from("img"), mimeType: "image/png" };
+      },
+    };
+
+    const artifactBridge: ArtifactBridge = {
+      async upload({ data, mimeType }) {
+        return { artifactId: "art_1", mimeType, byteSize: data.byteLength };
+      },
+      async download() {
+        return { data: Buffer.alloc(0), mimeType: "image/png" };
+      },
+    };
+
+    const adapter = new FeishuChannelAdapter({
+      ownerOpenIds: ["ou_owner"],
+      nonOwnerMode: "ignore",
+      transport,
+      artifactBridge,
+      mediaDebounceMs: 0,
+    });
+
+    const received: InboundEnvelope[] = [];
+    await adapter.start(async (env) => {
+      received.push(env);
+    });
+
+    // 1. Ignored non-owner replying to a parentId -> ZERO getMessageText calls
+    await onMsg!({
+      messageId: "om_guest_reply",
+      chatId: "oc_chat",
+      parentId: "om_parent_secret",
+      senderOpenId: "ou_stranger",
+      messageType: "text",
+      contentJson: JSON.stringify({ text: "replying as guest" }),
+    });
+
+    // 2. Ignored non-owner sending merge_forward (even with parentId) -> ZERO listMergeForwardMessages & ZERO getMessageText calls
+    await onMsg!({
+      messageId: "om_guest_mf",
+      chatId: "oc_chat",
+      parentId: "om_parent_secret",
+      senderOpenId: "ou_stranger",
+      messageType: "merge_forward",
+      contentJson: "{}",
+    });
+
+    // 3. Ignored non-owner sending image with parentId -> ZERO downloadResource & ZERO getMessageText calls
+    await onMsg!({
+      messageId: "om_guest_img_reply",
+      chatId: "oc_chat",
+      parentId: "om_parent_secret",
+      senderOpenId: "ou_stranger",
+      messageType: "image",
+      contentJson: JSON.stringify({ image_key: "img_guest_1" }),
+    });
+
+    expect(getMessageTextCalls).toBe(0);
+    expect(listMergeForwardCalls).toBe(0);
+    expect(downloadResourceCalls).toBe(0);
+    expect(received[0]?.text).toBe("replying as guest");
+    expect(received[1]?.text).toBe("[merge_forward]");
+    expect(received[2]?.attachments).toEqual([]);
+
+    // 4. Owner sending reply + merge_forward still triggers enrichment normally
+    await onMsg!({
+      messageId: "om_owner_reply",
+      chatId: "oc_chat",
+      parentId: "om_parent_ok",
+      senderOpenId: "ou_owner",
+      messageType: "text",
+      contentJson: JSON.stringify({ text: "owner reply" }),
+    });
+    await onMsg!({
+      messageId: "om_owner_mf",
+      chatId: "oc_chat",
+      senderOpenId: "ou_owner",
+      messageType: "merge_forward",
+      contentJson: "{}",
+    });
+
+    expect(getMessageTextCalls).toBe(1);
+    expect(listMergeForwardCalls).toBe(1);
+    expect(received[3]?.text).toBe("[Quoted]: Sensitive parent message\n\nowner reply");
+    expect(received[4]?.text).toContain("Private forwarded item");
 
     await adapter.stop();
   });

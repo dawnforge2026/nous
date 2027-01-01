@@ -14,71 +14,11 @@ private func writeJsonLine<T: Encodable>(_ value: T) {
     _ = writeAll(fd: STDOUT_FILENO, data: Data(line.utf8))
 }
 
-private struct CliOptions {
-    var showVersion = false
-    var probe = false
-    var requestPermission: String?
-    var socketPath: String?
-    var socketToken: String?
-    var parentPid: pid_t?
-}
-
 private struct RequestPermissionResponse: Encodable {
     let ok: Bool
     let kind: String
     let granted: Bool
     let responsibleProcess: String
-}
-
-private func parseCliArguments(_ args: [String]) -> CliOptions {
-    var options = CliOptions()
-    var i = 1
-    while i < args.count {
-        let arg = args[i]
-        switch arg {
-        case "--version", "-v":
-            options.showVersion = true
-        case "--probe":
-            options.probe = true
-        case "--request-permission":
-            if i + 1 < args.count {
-                options.requestPermission = args[i + 1]
-                i += 1
-            }
-        case "--socket":
-            if i + 1 < args.count {
-                options.socketPath = args[i + 1]
-                i += 1
-            }
-        case "--token":
-            if i + 1 < args.count {
-                options.socketToken = args[i + 1]
-                i += 1
-            }
-        case "--parent-pid":
-            if i + 1 < args.count {
-                if let parsed = Int32(args[i + 1]), parsed > 0 {
-                    options.parentPid = pid_t(parsed)
-                }
-                i += 1
-            }
-        default:
-            if arg.hasPrefix("--request-permission=") {
-                options.requestPermission = String(arg.dropFirst("--request-permission=".count))
-            } else if arg.hasPrefix("--socket=") {
-                options.socketPath = String(arg.dropFirst("--socket=".count))
-            } else if arg.hasPrefix("--token=") {
-                options.socketToken = String(arg.dropFirst("--token=".count))
-            } else if arg.hasPrefix("--parent-pid=") {
-                let raw = String(arg.dropFirst("--parent-pid=".count))
-                if let parsed = Int32(raw), parsed > 0 {
-                    options.parentPid = pid_t(parsed)
-                }
-            }
-        }
-        i += 1
-    }
-    return options
 }
 
 private func runStdioLoop(driver: DesktopCuaDriver) -> Int32 {
@@ -177,10 +117,16 @@ private func runMain() -> Int32 {
         }
     }
 
-    // 4. `--socket <path> --token <token> [--parent-pid <pid>]`: 0600 Unix socket mode with peer UID + auth handshake.
+    // 4. `--socket <path> --token-file <file> [--parent-pid <pid>]`: 0600 Unix socket mode with peer UID + auth handshake.
     if let socketPath = cli.socketPath {
-        guard let token = cli.socketToken, !token.isEmpty else {
-            logStderr("--socket requires a non-empty --token argument")
+        let token: String
+        do {
+            token = try SocketAuthTokenLoader.resolveSocketToken(
+                tokenFilePath: cli.socketTokenFile,
+                legacyToken: cli.socketToken
+            )
+        } catch {
+            logStderr("--socket requires a non-empty --token-file (or legacy --token) argument")
             return 2
         }
         let server = UnixSocketServer(

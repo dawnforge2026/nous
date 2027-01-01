@@ -94,13 +94,16 @@ final class UnixSocketServer {
         }
 
         let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let bindStatus: Int32 = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(serverFd, sockPtr, addrLen)
+        let (bindStatus, bindErrno): (Int32, Int32) = SocketPermissionGuard.withRestrictedUmask(0o077) {
+            let status = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(serverFd, sockPtr, addrLen)
+                }
             }
+            return (status, errno)
         }
         guard bindStatus == 0 else {
-            logStderr("Failed to bind Unix domain socket at \(socketPath) (errno=\(errno))")
+            logStderr("Failed to bind Unix domain socket at \(socketPath) (errno=\(bindErrno))")
             return 1
         }
 

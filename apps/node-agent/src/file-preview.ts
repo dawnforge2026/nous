@@ -12,7 +12,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { findBlockedSensitivePath, isSensitiveRepoFile } from "@nous/git-workspace";
-import { findExecutableOnPath } from "@nous/node-runtimes";
+import { findExecutableOnPath, sanitizeSubprocessEnv } from "@nous/node-runtimes";
 import { assertPathWithinAllowedRoots, resolveCanonicalPath } from "./allowed-roots.js";
 
 export const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -714,6 +714,7 @@ function defaultSpawnDetached(command: string, args: string[]): Promise<void> {
       stdio: "ignore",
       shell: false,
       windowsHide: true,
+      env: sanitizeSubprocessEnv(process.env),
     });
     child.once("error", (err) => {
       if (settled) return;

@@ -1296,6 +1296,8 @@ export async function runSafeMobileSubprocess(
     const hasInput = opts.input !== undefined;
     const child = spawn(command, [...args], {
       shell: false,
+      detached: process.platform !== "win32",
+      windowsHide: true,
       stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"],
       env: buildMobileSubprocessEnv(process.env),
     });

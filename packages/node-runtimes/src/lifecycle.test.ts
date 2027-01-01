@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -9,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildDefaultProfileConfig } from "@nous/protocol";
@@ -24,6 +25,7 @@ import {
   createLifecycleBackup,
   spawnDetachedLifecycleProcess,
   lifecycleLogFilePath,
+  probeLinuxUserSystemdAvailable,
   type LifecycleServiceController,
 } from "./platform/lifecycle.js";
 
@@ -579,6 +581,54 @@ describe("@nous/node-runtimes lifecycle (v0.8.0 Wave 2)", () => {
           // Process may have exited concurrently
         }
         await waitForPidExit(spawnedPid, 1_000);
+      }
+    }
+  });
+
+  it("strips Hub/IM/Git secrets from systemctl subprocess env in probeLinuxUserSystemdAvailable()", () => {
+    if (process.platform !== "linux") return;
+
+    const fakeBinDir = makeTempDir("nous-systemd-env-");
+    const envDumpPath = join(fakeBinDir, "systemctl-env.json");
+    const systemdRunPath = join(fakeBinDir, "systemd-run");
+    const systemctlPath = join(fakeBinDir, "systemctl");
+
+    writeFileSync(systemdRunPath, "#!/usr/bin/env bash\nexit 0\n", "utf-8");
+    writeFileSync(
+      systemctlPath,
+      `#!/usr/bin/env bash\nexec "${process.execPath}" -e 'require("node:fs").writeFileSync(${JSON.stringify(envDumpPath)}, JSON.stringify(process.env)); console.log("running");'\n`,
+      "utf-8",
+    );
+    chmodSync(systemdRunPath, 0o755);
+    chmodSync(systemctlPath, 0o755);
+
+    const prevPath = process.env.PATH;
+    const savedSecrets: Record<string, string | undefined> = {
+      FEISHU_APP_SECRET: process.env.FEISHU_APP_SECRET,
+      TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      NOUS_API_TOKEN: process.env.NOUS_API_TOKEN,
+    };
+    process.env.PATH = `${fakeBinDir}${delimiter}${prevPath ?? ""}`;
+    process.env.FEISHU_APP_SECRET = "feishu-secret-should-not-leak";
+    process.env.TELEGRAM_BOT_TOKEN = "tg-token-should-not-leak";
+    process.env.GITHUB_TOKEN = "ghp_secret_should_not_leak";
+    process.env.NOUS_API_TOKEN = "nous_secret_should_not_leak";
+
+    try {
+      expect(probeLinuxUserSystemdAvailable()).toBe(true);
+      const dumpedEnv = JSON.parse(readFileSync(envDumpPath, "utf-8")) as Record<string, string>;
+      expect(dumpedEnv.FEISHU_APP_SECRET).toBeUndefined();
+      expect(dumpedEnv.TELEGRAM_BOT_TOKEN).toBeUndefined();
+      expect(dumpedEnv.GITHUB_TOKEN).toBeUndefined();
+      expect(dumpedEnv.NOUS_API_TOKEN).toBeUndefined();
+      expect(dumpedEnv.PATH).toBeTruthy();
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      for (const [k, v] of Object.entries(savedSecrets)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
       }
     }
   });

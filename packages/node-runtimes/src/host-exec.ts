@@ -89,21 +89,28 @@ export async function hostExec(opts: HostExecOptions): Promise<HostExecResult> {
         sandboxed: false,
       };
 
-  let unwrapped: ReturnType<typeof unwrapWindowsCommandShim>;
+  const spawnChild = () => {
+    const unwrapped = unwrapWindowsCommandShim(prepared.executable, { rejectUnwrappedBatch: true });
+    return spawn(unwrapped.command, [...unwrapped.argsPrefix, ...prepared.args], {
+      cwd: opts.cwd,
+      shell: false,
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: sanitizeSubprocessEnv(process.env, {
+        ...unwrapped.extraEnv,
+        ...opts.env,
+      }),
+    });
+  };
+
+  let child: ReturnType<typeof spawnChild>;
   try {
-    unwrapped = unwrapWindowsCommandShim(prepared.executable, { rejectUnwrappedBatch: true });
+    child = spawnChild();
   } catch (err) {
     prepared.cleanup();
     throw err;
   }
-
-  const child = spawn(unwrapped.command, [...unwrapped.argsPrefix, ...prepared.args], {
-    cwd: opts.cwd,
-    shell: false,
-    detached: process.platform !== "win32",
-    stdio: ["ignore", "pipe", "pipe"],
-    env: sanitizeSubprocessEnv(process.env, opts.env),
-  });
 
   let stdout = "";
   let stderr = "";
