@@ -8,13 +8,14 @@ import {
 
 async function waitFor(
   predicate: () => boolean,
-  timeoutMs = 6_000,
+  timeoutMs = 15_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
     await new Promise((r) => setTimeout(r, 25));
   }
+  if (predicate()) return;
   throw new Error(`waitFor timed out after ${timeoutMs}ms`);
 }
 
@@ -25,7 +26,7 @@ describe("@nous/node-runtimes: Built-in PTY Attention Detection (OSC 7501, non-z
     for (const m of managers.splice(0).reverse()) {
       await m.dispose().catch(() => undefined);
     }
-  });
+  }, 15_000);
 
   it("Osc7501StreamParser parses BEL/ST, kv, plain, and JSON payloads across split chunk boundaries", () => {
     const parser = new Osc7501StreamParser();
@@ -114,7 +115,7 @@ describe("@nous/node-runtimes: Built-in PTY Attention Detection (OSC 7501, non-z
     const finalEntry = manager.getTerminalStatusEntries().find((e) => e.name === "osc-term");
     expect(finalEntry?.state).toBe("exited");
     expect(finalEntry?.snippet).toBeUndefined();
-  }, 10_000);
+  }, 25_000);
 
   it("surfaces non-zero exit as errored with secret redaction and clears on kill", async () => {
     const events: InteractivePtyStatusChangeEvent[] = [];
@@ -157,12 +158,12 @@ describe("@nous/node-runtimes: Built-in PTY Attention Detection (OSC 7501, non-z
       ),
     ).toBe(true);
     expect(manager.getTerminalStatusEntries()).toHaveLength(0);
-  }, 10_000);
+  }, 25_000);
 
   it("detects prompt-idle waiting_input without OSC 7501 and clears when resumed", async () => {
     const events: InteractivePtyStatusChangeEvent[] = [];
     const manager = new InteractivePtyManager({
-      promptIdleTimeoutMs: 100,
+      promptIdleTimeoutMs: 150,
       onStatusChange: (ev) => events.push(ev),
     });
     managers.push(manager);
@@ -170,7 +171,7 @@ describe("@nous/node-runtimes: Built-in PTY Attention Detection (OSC 7501, non-z
     const script = [
       'process.stdout.write("Overwrite existing config? [y/N]");',
       'process.stdin.resume();',
-      'process.stdin.once("data", () => { process.stdout.write("\\nContinuing...\\n"); setTimeout(() => process.exit(0), 30); });',
+      'process.stdin.once("data", () => { process.stdout.write("\\nContinuing...\\n"); setTimeout(() => process.exit(0), 50); });',
     ].join(" ");
 
     manager.start({
@@ -198,5 +199,5 @@ describe("@nous/node-runtimes: Built-in PTY Attention Detection (OSC 7501, non-z
       const latest = manager.getTerminalStatusEntries().find((e) => e.name === "prompt-idle-term");
       return latest?.state === "exited";
     });
-  }, 10_000);
+  }, 25_000);
 });

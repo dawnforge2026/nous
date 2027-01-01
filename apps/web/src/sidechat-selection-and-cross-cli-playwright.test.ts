@@ -441,9 +441,11 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     );
     expect(overflowAnchor).toBe("none");
 
-    // 2. Scroll mid-conversation (with real wheel intent) so TARGET_PHRASE is comfortably centered in .nous-stage-scroll
-    await page.waitForTimeout(350);
-    const beforeMetrics = await page.evaluate((phrase: string) => {
+    // 2. Scroll mid-conversation (with real wheel intent) so TARGET_PHRASE is comfortably centered in .nous-stage-scroll.
+    // Wait for fonts + scroll event + layout frames to settle BEFORE creating the selection so an async
+    // native `scroll` event on slower macOS runners never fires after the selection pill mounts and detaches it.
+    await page.evaluate(async (phrase: string) => {
+      await document.fonts?.ready;
       const container = document.querySelector<HTMLElement>(".nous-stage-scroll")!;
       const paragraphs = Array.from(container.querySelectorAll<HTMLElement>("[data-turn-index] p"));
       const targetP = paragraphs.find((p) => p.textContent?.includes(phrase))!;
@@ -455,8 +457,17 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       const desiredOffset = container.clientHeight * 0.38;
       container.scrollTop += targetRect.top - containerRect.top - desiredOffset;
       container.dispatchEvent(new Event("scroll"));
+      await new Promise<void>((r) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => r())),
+      );
+    }, TARGET_PHRASE);
 
-      // Select the target phrase inside that paragraph
+    const beforeMetrics = await page.evaluate((phrase: string) => {
+      const container = document.querySelector<HTMLElement>(".nous-stage-scroll")!;
+      const paragraphs = Array.from(container.querySelectorAll<HTMLElement>("[data-turn-index] p"));
+      const targetP = paragraphs.find((p) => p.textContent?.includes(phrase))!;
+
+      // Select the target phrase inside that paragraph after scroll has settled
       const walker = document.createTreeWalker(targetP, NodeFilter.SHOW_TEXT);
       let textNode: Text | null = null;
       while (walker.nextNode()) {
@@ -490,7 +501,24 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
 
     // 3. Click floating `在旁聊中提问` pill to open docked 460px RightInspector
     const pill = page.getByTestId("sidechat-selection-pill");
-    await pill.waitFor({ state: "visible", timeout: 5_000 });
+    await pill.waitFor({ state: "visible", timeout: 8_000 });
+    // Wait for pill geometry to settle across two animation frames (eliminates macOS-15 transient detach/stability race)
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector<HTMLElement>('[data-testid="sidechat-selection-pill"]');
+        if (!el || !el.isConnected) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      },
+      undefined,
+      { timeout: 5_000 },
+    );
+    await page.evaluate(
+      () =>
+        new Promise<void>((r) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => r())),
+        ),
+    );
     await pill.click();
 
     await page.getByTestId("sidechat-pane").waitFor({ state: "visible", timeout: 8_000 });

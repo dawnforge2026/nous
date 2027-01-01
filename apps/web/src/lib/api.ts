@@ -697,6 +697,16 @@ export interface SessionForkResponse {
   copiedCheckpoints: number;
 }
 
+export interface PendingAsyncContinuation {
+  waiting: boolean;
+  reason?:
+    | "active_child_session"
+    | "pending_child_report"
+    | "pending_wakeup"
+    | "active_external_delegation"
+    | string;
+}
+
 export interface SessionSummary {
   id: string;
   botId: string;
@@ -747,6 +757,7 @@ export interface SessionSummary {
   nextWakeupAt?: number | null;
   activeDelegationsCount?: number;
   activeDelegationTargets?: string[];
+  pendingAsyncContinuation?: PendingAsyncContinuation | null;
   pendingAttentionCount?: number;
   turnCount: number;
   stepCount?: number;
@@ -5940,6 +5951,19 @@ export async function fetchWorkstreamBlueprints(
     hubUrl,
     "/api/v1/workstreams/blueprints",
     signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchSessionExternalDelegations(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { scope?: "session" | "root"; signal?: AbortSignal },
+): Promise<{ externalDelegations: ExternalDelegationRecord[] }> {
+  const qs = opts?.scope === "root" ? "?scope=root" : "";
+  return await hubFetch<{ externalDelegations: ExternalDelegationRecord[] }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/external-delegations${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
   );
 }
 

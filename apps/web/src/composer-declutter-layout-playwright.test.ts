@@ -453,6 +453,9 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
 
     // 1. Verify decluttered bottom toolbar: NO standalone `/` button or divider, NO legacy Plan pill, NO standalone Bookmark button, NO bottom Git branch chip
     await page.getByTestId("composer-attach-btn").waitFor({ state: "visible", timeout: 10_000 });
+    await page.evaluate(async () => {
+      await document.fonts?.ready;
+    });
     expect(await page.getByTestId("composer-slash-btn").count()).toBe(0);
     expect(await page.locator(".nous-composer-toolbar-divider").count()).toBe(0);
     expect(await page.getByTestId("composer-plan-toggle").count()).toBe(0);
@@ -570,7 +573,34 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
 
     for (const width of [1280, 860, 560]) {
       await page.setViewportSize({ width, height: 860 });
-      await page.waitForTimeout(120);
+      await page.waitForFunction((expectedW: number) => window.innerWidth === expectedW, width, {
+        timeout: 5_000,
+      });
+      await page.evaluate(async () => {
+        await document.fonts?.ready;
+        await new Promise<void>((r) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => r())),
+        );
+      });
+      // Poll until container queries & flex geometry finish settling on slower macOS runners
+      await expect
+        .poll(
+          async () => {
+            const g = await measureComposerGeometry();
+            const expectedEffort = width > 560;
+            const expectedSep = width > 560 ? 1 : 0;
+            return (
+              g.overlaps.length === 0 &&
+              g.outOfCard.length === 0 &&
+              g.pillBleeds.length === 0 &&
+              g.effortVisible === expectedEffort &&
+              g.visibleSepCount === expectedSep &&
+              g.modelLabelWidth >= 36
+            );
+          },
+          { timeout: 5_000, interval: 50 },
+        )
+        .toBe(true);
       const geo = await measureComposerGeometry();
       expect(geo.overlaps, `overlap at ${width}px`).toEqual([]);
       expect(geo.outOfCard, `out-of-card at ${width}px`).toEqual([]);
@@ -596,7 +626,13 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
 
     // Return to desktop width for interactive checks
     await page.setViewportSize({ width: 1280, height: 860 });
-    await page.waitForTimeout(80);
+    await page.waitForFunction(() => window.innerWidth === 1280, undefined, { timeout: 5_000 });
+    await page.evaluate(
+      () =>
+        new Promise<void>((r) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => r())),
+        ),
+    );
 
     // 3. Simplified busy-send UX: typing flips round Stop -> round icon-only Send; Enter queues;
     //    Up-arrow recalls queued item; Ctrl/Cmd+Enter steers now; Esc stops running turn.
@@ -621,17 +657,20 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
 
     // Re-queue 3 items to verify compact count badge (>2) + remove button
     await promptInput.press("Enter");
+    await expect.poll(() => promptInput.inputValue(), { timeout: 5_000 }).toBe("");
     await page.getByTestId("queued-turns-tray").waitFor({ state: "visible", timeout: 5_000 });
     await expect
       .poll(() => page.locator('[data-testid^="queued-turn-item-"]').count(), { timeout: 5_000 })
       .toBe(1);
     await promptInput.fill("Second queued task");
     await promptInput.press("Enter");
+    await expect.poll(() => promptInput.inputValue(), { timeout: 5_000 }).toBe("");
     await expect
       .poll(() => page.locator('[data-testid^="queued-turn-item-"]').count(), { timeout: 5_000 })
       .toBe(2);
     await promptInput.fill("Third queued task");
     await promptInput.press("Enter");
+    await expect.poll(() => promptInput.inputValue(), { timeout: 5_000 }).toBe("");
     await page.getByTestId("queued-turns-count-badge").waitFor({ state: "visible", timeout: 5_000 });
     expect((await page.getByTestId("queued-turns-count-badge").textContent()) ?? "").toContain("3");
     await page.locator('[data-testid^="queued-turn-delete-"]').last().click();

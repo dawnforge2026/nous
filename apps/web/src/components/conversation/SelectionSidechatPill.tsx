@@ -155,6 +155,7 @@ export function SelectionSidechatPill({
 }: SelectionSidechatPillProps) {
   const [pill, setPill] = useState<PillCoords | null>(null);
   const timerRef = useRef<number | null>(null);
+  const pillScrollTopRef = useRef<number | null>(null);
 
   const computeSelection = useCallback(() => {
     if (disabled || typeof window === "undefined") {
@@ -217,10 +218,22 @@ export function SelectionSidechatPill({
       Math.max(96, window.innerWidth - 96),
     );
     const clampedTop = Math.max(44, rect.top - 8);
-    setPill({
-      top: clampedTop,
-      left: clampedLeft,
-      text: selectedText.slice(0, 2000),
+    const nextText = selectedText.slice(0, 2000);
+    pillScrollTopRef.current = container.scrollTop;
+    setPill((prev) => {
+      if (
+        prev &&
+        Math.abs(prev.top - clampedTop) < 1 &&
+        Math.abs(prev.left - clampedLeft) < 1 &&
+        prev.text === nextText
+      ) {
+        return prev;
+      }
+      return {
+        top: clampedTop,
+        left: clampedLeft,
+        text: nextText,
+      };
     });
   }, [containerRef, disabled]);
 
@@ -230,11 +243,21 @@ export function SelectionSidechatPill({
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(computeSelection, 40);
     };
-    const hideOnScroll = () => setPill(null);
+    const container = containerRef.current;
+    const hideOnScroll = () => {
+      if (
+        container &&
+        pillScrollTopRef.current !== null &&
+        Math.abs(container.scrollTop - pillScrollTopRef.current) <= 2
+      ) {
+        return;
+      }
+      pillScrollTopRef.current = null;
+      setPill(null);
+    };
     document.addEventListener("mouseup", schedule);
     document.addEventListener("keyup", schedule);
     document.addEventListener("selectionchange", schedule);
-    const container = containerRef.current;
     container?.addEventListener("scroll", hideOnScroll, { passive: true });
     return () => {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);

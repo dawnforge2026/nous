@@ -8,6 +8,7 @@ import {
   isCrossOriginHub,
   toWsUrl,
   type DurableEventRecord,
+  type ExternalDelegationRecord,
   type LiveStepUsage,
   type NodeSummary,
   type SessionDerivedState,
@@ -47,6 +48,7 @@ import {
   dispatchCompactionUpdateEvent,
   dispatchSessionNativeMetaEvent,
 } from "../components/conversation/useSessionNativeCapabilities.js";
+import { dispatchExternalDelegationUpdatedEvent } from "../components/conversation/federation-events.js";
 import { dispatchSessionQueueUpdatedEvent } from "../components/conversation/useSessionQueue.js";
 import type { ProviderNativeCapabilitiesSnapshot, SessionQueueState } from "../lib/api.js";
 import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
@@ -792,6 +794,10 @@ export function useHubWebSocket({
                 peakContextTokens?: number;
                 stepCount?: number;
                 text?: string;
+                action?: string;
+                delegation?: ExternalDelegationRecord;
+                externalDelegationId?: string;
+                parentSessionId?: string;
                 activeParentSessionId?: string;
                 parentDerivedState?: SessionDerivedState;
                 parentActiveDelegationsCount?: number;
@@ -1151,6 +1157,40 @@ export function useHubWebSocket({
             if (kind === "external_delegation_updated") {
               const p = parsed.event?.payload;
               const targetParentId = p?.activeParentSessionId || sid;
+              dispatchExternalDelegationUpdatedEvent({
+                ...(typeof p?.action === "string" ? { action: p.action } : {}),
+                ...(p?.delegation ? { delegation: p.delegation } : {}),
+                ...(typeof p?.externalDelegationId === "string"
+                  ? { externalDelegationId: p.externalDelegationId }
+                  : p?.delegation?.id
+                    ? { externalDelegationId: p.delegation.id }
+                    : {}),
+                ...(typeof p?.parentSessionId === "string"
+                  ? { parentSessionId: p.parentSessionId }
+                  : p?.delegation?.parentSessionId
+                    ? { parentSessionId: p.delegation.parentSessionId }
+                    : {}),
+                ...(targetParentId ? { activeParentSessionId: targetParentId } : {}),
+                ...(typeof p?.rootSessionId === "string"
+                  ? { rootSessionId: p.rootSessionId }
+                  : typeof parsed.event?.rootSessionId === "string"
+                    ? { rootSessionId: parsed.event.rootSessionId }
+                    : p?.delegation?.rootSessionId
+                      ? { rootSessionId: p.delegation.rootSessionId }
+                      : {}),
+                ...(p?.workstreamId !== undefined
+                  ? { workstreamId: p.workstreamId }
+                  : parsed.event?.workstreamId !== undefined
+                    ? { workstreamId: parsed.event.workstreamId }
+                    : {}),
+                ...(p?.parentDerivedState ? { parentDerivedState: p.parentDerivedState } : {}),
+                ...(typeof p?.parentActiveDelegationsCount === "number"
+                  ? { parentActiveDelegationsCount: p.parentActiveDelegationsCount }
+                  : {}),
+                ...(Array.isArray(p?.parentActiveDelegationTargets)
+                  ? { parentActiveDelegationTargets: p.parentActiveDelegationTargets }
+                  : {}),
+              });
               if (targetParentId && p?.parentDerivedState) {
                 const nextDerived = p.parentDerivedState;
                 const nextCount =
