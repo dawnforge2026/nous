@@ -297,6 +297,9 @@ importers:
         specifier: ^8.23.4
         version: 8.23.4
     devDependencies:
+      '@agentclientprotocol/sdk':
+        specifier: 2.15.0
+        version: 2.15.0(zod@4.6.7)
       '@nous/channel-feishu':
         specifier: workspace:*
         version: link:../../packages/channel-feishu
@@ -441,13 +444,13 @@ importers:
         version: link:../protocol
     devDependencies:
       '@types/node':
-        specifier: ^22.19.1
+        specifier: ^22.15.0
         version: 22.20.8
       typescript:
-        specifier: ^5.9.3
+        specifier: ^5.8.3
         version: 5.9.3
       vitest:
-        specifier: ^3.2.4
+        specifier: ^3.1.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.8)(happy-dom@21.0.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.16)(yaml@2.9.1)
 
   packages/channel-sdk:
@@ -457,13 +460,13 @@ importers:
         version: link:../protocol
     devDependencies:
       '@types/node':
-        specifier: ^22.19.1
+        specifier: ^22.15.0
         version: 22.20.8
       typescript:
-        specifier: ^5.9.3
+        specifier: ^5.8.3
         version: 5.9.3
       vitest:
-        specifier: ^3.2.4
+        specifier: ^3.1.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.8)(happy-dom@21.0.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.16)(yaml@2.9.1)
 
   packages/channel-telegram:
@@ -479,13 +482,13 @@ importers:
         version: 1.48.0
     devDependencies:
       '@types/node':
-        specifier: ^22.19.1
+        specifier: ^22.15.0
         version: 22.20.8
       typescript:
-        specifier: ^5.9.3
+        specifier: ^5.8.3
         version: 5.9.3
       vitest:
-        specifier: ^3.2.4
+        specifier: ^3.1.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.8)(happy-dom@21.0.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.16)(yaml@2.9.1)
 
   packages/channel-webhook:
@@ -498,13 +501,13 @@ importers:
         version: link:../protocol
     devDependencies:
       '@types/node':
-        specifier: ^22.19.1
+        specifier: ^22.15.0
         version: 22.20.8
       typescript:
-        specifier: ^5.9.3
+        specifier: ^5.8.3
         version: 5.9.3
       vitest:
-        specifier: ^3.2.4
+        specifier: ^3.1.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.8)(happy-dom@21.0.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.16)(yaml@2.9.1)
 
   packages/cloud-relay:
@@ -534,9 +537,6 @@ importers:
       '@nous/protocol':
         specifier: workspace:*
         version: link:../protocol
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
 
   packages/git-workspace:
     dependencies:
@@ -557,13 +557,13 @@ importers:
         version: 2.9.1
     devDependencies:
       '@types/node':
-        specifier: ^22.19.1
+        specifier: ^22.15.0
         version: 22.20.8
       typescript:
-        specifier: ^5.9.3
+        specifier: ^5.8.3
         version: 5.9.3
       vitest:
-        specifier: ^3.2.4
+        specifier: ^3.1.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.8)(happy-dom@21.0.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.16)(yaml@2.9.1)
 
   packages/node-runtimes:
@@ -611,15 +611,16 @@ importers:
       '@earendil-works/pi-coding-agent':
         specifier: 1.12.0
         version: 1.12.0(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1)(ws@8.23.4)(zod@4.6.7)
-      '@nous/node-runtimes':
-        specifier: workspace:*
-        version: link:../node-runtimes
       '@nous/protocol':
         specifier: workspace:*
         version: link:../protocol
       '@nous/provider-acp':
         specifier: workspace:*
         version: link:../provider-acp
+    devDependencies:
+      '@nous/node-runtimes':
+        specifier: workspace:*
+        version: link:../node-runtimes
 
   spikes:
     dependencies:
@@ -641,13 +642,13 @@ importers:
       ws:
         specifier: ^8.23.4
         version: 8.23.4
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
     devDependencies:
       '@types/ws':
         specifier: ^8.18.1
         version: 8.18.2
+      tsx:
+        specifier: ^4.19.4
+        version: 4.23.16
 
 packages:
 

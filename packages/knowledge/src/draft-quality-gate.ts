@@ -18,7 +18,6 @@ import { assertNoSecrets } from "./secret-guard.js";
 import { parseAndValidateSkillMarkdown, type ParsedSkillDocument } from "./skills-loader.js";
 
 export const DRAFT_SKILL_BODY_MAX_BYTES = 6144;
-export const DRAFT_SKILL_BODY_WARN_BYTES = 4096;
 export const DRAFT_DEDUP_SIMILARITY_THRESHOLD = 0.78;
 export const DRAFT_INVARIANT_DEDUP_SIMILARITY_THRESHOLD = 0.72;
 export const DRAFT_VECTOR_REJECTED_IMMUNITY_THRESHOLD = 0.8;

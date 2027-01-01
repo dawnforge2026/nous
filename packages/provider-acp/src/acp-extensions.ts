@@ -622,10 +622,3 @@ export function extractAcpExtensionFromSessionUpdate(
   }
   return null;
 }
-
-export function normalizeAcpExtensionKind(raw: string): AcpExtensionKind {
-  if (raw === "compaction_update" || raw === "quota_status" || raw === "auth_status") {
-    return raw;
-  }
-  return "vendor_ext";
-}

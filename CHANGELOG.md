@@ -5,6 +5,24 @@ All notable changes to Nous Agent OS are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Canonical 4-Mode `SessionPermissionMode` & Simplified Governance**: Replaced legacy multi-layer policy rules with 4 harness-aligned modes (`full_access` default, `auto_edit`, `ask`, `read_only`, strictly orthogonal to `/plan`), monotonic delegation & SideChat inheritance, 3 immutable Hub redlines, Default-Allow opt-in Desktop/Mobile CUA, cache-safe MCP unfreezing, and retirement of legacy approval-grants/rules/policy-simulator shims (#209, #210, #211).
+- **Embedded Pi ACP Provider (`@nous/provider-pi-acp`) & 4 First-Class Providers**: Standardized on 4 first-class ACP providers (`agy-acp`, `codex-acp`, `claude-acp`, `pi-acp`), adding first-party embedded Pi 1.12 SDK ACP support, zero-token capability probing, unified native ACP slash commands/modes/configOptions/compact-rollover synergy, `AcpWarmPool` pre-warming, and cancel-and-redirect mid-turn steering (#118, #139, #142, #154, #208).
+- **Native Swift 6 / SwiftUI iOS App (`apps/ios`)**: Shipped iPhone & iPad companion app with QR pairing, E2EE Cloud Relay transport, lock-screen interactive push actions & encrypted offline outbox, diff/checkpoint viewer, Race Arena, Observatory, SideChat parity, Voice FAB, and UIKit-backed conversation `List` (#42, #73, #101, #107, #111, #113, #155, #156, #192).
+- **Mobile CUA (Android, iOS & HarmonyOS)**: Added zero-spawn ADB wire, loopback WDA/Scrcpy/HarmonyOS `:8012` hot drivers, iOS Simulator `idb` fallback, HarmonyOS `hdc`/`uitest` driver, unified `@mN` accessibility tree, sandboxed Code-Mode `nous_mobile_script`, 0-LLM compiled flows (`nous_mobile_flow`), fleet routing, and real-`ack` live screen streaming (#131, #134, #187, #194, #197, #199, #204, #207).
+- **Optional System 1 Visual Grounding Fallback (`nous_cua_ground_visual`)**: Added read-only `<canvas>` / WebGL / low-A11y grounding combining zero-cost local OCR (macOS Apple Vision + cross-OS Tesseract) with optional 2-stage crop-zoom VLM refinement (#198, #200, #203).
+- **10x→100x Browser & Desktop CUA Acceleration**: Added loopback CDP hot channel, direct screenshot/crop/`<= 512 KiB` inline compaction, sandboxed Code-Mode scripts (`action: "script"`, `nous_computer_script`), read-only `extract`, and 0-LLM compiled flows with single-point self-healing (`nous_browser_flow`, `nous_computer_flow`) (#127, #129, #193, #195).
+- **Multi-Lane Race / Compare Arena & Workflow Engine v2**: Added `nous races` / `nous session fork-race` isolated worktree arena and Git-versioned polymorphic Workflow Recipes v2 (`bot|shell|cua_flow|federation|race` stages, typed JSON outputs, shared worktree, bounded `loopBack`, `run_recipe` hooks) (#110, #136).
+- **Knowledge & Memory OS v2**: Added four-layer bounded state memory (`nous memory`), hybrid RRF + BM25 search, volatile TTL state boards, JIT recall & pitfall interceptor, nightly sleep reflection, and 6-gate skill crystallization (#69, #143, #147, #151).
+- **E2EE Blind Relay Federation & Power-User Ergonomics**: Added E2EE Blind Relay transport (`@nous/cloud-relay`, `nous relay`), non-interrupting follow-up prompt queue (`nous session queue`), pre-warmed Git worktree pools (`nous worktree pool`), custom quota providers, Git Ship Studio, Session Deliverables Canvas, Global Spotlight HUD, and CLI Power-User Pack (`tail`, `watch`, `logs`, `doctor --fix`, `tags`, `bookmarks`, `bulk`) (#68, #85, #100, #103, #104, #105, #108, #109, #140, #196).
+
+### Fixed
+- **Defense-in-Depth Security Hardening**: Hardened subprocess env/sandbox isolation, ACP/Plan policy, macOS CUA token handoff, Web preview sandbox, Hub proxy/CUA/SSRF/RBAC, Desktop Tauri IPC, IM channel redaction, and cloud-relay cryptography (#92, #94, #95, #96, #97, #116, #117, #216, #217, #218).
+- **Core State Machine & SQLite Schema (`v22` → `v46`)**: Expanded schema to 53 tables + 4 FTS5 indexes with gated migrations, wakeup sync triggers, sidechat/fork cancel isolation, and reconcile partial-text preservation (#130, #184, #185, #218).
+- **Incremental CI & Performance**: Wired `verify-affected` incremental PR CI, Ubuntu sharding, `verify-macos-swift`, cross-OS CI fixes, Web cold-boot bundle reduction (-70%), and happy-dom Web DOM test coverage (#141, #152, #202, #219, #220).
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

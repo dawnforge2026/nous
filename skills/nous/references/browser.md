@@ -29,6 +29,7 @@ Agents running inside Nous sessions receive 7 native Hub-controlled MCP tools vi
 # 0. Inspect profiles and live tabs without cold-launching an idle Chrome daemon (--node auto-selects when 1 online node exists)
 nous browser profiles [--node <nodeId>] [--include-size] --json
 nous browser tabs --profile work-sso [--node <nodeId>] --json
+nous browser tabs list --profile work-sso [--node <nodeId>] --json
 nous browser tabs focus --profile work-sso --target <tabId|label> [--node <nodeId>] --json
 nous browser tabs close --profile work-sso --target <tabId|label> [--node <nodeId>] --json
 

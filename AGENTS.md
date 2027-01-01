@@ -6,7 +6,7 @@ This file is the single source of truth for AI coding agents (**Codex**, **Antig
 
 Nous is a **generic, business-agnostic**, local-first, cross-platform (**macOS · Windows · Linux**) multi-machine AI Agent OS control plane.
 - **Repository boundary**: Keep this repository 100% generic platform infrastructure. Do **not** commit company-specific bots, private workflows, business skills, internal IPs, domain names, or credentials. User-specific bots live in runtime SQLite; custom business skills live in each user's isolated private Knowledge Git repo.
-- **Primary languages**: TypeScript (Node.js `>= 22.12.0`, ESM `NodeNext`, `pnpm` monorepo) + Rust (`apps/desktop-tauri/src-tauri`, Tauri v2).
+- **Primary languages**: TypeScript (Node.js `>= 22.12.0`, ESM `NodeNext`, `pnpm` monorepo), Rust (`apps/desktop-tauri/src-tauri`, Tauri v2; `native/nous-cua-linux`), and Swift (`apps/ios`, Swift 6 / SwiftUI; `native/nous-cua-macos`).
 
 ## 2. Workspace Dependency Graph
 
@@ -17,11 +17,15 @@ packages/protocol                       # Layer 0: Zod v4 schemas & shared types
   ├── packages/core-engine              # Layer 1: Hub SQLite WAL state machine (ZERO OS/channel-platform conditionals!)
   ├── packages/git-workspace            # Layer 1: Worktrees & isolated-index Hidden Git Refs
   ├── packages/knowledge                # Layer 1: Four-layer knowledge repo & friction distiller
-  ├── packages/node-runtimes            # Layer 1: OS abstraction (platform/process-tree.ts), PTY, BrowserBridge, srt, doctor
+  ├── packages/node-runtimes            # Layer 1: OS abstraction (platform/process-tree.ts), PTY, BrowserBridge, Desktop/Mobile CUA, srt, doctor
   ├── packages/channel-sdk              # Layer 1: ChannelAdapter contract, ChannelGateway, isOwner guard
+  ├── packages/cloud-relay              # Layer 1: Self-hosted E2EE Blind Relay & federation transport
   ├── packages/provider-acp             # Layer 2: Unified ACP client (@agentclientprotocol/sdk)
+  ├── packages/provider-pi-acp          # Layer 2: Embedded Pi SDK ACP server (nous-pi-acp)
   ├── packages/channel-{feishu,telegram,webhook}  # Layer 2: Thin SDK adapters implementing ChannelAdapter
-  └── apps/{hub,node-agent,cli,web,desktop-tauri} # Layer 3: Executables & UI
+  ├── apps/{hub,node-agent,cli,web,desktop-tauri,ios} # Layer 3: Executables, Web/Desktop Cockpit & Swift 6 iOS app
+  ├── native/nous-cua-{macos,win,linux} # Native 3-OS Desktop CUA helpers (Swift, WinUIA, Rust)
+  └── e2e/                              # Real-environment black-box E2E harness (CLI, Web, SideChat, Desktop)
 ```
 
 ## 3. Essential Commands
@@ -75,12 +79,12 @@ pnpm --filter @nous/cli test
 
 ## 6. Bundled AI Skills & External Agent Ergonomics
 
-- External AI tools use the single entrypoint skill [`skills/nous/SKILL.md`](./skills/nous/SKILL.md) (~50 tokens always-loaded) with on-demand sub-references in `skills/nous/references/{browser,pty,timemachine,ops}.md`.
+- External AI tools use the single entrypoint skill [`skills/nous/SKILL.md`](./skills/nous/SKILL.md) (~50 tokens always-loaded) with 7 on-demand sub-references in `skills/nous/references/{browser,computer,mobile,cua-visual,pty,timemachine,ops}.md`.
 - Whenever adding a new Hub REST API endpoint, expose the matching `--json` subcommand in `apps/cli/src/index.ts`, update `apps/cli/src/skills-doc.ts`, and update the relevant `skills/nous/references/*.md` file.
 
 ## 7. Git, CI & Release Workflow
 
 - Use feature branches + Pull Requests with Conventional Commits (`feat(...)`, `fix(...)`, `refactor(...)`, `docs(...)`).
 - Never use `git push --force` or `--no-verify`.
-- All PRs must pass `.github/workflows/ci.yml` across **Ubuntu, macOS, and Windows** (both Node/TS tests and Tauri v2 Rust `cargo test`).
+- PR CI in `.github/workflows/ci.yml` computes an incremental affected-DAG plan via `verify-affected` (`pnpm verify:affected` / `node scripts/verify-affected.mjs`) across Ubuntu shards, automatically triggers `verify-macos-swift` when macOS/iOS Swift paths change, and enables full cross-OS verification (full Ubuntu shards + macOS + Windows + Rust `cargo test`) on PRs carrying the `run-cross-os-ci` label (and unconditionally on every `push` to `main`).
 - Tagging `v*` on `main` triggers `.github/workflows/release.yml` to build and publish 3-OS desktop installers (DMG/app, MSI/NSIS, deb/AppImage), runtime tarball, AI skills tarball, and `SHA256SUMS.txt`.

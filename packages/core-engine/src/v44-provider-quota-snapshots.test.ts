@@ -3,13 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CoreDatabase, SCHEMA_VERSION } from "./database.js";
+import { applyMigrationV44 } from "./migrations/v44-provider-quota-snapshots.js";
 import {
-  applyMigrationV44,
   deleteProviderQuotaSnapshotsByProvider,
   loadProviderQuotaSnapshots,
   sanitizeQuotaReadingForPersistence,
   upsertProviderQuotaSnapshot,
-} from "./migrations/v44-provider-quota-snapshots.js";
+} from "./provider-quota-snapshots.js";
 
 const tempDirs: string[] = [];
 afterEach(() => {

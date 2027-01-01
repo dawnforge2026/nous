@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史基线文档（Historical Phase-0 Baseline）**：本文档记录项目 Phase-0 立项与早期架构基线，部分数据库 Schema 版本、权限模型与 CLI 命名已演进。当前最新规范与实现请参见 [`README.md`](../../README.md) 与 [`AGENTS.md`](../../AGENTS.md)。
+
 # 04 · 可插拔渠道层、四层知识自进化、Browser Engine（`agent-browser`）与多端客户端
 
 本篇定义系统的四大差异化核心子系统（v2）：**OpenClaw 风格可插拔 Channel Gateway**、**防熵增四层知识自进化体系**、**基于 `vercel-labs/agent-browser` 的一等公民浏览器引擎**，以及 **CLI（含 `doctor` 版本锁）+ Web PWA / Tauri v2 多形态客户端**。

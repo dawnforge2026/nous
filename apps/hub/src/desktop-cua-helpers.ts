@@ -12,7 +12,6 @@ import {
   type DesktopCuaFlowLocator,
   type DesktopCuaFlowRecord,
   type DesktopCuaImageSize,
-  type DesktopCuaOperation,
   type DesktopCuaPreflightResult,
   type DesktopCuaRect,
   type DesktopCuaVerifiedAppIdentity,
@@ -752,26 +751,6 @@ export function sanitizeDesktopCuaToolInput(toolName: string, input: unknown): u
     return redactDesktopCuaFieldsInRecord(input as Record<string, unknown>, redactOpts);
   }
   return input;
-}
-
-/**
- * Builds a compact, secret-redacted L2 approval summary for a Desktop CUA operation.
- */
-export function buildDesktopCuaApprovalSummary(opts: {
-  operation: DesktopCuaOperation;
-  appId: string;
-  windowTitle?: string;
-  detail?: string;
-}): string {
-  const safeAppId = redactSecrets(opts.appId.trim() || "unknown");
-  const safeTitle = opts.windowTitle
-    ? redactSecrets(opts.windowTitle).replace(/[\r\n]+/g, " ").trim().slice(0, 120)
-    : "";
-  const base = safeTitle
-    ? `Desktop CUA ${opts.operation} on ${safeAppId} (${safeTitle})`
-    : `Desktop CUA ${opts.operation} on ${safeAppId}`;
-  const detail = opts.detail ? redactSecrets(opts.detail).replace(/[\r\n]+/g, " ").trim() : "";
-  return detail ? `${base} — ${detail}` : base;
 }
 
 export function parseOptionalBooleanQuery(

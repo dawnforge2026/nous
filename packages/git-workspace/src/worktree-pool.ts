@@ -1712,7 +1712,3 @@ export async function getWorktreePoolStatus(
     slots: liveSlots,
   });
 }
-
-export function formatPoolSlotBasename(slotPath: string): string {
-  return basename(slotPath);
-}

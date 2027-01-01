@@ -24,6 +24,7 @@
     "ws": "^8.23.4"
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "2.15.0",
     "@nous/channel-feishu": "workspace:*",
     "@nous/channel-sdk": "workspace:*",
     "@nous/channel-telegram": "workspace:*",

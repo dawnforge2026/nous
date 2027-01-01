@@ -177,29 +177,32 @@ describe("Hub ControlledToolGateway: non-cacheable redlines, in-memory allow_ses
     });
     expect((await cB).ok).toBe(false);
 
-    // 3. Deprecated REST endpoints degrade gracefully
+    // 3. Retired legacy governance REST endpoints return 404
     const headers = { Authorization: "Bearer nous_hub_redlines_token" };
     const grantsRes = await fetch(`${hub.baseUrl}/api/v1/approval-grants`, { headers });
-    expect(grantsRes.status).toBe(200);
-    expect(await grantsRes.json()).toEqual({ grants: [], deprecated: true });
+    expect(grantsRes.status).toBe(404);
 
     const delGrantRes = await fetch(`${hub.baseUrl}/api/v1/approval-grants/g_old`, {
       method: "DELETE",
       headers,
     });
-    expect(delGrantRes.status).toBe(200);
-    expect(await delGrantRes.json()).toMatchObject({ ok: true, deprecated: true });
+    expect(delGrantRes.status).toBe(404);
 
     const rulesRes = await fetch(`${hub.baseUrl}/api/v1/bots/${bot.id}/approval-rules`, { headers });
-    expect(rulesRes.status).toBe(410);
-    expect(await rulesRes.json()).toMatchObject({ deprecated: true });
+    expect(rulesRes.status).toBe(404);
+
+    const postRulesRes = await fetch(`${hub.baseUrl}/api/v1/bots/${bot.id}/approval-rules`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(postRulesRes.status).toBe(404);
 
     const simRes = await fetch(`${hub.baseUrl}/api/v1/bots/${bot.id}/policy/simulate`, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ toolName: "bash", command: "ls" }),
     });
-    expect(simRes.status).toBe(410);
-    expect(await simRes.json()).toMatchObject({ deprecated: true });
+    expect(simRes.status).toBe(404);
   });
 });

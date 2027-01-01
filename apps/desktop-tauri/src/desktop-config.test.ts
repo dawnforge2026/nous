@@ -427,7 +427,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     }
   });
 
-  it("exits macOS native fullscreen safely via hide_seq before hiding in both CloseRequested and toggle_main_window", () => {
+  it("exits macOS native fullscreen safely via hide_seq before hiding in both CloseRequested and toggle_main_window_internal", () => {
     const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
     expect(libRs).toContain("hide_seq: AtomicU64");
     expect(libRs).toContain("fn hide_main_window_safely(app: &AppHandle, win: &Window)");
@@ -435,7 +435,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).toContain("let _ = win.set_fullscreen(false);");
     expect(libRs).toContain("app_handle.run_on_main_thread");
     const safeHideCalls = libRs.match(/hide_main_window_safely\(/g) ?? [];
-    // Declaration + toggle_main_window + WindowEvent::CloseRequested = at least 3 occurrences
+    // Declaration + toggle_main_window_internal + WindowEvent::CloseRequested = at least 3 occurrences
     expect(safeHideCalls.length).toBeGreaterThanOrEqual(3);
   });
 
@@ -599,8 +599,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
       "toggle_spotlight_hud",
       "hide_spotlight_hud",
       "focus_main_with_route",
-      "open_last_notification_route",
-      "validate_notification_hash_route",
+      "validate_optional_notification_hash_route",
     ]) {
       expect(libRs).toContain(sym);
     }

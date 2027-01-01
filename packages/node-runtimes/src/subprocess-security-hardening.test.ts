@@ -53,7 +53,7 @@ vi.mock("./sandbox.js", async (importOriginal) => {
 
 import * as actualProcessTree from "./platform/process-tree.js";
 import { BrowserBridge } from "./browser-bridge.js";
-import { invalidateCliVersionCache, probeLocalCliVersions } from "./cli-versions.js";
+import { probeLocalCliVersions } from "./cli-versions.js";
 import { runDoctor, syncManifestDependencies } from "./doctor.js";
 import { hostExec } from "./host-exec.js";
 import { runSafeMobileSubprocess } from "./mobile-hot-driver.js";
@@ -118,7 +118,6 @@ describe("Subprocess security & cross-OS correctness hardening", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    invalidateCliVersionCache();
 
     for (const [key, val] of Object.entries(SECRET_ENV_FIXTURE)) {
       savedEnv[key] = process.env[key];

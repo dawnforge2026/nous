@@ -24,10 +24,6 @@ export class MobileCuaError extends Error {
   }
 }
 
-export function isMobileCuaError(err: unknown): err is MobileCuaError {
-  return err instanceof MobileCuaError;
-}
-
 export function extractMobileCuaErrorCodeFromUnknown(err: unknown): MobileCuaErrorCode | null {
   if (err instanceof MobileCuaError) {
     return err.code;

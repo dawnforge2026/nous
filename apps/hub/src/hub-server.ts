@@ -951,7 +951,6 @@ export class HubServer {
       getNodeConnectionGeneration: (nodeId) =>
         this.rawNodeBridge.getNodeConnectionGeneration?.(nodeId),
       listConnectedNodeIds: () => this.rawNodeBridge.listConnectedNodeIds(),
-      getNodeApprovalRules: (nodeId) => this.rawNodeBridge.getNodeApprovalRules?.(nodeId),
       getNodeHandoverStatus: (nodeId) => this.getNodeHandoverStatus(nodeId),
       initiateHandoverDrain: (nodeId, drainParams) =>
         this.initiateHandoverDrain(nodeId, drainParams),
@@ -1173,7 +1172,7 @@ export class HubServer {
         return rawTurnLifecycle.submitTurnWithBriefRefreshAsync(nextParams);
       },
       resolveTurnArtifacts: (a, b, o) => rawTurnLifecycle.resolveTurnArtifacts(a, b, o),
-      cleanupDeletedSessionMemory: (sid, opts) => rawTurnLifecycle.cleanupDeletedSessionMemory(sid, opts),
+      cleanupDeletedSessionMemory: (sid) => rawTurnLifecycle.cleanupDeletedSessionMemory(sid),
       buildProviderModelCatalog: () => rawTurnLifecycle.buildProviderModelCatalog(),
       clampEffortForModel: (p) => rawTurnLifecycle.clampEffortForModel(p),
     };

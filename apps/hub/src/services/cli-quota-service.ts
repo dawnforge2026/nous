@@ -40,7 +40,6 @@ import { NodeNotConnectedError } from "../ws/node-bridge.js";
 
 export const RELEASE_CACHE_TTL_MS = 15 * 60_000;
 export const RELEASE_FETCH_TIMEOUT_MS = 10_000;
-export const QUOTA_FRESHNESS_TTL_MS = 5 * 60_000;
 export const QUOTA_MIN_MANUAL_GUARD_MS = 60_000;
 export const QUOTA_STALE_VALID_TTL_MS = 30 * 60_000;
 export const QUOTA_STALE_RATE_LIMITED_TTL_MS = 24 * 60 * 60_000;

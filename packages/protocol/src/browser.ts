@@ -861,11 +861,6 @@ export const BrowserFlowSchema = z
 export type BrowserFlow = z.infer<typeof BrowserFlowSchema>;
 export type BrowserFlowInput = z.input<typeof BrowserFlowSchema>;
 
-export const BrowserFlowRecordSchema = BrowserFlowSchema.and(
-  z.object({
-    path: z.string().optional(),
-  }),
-);
 export type BrowserFlowRecord = BrowserFlow & {
   path?: string;
 };
@@ -1163,5 +1158,4 @@ export const ObservatoryOverviewSchema = z.object({
   toolLatencyByCategory: z.array(ObservatoryCategoryLatencySchema).default([]),
 });
 export type ObservatoryOverview = z.infer<typeof ObservatoryOverviewSchema>;
-export const ObservatorySummarySchema = ObservatoryOverviewSchema;
 export type ObservatorySummary = ObservatoryOverview;

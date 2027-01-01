@@ -107,46 +107,6 @@ export function registerBotRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
-  // Deprecated legacy governance stubs (replaced by canonical 4-mode SessionPermissionMode)
-  app.get("/api/v1/bots/:id/approval-rules", (c) =>
-    c.json(
-      {
-        ok: false,
-        deprecated: true,
-        error: "DEPRECATED_ENDPOINT",
-        message:
-          "Per-bot approval-rules has been removed. Configure bot permissionMode (full_access | auto_edit | ask | read_only) via PATCH /api/v1/bots/:id instead.",
-      },
-      410,
-    ),
-  );
-
-  app.post("/api/v1/bots/:id/approval-rules", (c) =>
-    c.json(
-      {
-        ok: false,
-        deprecated: true,
-        error: "DEPRECATED_ENDPOINT",
-        message:
-          "Per-bot approval-rules has been removed. Configure bot permissionMode (full_access | auto_edit | ask | read_only) via PATCH /api/v1/bots/:id instead.",
-      },
-      410,
-    ),
-  );
-
-  app.post("/api/v1/bots/:id/policy/simulate", (c) =>
-    c.json(
-      {
-        ok: false,
-        deprecated: true,
-        error: "DEPRECATED_ENDPOINT",
-        message:
-          "Policy simulator has been removed. Sessions use canonical 4-mode SessionPermissionMode (full_access | auto_edit | ask | read_only) plus the 3 Hub redlines.",
-      },
-      410,
-    ),
-  );
-
   app.delete("/api/v1/bots/:id", (c) => {
     const botRef = c.req.param("id");
     const existing = ctx.orchestrator.getBotByNameOrId(botRef);

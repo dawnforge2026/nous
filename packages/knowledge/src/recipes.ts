@@ -245,16 +245,3 @@ export function getBuiltinWorkflowRecipe(slug: string): WorkflowRecipeRecord | n
   const found = BUILTIN_RECIPES_BY_SLUG.get(slug.trim());
   return found ? cloneRecipeRecord(found) : null;
 }
-
-export function normalizeRecipeForStorage(recipe: WorkflowRecipeInput): WorkflowRecipe {
-  const parsed = WorkflowRecipeSchema.parse(recipe);
-  return {
-    slug: parsed.slug,
-    name: parsed.name,
-    description: parsed.description,
-    ...(parsed.version !== undefined ? { version: parsed.version } : {}),
-    inputs: parsed.inputs,
-    stages: parsed.stages,
-    ...(parsed.tags && parsed.tags.length > 0 ? { tags: parsed.tags } : {}),
-  };
-}

@@ -3074,15 +3074,6 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     return c.json({ ok: true, ...res });
   });
 
-  app.get("/api/v1/approval-grants", (c) => {
-    return c.json({ grants: [], deprecated: true });
-  });
-
-  app.delete("/api/v1/approval-grants/:id", (c) => {
-    const grantId = c.req.param("id");
-    return c.json({ ok: true, id: grantId, deprecated: true });
-  });
-
   // ---------- Phase 3: Turn Diff & Edit-from-Here Time Machine ----------
 
   app.get("/api/v1/sessions/:id/checkpoints", async (c) => {

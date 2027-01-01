@@ -15,7 +15,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "bench:browser": "node scripts/bench-browser.mjs"
+    "bench:browser": "tsx scripts/bench-browser.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.84",

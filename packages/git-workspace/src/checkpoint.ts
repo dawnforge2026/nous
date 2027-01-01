@@ -323,8 +323,6 @@ export async function diffCheckpoints(
   return stdout;
 }
 
-export const getDiffBetweenRefs = diffCheckpoints;
-
 const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 
 export interface MaterializeTreeishOptions {

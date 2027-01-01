@@ -407,7 +407,7 @@ describe("@nous/hub ControlledToolGateway (MCP-over-ACP L2 isolation)", () => {
     coreDb.close();
   });
 
-  it("evaluates merged Node + Bot approvalRules.ruleOverrides for Soft L2 Hub tools while keeping Hard L2 immutable", async () => {
+  it("enforces clean 3-value access tiers, session-scoped allow_session caching, and immutable Hub redlines", async () => {
     const coreDb = new CoreDatabase(":memory:");
     const bus = new CoreEventBus();
     const orch = new CoreOrchestrator(coreDb, bus);
@@ -429,12 +429,6 @@ describe("@nous/hub ControlledToolGateway (MCP-over-ACP L2 isolation)", () => {
       defaultModel: "m1",
       homeDir: "/tmp",
       permissionPolicy: "L1",
-      approvalRules: {
-        ruleOverrides: {
-          "hub_tool:soft_action_tool:fast": "allow_l1",
-          "hub_tool:soft_action_tool:strict": "hard_l2",
-        },
-      },
     });
     const sess = orch.createSession({ botId: bot.id });
 

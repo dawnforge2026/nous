@@ -2,7 +2,7 @@
 import {
   formatBrowserBenchmarkMarkdown,
   runBrowserBenchmark,
-} from "../dist/browser-bench.js";
+} from "./browser-bench.ts";
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes("--json");

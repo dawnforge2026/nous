@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史基线文档（Historical Phase-0 Baseline）**：本文档记录项目 Phase-0 立项与早期架构基线，部分数据库 Schema 版本、权限模型与 CLI 命名已演进。当前最新规范与实现请参见 [`README.md`](../../README.md) 与 [`AGENTS.md`](../../AGENTS.md)。
+
 # 01 · 行业标杆拆解、全模块开源复用图谱与架构决策（ADR）
 
 在正式编码之前，我们系统复盘了 2026 年多 Agent 控制面生态的四大标杆——**Orca**、**T3 Code**、**OpenClaw** 与 **Herdr**，并对每个子系统筛选出行业内**许可宽松（Apache-2.0 / MIT）、活跃维护、全平台（macOS / Windows / Linux）体验最佳**的可复用开源项目，确立“核心自研、底座复用”的务实工程战略。
