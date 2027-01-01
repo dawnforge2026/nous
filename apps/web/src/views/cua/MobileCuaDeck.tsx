@@ -107,6 +107,87 @@ function extractMobileError(err: unknown): { code: string; message: string } {
   return { code: "MOBILE_CUA_ERROR", message: String(err) };
 }
 
+export interface MobileFrameDecodeImage {
+  onload: HTMLImageElement["onload"] | (() => void) | null;
+  onerror: HTMLImageElement["onerror"] | (() => void) | null;
+  src: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+}
+
+/**
+ * Decodes a mobile live-stream frame onto `<canvas>`, enforcing the strict real-`ack` invariant:
+ * - Sends real frame acknowledgement ONLY after `ctx.drawImage(...)` completes.
+ * - Cleans up `onload`/`onerror` references in both success and failure paths.
+ * - On corrupt/undecodable frames (`img.onerror`), releases state and surfaces an error cleanly
+ *   without fabricating a synthetic `ack` or stalling subsequent frames.
+ */
+export function decodeMobileStreamFrame(params: {
+  msg: {
+    seq: number;
+    mimeType?: string;
+    dataBase64: string;
+    width?: number;
+    height?: number;
+  };
+  ws: Pick<WebSocket, "readyState" | "send">;
+  isCurrentSocket: () => boolean;
+  getCanvas: () => HTMLCanvasElement | null;
+  onFrameRendered: (dims: { width: number; height: number }) => void;
+  onFrameDecodeError: (message: string) => void;
+  createImage?: () => MobileFrameDecodeImage;
+}): MobileFrameDecodeImage {
+  const {
+    msg,
+    ws,
+    isCurrentSocket,
+    getCanvas,
+    onFrameRendered,
+    onFrameDecodeError,
+    createImage = () => new Image(),
+  } = params;
+
+  const img = createImage();
+  const seq = msg.seq;
+
+  const cleanup = () => {
+    img.onload = null;
+    img.onerror = null;
+  };
+
+  img.onload = () => {
+    cleanup();
+    if (!isCurrentSocket()) return;
+    const canvas = getCanvas();
+    if (!canvas) return;
+    const w = msg.width || img.naturalWidth || 720;
+    const h = msg.height || img.naturalHeight || 1280;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(img as CanvasImageSource, 0, 0, w, h);
+    onFrameRendered({ width: w, height: h });
+    // Strict real-ack invariant: send ack ONLY after drawImage() completes!
+    const wsOpen = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+    if (isCurrentSocket() && ws.readyState === wsOpen) {
+      ws.send(JSON.stringify({ type: "ack", seq }));
+    }
+  };
+
+  img.onerror = () => {
+    cleanup();
+    if (!isCurrentSocket()) return;
+    // Never fabricate a real ack on corrupt/undecodable frames; release handlers and surface error cleanly
+    onFrameDecodeError("移动端画面帧解码异常，正在等待下一帧或可重新开启实时画面。");
+  };
+
+  img.src = `data:${msg.mimeType || "image/jpeg"};base64,${msg.dataBase64}`;
+  return img;
+}
+
 export function MobileCuaDeck({
   hubUrl,
   nodeId,
@@ -167,6 +248,7 @@ export function MobileCuaDeck({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const activeFrameImgRef = useRef<MobileFrameDecodeImage | null>(null);
   const deckAbortRef = useRef<AbortController | null>(null);
   const deckSeqRef = useRef(0);
   const selectedDeviceIdRef = useRef(selectedDeviceId);
@@ -186,6 +268,12 @@ export function MobileCuaDeck({
   }, []);
 
   const stopLiveStream = useCallback(() => {
+    const pendingImg = activeFrameImgRef.current;
+    activeFrameImgRef.current = null;
+    if (pendingImg) {
+      pendingImg.onload = null;
+      pendingImg.onerror = null;
+    }
     const activeWs = wsRef.current;
     wsRef.current = null;
     if (activeWs) {
@@ -249,30 +337,33 @@ export function MobileCuaDeck({
         }
 
         if (msg.type === "frame") {
-          const img = new Image();
-          const seq = msg.seq;
-          img.onload = () => {
-            if (wsRef.current !== ws) return;
-            const canvas = canvasRef.current;
-            if (!canvas) return;
-            const w = msg.width || img.naturalWidth || 720;
-            const h = msg.height || img.naturalHeight || 1280;
-            if (canvas.width !== w || canvas.height !== h) {
-              canvas.width = w;
-              canvas.height = h;
-            }
-            const ctx = canvas.getContext("2d");
-            if (!ctx) return;
-            ctx.drawImage(img, 0, 0, w, h);
-            setFrameSize({ width: w, height: h });
-            setFrameCount((n) => n + 1);
-            setStreamStatus("live");
-            // Strict real-ack invariant: send ack ONLY after drawImage() completes!
-            if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: "ack", seq }));
-            }
-          };
-          img.src = `data:${msg.mimeType};base64,${msg.dataBase64}`;
+          const prevImg = activeFrameImgRef.current;
+          if (prevImg) {
+            prevImg.onload = null;
+            prevImg.onerror = null;
+          }
+          const img = decodeMobileStreamFrame({
+            msg,
+            ws,
+            isCurrentSocket: () => wsRef.current === ws,
+            getCanvas: () => canvasRef.current,
+            onFrameRendered: (dims) => {
+              if (activeFrameImgRef.current === img) {
+                activeFrameImgRef.current = null;
+              }
+              setFrameSize(dims);
+              setFrameCount((n) => n + 1);
+              setStreamStatus("live");
+              setStreamError(null);
+            },
+            onFrameDecodeError: (errorText) => {
+              if (activeFrameImgRef.current === img) {
+                activeFrameImgRef.current = null;
+              }
+              setStreamError(errorText);
+            },
+          });
+          activeFrameImgRef.current = img;
         }
       };
 

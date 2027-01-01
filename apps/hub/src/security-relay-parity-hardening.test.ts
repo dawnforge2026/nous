@@ -944,4 +944,189 @@ describe("@nous/hub: Security AuthZ, Revocation, E2EE Relay Hardening, Backpress
     const traceJson = (await traceRes.json()) as { summary: { sessionCount: number } };
     expect(traceJson.summary.sessionCount).toBe(1);
   });
+
+  it("enforces requiresAdminScope (403 FORBIDDEN_SCOPE) on privileged node, channel config, and bot mutations for non-admin full-scope devices", async () => {
+    const adminToken = "sec-admin-scope-gap-token";
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: adminToken,
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+      dbMaintenanceIntervalMs: 0,
+    });
+    const info = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    await connectMockNode(info.wsNodeUrl, "node_priv_online");
+    hub.orchestrator.upsertNode({
+      id: "node_priv_offline",
+      name: "Offline Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pub_offline_node",
+      capabilities: {
+        acpProviders: [],
+        herdrCore: false,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+      },
+      status: "offline",
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "ScopeGapBot",
+      defaultNodeId: "node_priv_online",
+      defaultProvider: "mock-acp",
+      defaultModel: "m1",
+      homeDir: "/tmp/nous-test",
+    });
+
+    const fullDev = await pairTestDevice(info.baseUrl, adminToken, "Full Phone", ["full"]);
+    const adminDev = await pairTestDevice(info.baseUrl, adminToken, "Admin iPad", ["full", "admin"]);
+
+    const fullHeaders = {
+      authorization: `Bearer ${fullDev.deviceToken}`,
+      "content-type": "application/json",
+    };
+    const adminDevHeaders = {
+      authorization: `Bearer ${adminDev.deviceToken}`,
+      "content-type": "application/json",
+    };
+
+    const privilegedMutations: Array<{
+      name: string;
+      method: string;
+      path: string;
+      body?: Record<string, unknown>;
+    }> = [
+      {
+        name: "DELETE /api/v1/nodes/:id",
+        method: "DELETE",
+        path: "/api/v1/nodes/node_priv_offline",
+      },
+      {
+        name: "POST /api/v1/nodes/:id/handover-drain",
+        method: "POST",
+        path: "/api/v1/nodes/node_priv_online/handover-drain",
+        body: { reason: "upgrade" },
+      },
+      {
+        name: "POST /api/v1/nodes/:nodeId/exec",
+        method: "POST",
+        path: "/api/v1/nodes/node_priv_online/exec",
+        body: { command: "echo", args: ["hi"], cwd: "/tmp" },
+      },
+      {
+        name: "POST /api/v1/nodes/:nodeId/doctor",
+        method: "POST",
+        path: "/api/v1/nodes/node_priv_online/doctor",
+      },
+      {
+        name: "POST /api/v1/nodes/:nodeId/doctor/sync",
+        method: "POST",
+        path: "/api/v1/nodes/node_priv_online/doctor/sync",
+        body: {},
+      },
+      {
+        name: "PATCH /api/v1/channels/config",
+        method: "PATCH",
+        path: "/api/v1/channels/config",
+        body: { nonOwnerMode: "ignore" },
+      },
+      {
+        name: "POST /api/v1/bots",
+        method: "POST",
+        path: "/api/v1/bots",
+        body: {
+          name: "UnauthorizedBot",
+          defaultNodeId: "node_priv_online",
+          defaultProvider: "mock-acp",
+          defaultModel: "m1",
+          homeDir: "/tmp/nous-test",
+          allowLifecycleTools: true,
+        },
+      },
+      {
+        name: "PATCH /api/v1/bots/:id",
+        method: "PATCH",
+        path: `/api/v1/bots/${encodeURIComponent(bot.id)}`,
+        body: {
+          allowLifecycleTools: true,
+          permissionMode: "full_access",
+        },
+      },
+    ];
+
+    // 1. Non-admin `full`-scope device token MUST receive 403 FORBIDDEN_SCOPE on ALL privileged mutations
+    for (const mut of privilegedMutations) {
+      const res = await fetch(`${info.baseUrl}${mut.path}`, {
+        method: mut.method,
+        headers: fullHeaders,
+        ...(mut.body !== undefined ? { body: JSON.stringify(mut.body) } : {}),
+      });
+      expect(res.status, `${mut.name} should return 403 for full-scope device`).toBe(403);
+      const json = (await res.json()) as { error?: string };
+      expect(json.error, `${mut.name} should return FORBIDDEN_SCOPE`).toBe("FORBIDDEN_SCOPE");
+    }
+
+    // 2. Admin-scope device token is permitted through the scope guard (never 403 FORBIDDEN_SCOPE)
+    const createBotAdmin = await fetch(`${info.baseUrl}/api/v1/bots`, {
+      method: "POST",
+      headers: adminDevHeaders,
+      body: JSON.stringify({
+        name: "AdminCreatedBot",
+        defaultNodeId: "node_priv_online",
+        defaultProvider: "mock-acp",
+        defaultModel: "m1",
+        homeDir: "/tmp/nous-test",
+      }),
+    });
+    expect(createBotAdmin.status).toBe(201);
+
+    const patchBotAdmin = await fetch(`${info.baseUrl}/api/v1/bots/${encodeURIComponent(bot.id)}`, {
+      method: "PATCH",
+      headers: adminDevHeaders,
+      body: JSON.stringify({ permissionMode: "full_access" }),
+    });
+    expect(patchBotAdmin.status).toBe(200);
+
+    const patchChanAdmin = await fetch(`${info.baseUrl}/api/v1/channels/config`, {
+      method: "PATCH",
+      headers: adminDevHeaders,
+      body: JSON.stringify({ nonOwnerMode: "ignore" }),
+    });
+    expect(patchChanAdmin.status).toBe(200);
+
+    const deleteOfflineNodeAdmin = await fetch(`${info.baseUrl}/api/v1/nodes/node_priv_offline`, {
+      method: "DELETE",
+      headers: adminDevHeaders,
+    });
+    expect(deleteOfflineNodeAdmin.status).toBe(200);
+
+    // Offline node calls with admin scope reach route handlers (503 NODE_OFFLINE, not 403 FORBIDDEN_SCOPE)
+    for (const path of [
+      "/api/v1/nodes/node_priv_offline/handover-drain",
+      "/api/v1/nodes/node_priv_offline/doctor",
+      "/api/v1/nodes/node_priv_offline/doctor/sync",
+    ]) {
+      const res = await fetch(`${info.baseUrl}${path}`, {
+        method: "POST",
+        headers: adminDevHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(res.status).not.toBe(403);
+    }
+    const execAdminOffline = await fetch(`${info.baseUrl}/api/v1/nodes/node_priv_offline/exec`, {
+      method: "POST",
+      headers: adminDevHeaders,
+      body: JSON.stringify({ command: "echo", args: ["hi"], cwd: "/tmp" }),
+    });
+    expect(execAdminOffline.status).not.toBe(403);
+  });
 });

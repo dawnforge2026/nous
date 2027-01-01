@@ -76,6 +76,8 @@ pub const WEB_PREVIEW_ALLOWLIST_MAX_ORIGINS: usize = 64;
 pub const WEB_PREVIEW_WEBVIEW_LABEL: &str = "web-preview";
 pub const WEB_PREVIEW_NAV_EVENT: &str = "nous://web-preview-nav";
 pub const WEB_PREVIEW_MAX_COORD: f64 = 16_384.0;
+pub const NEW_WINDOW_OPEN_RATE_LIMIT_MAX_EVENTS: usize = 5;
+pub const NEW_WINDOW_OPEN_RATE_LIMIT_WINDOW_MS: u64 = 10_000;
 pub const INLINE_VISUAL_CSP: &str =
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;";
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -1434,6 +1436,7 @@ struct PendingUpdate {
 struct WebPreviewAllowlistInner {
     origins: HashSet<String>,
     order: VecDeque<String>,
+    native_preview_hosts: HashSet<String>,
 }
 
 /// Normalizes an external `http://` or `https://` URL into a canonical `scheme://host:port`
@@ -1570,11 +1573,24 @@ fn hide_web_preview_webview_for_host(app: &AppHandle, host_label: &str) {
     }
 }
 
+/// Returns `true` when `label` belongs to a native embedded `"web-preview"` child webview.
+pub fn is_web_preview_child_webview_label(label: &str) -> bool {
+    label == WEB_PREVIEW_WEBVIEW_LABEL
+        || label
+            .strip_prefix(WEB_PREVIEW_WEBVIEW_LABEL)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
 fn close_web_preview_webview_for_host(app: &AppHandle, host_label: &str) {
     let child_label = web_preview_child_label_for_host(host_label);
     if let Some(child) = app.get_webview(&child_label) {
         let _ = child.hide();
         let _ = child.close();
+    }
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state
+            .web_preview_allowlist
+            .exit_native_preview_mode(host_label);
     }
 }
 
@@ -1639,6 +1655,9 @@ impl WebPreviewAllowlist {
         let Ok(guard) = self.inner.lock() else {
             return false;
         };
+        if !guard.native_preview_hosts.is_empty() {
+            return false;
+        }
         if guard.origins.contains(&origin) {
             return true;
         }
@@ -1665,6 +1684,31 @@ impl WebPreviewAllowlist {
         })
     }
 
+    /// Marks native child webview mode active for `host_label` and clears all fallback
+    /// iframe allowlist entries so top-level cockpit navigation cannot reuse stale origins.
+    pub fn enter_native_preview_mode(&self, host_label: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.origins.clear();
+            guard.order.clear();
+            guard.native_preview_hosts.insert(host_label.to_string());
+        }
+    }
+
+    /// Clears the native child webview active marker for `host_label`.
+    pub fn exit_native_preview_mode(&self, host_label: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.native_preview_hosts.remove(host_label);
+        }
+    }
+
+    /// Returns `true` if any host window currently has an active native web-preview child webview.
+    pub fn has_active_native_preview(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| !g.native_preview_hosts.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.origins.clear();
@@ -1678,6 +1722,75 @@ impl WebPreviewAllowlist {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Pure decision helper determining whether cockpit navigation to `url` may be allowed via the
+/// fallback `WebPreviewAllowlist`. Always returns `false` when native child webview mode is
+/// active (either via a live child webview instance or tracked state).
+pub fn should_allow_cockpit_web_preview_navigation(
+    allowlist: &WebPreviewAllowlist,
+    has_live_native_child_webview: bool,
+    url: &Url,
+) -> bool {
+    if has_live_native_child_webview {
+        return false;
+    }
+    matches!(url.scheme(), "http" | "https") && allowlist.is_allowed_url(url)
+}
+
+/// Sliding-window burst rate limiter guarding `on_new_window` external browser launches
+/// against popup storms from untrusted web content.
+pub struct NewWindowRateLimiter {
+    max_events: usize,
+    window: Duration,
+    timestamps: Mutex<VecDeque<std::time::Instant>>,
+}
+
+impl Default for NewWindowRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NewWindowRateLimiter {
+    pub fn new() -> Self {
+        Self::with_limits(
+            NEW_WINDOW_OPEN_RATE_LIMIT_MAX_EVENTS,
+            Duration::from_millis(NEW_WINDOW_OPEN_RATE_LIMIT_WINDOW_MS),
+        )
+    }
+
+    pub fn with_limits(max_events: usize, window: Duration) -> Self {
+        Self {
+            max_events: max_events.max(1),
+            window,
+            timestamps: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Consumes one burst slot at `now` if below the sliding-window cap.
+    /// Returns `true` when allowed and `false` when rate-limited.
+    pub fn check_and_record_at(&self, now: std::time::Instant) -> bool {
+        let Ok(mut guard) = self.timestamps.lock() else {
+            return false;
+        };
+        while let Some(&oldest) = guard.front() {
+            if now.saturating_duration_since(oldest) >= self.window {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        if guard.len() >= self.max_events {
+            return false;
+        }
+        guard.push_back(now);
+        true
+    }
+
+    pub fn check_and_record(&self) -> bool {
+        self.check_and_record_at(std::time::Instant::now())
     }
 }
 
@@ -2093,6 +2206,7 @@ pub struct DesktopState {
     dropped_files: DroppedFileAllowlist,
     inline_visuals: InlineVisualStore,
     web_preview_allowlist: WebPreviewAllowlist,
+    new_window_rate_limiter: NewWindowRateLimiter,
     drag_hover_by_window: PerWindowDragHoverState,
     is_quitting: AtomicBool,
     hide_seq: AtomicU64,
@@ -2300,13 +2414,41 @@ pub fn is_allowed_external_url(raw: &str) -> bool {
             .is_some_and(|host| !is_internal_pseudo_host(host))
 }
 
-/// Validates a custom updater manifest endpoint URL (`https://` or intranet `http://`).
+fn is_allowed_plain_http_updater_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => {
+            let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+            if clean == "localhost" {
+                return true;
+            }
+            clean.ends_with(".local")
+                && clean.len() > ".local".len()
+                && !clean.starts_with('.')
+                && !clean.contains("..")
+        }
+        None => false,
+    }
+}
+
+/// Validates a custom updater manifest endpoint URL.
+/// Requires `https://` for all public hosts; permits `http://` only for loopback
+/// (`localhost`, `127.0.0.0/8`, `::1`), RFC1918 private LAN (`10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16`), or `.local` hosts.
 pub fn validate_updater_endpoint(raw: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     if !is_allowed_external_url(trimmed) {
         return Err("Custom updater endpoint must be a valid http(s) URL".to_string());
     }
-    Url::parse(trimmed).map_err(|e| format!("Invalid updater endpoint: {}", e))
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid updater endpoint: {}", e))?;
+    if parsed.scheme() == "http" && !is_allowed_plain_http_updater_host(&parsed) {
+        return Err(
+            "Custom updater endpoint must use https:// for public hosts (http:// is only allowed for localhost, 127.0.0.0/8, ::1, RFC1918 private LAN, or .local hosts)"
+                .to_string(),
+        );
+    }
+    Ok(parsed)
 }
 
 /// Pure origin-allowlist check parameterized by `allow_dev_server` so unit tests can verify both
@@ -3369,6 +3511,97 @@ pub fn normalize_open_file_app(raw: &str) -> Result<&'static str, String> {
     }
 }
 
+const DANGEROUS_DEFAULT_OPEN_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "lnk", "scr", "msi",
+    "msp", "com", "pif", "command", "dmg", "pkg", "app", "action", "workflow", "desktop",
+    "appimage", "sh",
+];
+
+const DANGEROUS_BUNDLE_EXTENSIONS: &[&str] = &["app", "action", "workflow"];
+
+fn extract_normalized_extension(name: &str) -> Option<String> {
+    let trimmed = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let (_, ext) = trimmed.rsplit_once('.')?;
+    if ext.is_empty() {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn component_has_dangerous_extension(component: &str, allow_list: &[&str]) -> Option<String> {
+    if let Some(ext) = extract_normalized_extension(component) {
+        if allow_list.contains(&ext.as_str()) {
+            return Some(ext);
+        }
+    }
+    // Also guard against Windows NTFS Alternate Data Streams (e.g. `payload.exe:Zone.Identifier`)
+    if let Some((before_colon, _)) = component.split_once(':') {
+        if let Some(ext) = extract_normalized_extension(before_colon) {
+            if allow_list.contains(&ext.as_str()) {
+                return Some(ext);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `ext` matches a dangerous executable, script, or installer extension
+/// (case-insensitive, tolerant of leading/trailing dots and whitespace).
+pub fn is_dangerous_executable_extension(ext: &str) -> bool {
+    let clean = ext
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_ascii_lowercase();
+    !clean.is_empty() && DANGEROUS_DEFAULT_OPEN_EXTENSIONS.contains(&clean.as_str())
+}
+
+/// Rejects opening dangerous executable/script/installer targets (including trailing-dot/space
+/// bypasses, double extensions, NTFS ADS suffixes, and paths inside `.app`/`.action`/`.workflow`
+/// bundles) when `normalized_app == "default"`. Editor apps (e.g. `"vscode"`) remain permitted.
+pub fn ensure_safe_default_open_target(path: &Path, normalized_app: &str) -> Result<(), String> {
+    if normalized_app != "default" {
+        return Ok(());
+    }
+    let raw = path.to_string_lossy();
+    let segments: Vec<&str> = raw.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if let Some((last, ancestors)) = segments.split_last() {
+        for ancestor in ancestors {
+            if let Some(ext) =
+                component_has_dangerous_extension(ancestor, DANGEROUS_BUNDLE_EXTENSIONS)
+            {
+                return Err(format!(
+                    "Refused to open file inside executable '.{}' bundle with the OS default application (open in VS Code or an editor instead)",
+                    ext
+                ));
+            }
+        }
+        if let Some(ext) =
+            component_has_dangerous_extension(last, DANGEROUS_DEFAULT_OPEN_EXTENSIONS)
+        {
+            return Err(format!(
+                "Refused to open executable or script file ('.{}') with the OS default application (open in VS Code or an editor instead)",
+                ext
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strips the Windows Win32 verbatim path prefix produced by `fs::canonicalize`:
+/// - `\\?\UNC\server\share\path` -> `\\server\share\path`
+/// - `\\?\C:\path` -> `C:\path`
+/// Leaves regular paths and standard UNC paths unchanged.
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        return rest.to_string();
+    }
+    raw.to_string()
+}
+
 /// Strictly sanitizes a remote node ID into a single safe directory component (no path traversal).
 pub fn sanitize_remote_preview_node_id(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(64));
@@ -3601,6 +3834,7 @@ fn launch_local_file_in_app_blocking(
     column: Option<u32>,
 ) -> Result<LocalFileOpenResult, String> {
     let normalized_app = normalize_open_file_app(app)?;
+    ensure_safe_default_open_target(raw_path, normalized_app)?;
     let meta = match fs::metadata(raw_path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -3623,7 +3857,12 @@ fn launch_local_file_in_app_blocking(
     }
 
     let resolved_path = fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
-    let path_str = resolved_path.to_string_lossy().into_owned();
+    ensure_safe_default_open_target(&resolved_path, normalized_app)?;
+    let raw_path_str = resolved_path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    let path_str = strip_windows_verbatim_prefix(&raw_path_str);
+    #[cfg(not(target_os = "windows"))]
+    let path_str = raw_path_str.into_owned();
 
     let (cmd_program, cmd_args): (PathBuf, Vec<String>) = if normalized_app == "vscode" {
         if let Some(code_exe) = resolve_local_vscode_command() {
@@ -3876,10 +4115,21 @@ fn get_window_always_on_top(caller: Webview, window: Window) -> Result<bool, Str
     window.is_always_on_top().map_err(|e| e.to_string())
 }
 
-fn handle_cockpit_new_window(app: &AppHandle, url: &Url) -> NewWindowResponse<tauri::Wry> {
-    if is_allowed_external_url(url.as_str()) {
-        let _ = app.opener().open_url(url.as_str(), None::<&str>);
+fn open_external_url_rate_limited(app: &AppHandle, url: &Url) {
+    if !is_allowed_external_url(url.as_str()) {
+        return;
     }
+    let allowed = app
+        .try_state::<DesktopState>()
+        .is_some_and(|state| state.new_window_rate_limiter.check_and_record());
+    if !allowed {
+        return;
+    }
+    let _ = app.opener().open_url(url.as_str(), None::<&str>);
+}
+
+fn handle_cockpit_new_window(app: &AppHandle, url: &Url) -> NewWindowResponse<tauri::Wry> {
+    open_external_url_rate_limited(app, url);
     NewWindowResponse::Deny
 }
 
@@ -3905,16 +4155,22 @@ fn handle_cockpit_navigation(app: &AppHandle, url: &Url) -> bool {
         return false;
     }
     #[cfg(not(target_os = "windows"))]
-    if matches!(url.scheme(), "http" | "https")
-        && app
-            .try_state::<DesktopState>()
-            .is_some_and(|s| s.web_preview_allowlist.is_allowed_url(url))
     {
-        return true;
+        let has_live_native_child = app
+            .webviews()
+            .keys()
+            .any(|lbl| is_web_preview_child_webview_label(lbl));
+        if app.try_state::<DesktopState>().is_some_and(|s| {
+            should_allow_cockpit_web_preview_navigation(
+                &s.web_preview_allowlist,
+                has_live_native_child,
+                url,
+            )
+        }) {
+            return true;
+        }
     }
-    if is_allowed_external_url(url.as_str()) {
-        let _ = app.opener().open_url(url.as_str(), None::<&str>);
-    }
+    open_external_url_rate_limited(app, url);
     false
 }
 
@@ -4392,6 +4648,9 @@ async fn save_and_open_remote_preview_file(
 ) -> Result<LocalFileOpenResult, String> {
     ensure_trusted_cockpit_caller(caller.label(), "save_and_open_remote_preview_file")?;
     let normalized_app = normalize_open_file_app(&app)?.to_string();
+    ensure_safe_default_open_target(Path::new(&filename), &normalized_app)?;
+    let sanitized_filename = sanitize_remote_preview_filename(&filename);
+    ensure_safe_default_open_target(Path::new(&sanitized_filename), &normalized_app)?;
     let cache_root = app_handle
         .try_state::<DesktopState>()
         .and_then(|s| s.test_data_dir.as_ref().map(|d| d.join("cache")))
@@ -4560,7 +4819,16 @@ async fn web_preview_open(
     let bounds = validate_and_clamp_web_preview_bounds(x, y, width, height)?;
     let child_label = web_preview_child_label_for_host(&host_label);
 
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.web_preview_allowlist.clear();
+    }
+
     if let Some(child) = app.get_webview(&child_label) {
+        if let Some(state) = app.try_state::<DesktopState>() {
+            state
+                .web_preview_allowlist
+                .enter_native_preview_mode(&host_label);
+        }
         let _ = child.set_position(LogicalPosition::new(bounds.x, bounds.y));
         let _ = child.set_size(LogicalSize::new(bounds.width, bounds.height));
         child.navigate(parsed_url).map_err(|e| e.to_string())?;
@@ -4575,7 +4843,7 @@ async fn web_preview_open(
     let app_for_nav = app.clone();
     let host_for_nav = host_label.clone();
     let app_for_load = app.clone();
-    let host_for_load = host_label;
+    let host_for_load = host_label.clone();
     let app_for_new_win = app.clone();
 
     let builder = WebviewBuilder::new(&child_label, WebviewUrl::External(parsed_url))
@@ -4596,11 +4864,7 @@ async fn web_preview_open(
             }
         })
         .on_new_window(move |popup_url, _features| {
-            if is_allowed_external_url(popup_url.as_str()) {
-                let _ = app_for_new_win
-                    .opener()
-                    .open_url(popup_url.as_str(), None::<&str>);
-            }
+            open_external_url_rate_limited(&app_for_new_win, &popup_url);
             NewWindowResponse::Deny
         });
 
@@ -4611,6 +4875,12 @@ async fn web_preview_open(
             LogicalSize::new(bounds.width, bounds.height),
         )
         .map_err(|e| e.to_string())?;
+
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state
+            .web_preview_allowlist
+            .enter_native_preview_mode(&host_label);
+    }
 
     Ok(())
 }
@@ -6349,6 +6619,7 @@ pub fn run() {
             dropped_files: DroppedFileAllowlist::new(),
             inline_visuals: InlineVisualStore::new(),
             web_preview_allowlist: WebPreviewAllowlist::new(),
+            new_window_rate_limiter: NewWindowRateLimiter::new(),
             drag_hover_by_window: PerWindowDragHoverState::new(),
             is_quitting: AtomicBool::new(false),
             hide_seq: AtomicU64::new(0),
@@ -7703,12 +7974,40 @@ mod tests {
 
     #[test]
     fn validates_custom_updater_endpoints() {
-        assert!(validate_updater_endpoint(
-            "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json"
-        )
-        .is_ok());
-        assert!(validate_updater_endpoint("http://192.0.2.50:8080/nous/latest.json").is_ok());
+        // Public HTTPS endpoints are allowed
+        for good_https in [
+            "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json",
+            "https://updates.example.com/nous/latest.json",
+            "https://192.0.2.50:8443/nous/latest.json",
+        ] {
+            assert!(
+                validate_updater_endpoint(good_https).is_ok(),
+                "expected public https endpoint to succeed: {}",
+                good_https
+            );
+        }
 
+        // Plain HTTP is allowed ONLY for loopback, RFC1918 private LAN, and .local hosts
+        for good_http in [
+            "http://localhost:8080/nous/latest.json",
+            "http://127.0.0.1:8080/nous/latest.json",
+            "http://127.42.0.1/latest.json",
+            "http://[::1]:8080/nous/latest.json",
+            "http://10.0.0.5:8080/nous/latest.json",
+            "http://172.16.0.1/nous/latest.json",
+            "http://172.31.255.254:9000/latest.json",
+            "http://192.168.1.50:8080/nous/latest.json",
+            "http://mac-mini.local:8080/nous/latest.json",
+            "http://updates.corp.local./latest.json",
+        ] {
+            assert!(
+                validate_updater_endpoint(good_http).is_ok(),
+                "expected local/RFC1918/.local http endpoint to succeed: {}",
+                good_http
+            );
+        }
+
+        // Reject invalid schemes, internal pseudo-hosts, and public / link-local / CGNAT HTTP
         for bad in [
             "",
             "file:///tmp/latest.json",
@@ -7716,6 +8015,22 @@ mod tests {
             "nous-visual://localhost/abc",
             "http://nous-visual.localhost/latest.json",
             "http://tauri.localhost/latest.json",
+            "http://nous-app.localhost/latest.json",
+            "http://evil.localhost/latest.json",
+            "http://example.com/nous/latest.json",
+            "http://github.com/dawnforge2026/nous/releases/latest/download/latest.json",
+            "http://192.0.2.50:8080/nous/latest.json",
+            "http://8.8.8.8/latest.json",
+            "http://169.254.169.254/latest.json",
+            "http://100.64.0.1/latest.json",
+            "http://172.15.0.1/latest.json",
+            "http://172.32.0.1/latest.json",
+            "http://0.0.0.0/latest.json",
+            "http://[fe80::1]/latest.json",
+            "http://[2001:db8::1]/latest.json",
+            "http://[::ffff:169.254.169.254]/latest.json",
+            "http://.local/latest.json",
+            "http://local/latest.json",
         ] {
             assert!(
                 validate_updater_endpoint(bad).is_err(),
@@ -9588,5 +9903,179 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn blocks_dangerous_executable_extensions_on_default_open_while_allowing_safe_files_and_vscode() {
+        for ext in [
+            "exe", "EXE", ".Bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "lnk",
+            "scr", "msi", "msp", "com", "pif", "COMMAND", "dmg", "pkg", "app", "action",
+            "workflow", "desktop", "AppImage", "sh", "sh. ",
+        ] {
+            assert!(
+                is_dangerous_executable_extension(ext),
+                "expected dangerous extension to be flagged: {}",
+                ext
+            );
+        }
+
+        for safe_ext in ["pdf", "png", "txt", "md", "json", "csv", "rs", "ts", ""] {
+            assert!(
+                !is_dangerous_executable_extension(safe_ext),
+                "expected safe extension to be allowed: {}",
+                safe_ext
+            );
+        }
+
+        // Dangerous targets blocked when app == "default"
+        for blocked_path in [
+            "/tmp/installer.exe",
+            "/tmp/installer.EXE",
+            "/tmp/run.sh",
+            "/tmp/launch.command",
+            "/tmp/tool.AppImage",
+            "/tmp/shortcut.desktop",
+            "/tmp/Evil.app",
+            "/tmp/Evil.app/Contents/MacOS/run",
+            "/tmp/Evil.app/Contents/Info.plist",
+            "/tmp/Evil.workflow/Contents/document.wflow",
+            "/tmp/Evil.action/Contents/Info.plist",
+            r"C:\Users\dev\payload.exe.",
+            r"C:\Users\dev\payload.bat   ",
+            r"C:\Users\dev\invoice.pdf.exe",
+            r"C:\Users\dev\payload.exe:Zone.Identifier",
+            "/tmp/script.js",
+            "/tmp/setup.msi",
+            "/tmp/archive.dmg",
+            "/tmp/installer.pkg",
+        ] {
+            let p = Path::new(blocked_path);
+            assert!(
+                ensure_safe_default_open_target(p, "default").is_err(),
+                "expected default open to reject dangerous path: {}",
+                blocked_path
+            );
+            // Opening in VS Code / editor remains permitted
+            assert!(
+                ensure_safe_default_open_target(p, "vscode").is_ok(),
+                "expected vscode open to remain allowed for: {}",
+                blocked_path
+            );
+        }
+
+        // Safe document / media files remain allowed with app == "default"
+        for safe_path in [
+            "/tmp/report.pdf",
+            "/tmp/diagram.PNG",
+            "/tmp/notes.txt",
+            "/tmp/my-app/README.md",
+            r"C:\Users\dev\data.json",
+            "/tmp/Makefile",
+        ] {
+            assert!(
+                ensure_safe_default_open_target(Path::new(safe_path), "default").is_ok(),
+                "expected safe path to be allowed for default open: {}",
+                safe_path
+            );
+        }
+
+        // launch_local_file_in_app_blocking also rejects dangerous executables before launching
+        let temp_dir = make_temp_dir("exec-guard");
+        let evil_sh = temp_dir.join("payload.sh");
+        fs::write(&evil_sh, "#!/bin/sh\necho hi\n").unwrap();
+        let err = launch_local_file_in_app_blocking(&evil_sh, "default", None, None)
+            .expect_err("launch_local_file_in_app_blocking must reject .sh with default app");
+        assert!(err.contains(".sh"));
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_from_canonicalized_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\alice\Documents\report.pdf"),
+            r"C:\Users\alice\Documents\report.pdf"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\share\docs\guide.md"),
+            r"\\fileserver\share\docs\guide.md"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\unc\fileserver\share\a.txt"),
+            r"\\fileserver\share\a.txt"
+        );
+        // Non-verbatim paths are untouched
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\fileserver\share\a.txt"),
+            r"\\fileserver\share\a.txt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\Users\alice\a.txt"),
+            r"C:\Users\alice\a.txt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/Users/alice/a.txt"),
+            "/Users/alice/a.txt"
+        );
+    }
+
+    #[test]
+    fn new_window_rate_limiter_enforces_burst_cap_and_resets_after_window() {
+        let limiter = NewWindowRateLimiter::with_limits(3, Duration::from_secs(10));
+        let t0 = std::time::Instant::now();
+
+        // Allows initial burst up to limit
+        assert!(limiter.check_and_record_at(t0));
+        assert!(limiter.check_and_record_at(t0 + Duration::from_secs(1)));
+        assert!(limiter.check_and_record_at(t0 + Duration::from_secs(2)));
+
+        // Blocks excess attempts within the sliding window
+        assert!(!limiter.check_and_record_at(t0 + Duration::from_secs(3)));
+        assert!(!limiter.check_and_record_at(t0 + Duration::from_secs(9)));
+
+        // Once the oldest timestamp ages past the window, a new slot opens
+        assert!(limiter.check_and_record_at(t0 + Duration::from_secs(10)));
+        assert!(!limiter.check_and_record_at(t0 + Duration::from_secs(10)));
+
+        // Full reset after entire window elapses
+        let t_later = t0 + Duration::from_secs(25);
+        assert!(limiter.check_and_record_at(t_later));
+        assert!(limiter.check_and_record_at(t_later + Duration::from_millis(10)));
+        assert!(limiter.check_and_record_at(t_later + Duration::from_millis(20)));
+        assert!(!limiter.check_and_record_at(t_later + Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn native_child_webview_mode_suppresses_cockpit_web_preview_allowlist_navigation() {
+        let list = WebPreviewAllowlist::new();
+        let target = Url::parse("https://docs.example.com/guide").unwrap();
+
+        list.allow_url(target.as_str()).unwrap();
+        assert!(should_allow_cockpit_web_preview_navigation(&list, false, &target));
+
+        // Even before entering tracked mode, a live native child webview suppresses fallback nav
+        assert!(!should_allow_cockpit_web_preview_navigation(&list, true, &target));
+
+        // Entering native preview mode clears stale origins and blocks cockpit fallback navigation
+        list.enter_native_preview_mode("main");
+        assert!(list.is_empty());
+        assert!(list.has_active_native_preview());
+        assert!(!should_allow_cockpit_web_preview_navigation(&list, false, &target));
+
+        // Even if allow_url is invoked while native child mode is active, navigation stays blocked
+        list.allow_url(target.as_str()).unwrap();
+        assert!(!list.is_allowed_url(&target));
+        assert!(!should_allow_cockpit_web_preview_navigation(&list, false, &target));
+
+        // Closing native child webview re-enables fallback allowlist only when explicitly populated
+        list.exit_native_preview_mode("main");
+        assert!(!list.has_active_native_preview());
+        assert!(should_allow_cockpit_web_preview_navigation(&list, false, &target));
+
+        // Child webview label detector matches both base and host-namespaced child labels
+        assert!(is_web_preview_child_webview_label("web-preview"));
+        assert!(is_web_preview_child_webview_label("web-preview-main"));
+        assert!(is_web_preview_child_webview_label("web-preview-nous-popout-1234"));
+        assert!(!is_web_preview_child_webview_label("main"));
+        assert!(!is_web_preview_child_webview_label("web-previewer"));
     }
 }

@@ -24,6 +24,7 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "./context.js";
 import { NodeRpcError } from "./desktop-cua-helpers.js";
+import type { MobileCuaRpcMethod } from "./ws/node-bridge.js";
 
 /** Default ArtifactStore TTL for Mobile CUA screenshots (15 minutes). */
 export const MOBILE_CUA_SCREENSHOT_ARTIFACT_TTL_MS = 900_000;
@@ -828,4 +829,134 @@ export async function discoverFleetMobileDevices(
     nodesScanned: candidateNodes.map((n) => n.nodeId),
     ...(nodeErrors.length > 0 ? { nodeErrors } : {}),
   };
+}
+
+/**
+ * Invokes a Mobile CUA RPC through `ctx.nodeBridge.callMobileCuaRpc` (enforcing
+ * CUA transport security) and invalidates `ctx.mobileDeviceRouteTable` on terminal
+ * device/capability errors.
+ */
+export async function callMobileCuaRpcChecked<T = unknown>(
+  ctx: HubContext,
+  nodeId: string,
+  method: MobileCuaRpcMethod,
+  params: unknown,
+  opts?: { timeoutMs?: number; deviceId?: string },
+): Promise<T> {
+  try {
+    return await ctx.nodeBridge.callMobileCuaRpc<T>(nodeId, method, params, {
+      ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    });
+  } catch (err) {
+    const code = extractMobileCuaErrorCode(err);
+    if (code === "MOBILE_CUA_DISABLED") {
+      ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
+    } else if ((code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") && opts?.deviceId) {
+      ctx.mobileDeviceRouteTable.invalidateDevice(nodeId, opts.deviceId);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Shared Hub-side Mobile CUA RPC helper enforcing:
+ * 1. Mobile CUA transport security via `callMobileCuaRpc` (blocks public plaintext WS).
+ * 2. Stripping any caller-forged `confirmedByOwner` / `policyAssumedTier` on the initial attempt.
+ * 3. Single-use non-cacheable Hard L2 owner confirmation on `CONFIRMATION_REQUIRED` /
+ *    `POLICY_ESCALATION_REQUIRED` (`protectedDevices(confirm)` or `bankingAppAction: "confirm"`).
+ *    When no active `sessionId` is available to prompt the owner (e.g., headless recipe run),
+ *    fails closed and never auto-confirms.
+ */
+export async function callMobileCuaRpcWithEscalation<T = unknown>(
+  ctx: HubContext,
+  nodeId: string,
+  method: MobileCuaRpcMethod,
+  params: Record<string, unknown>,
+  opts: {
+    timeoutMs?: number;
+    deviceId: string;
+    operation: MobileCuaOperation;
+    toolName: string;
+    sessionId?: string;
+    approvalId?: string;
+    appId?: string;
+    detail?: string;
+  },
+): Promise<T> {
+  const {
+    confirmedByOwner: _strippedConfirmed,
+    policyAssumedTier: _strippedTier,
+    ...sanitizedParams
+  } = params;
+  try {
+    return await callMobileCuaRpcChecked<T>(ctx, nodeId, method, sanitizedParams, {
+      timeoutMs: opts.timeoutMs,
+      deviceId: opts.deviceId,
+    });
+  } catch (err) {
+    const code = extractMobileCuaErrorCode(err);
+    if (code !== "CONFIRMATION_REQUIRED" && code !== "POLICY_ESCALATION_REQUIRED") {
+      throw err;
+    }
+    if (!opts.sessionId) {
+      throw err;
+    }
+    // Node returned structured CONFIRMATION_REQUIRED (-32118) for `protectedDevices(confirm)`
+    // or `bankingAppAction: "confirm"`. Prompt strictly single-use non-cacheable confirmation
+    // and replay once with `confirmedByOwner: true` if approved.
+    const rpcData = err instanceof NodeRpcError ? err.rpcData : undefined;
+    const scopeDevice =
+      typeof rpcData?.deviceId === "string" && rpcData.deviceId.trim()
+        ? rpcData.deviceId.trim()
+        : opts.deviceId;
+    const foregroundApp =
+      typeof rpcData?.foregroundApp === "string" && rpcData.foregroundApp.trim()
+        ? rpcData.foregroundApp.trim()
+        : opts.appId;
+    const platform =
+      rpcData?.platform === "android" ||
+      rpcData?.platform === "ios" ||
+      rpcData?.platform === "harmony"
+        ? (rpcData.platform as MobileCuaPlatform)
+        : undefined;
+    const kind = typeof rpcData?.kind === "string" ? rpcData.kind : undefined;
+    const deviceProtected = rpcData?.deviceProtected === true;
+    const matchedRule =
+      typeof rpcData?.approvalRuleId === "string" && rpcData.approvalRuleId.trim()
+        ? rpcData.approvalRuleId.trim()
+        : deviceProtected
+          ? "mobile_protected_device"
+          : "mobile_sensitive_app";
+    const approvalRes = await ctx.tools.requestDirectL2Approval({
+      sessionId: opts.sessionId,
+      toolName: opts.toolName,
+      summary: buildMobileCuaApprovalSummary({
+        operation: opts.operation,
+        deviceId: scopeDevice,
+        platform,
+        kind,
+        foregroundApp,
+        detail: opts.detail
+          ? `${opts.detail} (confirmation: ${matchedRule})`
+          : `confirmation: ${matchedRule}`,
+      }),
+      matchedRule,
+      matchedSnippet: `${opts.operation}:${scopeDevice}`,
+      denyAllowSession: true,
+      riskTier: "hard_l2",
+      rawInput: { deviceId: scopeDevice, operation: opts.operation },
+    });
+    if (approvalRes.decision === "reject") {
+      throw new Error(
+        `L2_APPROVAL_REJECTED: Owner rejected Mobile CUA tool "${opts.toolName}"`,
+      );
+    }
+    return await callMobileCuaRpcChecked<T>(
+      ctx,
+      nodeId,
+      method,
+      { ...sanitizedParams, confirmedByOwner: true, policyAssumedTier: "hard_l2" },
+      { timeoutMs: opts.timeoutMs, deviceId: opts.deviceId },
+    );
+  }
 }

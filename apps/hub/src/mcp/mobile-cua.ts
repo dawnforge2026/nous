@@ -37,10 +37,10 @@ import {
   MCP_INLINE_IMAGE_MAX_BYTES,
   type McpToolContentBlock,
 } from "../controlled-tools.js";
-import { NodeRpcError } from "../desktop-cua-helpers.js";
 import {
   applyMobileCuaFlowHealPatch,
-  buildMobileCuaApprovalSummary,
+  callMobileCuaRpcChecked as sharedCallMobileCuaRpcChecked,
+  callMobileCuaRpcWithEscalation as sharedCallMobileCuaRpcWithEscalation,
   discoverFleetMobileDevices,
   extractMobileCuaErrorCode,
   formatRedactedMobileCuaScript,
@@ -121,28 +121,14 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
     return resolveExplicitOrSessionNodeId(args, sessionId);
   };
 
-  const callMobileCuaRpcChecked = async <T = unknown>(
+  const callMobileCuaRpcChecked = <T = unknown>(
     nodeId: string,
     method: MobileCuaRpcMethod,
     params: unknown,
     opts?: { timeoutMs?: number; deviceId?: string },
-  ): Promise<T> => {
-    try {
-      return await ctx.nodeBridge.callMobileCuaRpc<T>(nodeId, method, params, {
-        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-      });
-    } catch (err) {
-      const code = extractMobileCuaErrorCode(err);
-      if (code === "MOBILE_CUA_DISABLED") {
-        ctx.mobileDeviceRouteTable.invalidateNode(nodeId);
-      } else if ((code === "DEVICE_NOT_FOUND" || code === "DEVICE_OFFLINE") && opts?.deviceId) {
-        ctx.mobileDeviceRouteTable.invalidateDevice(nodeId, opts.deviceId);
-      }
-      throw err;
-    }
-  };
+  ): Promise<T> => sharedCallMobileCuaRpcChecked<T>(ctx, nodeId, method, params, opts);
 
-  const callMobileCuaRpcWithEscalation = async <T = unknown>(
+  const callMobileCuaRpcWithEscalation = <T = unknown>(
     nodeId: string,
     method: MobileCuaRpcMethod,
     params: Record<string, unknown>,
@@ -156,73 +142,7 @@ export function registerMobileCuaMcpTools(ctx: HubContext): void {
       appId?: string;
       detail?: string;
     },
-  ): Promise<T> => {
-    try {
-      return await callMobileCuaRpcChecked<T>(nodeId, method, params, {
-        timeoutMs: opts.timeoutMs,
-        deviceId: opts.deviceId,
-      });
-    } catch (err) {
-      const code = extractMobileCuaErrorCode(err);
-      if (code !== "CONFIRMATION_REQUIRED" && code !== "POLICY_ESCALATION_REQUIRED") {
-        throw err;
-      }
-      // Node returned structured CONFIRMATION_REQUIRED (-32118) for `protectedDevices(confirm)`
-      // or `bankingAppAction: "confirm"`. Prompt strictly single-use non-cacheable confirmation
-      // and replay once with `confirmedByOwner: true` if approved.
-      const rpcData = err instanceof NodeRpcError ? err.rpcData : undefined;
-      const scopeDevice =
-        typeof rpcData?.deviceId === "string" && rpcData.deviceId.trim()
-          ? rpcData.deviceId.trim()
-          : opts.deviceId;
-      const foregroundApp =
-        typeof rpcData?.foregroundApp === "string" && rpcData.foregroundApp.trim()
-          ? rpcData.foregroundApp.trim()
-          : opts.appId;
-      const platform =
-        rpcData?.platform === "android" || rpcData?.platform === "ios" || rpcData?.platform === "harmony"
-          ? (rpcData.platform as MobileCuaPlatform)
-          : undefined;
-      const kind = typeof rpcData?.kind === "string" ? rpcData.kind : undefined;
-      const deviceProtected = rpcData?.deviceProtected === true;
-      const matchedRule =
-        typeof rpcData?.approvalRuleId === "string" && rpcData.approvalRuleId.trim()
-          ? rpcData.approvalRuleId.trim()
-          : deviceProtected
-            ? "mobile_protected_device"
-            : "mobile_sensitive_app";
-      const approvalRes = await ctx.tools.requestDirectL2Approval({
-        sessionId: opts.sessionId,
-        toolName: opts.toolName,
-        summary: buildMobileCuaApprovalSummary({
-          operation: opts.operation,
-          deviceId: scopeDevice,
-          platform,
-          kind,
-          foregroundApp,
-          detail: opts.detail
-            ? `${opts.detail} (confirmation: ${matchedRule})`
-            : `confirmation: ${matchedRule}`,
-        }),
-        matchedRule,
-        matchedSnippet: `${opts.operation}:${scopeDevice}`,
-        denyAllowSession: true,
-        riskTier: "hard_l2",
-        rawInput: { deviceId: scopeDevice, operation: opts.operation },
-      });
-      if (approvalRes.decision === "reject") {
-        throw new Error(
-          `L2_APPROVAL_REJECTED: Owner rejected Mobile CUA tool "${opts.toolName}"`,
-        );
-      }
-      return await callMobileCuaRpcChecked<T>(
-        nodeId,
-        method,
-        { ...params, confirmedByOwner: true, policyAssumedTier: "hard_l2" },
-        { timeoutMs: opts.timeoutMs, deviceId: opts.deviceId },
-      );
-    }
-  };
+  ): Promise<T> => sharedCallMobileCuaRpcWithEscalation<T>(ctx, nodeId, method, params, opts);
 
   const mobilePointInputSchema = {
     type: "object",

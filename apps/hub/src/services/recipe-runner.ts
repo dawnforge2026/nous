@@ -12,6 +12,10 @@ import {
   type WorkflowStageRun,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import {
+  callMobileCuaRpcWithEscalation,
+  scrubMobileFlowInputsFromErrorMessage,
+} from "../mobile-cua-helpers.js";
 
 const MAX_SUMMARY_CHARS = 8_000;
 const MAX_STAGE_ADVANCE_STEPS = 48;
@@ -968,6 +972,23 @@ export class RecipeRunnerService {
     }
   }
 
+  private resolveStageApprovalSessionId(run: WorkflowRun): string | null {
+    if (run.parentSessionId) {
+      const parent = this.resolveActiveParentSessionForWakeup(run.parentSessionId);
+      if (parent) return parent.id;
+    }
+    for (let i = run.stages.length - 1; i >= 0; i -= 1) {
+      const st = run.stages[i];
+      if (st?.sessionId) {
+        const sess = this.ctx.orchestrator.getSession(st.sessionId);
+        if (sess && sess.status !== "closed") {
+          return sess.id;
+        }
+      }
+    }
+    return null;
+  }
+
   private async launchCuaFlowStage(
     runId: string,
     run: WorkflowRun,
@@ -1092,7 +1113,7 @@ export class RecipeRunnerService {
           params.inputs && typeof params.inputs === "object" && !Array.isArray(params.inputs)
             ? (params.inputs as Record<string, unknown>)
             : undefined;
-        rawRes = await this.ctx.nodeBridge.callNodeRpc<unknown>(
+        rawRes = await this.ctx.nodeBridge.callDesktopCuaRpc<unknown>(
           nodeId,
           "computer.flow_run",
           {
@@ -1108,26 +1129,45 @@ export class RecipeRunnerService {
           { timeoutMs: Math.max(45_000, timeoutMs + 15_000) },
         );
       } else {
-        // mobile domain: delegate to node mobile.flow_run RPC cleanly
-        const knowledgeAny = this.ctx.knowledge as unknown as {
-          getMobileFlow?: (slug: string) => unknown;
-        };
-        const flow = knowledgeAny.getMobileFlow?.(flowRef.slug);
+        // mobile domain: enforce CUA transport guard and Hub-side protectedDevices L2 escalation
+        const flow = this.ctx.knowledge.getMobileFlow(flowRef.slug);
+        const deviceId =
+          typeof params.deviceId === "string" && params.deviceId.trim()
+            ? params.deviceId.trim()
+            : "";
         const flowInputs =
           params.inputs && typeof params.inputs === "object" && !Array.isArray(params.inputs)
             ? (params.inputs as Record<string, unknown>)
             : undefined;
-        rawRes = await this.ctx.nodeBridge.callNodeRpc<unknown>(
-          nodeId,
-          "mobile.flow_run",
-          {
-            ...(typeof params.deviceId === "string" ? { deviceId: params.deviceId } : {}),
-            ...(flow ? { flow } : { slug: flowRef.slug }),
-            ...(flowInputs ? { inputs: flowInputs } : {}),
-            timeoutMs,
-          },
-          { timeoutMs: Math.max(45_000, timeoutMs + 15_000) },
-        );
+        const escalationSessionId = this.resolveStageApprovalSessionId(run);
+        const rpcParams: Record<string, unknown> = {
+          ...(deviceId ? { deviceId } : {}),
+          ...(flow ? { flow } : { slug: flowRef.slug }),
+          ...(flowInputs ? { inputs: flowInputs } : {}),
+          timeoutMs,
+        };
+        try {
+          rawRes = await callMobileCuaRpcWithEscalation<unknown>(
+            this.ctx,
+            nodeId,
+            "mobile.flow_run",
+            rpcParams,
+            {
+              timeoutMs: Math.max(45_000, timeoutMs + 15_000),
+              deviceId: deviceId || "unknown",
+              operation: "write",
+              toolName: "nous_mobile_flow",
+              ...(escalationSessionId ? { sessionId: escalationSessionId } : {}),
+              ...(flow?.appId ? { appId: flow.appId } : {}),
+              detail: `recipe "${run.recipeSlug}" stage "${stageDef.id}" mobile flow "${flowRef.slug}"`,
+            },
+          );
+        } catch (err) {
+          if (flowInputs && err instanceof Error) {
+            throw new Error(scrubMobileFlowInputsFromErrorMessage(err.message, flowInputs));
+          }
+          throw err;
+        }
       }
 
       const redacted = (redactUnknownDeep(rawRes) ?? {}) as Record<string, unknown>;

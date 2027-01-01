@@ -103,6 +103,37 @@ function releaseLeaseKeepalive(active: ActiveBrowserLeaseRef): void {
   ).catch(() => undefined);
 }
 
+/**
+ * Paints a decoded browser frame onto `<canvas>` and sends the real end-to-end `ack` ONLY after
+ * `ctx.drawImage(...)` actually executes. Returns `false` (and sends NO `ack`) if the canvas or
+ * 2D rendering context is unavailable.
+ */
+export function drawBrowserFrameToCanvas(params: {
+  canvas: HTMLCanvasElement | null;
+  img: CanvasImageSource;
+  width: number;
+  height: number;
+  ws: Pick<WebSocket, "readyState" | "send">;
+  seq: number;
+}): boolean {
+  const { canvas, img, width, height, ws, seq } = params;
+  if (!canvas) return false;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return false;
+  ctx.drawImage(img, 0, 0, width, height);
+
+  // CRITICAL END-TO-END REAL ACK: sent ONLY after JPEG is painted onto <canvas>!
+  const wsOpen = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+  if (ws.readyState === wsOpen) {
+    ws.send(JSON.stringify({ type: "ack", seq }));
+  }
+  return true;
+}
+
 export function BrowserTakeoverView({
   hubUrl,
   nodes,
@@ -525,21 +556,20 @@ export function BrowserTakeoverView({
 
           const img = new Image();
           img.onload = () => {
+            img.onload = null;
+            img.onerror = null;
             if (wsRef.current !== ws) return;
-            const canvas = canvasRef.current;
-            if (canvas) {
-              if (canvas.width !== dw || canvas.height !== dh) {
-                canvas.width = dw;
-                canvas.height = dh;
-              }
-              const ctx = canvas.getContext("2d");
-              ctx?.drawImage(img, 0, 0, dw, dh);
-            }
+            const painted = drawBrowserFrameToCanvas({
+              canvas: canvasRef.current,
+              img,
+              width: dw,
+              height: dh,
+              ws,
+              seq,
+            });
+            if (!painted) return;
 
-            // CRITICAL END-TO-END REAL ACK: sent ONLY after JPEG is painted onto <canvas>!
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: "ack", seq }));
-            }
+            setStatusMsg((prev) => (prev && prev.includes("解码异常") ? null : prev));
 
             const captureTs =
               msg.captureTimestampMs ??
@@ -556,6 +586,8 @@ export function BrowserTakeoverView({
             }
           };
           img.onerror = () => {
+            img.onload = null;
+            img.onerror = null;
             if (wsRef.current !== ws) return;
             // Never acknowledge failed frames; surface status cleanly
             setStatusMsg("远程画面帧解码异常，正在等待下一帧或可点击重新连接。");

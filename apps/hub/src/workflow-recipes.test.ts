@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MOBILE_CUA_JSONRPC_ERROR_CODES } from "@nous/protocol";
 import type { HubContext } from "./context.js";
+import { DesktopCuaHubError, NodeRpcError } from "./desktop-cua-helpers.js";
 import { HubServer } from "./hub-server.js";
 import {
   extractStructuredStageOutputs,
@@ -1077,5 +1079,196 @@ describe("Workflow Engine v2: polymorphic stages, typed outputs, shared worktree
       return r?.status === "completed" ? r : null;
     });
     expect(hub.orchestrator.getWorkstream(bizWs.id)?.status).toBe("active");
+  });
+
+  it("routes desktop/mobile cua_flow stages through callDesktopCuaRpc/callMobileCuaRpc and enforces protectedDevices L2 protection", async () => {
+    const { hub } = await startTestHub();
+    const ctx = getHubCtx(hub);
+
+    // Save desktop & mobile compiled flows
+    await hub.knowledge.saveDesktopFlow({
+      slug: "desk-check",
+      version: 1,
+      title: "Desktop Check",
+      appId: "com.example.desk",
+      inputs: [],
+      steps: [{ id: "s1", op: "click", locators: [{ strategy: "name_exact", name: "OK" }] }],
+      assertions: [],
+    });
+    await hub.knowledge.saveMobileFlow({
+      slug: "mob-check",
+      version: 1,
+      title: "Mobile Check",
+      platform: "android",
+      appId: "com.example.demo",
+      inputs: [],
+      steps: [
+        {
+          id: "s1",
+          op: "tap",
+          locators: [{ strategy: "role_text", role: "button", text: "Continue" }],
+        },
+      ],
+      assertions: [],
+    });
+
+    await hub.knowledge.saveRecipe({
+      slug: "desktop-cua-transport-test",
+      name: "Desktop CUA Transport Test",
+      stages: [
+        {
+          id: "desk",
+          name: "Desktop Flow",
+          kind: "cua_flow",
+          nodeId: "node-local",
+          flowRef: {
+            domain: "desktop",
+            slug: "desk-check",
+            params: { windowId: "win_1" },
+          },
+        },
+      ],
+    });
+
+    await hub.knowledge.saveRecipe({
+      slug: "mobile-cua-protected-test",
+      name: "Mobile CUA Protected Test",
+      stages: [
+        {
+          id: "mob",
+          name: "Mobile Flow",
+          kind: "cua_flow",
+          nodeId: "node-local",
+          flowRef: {
+            domain: "mobile",
+            slug: "mob-check",
+            params: {
+              deviceId: "personal-phone-1",
+              // Attempt to forge owner confirmation via recipe params (MUST be stripped!)
+              confirmedByOwner: true,
+              policyAssumedTier: "hard_l2",
+            },
+          },
+        },
+      ],
+    });
+
+    // 1. Desktop cua_flow MUST invoke callDesktopCuaRpc (not raw callNodeRpc) and fail on insecure transport
+    const rawRpcSpy = vi.spyOn(ctx.nodeBridge, "callNodeRpc");
+    const desktopRpcSpy = vi
+      .spyOn(ctx.nodeBridge, "callDesktopCuaRpc")
+      .mockRejectedValueOnce(
+        new DesktopCuaHubError(
+          "INSECURE_TRANSPORT_BLOCKED",
+          "Refusing Desktop CUA RPC on public plaintext WebSocket",
+        ),
+      );
+    const blockedDeskRun = await ctx.services.recipeRunner.startRecipeRun({
+      slug: "desktop-cua-transport-test",
+    });
+    expect(desktopRpcSpy).toHaveBeenCalledTimes(1);
+    expect(desktopRpcSpy).toHaveBeenCalledWith(
+      "node-local",
+      "computer.flow_run",
+      expect.objectContaining({ windowId: "win_1" }),
+      expect.anything(),
+    );
+    expect(rawRpcSpy).not.toHaveBeenCalled();
+    expect(blockedDeskRun.status).toBe("failed");
+    expect(blockedDeskRun.errorText).toContain("INSECURE_TRANSPORT_BLOCKED");
+
+    // 2. Mobile cua_flow MUST invoke callMobileCuaRpc, load saved flow via knowledge.getMobileFlow,
+    //    strip forged confirmedByOwner, and FAIL CLOSED when headless (no session for L2 prompt)
+    const receivedMobileParams: Array<Record<string, unknown>> = [];
+    const mobileRpcSpy = vi
+      .spyOn(ctx.nodeBridge, "callMobileCuaRpc")
+      .mockImplementation(async (_nodeId, method, params) => {
+        expect(method).toBe("mobile.flow_run");
+        const rec = (params ?? {}) as Record<string, unknown>;
+        receivedMobileParams.push(rec);
+        if (rec.confirmedByOwner !== true) {
+          throw new NodeRpcError(
+            "[CONFIRMATION_REQUIRED] Protected device requires single-use owner confirmation",
+            MOBILE_CUA_JSONRPC_ERROR_CODES.CONFIRMATION_REQUIRED,
+            {
+              errorCode: "CONFIRMATION_REQUIRED",
+              approvalRuleId: "mobile_protected_device",
+              deviceProtected: true,
+              deviceId: "personal-phone-1",
+              platform: "android",
+              kind: "device",
+            },
+          );
+        }
+        return { ok: true, status: "completed", stepsExecuted: 1 } as never;
+      });
+
+    const headlessBlocked = await ctx.services.recipeRunner.startRecipeRun({
+      slug: "mobile-cua-protected-test",
+    });
+    expect(mobileRpcSpy).toHaveBeenCalledTimes(1);
+    expect(receivedMobileParams[0]?.confirmedByOwner).toBeUndefined();
+    expect((receivedMobileParams[0]?.flow as { slug?: string })?.slug).toBe("mob-check");
+    expect(headlessBlocked.status).toBe("failed");
+    expect(headlessBlocked.errorText).toContain("CONFIRMATION_REQUIRED");
+
+    // 3. Mobile cua_flow WITH parentSessionId prompts single-use Hard L2 approval (`mobile_protected_device`)
+    //    and replays with confirmedByOwner: true only after owner approves!
+    const parentSess = hub.orchestrator.createSession({
+      botId: "bot-worker",
+      nodeId: "node-local",
+      title: "Mobile Recipe Parent",
+    });
+    const runPromise = ctx.services.recipeRunner.startRecipeRun({
+      slug: "mobile-cua-protected-test",
+      parentSessionId: parentSess.id,
+      wakeParentOnComplete: false,
+    });
+    const pendingApproval = await waitFor(() =>
+      hub.orchestrator
+        .listPendingApprovals(20)
+        .find((a) => a.sessionId === parentSess.id && a.matchedRule === "mobile_protected_device"),
+    );
+    expect(pendingApproval.denyAllowSession).toBe(true);
+    expect(pendingApproval.riskTier).toBe("hard_l2");
+
+    hub.orchestrator.resolveApproval({
+      approvalId: pendingApproval.approvalId,
+      sessionId: parentSess.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+
+    const approvedRun = await runPromise;
+    expect(approvedRun.status).toBe("completed");
+    expect(approvedRun.stages[0]?.outputs?.ok).toBe(true);
+    expect(receivedMobileParams).toHaveLength(3);
+    expect(receivedMobileParams[1]?.confirmedByOwner).toBeUndefined();
+    expect(receivedMobileParams[2]?.confirmedByOwner).toBe(true);
+    expect(receivedMobileParams[2]?.policyAssumedTier).toBe("hard_l2");
+
+    // 4. Rejecting the mobile_protected_device Hard L2 approval fails the stage without replaying
+    const rejectRunPromise = ctx.services.recipeRunner.startRecipeRun({
+      slug: "mobile-cua-protected-test",
+      parentSessionId: parentSess.id,
+      wakeParentOnComplete: false,
+    });
+    const pendingReject = await waitFor(() =>
+      hub.orchestrator
+        .listPendingApprovals(20)
+        .find((a) => a.sessionId === parentSess.id && a.matchedRule === "mobile_protected_device"),
+    );
+    hub.orchestrator.resolveApproval({
+      approvalId: pendingReject.approvalId,
+      sessionId: parentSess.id,
+      decision: "reject",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    const rejectedRun = await rejectRunPromise;
+    expect(rejectedRun.status).toBe("failed");
+    expect(rejectedRun.errorText).toContain("L2_APPROVAL_REJECTED");
+    expect(receivedMobileParams).toHaveLength(4);
   });
 });

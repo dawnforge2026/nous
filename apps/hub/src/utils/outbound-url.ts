@@ -1,6 +1,27 @@
+import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { GuardrailError } from "@nous/core-engine";
 import type { NetworkBoundary } from "@nous/protocol";
+
+export type OutboundDnsLookup = (
+  hostname: string,
+) => Promise<Array<{ address: string; family?: number }>>;
+
+export async function defaultOutboundDnsLookup(
+  hostname: string,
+): Promise<Array<{ address: string; family?: number }>> {
+  const res = await dnsLookup(hostname, { all: true, verbatim: true });
+  return res.map((r) => ({ address: r.address, family: r.family }));
+}
+
+function normalizeHostOrIp(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .split("%")[0]!
+    .replace(/\.+$/, "")
+    .toLowerCase();
+}
 
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   const parts = ip.split(".");
@@ -85,7 +106,8 @@ function extractEmbeddedIpv4(w: number[]): [number, number, number, number] | nu
   ];
 }
 
-function isMetadataHostname(host: string): boolean {
+export function isMetadataHostname(rawHost: string): boolean {
+  const host = normalizeHostOrIp(rawHost);
   return (
     host === "metadata" ||
     host === "metadata.google.internal" ||
@@ -99,15 +121,15 @@ function isMetadataHostname(host: string): boolean {
   );
 }
 
-function isLoopbackHost(host: string): boolean {
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  const family = isIP(host);
+export function isLoopbackIp(rawIp: string): boolean {
+  const stripped = normalizeHostOrIp(rawIp);
+  const family = isIP(stripped);
   if (family === 4) {
-    const octets = parseIpv4Octets(host);
+    const octets = parseIpv4Octets(stripped);
     return Boolean(octets && isLoopbackIpv4(octets[0]));
   }
   if (family === 6) {
-    const w = parseIpv6Words(host);
+    const w = parseIpv6Words(stripped);
     if (!w) return false;
     if (w.slice(0, 7).every((x) => x === 0) && w[7] === 1) return true;
     const embedded = extractEmbeddedIpv4(w);
@@ -116,20 +138,38 @@ function isLoopbackHost(host: string): boolean {
   return false;
 }
 
-function isIntranetHost(host: string): boolean {
-  if (isLoopbackHost(host)) return true;
-  const family = isIP(host);
+export function isIntranetIp(rawIp: string): boolean {
+  const stripped = normalizeHostOrIp(rawIp);
+  if (isAlwaysBlockedSsrfIp(stripped)) return false;
+  if (isLoopbackIp(stripped)) return true;
+  const family = isIP(stripped);
   if (family === 4) {
-    const octets = parseIpv4Octets(host);
+    const octets = parseIpv4Octets(stripped);
     return Boolean(octets && isPrivateOrIntranetIpv4(octets[0], octets[1]));
   }
   if (family === 6) {
-    const w = parseIpv6Words(host);
+    const w = parseIpv6Words(stripped);
     if (!w) return false;
-    // fc00::/7 Unique Local Address (excluding fd00:ec2::254 already blocked)
+    // fc00::/7 Unique Local Address (excluding fd00:ec2::254 already blocked above)
     if ((w[0]! & 0xfe00) === 0xfc00) return true;
     const embedded = extractEmbeddedIpv4(w);
     return Boolean(embedded && isPrivateOrIntranetIpv4(embedded[0], embedded[1]));
+  }
+  return false;
+}
+
+export function isLoopbackHost(rawHost: string): boolean {
+  const host = normalizeHostOrIp(rawHost);
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  return isLoopbackIp(host);
+}
+
+export function isIntranetHost(rawHost: string): boolean {
+  const host = normalizeHostOrIp(rawHost);
+  if (isLoopbackHost(host)) return true;
+  const family = isIP(host);
+  if (family !== 0) {
+    return isIntranetIp(host);
   }
   // Single-label internal hostnames or well-known local/intranet DNS suffixes
   if (!host.includes(".")) return true;
@@ -244,4 +284,124 @@ export function assertSafeOutboundUrl(
   }
 
   return parsed.toString();
+}
+
+/**
+ * Validates a DNS-resolved IP address against both `isAlwaysBlockedSsrfIp` AND the
+ * active `networkBoundary` (`local_only` blocks non-loopback IPs; `intranet_only` blocks
+ * public internet IPs). Fail-closed on unparseable IP addresses.
+ */
+export function assertResolvedOutboundIpAllowed(
+  rawIp: string,
+  opts: {
+    hostname: string;
+    networkBoundary: NetworkBoundary;
+    label?: string;
+    errorCode?: string;
+  },
+): void {
+  const label = opts.label ?? "Outbound URL";
+  const code = opts.errorCode ?? "SSRF_URL_BLOCKED";
+  const stripped = normalizeHostOrIp(rawIp);
+  if (isIP(stripped) === 0) {
+    throw new GuardrailError(
+      code,
+      `${label} host "${opts.hostname}" resolved to invalid IP "${rawIp}" (SSRF protection)`,
+    );
+  }
+  if (isAlwaysBlockedSsrfIp(stripped)) {
+    throw new GuardrailError(
+      code,
+      `${label} host "${opts.hostname}" resolved to disallowed IP "${stripped}" (SSRF protection)`,
+    );
+  }
+  if (opts.networkBoundary === "local_only" && !isLoopbackIp(stripped)) {
+    throw new GuardrailError(
+      code,
+      `${label} host "${opts.hostname}" resolved to non-loopback IP "${stripped}" blocked under networkBoundary="local_only"`,
+    );
+  }
+  if (opts.networkBoundary === "intranet_only" && !isIntranetIp(stripped)) {
+    throw new GuardrailError(
+      code,
+      `${label} host "${opts.hostname}" resolved to public IP "${stripped}" blocked under networkBoundary="intranet_only"`,
+    );
+  }
+}
+
+/**
+ * Validates an outbound URL lexically AND resolves DNS (unless `dnsLookup: null` is
+ * explicitly passed), asserting that EVERY resolved IP satisfies both SSRF protection
+ * and the active `networkBoundary`.
+ */
+export async function assertSafeOutboundUrlWithDns(
+  rawUrl: string,
+  opts: {
+    networkBoundary: NetworkBoundary;
+    label?: string;
+    errorCode?: string;
+    dnsLookup?: OutboundDnsLookup | null;
+  },
+): Promise<string> {
+  const label = opts.label ?? "Outbound URL";
+  const code = opts.errorCode ?? "SSRF_URL_BLOCKED";
+  const safeUrl = assertSafeOutboundUrl(rawUrl, {
+    networkBoundary: opts.networkBoundary,
+    label,
+    errorCode: code,
+  });
+  const lookupFn = opts.dnsLookup === undefined ? defaultOutboundDnsLookup : opts.dnsLookup;
+  if (!lookupFn) return safeUrl;
+
+  const parsed = new URL(safeUrl);
+  const hostname = normalizeHostOrIp(parsed.hostname);
+  if (isIP(hostname) === 0) {
+    const records = await lookupFn(hostname);
+    if (records.length === 0) {
+      throw new GuardrailError(
+        code,
+        `${label} host "${hostname}" resolved to no IP addresses`,
+      );
+    }
+    for (const rec of records) {
+      assertResolvedOutboundIpAllowed(rec.address, {
+        hostname,
+        networkBoundary: opts.networkBoundary,
+        label,
+        errorCode: code,
+      });
+    }
+  }
+  return safeUrl;
+}
+
+/**
+ * Shared SSRF- and `networkBoundary`-hardened outbound fetch helper for Hub webhooks
+ * and Mobile Push endpoints:
+ * - Validates URL syntax/scheme/credentials/hostname/IP and resolves DNS
+ * - Validates every resolved IP against `isAlwaysBlockedSsrfIp` AND active `networkBoundary`
+ * - Forces `redirect: "error"` to close 3xx SSRF redirect bypasses
+ */
+export async function safeOutboundFetch(
+  rawUrl: string,
+  init: RequestInit,
+  opts: {
+    networkBoundary: NetworkBoundary;
+    label?: string;
+    errorCode?: string;
+    fetchImpl?: typeof fetch;
+    dnsLookup?: OutboundDnsLookup | null;
+  },
+): Promise<Response> {
+  const safeUrl = await assertSafeOutboundUrlWithDns(rawUrl, {
+    networkBoundary: opts.networkBoundary,
+    label: opts.label,
+    errorCode: opts.errorCode,
+    dnsLookup: opts.dnsLookup,
+  });
+  const transport = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  return await transport(safeUrl, {
+    ...init,
+    redirect: "error",
+  });
 }

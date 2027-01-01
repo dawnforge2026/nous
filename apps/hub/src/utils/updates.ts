@@ -1,6 +1,11 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { GuardrailError } from "@nous/core-engine";
+import {
+  isAlwaysBlockedSsrfIp,
+  isLoopbackIp,
+  isMetadataHostname,
+} from "./outbound-url.js";
 
 export const HUB_VERSION = "0.9.0";
 
@@ -20,109 +25,8 @@ export interface CachedLatestUpdate {
   fetchedAt: number;
 }
 
-function parseIpv4Octets(ip: string): [number, number, number, number] | null {
-  const parts = ip.split(".");
-  if (parts.length !== 4) return null;
-  const nums: number[] = [];
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
-    const n = Number(part);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
-    nums.push(n);
-  }
-  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
-}
-
-function isDisallowedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
-  // 0.0.0.0/8 (unspecified), 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local & cloud IMDS),
-  // 100.100.100.200 (Alibaba Cloud IMDS)
-  return (
-    a === 0 ||
-    a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 100 && b === 100 && c === 100 && d === 200)
-  );
-}
-
-function parseIpv6Words(rawIp: string): number[] | null {
-  const noZone = rawIp.split("%")[0]?.trim().toLowerCase() ?? "";
-  if (!noZone) return null;
-  let normalized = noZone;
-  if (normalized.includes(".")) {
-    const lastColon = normalized.lastIndexOf(":");
-    if (lastColon < 0) return null;
-    const v4 = parseIpv4Octets(normalized.slice(lastColon + 1));
-    if (!v4) return null;
-    const hi = ((v4[0] << 8) | v4[1]).toString(16);
-    const lo = ((v4[2] << 8) | v4[3]).toString(16);
-    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = normalized.split("::");
-  if (halves.length > 2) return null;
-  let groups: string[];
-  if (halves.length === 2) {
-    const left = halves[0] ? halves[0].split(":") : [];
-    const right = halves[1] ? halves[1].split(":") : [];
-    const missing = 8 - left.length - right.length;
-    if (missing < 1) return null;
-    groups = [...left, ...Array<string>(missing).fill("0"), ...right];
-  } else {
-    groups = normalized.split(":");
-    if (groups.length !== 8) return null;
-  }
-  const words: number[] = [];
-  for (const g of groups) {
-    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-    words.push(parseInt(g, 16));
-  }
-  return words;
-}
-
 export function isDisallowedUpdateIp(rawIp: string): boolean {
-  const stripped = rawIp.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-  const family = isIP(stripped);
-  if (family === 4) {
-    const octets = parseIpv4Octets(stripped);
-    return !octets || isDisallowedIpv4Octets(octets[0], octets[1], octets[2], octets[3]);
-  }
-  if (family === 6) {
-    const w = parseIpv6Words(stripped);
-    if (!w) return true;
-    const allZero = w.every((x) => x === 0);
-    if (allZero) return true; // :: unspecified
-    const isLoopback = w.slice(0, 7).every((x) => x === 0) && w[7] === 1;
-    if (isLoopback) return true; // ::1 loopback
-    if ((w[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    // AWS EC2 IPv6 IMDS fd00:ec2::254
-    if (
-      w[0] === 0xfd00 &&
-      w[1] === 0x0ec2 &&
-      w[2] === 0 &&
-      w[3] === 0 &&
-      w[4] === 0 &&
-      w[5] === 0 &&
-      w[6] === 0 &&
-      w[7] === 0x0254
-    ) {
-      return true;
-    }
-    // IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765 — deprecated non-global SIIT prefix)
-    const isV4Translated = w.slice(0, 4).every((x) => x === 0) && w[4] === 0xffff && w[5] === 0;
-    if (isV4Translated) return true;
-    // IPv4-mapped IPv6 (::ffff:0:0/96) & IPv4-compatible IPv6 (::a.b.c.d) & NAT64 (64:ff9b::/96)
-    const isV4Mapped = w.slice(0, 5).every((x) => x === 0) && w[5] === 0xffff;
-    const isV4Compat = w.slice(0, 6).every((x) => x === 0) && (w[6]! !== 0 || w[7]! > 1);
-    const isNat64 = w[0] === 0x0064 && w[1] === 0xff9b && w.slice(2, 6).every((x) => x === 0);
-    if (isV4Mapped || isV4Compat || isNat64) {
-      const a = (w[6]! >> 8) & 0xff;
-      const b = w[6]! & 0xff;
-      const c = (w[7]! >> 8) & 0xff;
-      const d = w[7]! & 0xff;
-      if (isDisallowedIpv4Octets(a, b, c, d)) return true;
-    }
-    return false;
-  }
-  return false;
+  return isAlwaysBlockedSsrfIp(rawIp) || isLoopbackIp(rawIp);
 }
 
 export function isDisallowedUpdateHostname(rawHostname: string): boolean {
@@ -133,20 +37,7 @@ export function isDisallowedUpdateHostname(rawHostname: string): boolean {
     .toLowerCase();
   if (!host) return true;
   if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (
-    host === "metadata" ||
-    host === "metadata.google.internal" ||
-    host.endsWith(".metadata.google.internal") ||
-    host === "metadata.goog" ||
-    host.endsWith(".metadata.goog") ||
-    host === "metadata.azure.internal" ||
-    host === "instance-data" ||
-    host.startsWith("instance-data.") ||
-    host.endsWith(".instance-data")
-  ) {
-    return true;
-  }
-  return false;
+  return isMetadataHostname(host);
 }
 
 export function assertSafeHookWebhookUrl(rawUrl: string): string {

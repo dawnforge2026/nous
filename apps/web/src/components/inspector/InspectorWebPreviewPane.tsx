@@ -43,11 +43,20 @@ import {
 import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
 
 /**
- * Sandboxed iframe attribute for human-facing built-in webpage previews (Web & fallback mode).
+ * Sandboxed iframe attribute for cross-origin human-facing built-in webpage previews (Web & fallback mode).
  * Strictly omits `allow-top-navigation` so embedded sites can never hijack the cockpit shell.
  */
 export const WEB_PREVIEW_IFRAME_SANDBOX =
   "allow-same-origin allow-scripts allow-forms allow-popups";
+
+/**
+ * Hardened sandbox attribute for same-origin, relative, or unparseable preview URLs.
+ * Strictly drops `allow-same-origin` so scripts in a same-origin iframe (such as Hub reverse-proxy
+ * endpoints `/api/v1/nodes/:nodeId/proxy/:port/...`) can never escape the sandbox or access the
+ * host cockpit DOM/storage/cookies.
+ */
+export const WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX =
+  "allow-scripts allow-forms allow-popups";
 
 /**
  * DOM selector identifying modals, menus, popovers, and drawers that must always sit above
@@ -149,6 +158,94 @@ function isInternalPseudoHost(host: string): boolean {
     lower.endsWith(".nous-visual.localhost") ||
     lower.endsWith(".nous-app.localhost")
   );
+}
+
+/**
+ * Resolves the `<iframe sandbox>` attribute for built-in webpage previews.
+ * Never combines `allow-same-origin` with `allow-scripts` when the resolved URL is same-origin
+ * with the host cockpit (including relative URLs or Hub reverse-proxy endpoints), targets an
+ * internal pseudo-host, uses a non-http(s) scheme, or cannot be parsed safely (fail closed).
+ */
+export function resolveWebPreviewIframeSandbox(
+  iframeSrc: string,
+  hostOrigin?: string,
+): string {
+  const trimmedSrc = typeof iframeSrc === "string" ? iframeSrc.trim() : "";
+  if (!trimmedSrc) {
+    return WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX;
+  }
+
+  const rawHostOrigin =
+    hostOrigin !== undefined
+      ? hostOrigin.trim()
+      : typeof window !== "undefined" && typeof window.location?.origin === "string"
+        ? window.location.origin.trim()
+        : "";
+
+  if (!rawHostOrigin || rawHostOrigin === "null") {
+    return WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX;
+  }
+
+  let parsedHost: URL;
+  try {
+    parsedHost = new URL(rawHostOrigin);
+  } catch {
+    return WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX;
+  }
+
+  let parsedSrc: URL;
+  try {
+    parsedSrc = new URL(trimmedSrc, parsedHost.href);
+  } catch {
+    return WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX;
+  }
+
+  if (parsedSrc.protocol !== "http:" && parsedSrc.protocol !== "https:") {
+    return WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX;
+  }
+  if (!parsedSrc.hostname || isInternalPseudoHost(parsedSrc.hostname)) {
+    return WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX;
+  }
+  if (parsedSrc.origin === "null") {
+    return WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX;
+  }
+
+  const hostIsHttp = parsedHost.protocol === "http:" || parsedHost.protocol === "https:";
+  if (hostIsHttp && (parsedHost.origin === "null" || parsedSrc.origin === parsedHost.origin)) {
+    return WEB_PREVIEW_SAME_ORIGIN_IFRAME_SANDBOX;
+  }
+
+  return WEB_PREVIEW_IFRAME_SANDBOX;
+}
+
+export interface WebPreviewAllowlistState {
+  active: boolean;
+  useNativeWebview: boolean;
+  activeUrl: string | null;
+}
+
+export interface WebPreviewAllowlistTransition {
+  shouldAllowUrl: boolean;
+  shouldClearAllowlist: boolean;
+}
+
+/**
+ * Evaluates whether Tauri's iframe-fallback allowlist should be populated or cleared across
+ * mode/tab/URL transitions. Only active iframe-fallback mode (`active && !useNativeWebview && activeUrl`)
+ * may allowlist a URL; leaving iframe-fallback mode always clears the allowlist.
+ */
+export function evaluateWebPreviewAllowlistTransition(
+  prev: WebPreviewAllowlistState,
+  next: WebPreviewAllowlistState,
+): WebPreviewAllowlistTransition {
+  const wasIframeFallback =
+    prev.active && !prev.useNativeWebview && Boolean(prev.activeUrl?.trim());
+  const isIframeFallback =
+    next.active && !next.useNativeWebview && Boolean(next.activeUrl?.trim());
+  return {
+    shouldAllowUrl: isIframeFallback,
+    shouldClearAllowlist: wasIframeFallback && !isIframeFallback,
+  };
 }
 
 export type WebPreviewUrlValidationResult =
@@ -317,6 +414,7 @@ export function InspectorWebPreviewPane({
     setHistory(nextHistory);
     setAddressInput(currentWebPreviewUrl(nextHistory) ?? "");
     setValidationError(null);
+    loadedIframeKeyRef.current = null;
     setIframeSrc(null);
     setHydratedSessionId(sessionId);
   }, [sessionId, hydratedSessionId]);
@@ -352,6 +450,9 @@ export function InspectorWebPreviewPane({
   activeUrlRef.current = activeUrl;
   const isOccludedRef = useRef(isOccluded);
   isOccludedRef.current = isOccluded;
+  const iframeSrcRef = useRef<string | null>(iframeSrc);
+  iframeSrcRef.current = iframeSrc;
+  const loadedIframeKeyRef = useRef<string | null>(null);
   const lastBoundsKeyRef = useRef<string>("");
 
   const readHostBounds = useCallback((): WebPreviewBounds => {
@@ -443,14 +544,27 @@ export function InspectorWebPreviewPane({
     };
   }, [useNativeWebview]);
 
-  // Clear Tauri's in-memory Web Preview origin allowlist when switching away from Web Preview or unmounting
-  const wasActiveRef = useRef(active);
+  // Clear Tauri's in-memory Web Preview origin allowlist whenever leaving iframe-fallback mode
+  // (tab switch away, activeUrl cleared, switching to native child webview, or unmount).
+  const prevAllowlistStateRef = useRef<WebPreviewAllowlistState>({
+    active,
+    useNativeWebview,
+    activeUrl,
+  });
   useEffect(() => {
-    if (wasActiveRef.current && !active) {
+    const prev = prevAllowlistStateRef.current;
+    const next: WebPreviewAllowlistState = { active, useNativeWebview, activeUrl };
+    const { shouldClearAllowlist, shouldAllowUrl } = evaluateWebPreviewAllowlistTransition(
+      prev,
+      next,
+    );
+    prevAllowlistStateRef.current = next;
+    if (shouldClearAllowlist) {
       void clearWebPreviewAllowlist();
+    } else if (shouldAllowUrl && !prev.active && iframeSrcRef.current) {
+      void allowWebPreviewUrl(iframeSrcRef.current);
     }
-    wasActiveRef.current = active;
-  }, [active]);
+  }, [active, useNativeWebview, activeUrl]);
 
   useEffect(() => {
     return () => {
@@ -563,12 +677,12 @@ export function InspectorWebPreviewPane({
     };
   }, [useNativeWebview, nativeAttached, active, isOccluded, activeUrl, syncNativeBounds]);
 
-  // Open/navigate native child webview OR mount iframe fallback
+  // Native Tauri v2 child webview mode
   useEffect(() => {
+    if (!useNativeWebview) return;
     if (!activeUrl) {
-      setIframeSrc(null);
       setLoading(false);
-      if (useNativeWebview && nativeAttachedRef.current) {
+      if (nativeAttachedRef.current) {
         setNativeAttached(false);
         lastBoundsKeyRef.current = "";
         void webPreviewClose();
@@ -576,61 +690,80 @@ export function InspectorWebPreviewPane({
       return;
     }
 
-    // Native Tauri v2 child webview mode
-    if (useNativeWebview) {
-      if (suppressOpenForUrlRef.current === activeUrl) {
-        suppressOpenForUrlRef.current = null;
-        syncNativeBounds(false);
-        return;
-      }
-
-      let cancelled = false;
-      setLoading(true);
-      if (loadTimerRef.current) clearTimeout(loadTimerRef.current);
-      loadTimerRef.current = setTimeout(() => {
-        if (!cancelled) setLoading(false);
-      }, 6_000);
-
-      const bounds = readHostBounds();
-      void resolveWebPreviewLoadUrl(activeUrl, hubUrl)
-        .then((loadUrl) => {
-          if (cancelled) return null;
-          return webPreviewOpen(loadUrl, {
-            x: bounds.x,
-            y: bounds.y,
-            width: Math.max(1, bounds.width),
-            height: Math.max(1, bounds.height),
-          });
-        })
-        .then((res) => {
-          if (cancelled || !res) return;
-          if (!res.ok) {
-            if (res.unsupported) {
-              // Older Tauri binary without native child webview commands: gracefully fall back to iframe
-              setNativeSupported(false);
-              setNativeAttached(false);
-              return;
-            }
-            setLoading(false);
-            if (res.error) setValidationError(res.error);
-            return;
-          }
-          setNativeAttached(true);
-          nativeAttachedRef.current = true;
-          lastBoundsKeyRef.current = "";
-          syncNativeBounds(true);
-        });
-
-      return () => {
-        cancelled = true;
-        if (loadTimerRef.current) {
-          clearTimeout(loadTimerRef.current);
-          loadTimerRef.current = null;
-        }
-      };
+    if (suppressOpenForUrlRef.current === activeUrl) {
+      suppressOpenForUrlRef.current = null;
+      syncNativeBounds(false);
+      return;
     }
 
-    // Standard Web / fallback sandboxed iframe mode
+    let cancelled = false;
+    setLoading(true);
+    if (loadTimerRef.current) clearTimeout(loadTimerRef.current);
+    loadTimerRef.current = setTimeout(() => {
+      if (!cancelled) setLoading(false);
+    }, 6_000);
+
+    const bounds = readHostBounds();
+    void resolveWebPreviewLoadUrl(activeUrl, hubUrl)
+      .then((loadUrl) => {
+        if (cancelled) return null;
+        return webPreviewOpen(loadUrl, {
+          x: bounds.x,
+          y: bounds.y,
+          width: Math.max(1, bounds.width),
+          height: Math.max(1, bounds.height),
+        });
+      })
+      .then((res) => {
+        if (cancelled || !res) return;
+        if (!res.ok) {
+          if (res.unsupported) {
+            // Older Tauri binary without native child webview commands: gracefully fall back to iframe
+            setNativeSupported(false);
+            setNativeAttached(false);
+            return;
+          }
+          setLoading(false);
+          if (res.error) setValidationError(res.error);
+          return;
+        }
+        setNativeAttached(true);
+        nativeAttachedRef.current = true;
+        lastBoundsKeyRef.current = "";
+        syncNativeBounds(true);
+      });
+
+    return () => {
+      cancelled = true;
+      if (loadTimerRef.current) {
+        clearTimeout(loadTimerRef.current);
+        loadTimerRef.current = null;
+      }
+    };
+  }, [activeUrl, reloadNonce, useNativeWebview, hubUrl, readHostBounds, syncNativeBounds]);
+
+  // Standard Web / iframe-fallback mode (ONLY mode allowed to call allowWebPreviewUrl)
+  useEffect(() => {
+    if (useNativeWebview) {
+      loadedIframeKeyRef.current = null;
+      setIframeSrc(null);
+      return;
+    }
+    if (!activeUrl) {
+      loadedIframeKeyRef.current = null;
+      setIframeSrc(null);
+      setLoading(false);
+      return;
+    }
+    if (!active) {
+      return;
+    }
+
+    const loadKey = `${activeUrl}#${reloadNonce}#${hubUrl}`;
+    if (loadedIframeKeyRef.current === loadKey && iframeSrcRef.current) {
+      return;
+    }
+
     let cancelled = false;
     setLoading(true);
     setLoadTimedOut(false);
@@ -645,7 +778,11 @@ export function InspectorWebPreviewPane({
     void resolveWebPreviewLoadUrl(activeUrl, hubUrl).then(async (loadUrl) => {
       if (cancelled) return;
       await allowWebPreviewUrl(loadUrl);
-      if (cancelled) return;
+      if (cancelled) {
+        void clearWebPreviewAllowlist();
+        return;
+      }
+      loadedIframeKeyRef.current = loadKey;
       setIframeSrc(loadUrl);
     });
 
@@ -656,7 +793,7 @@ export function InspectorWebPreviewPane({
         loadTimerRef.current = null;
       }
     };
-  }, [activeUrl, reloadNonce, useNativeWebview, hubUrl, readHostBounds, syncNativeBounds]);
+  }, [active, activeUrl, reloadNonce, useNativeWebview, hubUrl]);
 
   const handleBack = () => {
     if (useNativeWebview && nativeAttached) {
@@ -749,6 +886,7 @@ export function InspectorWebPreviewPane({
     setLoading(false);
     setLoadTimedOut(false);
     setValidationError(null);
+    loadedIframeKeyRef.current = null;
     setIframeSrc(null);
     setAddressInput("");
     setHistory(createWebPreviewHistory());
@@ -1234,7 +1372,7 @@ export function InspectorWebPreviewPane({
                   key={`${iframeSrc}#${reloadNonce}`}
                   src={iframeSrc}
                   title={`网页预览: ${iframeSrc}`}
-                  sandbox={WEB_PREVIEW_IFRAME_SANDBOX}
+                  sandbox={resolveWebPreviewIframeSandbox(iframeSrc)}
                   referrerPolicy="no-referrer"
                   onLoad={() => {
                     setLoading(false);

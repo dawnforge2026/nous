@@ -1,6 +1,4 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { lookup as dnsLookup } from "node:dns/promises";
-import { isIP } from "node:net";
 import { GuardrailError, type CoreOrchestrator } from "@nous/core-engine";
 import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
@@ -28,7 +26,13 @@ import {
   type PermissionLevel,
   type WorkflowRun,
 } from "@nous/protocol";
-import { assertSafeOutboundUrl, isAlwaysBlockedSsrfIp } from "./utils/outbound-url.js";
+import {
+  assertSafeOutboundUrl,
+  assertSafeOutboundUrlWithDns,
+  defaultOutboundDnsLookup,
+  safeOutboundFetch,
+  type OutboundDnsLookup,
+} from "./utils/outbound-url.js";
 
 export interface GuardHookHandlerContext {
   eventName: GuardHookEventName;
@@ -232,7 +236,7 @@ export type HookRecipeTriggerFn = (params: {
 export interface HubHookRegistryOptions {
   webhookFetch?: typeof fetch;
   networkBoundary?: NetworkBoundary;
-  webhookDnsLookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+  webhookDnsLookup?: OutboundDnsLookup;
   onTriggerRecipe?: HookRecipeTriggerFn;
 }
 
@@ -372,12 +376,7 @@ export class HubHookRegistry {
     this.recipeTriggerHandler = opts?.onTriggerRecipe;
     this.webhookDnsLookup =
       opts?.webhookDnsLookup ??
-      (this.hasCustomWebhookFetch
-        ? undefined
-        : async (hostname: string) => {
-            const res = await dnsLookup(hostname, { all: true, verbatim: true });
-            return res.map((r) => ({ address: r.address, family: r.family }));
-          });
+      (this.hasCustomWebhookFetch ? undefined : defaultOutboundDnsLookup);
     this.hydratePersistedHooks();
   }
 
@@ -414,30 +413,11 @@ export class HubHookRegistry {
   }
 
   private async assertSafeRuntimeWebhookUrl(rawUrl: string): Promise<string> {
-    const safeUrl = assertSafeOutboundUrl(rawUrl, {
+    return await assertSafeOutboundUrlWithDns(rawUrl, {
       networkBoundary: this.networkBoundary,
       label: "Hook webhookUrl",
+      dnsLookup: this.webhookDnsLookup ?? null,
     });
-    if (!this.webhookDnsLookup) return safeUrl;
-    const hostname = new URL(safeUrl).hostname.replace(/^\[|\]$/g, "");
-    if (isIP(hostname) === 0) {
-      const records = await this.webhookDnsLookup(hostname);
-      if (records.length === 0) {
-        throw new GuardrailError(
-          "SSRF_URL_BLOCKED",
-          `Webhook host "${hostname}" resolved to no IP addresses`,
-        );
-      }
-      for (const rec of records) {
-        if (isAlwaysBlockedSsrfIp(rec.address)) {
-          throw new GuardrailError(
-            "SSRF_URL_BLOCKED",
-            `Webhook host "${hostname}" resolved to disallowed IP "${rec.address}" (SSRF protection)`,
-          );
-        }
-      }
-    }
-    return safeUrl;
   }
 
   public registerHook(
@@ -776,13 +756,21 @@ export class HubHookRegistry {
               ...(def.webhookHeaders ?? {}),
               ...signedHeaders,
             };
-            const res = await this.webhookFetch(safeUrl, {
-              method: "POST",
-              headers,
-              body: bodyStr,
-              redirect: "error",
-              signal,
-            });
+            const res = await safeOutboundFetch(
+              safeUrl,
+              {
+                method: "POST",
+                headers,
+                body: bodyStr,
+                signal,
+              },
+              {
+                networkBoundary: this.networkBoundary,
+                label: "Hook webhookUrl",
+                fetchImpl: this.webhookFetch,
+                dnsLookup: null,
+              },
+            );
             if (!res.ok) {
               throw new Error(`Webhook HTTP ${res.status}`);
             }
@@ -982,13 +970,21 @@ export class HubHookRegistry {
             ...(def.webhookHeaders ?? {}),
             ...signedHeaders,
           };
-          const res = await this.webhookFetch(safeUrl, {
-            method: "POST",
-            headers,
-            body: bodyStr,
-            redirect: "error",
-            signal,
-          });
+          const res = await safeOutboundFetch(
+            safeUrl,
+            {
+              method: "POST",
+              headers,
+              body: bodyStr,
+              signal,
+            },
+            {
+              networkBoundary: this.networkBoundary,
+              label: "Hook webhookUrl",
+              fetchImpl: this.webhookFetch,
+              dnsLookup: null,
+            },
+          );
           if (!res.ok) {
             throw new Error(`Webhook HTTP ${res.status}`);
           }
