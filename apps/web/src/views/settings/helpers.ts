@@ -139,3 +139,53 @@ export function formatBundleBuiltAt(iso?: string | null): string | null {
     return iso;
   }
 }
+
+/**
+ * Normalizes a client device or relay peer scope list, defaulting to `["full"]`
+ * when absent or empty and preserving unique order.
+ */
+export function normalizePeerScopes(scopes?: readonly string[] | null): string[] {
+  if (!scopes || scopes.length === 0) return ["full"];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of scopes) {
+    const trimmed = raw.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out.length > 0 ? out : ["full"];
+}
+
+/**
+ * Computes the next scope array when toggling the `"admin"` scope on a device or relay peer.
+ * Guarantees the resulting scope list is never empty (preserves `"full"` or falls back to `["full"]`).
+ */
+export function computeToggledAdminScopes(scopes?: readonly string[] | null): {
+  currentScopes: string[];
+  hasAdmin: boolean;
+  nextScopes: string[];
+} {
+  const currentScopes = normalizePeerScopes(scopes);
+  const hasAdmin = currentScopes.includes("admin");
+  if (hasAdmin) {
+    const withoutAdmin = currentScopes.filter((s) => s !== "admin");
+    return {
+      currentScopes,
+      hasAdmin: true,
+      nextScopes: withoutAdmin.length > 0 ? withoutAdmin : ["full"],
+    };
+  }
+  return {
+    currentScopes,
+    hasAdmin: false,
+    nextScopes: [...currentScopes, "admin"],
+  };
+}
+
+export function getScopeBadgeClass(scope: string): string {
+  if (scope === "admin") return "ui-badge ui-badge-warn mono";
+  if (scope === "read_only") return "ui-badge ui-badge-info mono";
+  return "ui-badge mono";
+}

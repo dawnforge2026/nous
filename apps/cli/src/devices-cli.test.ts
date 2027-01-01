@@ -33,6 +33,7 @@ describe("@nous/cli Mobile Client Foundation: `nous devices` commands", () => {
     expect(devicesCmd?.commands.map((c) => c.name())).toEqual([
       "list",
       "pair-ticket",
+      "update",
       "revoke",
       "rotate-token",
       "mute-session",

@@ -3,6 +3,8 @@ import {
   BOT_SOFT_ROLLOVER_STEPS_MAX,
   BOT_SOFT_ROLLOVER_STEPS_MIN,
   BotSoftRolloverStepsSchema,
+  ClientDeviceScopeSchema,
+  type ClientDeviceScope,
 } from "@nous/protocol";
 import {
   loadCredentialsEnvFile,
@@ -860,6 +862,36 @@ export const splitCsv = (val?: string) =>
         .map((s) => s.trim())
         .filter(Boolean)
     : undefined;
+
+export function parseClientDeviceScopesCsv(
+  raw: string,
+  flagName = "--scopes",
+): ClientDeviceScope[] {
+  const parts = String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new CliError(
+      `Invalid ${flagName} "${raw}": must specify at least one scope (read_only, full, admin).`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
+  }
+  const scopes: ClientDeviceScope[] = [];
+  for (const part of parts) {
+    const parsed = ClientDeviceScopeSchema.safeParse(part);
+    if (!parsed.success) {
+      throw new CliError(
+        `Invalid ${flagName} value "${part}": allowed values are read_only, full, admin.`,
+        { code: "CLI_USAGE_ERROR", exitCode: 2 },
+      );
+    }
+    if (!scopes.includes(parsed.data)) {
+      scopes.push(parsed.data);
+    }
+  }
+  return scopes;
+}
 
 export const parseTokenBudgetOption = (raw: string): number => {
   const trimmed = String(raw).trim();

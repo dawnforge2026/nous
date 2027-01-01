@@ -85,11 +85,13 @@ struct FleetObservatorySpendView: View {
     let onRefreshQuota: () async -> Void
     let onOpenObservatorySheet: () -> Void
 
+    @State private var cliFeedback: CliUpdateFeedbackBanner? = nil
+
     private var hasAnyData: Bool {
         let hasQuota = !(glance.quota?.readings.isEmpty ?? true)
         let hasBudgets = glance.budgets.map { !($0.budgets.filter(\.enabled).isEmpty) || $0.totalDailySpendUsd > 0 || $0.totalMonthlySpendUsd > 0 } ?? false
         let hasCli = !(glance.cliVersions?.nodes.filter { $0.outdatedCount > 0 }.isEmpty ?? true)
-        return hasQuota || hasBudgets || hasCli
+        return hasQuota || hasBudgets || hasCli || cliFeedback != nil
     }
 
     var body: some View {
@@ -106,9 +108,14 @@ struct FleetObservatorySpendView: View {
 
             if hasAnyData {
                 FleetQuotaSectionView(
+                    store: store,
                     glance: glance,
                     isRefreshingQuota: isRefreshingQuota,
-                    onRefreshQuota: onRefreshQuota
+                    onRefreshQuota: onRefreshQuota,
+                    onRefreshCliVersions: {
+                        glance = await store.fetchFleetQuotaGlance(refreshCli: true)
+                    },
+                    cliFeedback: $cliFeedback
                 )
             } else {
                 Section {
@@ -128,7 +135,13 @@ struct FleetObservatorySpendView: View {
         .nousGroupedFormStyle()
         .navigationTitle(L10n.t("Observatory & Spend", "观测与成本"))
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: store.activeHubId ?? "showcase") {
+            if store.activeDeviceScopes == nil {
+                _ = await store.refreshActiveDeviceScopes()
+            }
+        }
         .refreshable {
+            _ = await store.refreshActiveDeviceScopes()
             glance = await store.fetchFleetQuotaGlance(refreshCli: true)
         }
         .accessibilityElement(children: .contain)
@@ -136,12 +149,35 @@ struct FleetObservatorySpendView: View {
     }
 }
 
-/// Fleet Provider Plan Quota, Active Cost Budgets & Outdated CLI Versions Glance.
-/// Pure, data-driven sections embedded cleanly inside `FleetObservatorySpendView`.
+enum CliUpdateFeedbackTone: Equatable {
+    case success
+    case warning
+    case error
+    case info
+}
+
+struct CliUpdateFeedbackBanner: Equatable {
+    let tone: CliUpdateFeedbackTone
+    let message: String
+}
+
+/// Fleet Provider Plan Quota, Active Cost Budgets & Actionable Outdated CLI Versions.
+/// Embedded cleanly inside `FleetObservatorySpendView`.
 struct FleetQuotaSectionView: View {
+    private enum ActiveCliUpdateTarget: Equatable {
+        case single(nodeId: String, cliId: String)
+        case node(nodeId: String)
+        case allFleet
+    }
+
+    @Bindable var store: MultiHubStore
     let glance: FleetQuotaGlanceSnapshot
     let isRefreshingQuota: Bool
     let onRefreshQuota: () async -> Void
+    let onRefreshCliVersions: () async -> Void
+    @Binding var cliFeedback: CliUpdateFeedbackBanner?
+
+    @State private var activeCliUpdate: ActiveCliUpdateTarget? = nil
 
     private var readings: [ProviderQuotaReading] {
         glance.quota?.readings ?? []
@@ -153,6 +189,47 @@ struct FleetQuotaSectionView: View {
 
     private var outdatedCliNodes: [NodeCliVersionsReport] {
         (glance.cliVersions?.nodes ?? []).filter { $0.outdatedCount > 0 }
+    }
+
+    private var runnableFleetTargets: [(nodeId: String, providers: [String])] {
+        outdatedCliNodes.compactMap { report in
+            guard let nodeId = report.nodeId, !nodeId.isEmpty else { return nil }
+            let ids = report.runnableOutdatedEntries.map(\.id)
+            guard !ids.isEmpty else { return nil }
+            return (nodeId: nodeId, providers: ids)
+        }
+    }
+
+    private var totalRunnableOutdatedCount: Int {
+        runnableFleetTargets.reduce(0) { $0 + $1.providers.count }
+    }
+
+    private var isAnyCliUpdateRunning: Bool {
+        activeCliUpdate != nil
+    }
+
+    private func isUpdatingSingle(nodeId: String, cliId: String) -> Bool {
+        switch activeCliUpdate {
+        case .single(let activeNode, let activeCli):
+            return activeNode == nodeId && activeCli == cliId
+        case .node(let activeNode):
+            return activeNode == nodeId
+        case .allFleet:
+            return true
+        case nil:
+            return false
+        }
+    }
+
+    private func isUpdatingNode(_ nodeId: String) -> Bool {
+        switch activeCliUpdate {
+        case .node(let activeNode):
+            return activeNode == nodeId
+        case .allFleet:
+            return true
+        default:
+            return false
+        }
     }
 
     var body: some View {
@@ -220,22 +297,83 @@ struct FleetQuotaSectionView: View {
             }
         }
 
-        // 3. Outdated CLI Versions Glance
-        if !outdatedCliNodes.isEmpty {
+        // 3. Actionable Outdated CLI Versions Section
+        if !outdatedCliNodes.isEmpty || cliFeedback != nil {
             Section {
+                if store.activeDeviceHasAdminScope == false && !outdatedCliNodes.isEmpty {
+                    adminScopeGuidanceRow
+                        .listRowBackground(NousTheme.cardBackground)
+                }
+
+                if let feedback = cliFeedback {
+                    cliUpdateFeedbackRow(feedback)
+                        .listRowBackground(NousTheme.cardBackground)
+                }
+
                 ForEach(outdatedCliNodes) { report in
                     outdatedCliRow(report)
                         .listRowBackground(NousTheme.cardBackground)
                 }
             } header: {
                 let total = glance.cliVersions?.totalOutdated ?? outdatedCliNodes.reduce(0) { $0 + $1.outdatedCount }
-                Label(
-                    L10n.t("CLI Updates Available (\(total))", "可更新 CLI (\(total))"),
-                    systemImage: "arrow.up.circle.fill"
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(NousTheme.warn)
-                .accessibilityIdentifier("fleet-cli-outdated-section")
+                HStack(alignment: .center, spacing: 8) {
+                    if total > 0 {
+                        Label(
+                            L10n.t("CLI Updates Available (\(total))", "可更新 CLI (\(total))"),
+                            systemImage: "arrow.up.circle.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.warn)
+                        .accessibilityIdentifier("fleet-cli-outdated-section")
+                    } else {
+                        Label(
+                            L10n.t("CLI Updates", "CLI 更新"),
+                            systemImage: "checkmark.circle.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.ok)
+                        .accessibilityIdentifier("fleet-cli-outdated-section")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if totalRunnableOutdatedCount > 0 {
+                        Button {
+                            triggerFleetUpdateAll()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if activeCliUpdate == .allFleet {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(NousTheme.accent)
+                                } else {
+                                    Image(systemName: "arrow.up.circle")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                Text(
+                                    activeCliUpdate == .allFleet
+                                        ? L10n.t("Updating…", "更新中…")
+                                        : L10n.t("Update All", "全部更新")
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .textCase(nil)
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                            .overlay(Capsule().strokeBorder(NousTheme.accent.opacity(0.26), lineWidth: 0.75))
+                            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isAnyCliUpdateRunning)
+                        .opacity(isAnyCliUpdateRunning && activeCliUpdate != .allFleet ? 0.5 : 1.0)
+                        .accessibilityLabel(L10n.t("Update all outdated CLIs", "全部更新过时 CLI"))
+                        .accessibilityIdentifier("fleet-cli-update-all-button")
+                    }
+                }
             }
         }
     }
@@ -482,38 +620,417 @@ struct FleetQuotaSectionView: View {
         .accessibilityIdentifier("fleet-budget-row-\(budget.id)")
     }
 
-    // MARK: - Outdated CLI Row
+    // MARK: - Outdated CLI Row & Update Controls
+
+    private var adminScopeGuidanceRow: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "lock.shield.fill")
+                .font(.subheadline)
+                .foregroundStyle(NousTheme.warn)
+                .padding(.top, 1)
+
+            Text(L10n.t(
+                "Admin device scope required — grant Admin scope to this device in Hub Settings or CLI",
+                "需要管理员设备权限 — 请在 Hub 设置或 CLI 中为当前设备授予 Admin 权限"
+            ))
+            .font(.caption)
+            .foregroundStyle(NousTheme.inkPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("fleet-cli-admin-scope-hint")
+    }
+
+    private func cliUpdateFeedbackRow(_ feedback: CliUpdateFeedbackBanner) -> some View {
+        let tint: Color
+        let iconName: String
+        switch feedback.tone {
+        case .success:
+            tint = NousTheme.ok
+            iconName = "checkmark.circle.fill"
+        case .warning:
+            tint = NousTheme.warn
+            iconName = "exclamationmark.triangle.fill"
+        case .error:
+            tint = NousTheme.danger
+            iconName = "xmark.octagon.fill"
+        case .info:
+            tint = NousTheme.accent
+            iconName = "info.circle.fill"
+        }
+
+        return HStack(alignment: .center, spacing: 8) {
+            Image(systemName: iconName)
+                .font(.subheadline)
+                .foregroundStyle(tint)
+
+            Text(feedback.message)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.light()
+                cliFeedback = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.t("Dismiss update notice", "关闭更新提示"))
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("fleet-cli-update-feedback")
+    }
 
     private func outdatedCliRow(_ report: NodeCliVersionsReport) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
+        let runnableEntries = report.runnableOutdatedEntries
+        let targetNodeId = report.nodeId ?? report.id
+        let isNodeBusy = isUpdatingNode(targetNodeId)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
                 Text(report.nodeName ?? report.nodeId ?? L10n.t("Node", "节点"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(NousTheme.inkPrimary)
                     .lineLimit(1)
-                Spacer(minLength: 4)
+
                 pillBadge(
                     L10n.t("\(report.outdatedCount) outdated", "\(report.outdatedCount) 个待更新"),
                     tint: NousTheme.warn
                 )
+
+                Spacer(minLength: 4)
+
+                if runnableEntries.count > 1, let nodeId = report.nodeId, !nodeId.isEmpty {
+                    Button {
+                        triggerNodeUpdateAll(report: report, nodeId: nodeId, entries: runnableEntries)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isNodeBusy {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(NousTheme.accent)
+                            }
+                            Text(isNodeBusy ? L10n.t("Updating…", "更新中…") : L10n.t("Update All", "全部更新"))
+                                .font(.caption2.weight(.semibold))
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(NousTheme.accentSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(NousTheme.accent.opacity(0.24), lineWidth: 0.75))
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isAnyCliUpdateRunning)
+                    .opacity(isAnyCliUpdateRunning && !isNodeBusy ? 0.5 : 1.0)
+                    .accessibilityLabel(L10n.t(
+                        "Update all CLIs on \(report.nodeName ?? nodeId)",
+                        "全部更新 \(report.nodeName ?? nodeId) 上的 CLI"
+                    ))
+                    .accessibilityIdentifier("fleet-cli-node-update-all-\(report.id)")
+                }
             }
 
             ForEach(report.outdatedEntries) { entry in
-                HStack(spacing: 6) {
-                    Text(entry.displayName)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(NousTheme.inkPrimary)
+                let isEntryUpdating = isUpdatingSingle(nodeId: targetNodeId, cliId: entry.id)
+
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.displayName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .lineLimit(1)
+
+                        Text("\(entry.installedVersion ?? "?") → \(entry.latestVersion ?? "latest")")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(NousTheme.warn)
+                            .lineLimit(1)
+
+                        if !entry.isUpdatableRemotely,
+                           let note = entry.updatePlan?.note,
+                           !note.isEmpty {
+                            Text(note)
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                                .lineLimit(2)
+                        }
+                    }
+
                     Spacer(minLength: 4)
-                    Text("\(entry.installedVersion ?? "?") → \(entry.latestVersion ?? "latest")")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(NousTheme.warn)
-                        .lineLimit(1)
+
+                    if !entry.isUpdatableRemotely {
+                        pillBadge(L10n.t("Manual", "手动"), tint: NousTheme.inkSecondary)
+                    } else if let nodeId = report.nodeId, !nodeId.isEmpty {
+                        Button {
+                            triggerSingleCliUpdate(nodeId: nodeId, entry: entry)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isEntryUpdating {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(NousTheme.accent)
+                                } else {
+                                    Image(systemName: "arrow.up.circle")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                Text(isEntryUpdating ? L10n.t("Updating…", "更新中…") : L10n.t("Update", "更新"))
+                                    .font(.caption.weight(.semibold))
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                            .overlay(Capsule().strokeBorder(NousTheme.accent.opacity(0.28), lineWidth: 0.75))
+                            .frame(minWidth: 64, minHeight: 44, alignment: .trailing)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(isAnyCliUpdateRunning)
+                        .opacity(isAnyCliUpdateRunning && !isEntryUpdating ? 0.5 : 1.0)
+                        .accessibilityLabel(L10n.t("Update \(entry.displayName)", "更新 \(entry.displayName)"))
+                        .accessibilityIdentifier("fleet-cli-update-\(report.id)-\(entry.id)")
+                    }
                 }
             }
         }
         .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fleet-cli-outdated-\(report.id)")
+    }
+
+    // MARK: - CLI Update Actions & Feedback Formatting
+
+    private func triggerSingleCliUpdate(nodeId: String, entry: CliVersionEntry) {
+        guard !isAnyCliUpdateRunning else { return }
+        Haptics.medium()
+        activeCliUpdate = .single(nodeId: nodeId, cliId: entry.id)
+        cliFeedback = nil
+
+        Task {
+            defer { activeCliUpdate = nil }
+            do {
+                let response = try await store.updateNodeCliVersions(
+                    nodeId: nodeId,
+                    providers: [entry.id]
+                )
+                applyCliUpdateFeedback(responses: [response], displayNames: [entry.id: entry.displayName])
+                await onRefreshCliVersions()
+            } catch CliUpdateError.biometricCancelled {
+                Haptics.warning()
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .info,
+                    message: L10n.t("Update cancelled.", "已取消更新。")
+                )
+            } catch {
+                Haptics.error()
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .error,
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private func triggerNodeUpdateAll(
+        report: NodeCliVersionsReport,
+        nodeId: String,
+        entries: [CliVersionEntry]
+    ) {
+        guard !isAnyCliUpdateRunning, !entries.isEmpty else { return }
+        Haptics.medium()
+        activeCliUpdate = .node(nodeId: nodeId)
+        cliFeedback = nil
+
+        let displayNames = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.displayName) })
+        let providerIds = entries.map(\.id)
+
+        Task {
+            defer { activeCliUpdate = nil }
+            do {
+                let response = try await store.updateNodeCliVersions(
+                    nodeId: nodeId,
+                    providers: providerIds
+                )
+                applyCliUpdateFeedback(responses: [response], displayNames: displayNames)
+                await onRefreshCliVersions()
+            } catch CliUpdateError.biometricCancelled {
+                Haptics.warning()
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .info,
+                    message: L10n.t("Update cancelled.", "已取消更新。")
+                )
+            } catch {
+                Haptics.error()
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .error,
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private func triggerFleetUpdateAll() {
+        let targets = runnableFleetTargets
+        guard !isAnyCliUpdateRunning, !targets.isEmpty else { return }
+        Haptics.medium()
+        activeCliUpdate = .allFleet
+        cliFeedback = nil
+
+        var displayNames: [String: String] = [:]
+        for report in outdatedCliNodes {
+            for entry in report.runnableOutdatedEntries {
+                displayNames[entry.id] = entry.displayName
+            }
+        }
+
+        Task {
+            defer { activeCliUpdate = nil }
+            do {
+                let responses = try await store.updateFleetCliVersions(targets: targets)
+                applyCliUpdateFeedback(responses: responses, displayNames: displayNames)
+                await onRefreshCliVersions()
+            } catch CliUpdateError.biometricCancelled {
+                Haptics.warning()
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .info,
+                    message: L10n.t("Update cancelled.", "已取消更新。")
+                )
+            } catch {
+                Haptics.error()
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .error,
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private func applyCliUpdateFeedback(
+        responses: [CliUpdateResponse],
+        displayNames: [String: String]
+    ) {
+        let allItems = responses.flatMap(\.items)
+        let totalSucceeded = responses.reduce(0) { $0 + $1.succeededCount }
+        let totalFailed = responses.reduce(0) { $0 + $1.failedCount }
+        let hasForbidden = responses.contains(where: \.hasForbiddenScope)
+        let hasOffline = responses.contains(where: \.hasNodeOffline)
+        let busyClis = responses.flatMap(\.busyProviders)
+        let inProgressClis = responses.flatMap(\.inProgressProviders)
+
+        if hasForbidden {
+            Haptics.warning()
+            cliFeedback = CliUpdateFeedbackBanner(
+                tone: .warning,
+                message: L10n.t(
+                    "Admin device scope required — grant Admin scope to this device in Hub Settings or CLI",
+                    "需要管理员设备权限 — 请在 Hub 设置或 CLI 中为当前设备授予 Admin 权限"
+                )
+            )
+            return
+        }
+
+        if totalFailed == 0 && totalSucceeded > 0 {
+            Haptics.success()
+            if totalSucceeded == 1, case .updated(let result) = allItems.first {
+                let name = displayNames[result.cli] ?? result.cli
+                if let prev = result.previousVersion, let next = result.newVersion, !next.isEmpty {
+                    cliFeedback = CliUpdateFeedbackBanner(
+                        tone: .success,
+                        message: L10n.t("Updated \(name) (\(prev) → \(next)).", "已更新 \(name)（\(prev) → \(next)）。")
+                    )
+                } else {
+                    cliFeedback = CliUpdateFeedbackBanner(
+                        tone: .success,
+                        message: L10n.t("Updated \(name) successfully.", "已成功更新 \(name)。")
+                    )
+                }
+            } else {
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .success,
+                    message: L10n.t(
+                        "Updated \(totalSucceeded) CLI(s) successfully.",
+                        "已成功更新 \(totalSucceeded) 个 CLI。"
+                    )
+                )
+            }
+            return
+        }
+
+        if !busyClis.isEmpty {
+            Haptics.warning()
+            let names = busyClis.map { displayNames[$0] ?? $0 }.joined(separator: ", ")
+            if totalSucceeded > 0 {
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .warning,
+                    message: L10n.t(
+                        "Updated \(totalSucceeded) CLI(s); an active session is using \(names). Retry once idle.",
+                        "已更新 \(totalSucceeded) 个 CLI；当前有活跃会话正在使用 \(names)，请等待空闲后重试。"
+                    )
+                )
+            } else {
+                cliFeedback = CliUpdateFeedbackBanner(
+                    tone: .warning,
+                    message: L10n.t(
+                        "An active session is using \(names). Wait for the session to finish and retry.",
+                        "当前有活跃会话正在使用 \(names)，请等待会话结束后重试。"
+                    )
+                )
+            }
+            return
+        }
+
+        if !inProgressClis.isEmpty {
+            Haptics.warning()
+            let names = inProgressClis.map { displayNames[$0] ?? $0 }.joined(separator: ", ")
+            cliFeedback = CliUpdateFeedbackBanner(
+                tone: .info,
+                message: L10n.t(
+                    "Update for \(names) is already in progress on the node.",
+                    "节点上正在更新 \(names)，请稍候。"
+                )
+            )
+            return
+        }
+
+        if hasOffline {
+            Haptics.error()
+            cliFeedback = CliUpdateFeedbackBanner(
+                tone: .error,
+                message: responses.compactMap(\.firstErrorMessage).first
+                    ?? L10n.t("Target node is offline.", "目标节点当前离线。")
+            )
+            return
+        }
+
+        Haptics.error()
+        let firstErr = responses.compactMap(\.firstErrorMessage).first
+            ?? L10n.t("CLI update failed.", "CLI 更新失败。")
+        if totalSucceeded > 0 {
+            cliFeedback = CliUpdateFeedbackBanner(
+                tone: .warning,
+                message: L10n.t(
+                    "Updated \(totalSucceeded) CLI(s); \(totalFailed) failed: \(firstErr)",
+                    "已更新 \(totalSucceeded) 个 CLI，\(totalFailed) 个失败：\(firstErr)"
+                )
+            )
+        } else {
+            cliFeedback = CliUpdateFeedbackBanner(
+                tone: .error,
+                message: firstErr
+            )
+        }
     }
 
     // MARK: - Helpers

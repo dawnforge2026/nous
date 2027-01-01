@@ -9,6 +9,7 @@ import type {
   BrowserTakeoverRecord,
   BrowserTakeoverStatus,
   ChildReportMeta,
+  ClientDeviceScope,
   DecisionOptionInput,
   DecisionRequestRecord,
   DecisionStatus,
@@ -706,7 +707,13 @@ export interface PairRelayPeerParams {
   label: string;
   publicKeyPem: string;
   fingerprint: string;
+  scopes?: ClientDeviceScope[];
   pairedAt?: number;
+}
+
+export interface UpdateRelayPeerParams {
+  label?: string;
+  scopes?: ClientDeviceScope[];
 }
 
 export interface RelayPeerListFilter {

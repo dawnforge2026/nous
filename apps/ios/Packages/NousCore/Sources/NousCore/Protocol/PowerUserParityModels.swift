@@ -1241,6 +1241,37 @@ public enum CliUpdateStatus: String, Codable, Sendable, Equatable {
     }
 }
 
+public struct CliUpdatePlan: Codable, Sendable, Equatable {
+    public let runnable: Bool
+    public let command: String
+    public let execCommand: String?
+    public let execArgs: [String]?
+    public let note: String?
+
+    public init(
+        runnable: Bool,
+        command: String,
+        execCommand: String? = nil,
+        execArgs: [String]? = nil,
+        note: String? = nil
+    ) {
+        self.runnable = runnable
+        self.command = command
+        self.execCommand = execCommand
+        self.execArgs = execArgs
+        self.note = note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.runnable = (try? c.decodeIfPresent(Bool.self, forKey: .runnable)) ?? false
+        self.command = (try? c.decodeIfPresent(String.self, forKey: .command)) ?? ""
+        self.execCommand = try? c.decodeIfPresent(String.self, forKey: .execCommand)
+        self.execArgs = try? c.decodeIfPresent([String].self, forKey: .execArgs)
+        self.note = try? c.decodeIfPresent(String.self, forKey: .note)
+    }
+}
+
 public struct CliVersionEntry: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let displayName: String
@@ -1252,6 +1283,8 @@ public struct CliVersionEntry: Codable, Sendable, Equatable, Identifiable {
     public let status: CliUpdateStatus
     public let installSource: String?
     public let checkedAt: Int64?
+    public let writable: Bool?
+    public let updatePlan: CliUpdatePlan?
 
     public init(
         id: String,
@@ -1263,7 +1296,9 @@ public struct CliVersionEntry: Codable, Sendable, Equatable, Identifiable {
         latestVersion: String? = nil,
         status: CliUpdateStatus = .unknown,
         installSource: String? = nil,
-        checkedAt: Int64? = nil
+        checkedAt: Int64? = nil,
+        writable: Bool? = nil,
+        updatePlan: CliUpdatePlan? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -1275,6 +1310,8 @@ public struct CliVersionEntry: Codable, Sendable, Equatable, Identifiable {
         self.status = status
         self.installSource = installSource
         self.checkedAt = checkedAt
+        self.writable = writable
+        self.updatePlan = updatePlan
     }
 
     public init(from decoder: Decoder) throws {
@@ -1290,6 +1327,261 @@ public struct CliVersionEntry: Codable, Sendable, Equatable, Identifiable {
         self.status = (try? c.decodeIfPresent(CliUpdateStatus.self, forKey: .status)) ?? .unknown
         self.installSource = try? c.decodeIfPresent(String.self, forKey: .installSource)
         self.checkedAt = try? c.decodeIfPresent(Int64.self, forKey: .checkedAt)
+        self.writable = try? c.decodeIfPresent(Bool.self, forKey: .writable)
+        self.updatePlan = try? c.decodeIfPresent(CliUpdatePlan.self, forKey: .updatePlan)
+    }
+
+    /// Whether remote update can be triggered from the control plane.
+    /// Older Hubs omitting `updatePlan` default to `true`; newer Hubs authoritatively set `updatePlan.runnable`.
+    public var isUpdatableRemotely: Bool {
+        updatePlan?.runnable ?? true
+    }
+}
+
+public struct CliUpdateRequest: Codable, Sendable, Equatable {
+    public let cli: String
+    public let forceIfBusy: Bool
+
+    public init(cli: String, forceIfBusy: Bool = false) {
+        self.cli = cli
+        self.forceIfBusy = forceIfBusy
+    }
+}
+
+public struct CliUpdateResult: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let nodeId: String?
+    public let cli: String
+    public let previousVersion: String?
+    public let newVersion: String?
+    public let verified: Bool
+    public let command: String?
+    public let stdout: String
+    public let stderr: String
+    public let exitCode: Int?
+    public let error: String?
+    public let updatedAt: Int64
+
+    public init(
+        ok: Bool,
+        nodeId: String? = nil,
+        cli: String,
+        previousVersion: String? = nil,
+        newVersion: String? = nil,
+        verified: Bool = false,
+        command: String? = nil,
+        stdout: String = "",
+        stderr: String = "",
+        exitCode: Int? = nil,
+        error: String? = nil,
+        updatedAt: Int64 = 0
+    ) {
+        self.ok = ok
+        self.nodeId = nodeId
+        self.cli = cli
+        self.previousVersion = previousVersion
+        self.newVersion = newVersion
+        self.verified = verified
+        self.command = command
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exitCode = exitCode
+        self.error = error
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+        self.nodeId = try? c.decodeIfPresent(String.self, forKey: .nodeId)
+        self.cli = (try? c.decodeIfPresent(String.self, forKey: .cli)) ?? ""
+        self.previousVersion = try? c.decodeIfPresent(String.self, forKey: .previousVersion)
+        self.newVersion = try? c.decodeIfPresent(String.self, forKey: .newVersion)
+        self.verified = (try? c.decodeIfPresent(Bool.self, forKey: .verified)) ?? false
+        self.command = try? c.decodeIfPresent(String.self, forKey: .command)
+        self.stdout = (try? c.decodeIfPresent(String.self, forKey: .stdout)) ?? ""
+        self.stderr = (try? c.decodeIfPresent(String.self, forKey: .stderr)) ?? ""
+        self.exitCode = try? c.decodeIfPresent(Int.self, forKey: .exitCode)
+        self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+        self.updatedAt = (try? c.decodeIfPresent(Int64.self, forKey: .updatedAt)) ?? 0
+    }
+}
+
+public enum CliUpdateError: Error, Sendable, Equatable, LocalizedError {
+    case providerBusy(String)
+    case inProgress(String)
+    case forbiddenScope(String)
+    case nodeOffline(String)
+    case biometricCancelled(String)
+    case failed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .providerBusy(let msg),
+             .inProgress(let msg),
+             .forbiddenScope(let msg),
+             .nodeOffline(let msg),
+             .biometricCancelled(let msg),
+             .failed(let msg):
+            return msg
+        }
+    }
+}
+
+public enum CliUpdateItemStatus: Sendable, Equatable, Identifiable {
+    case updated(CliUpdateResult)
+    case busy(cli: String, message: String)
+    case inProgress(cli: String, message: String)
+    case forbiddenScope(cli: String, message: String)
+    case nodeOffline(cli: String, message: String)
+    case failed(cli: String, message: String, result: CliUpdateResult? = nil)
+
+    public var id: String { cli }
+
+    public var cli: String {
+        switch self {
+        case .updated(let result): return result.cli
+        case .busy(let cli, _),
+             .inProgress(let cli, _),
+             .forbiddenScope(let cli, _),
+             .nodeOffline(let cli, _),
+             .failed(let cli, _, _):
+            return cli
+        }
+    }
+
+    public var isSuccess: Bool {
+        if case .updated = self { return true }
+        return false
+    }
+
+    public var errorMessage: String? {
+        switch self {
+        case .updated: return nil
+        case .busy(_, let msg),
+             .inProgress(_, let msg),
+             .forbiddenScope(_, let msg),
+             .nodeOffline(_, let msg),
+             .failed(_, let msg, _):
+            return msg
+        }
+    }
+}
+
+public struct CliUpdateResponse: Sendable, Equatable {
+    public let nodeId: String
+    public let items: [CliUpdateItemStatus]
+
+    public init(nodeId: String, items: [CliUpdateItemStatus]) {
+        self.nodeId = nodeId
+        self.items = items
+    }
+
+    public var succeededCount: Int {
+        items.filter(\.isSuccess).count
+    }
+
+    public var failedCount: Int {
+        items.count - succeededCount
+    }
+
+    public var allSucceeded: Bool {
+        !items.isEmpty && failedCount == 0
+    }
+
+    public var hasForbiddenScope: Bool {
+        items.contains {
+            if case .forbiddenScope = $0 { return true }
+            return false
+        }
+    }
+
+    public var hasNodeOffline: Bool {
+        items.contains {
+            if case .nodeOffline = $0 { return true }
+            return false
+        }
+    }
+
+    public var busyProviders: [String] {
+        items.compactMap {
+            if case .busy(let cli, _) = $0 { return cli }
+            return nil
+        }
+    }
+
+    public var inProgressProviders: [String] {
+        items.compactMap {
+            if case .inProgress(let cli, _) = $0 { return cli }
+            return nil
+        }
+    }
+
+    public var firstErrorMessage: String? {
+        items.compactMap(\.errorMessage).first
+    }
+}
+
+public struct DeviceMeResponse: Codable, Sendable, Equatable {
+    public let kind: String?
+    public let device: ClientDeviceRecord?
+    public let scopes: [String]
+
+    private struct PartialDeviceScopes: Decodable {
+        let scopes: [String]?
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case device
+        case scopes
+    }
+
+    public init(
+        kind: String? = "device",
+        device: ClientDeviceRecord? = nil,
+        scopes: [String] = []
+    ) {
+        self.kind = kind
+        self.device = device
+        self.scopes = scopes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        let decodedDevice = try? c.decodeIfPresent(ClientDeviceRecord.self, forKey: .device)
+        self.device = decodedDevice
+        let topScopes = try? c.decodeIfPresent([String].self, forKey: .scopes)
+        if let topScopes {
+            self.scopes = topScopes
+        } else if let deviceScopes = decodedDevice?.scopes {
+            self.scopes = deviceScopes
+        } else if let partial = try? c.decodeIfPresent(PartialDeviceScopes.self, forKey: .device),
+                  let partialScopes = partial.scopes {
+            self.scopes = partialScopes
+        } else {
+            self.scopes = []
+        }
+    }
+
+    public var effectiveScopes: [String] {
+        if !scopes.isEmpty { return scopes }
+        return device?.scopes ?? []
+    }
+
+    public var hasAdminScope: Bool {
+        Self.hasAdminScope(effectiveScopes)
+    }
+
+    public static func hasAdminScope(_ scopes: [String]) -> Bool {
+        scopes.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "admin" }
+    }
+}
+
+public extension ClientDeviceRecord {
+    var hasAdminScope: Bool {
+        DeviceMeResponse.hasAdminScope(scopes)
     }
 }
 
@@ -1348,6 +1640,10 @@ public struct NodeCliVersionsReport: Codable, Sendable, Equatable, Identifiable 
 
     public var outdatedEntries: [CliVersionEntry] {
         entries.filter { $0.status == .outdated }
+    }
+
+    public var runnableOutdatedEntries: [CliVersionEntry] {
+        outdatedEntries.filter(\.isUpdatableRemotely)
     }
 }
 

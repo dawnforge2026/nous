@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import {
+  ClientDeviceScopeSchema,
   HookEventNameSchema,
   HookKindSchema,
   HookRunOutcomeSchema,
+  type ClientDeviceScope,
   type HookEventName,
   type HookKind,
   type HookRunOutcome,
@@ -19,6 +21,7 @@ import {
   type PairRelayPeerParams,
   type RecordHookRunParams,
   type RelayPeerListFilter,
+  type UpdateRelayPeerParams,
 } from "./types.js";
 
 export const DEFAULT_HOOK_RUN_RETENTION_MAX_ROWS = 5_000;
@@ -43,10 +46,43 @@ interface RelayPeerRow {
   label: string;
   public_key_pem: string;
   fingerprint: string;
+  scopes_json?: string | null;
   status: RelayPeerStatus;
   paired_at: number;
   last_seen_at: number | null;
   revoked_at: number | null;
+}
+
+function parseRelayPeerScopesJson(raw: string | null | undefined): ClientDeviceScope[] {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const valid: ClientDeviceScope[] = [];
+        for (const item of parsed) {
+          const res = ClientDeviceScopeSchema.safeParse(item);
+          if (res.success && !valid.includes(res.data)) {
+            valid.push(res.data);
+          }
+        }
+        if (valid.length > 0) return valid;
+      }
+    } catch {
+      // Fallback safely to default scope
+    }
+  }
+  return ["full"];
+}
+
+function normalizeRelayPeerScopes(scopes?: ClientDeviceScope[]): ClientDeviceScope[] {
+  if (scopes === undefined) {
+    return ["full"];
+  }
+  const normalized = [...new Set(scopes.map((s) => ClientDeviceScopeSchema.parse(s)))];
+  if (normalized.length === 0) {
+    throw new GuardrailError("INVALID_RELAY_PEER", "Relay peer scopes cannot be empty");
+  }
+  return normalized;
 }
 
 function mapHookRunRow(row: HookRunRow): HubHookRunRecord {
@@ -71,6 +107,7 @@ function mapRelayPeerRow(row: RelayPeerRow): RelayPeerRecord {
     label: row.label,
     publicKeyPem: row.public_key_pem,
     fingerprint: row.fingerprint,
+    scopes: parseRelayPeerScopesJson(row.scopes_json),
     status: row.status,
     pairedAt: row.paired_at,
     lastSeenAt: row.last_seen_at,
@@ -319,6 +356,8 @@ export class HooksAndRelayService {
 
     const peerId = params.peerId?.trim() || `peer_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const pairedAt = params.pairedAt ?? Date.now();
+    const scopes = normalizeRelayPeerScopes(params.scopes);
+    const scopesJson = JSON.stringify(scopes);
 
     const existingById = this.getRelayPeer(peerId);
     if (existingById) {
@@ -335,16 +374,17 @@ export class HooksAndRelayService {
     this.ctx.coreDb.db
       .prepare(
         `INSERT INTO relay_peers (
-           peer_id, label, public_key_pem, fingerprint, status, paired_at, last_seen_at, revoked_at
-         ) VALUES (?, ?, ?, ?, 'active', ?, NULL, NULL)`,
+           peer_id, label, public_key_pem, fingerprint, scopes_json, status, paired_at, last_seen_at, revoked_at
+         ) VALUES (?, ?, ?, ?, ?, 'active', ?, NULL, NULL)`,
       )
-      .run(peerId, label, publicKeyPem, fingerprint, pairedAt);
+      .run(peerId, label, publicKeyPem, fingerprint, scopesJson, pairedAt);
 
     return {
       peerId,
       label,
       publicKeyPem,
       fingerprint,
+      scopes,
       status: "active",
       pairedAt,
       lastSeenAt: null,
@@ -355,7 +395,7 @@ export class HooksAndRelayService {
   public getRelayPeer(peerId: string): RelayPeerRecord | null {
     const row = this.ctx.coreDb.db
       .prepare(
-        `SELECT peer_id, label, public_key_pem, fingerprint, status, paired_at, last_seen_at, revoked_at
+        `SELECT peer_id, label, public_key_pem, fingerprint, scopes_json, status, paired_at, last_seen_at, revoked_at
          FROM relay_peers WHERE peer_id = ?`,
       )
       .get(peerId) as RelayPeerRow | undefined;
@@ -365,7 +405,7 @@ export class HooksAndRelayService {
   public getRelayPeerByFingerprint(fingerprint: string): RelayPeerRecord | null {
     const row = this.ctx.coreDb.db
       .prepare(
-        `SELECT peer_id, label, public_key_pem, fingerprint, status, paired_at, last_seen_at, revoked_at
+        `SELECT peer_id, label, public_key_pem, fingerprint, scopes_json, status, paired_at, last_seen_at, revoked_at
          FROM relay_peers WHERE fingerprint = ?`,
       )
       .get(fingerprint.trim().toLowerCase()) as RelayPeerRow | undefined;
@@ -378,20 +418,48 @@ export class HooksAndRelayService {
       status === "all"
         ? (this.ctx.coreDb.db
             .prepare(
-              `SELECT peer_id, label, public_key_pem, fingerprint, status, paired_at, last_seen_at, revoked_at
+              `SELECT peer_id, label, public_key_pem, fingerprint, scopes_json, status, paired_at, last_seen_at, revoked_at
                FROM relay_peers
                ORDER BY paired_at DESC, peer_id ASC`,
             )
             .all() as unknown as RelayPeerRow[])
         : (this.ctx.coreDb.db
             .prepare(
-              `SELECT peer_id, label, public_key_pem, fingerprint, status, paired_at, last_seen_at, revoked_at
+              `SELECT peer_id, label, public_key_pem, fingerprint, scopes_json, status, paired_at, last_seen_at, revoked_at
                FROM relay_peers
                WHERE status = ?
                ORDER BY paired_at DESC, peer_id ASC`,
             )
             .all(status) as unknown as RelayPeerRow[]);
     return rows.map(mapRelayPeerRow);
+  }
+
+  public updateRelayPeer(peerId: string, patch: UpdateRelayPeerParams): RelayPeerRecord | null {
+    return this.ctx.coreDb.transaction(() => {
+      const existing = this.getRelayPeer(peerId);
+      if (!existing) return null;
+      if (existing.status !== "active") {
+        throw new GuardrailError(
+          "RELAY_PEER_REVOKED",
+          `Cannot update revoked relay peer: ${peerId}`,
+        );
+      }
+      const nextLabel = patch.label !== undefined ? patch.label.trim() : existing.label;
+      if (!nextLabel) {
+        throw new GuardrailError("INVALID_RELAY_PEER", "Peer label cannot be empty");
+      }
+      const nextScopes =
+        patch.scopes !== undefined ? normalizeRelayPeerScopes(patch.scopes) : existing.scopes;
+
+      this.ctx.coreDb.db
+        .prepare("UPDATE relay_peers SET label = ?, scopes_json = ? WHERE peer_id = ?")
+        .run(nextLabel, JSON.stringify(nextScopes), peerId);
+      return {
+        ...existing,
+        label: nextLabel,
+        scopes: nextScopes,
+      };
+    });
   }
 
   public touchRelayPeerLastSeen(peerId: string, now = Date.now()): boolean {
@@ -432,17 +500,20 @@ export class HooksAndRelayService {
     const pairedAt = params.pairedAt ?? Date.now();
     const existingByFp = this.getRelayPeerByFingerprint(fingerprint);
     if (existingByFp) {
+      const nextScopes =
+        params.scopes !== undefined ? normalizeRelayPeerScopes(params.scopes) : existingByFp.scopes;
       this.ctx.coreDb.db
         .prepare(
           `UPDATE relay_peers
-           SET label = ?, public_key_pem = ?, status = 'active', paired_at = ?, revoked_at = NULL
+           SET label = ?, public_key_pem = ?, scopes_json = ?, status = 'active', paired_at = ?, revoked_at = NULL
            WHERE peer_id = ?`,
         )
-        .run(label, publicKeyPem, pairedAt, existingByFp.peerId);
+        .run(label, publicKeyPem, JSON.stringify(nextScopes), pairedAt, existingByFp.peerId);
       return {
         ...existingByFp,
         label,
         publicKeyPem,
+        scopes: nextScopes,
         status: "active",
         pairedAt,
         revokedAt: null,

@@ -1,9 +1,16 @@
-import { parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
+import {
+  CliError,
+  parseBoundedIntOption,
+  parseClientDeviceScopesCsv,
+  printOut,
+  type CliContext,
+} from "../cli-helpers.js";
 
 /**
  * Registers `nous devices` subcommands:
  * - `nous devices list [--status all|active|revoked]`
  * - `nous devices pair-ticket [--ttl <15..300>] [--hub-name <name>] [--scopes <csv>]`
+ * - `nous devices update <deviceId> [--label <name>] [--scopes <csv>]`
  * - `nous devices revoke <deviceId>`
  * - `nous devices rotate-token --device <deviceId>`
  * - `nous devices mute-session --device <deviceId> --session <sessionId> [--unmute]`
@@ -36,17 +43,49 @@ export function registerDevicesCommands(ctx: CliContext): void {
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const ttlSec = parseBoundedIntOption(opts.ttl, "--ttl", 15, 300);
-      const scopes = String(opts.scopes ?? "full")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const scopes = parseClientDeviceScopesCsv(String(opts.scopes ?? "full"), "--scopes");
       const body: Record<string, unknown> = {
         ttlSec,
-        ...(scopes.length > 0 ? { scopes } : {}),
+        scopes,
         ...(opts.hubName ? { hubName: String(opts.hubName).trim() } : {}),
       };
       const res = await hubApi("/api/v1/devices/pairing-tickets", {
         method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      printOut(res, g.json);
+    });
+
+  devicesCmd
+    .command("update <deviceId>")
+    .description("Update a paired device's label and/or scopes (scopes require admin)")
+    .option("--label <name>", "Updated human-readable device label")
+    .option("--scopes <csv>", "Comma-separated device scopes (read_only,full,admin)")
+    .action(async (deviceId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const body: Record<string, unknown> = {};
+      if (opts.label !== undefined) {
+        const label = String(opts.label).trim();
+        if (!label) {
+          throw new CliError("Invalid --label: must be a non-empty string.", {
+            code: "CLI_USAGE_ERROR",
+            exitCode: 2,
+          });
+        }
+        body.label = label;
+      }
+      if (opts.scopes !== undefined) {
+        body.scopes = parseClientDeviceScopesCsv(String(opts.scopes), "--scopes");
+      }
+      if (Object.keys(body).length === 0) {
+        throw new CliError("Provide at least one of --label <name> or --scopes <csv>.", {
+          code: "CLI_USAGE_ERROR",
+          exitCode: 2,
+        });
+      }
+      const res = await hubApi(`/api/v1/devices/${encodeURIComponent(deviceId.trim())}`, {
+        method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });

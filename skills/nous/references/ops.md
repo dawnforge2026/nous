@@ -125,7 +125,8 @@ nous nodes delete <offlineNodeId> [--force] --json
 nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json
 nous nodes files-content --node <nodeId> --cwd <absPath> --path <relPath> --json
 nous devices list [--status all|active|revoked] --json
-nous devices pair-ticket [--ttl 60] [--hub-name "My Hub"] --json
+nous devices pair-ticket [--ttl 60] [--hub-name "My Hub"] [--scopes full] --json
+nous devices update <deviceId> [--label "My iPad"] [--scopes full,admin] --json
 nous devices rotate-token --device <deviceId> --json
 nous devices mute-session --device <deviceId> --session <sessionId> [--unmute] --json
 nous devices revoke <deviceId> --json
@@ -282,7 +283,8 @@ nous hooks test --event before_tool_call --tool run_command --prompt "rm -rf /tm
 nous relay status --json
 nous relay identity [--profile home] [--key-path ~/.nous-profiles/home/keys/hub-relay-ed25519.pem] --json
 nous relay peers [--status all|active|revoked] --json
-nous relay pair-peer --label remote-hub --pubkey-file ./remote-hub-pub.pem --json
+nous relay pair-peer --label remote-hub --pubkey-file ./remote-hub-pub.pem [--scopes full] --json
+nous relay update-peer <peerId> [--label "Remote Hub"] [--scopes full,admin] --json
 nous relay revoke <peerId> --json
 nous relay proxy --relay-url wss://relay.example.com/ws --hub-pubkey-file ./remote-hub-pub.pem --profile home --port 18787 [--generate-local-token] [--allowed-origin http://localhost:5173]
 nous relay server --port 9090 --host 127.0.0.1

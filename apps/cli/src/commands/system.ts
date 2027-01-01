@@ -6,6 +6,7 @@ import {
   CliError,
   defaultHubUrl,
   parseBoundedIntOption,
+  parseClientDeviceScopesCsv,
   parseNonNegativeIntOption,
   printOut,
   resolveCliToken,
@@ -1097,8 +1098,35 @@ export function registerSystemCommands(ctx: CliContext): void {
       const g = program.opts<{ json: boolean }>();
       const qs = new URLSearchParams();
       if (opts.status) qs.set("status", String(opts.status).trim());
-      const res = await hubApi(`/api/v1/relay/peers?${qs.toString()}`);
-      printOut(res, g.json);
+      const res = (await hubApi(`/api/v1/relay/peers?${qs.toString()}`)) as {
+        peers?: Array<{
+          peerId?: string;
+          label?: string;
+          status?: string;
+          scopes?: string[];
+          fingerprint?: string;
+        }>;
+      };
+      if (g.json || !Array.isArray(res?.peers)) {
+        printOut(res, g.json);
+        return;
+      }
+      if (res.peers.length === 0) {
+        printOut("No relay peers paired.", false);
+        return;
+      }
+      const lines = [`Relay Peers (${res.peers.length}):`];
+      for (const p of res.peers) {
+        const peerId = String(p.peerId ?? "").padEnd(22, " ");
+        const status = String(p.status ?? "unknown").padEnd(10, " ");
+        const scopes = (Array.isArray(p.scopes) && p.scopes.length > 0 ? p.scopes : ["full"])
+          .join(",")
+          .padEnd(18, " ");
+        const fp = typeof p.fingerprint === "string" ? p.fingerprint.slice(0, 12) : "-";
+        const label = String(p.label ?? "").trim();
+        lines.push(`  ${peerId} ${status} ${scopes} ${fp}  ${label}`);
+      }
+      printOut(lines.join("\n"), false);
     });
   relayCmd
     .command("pair-peer")
@@ -1109,6 +1137,7 @@ export function registerSystemCommands(ctx: CliContext): void {
     .option("--peer-id <id>", "Optional stable peer ID")
     .option("--pubkey-pem <pem>", "Inline Ed25519 public key PEM")
     .option("--pubkey-file <path>", "Path to file containing Ed25519 public key PEM")
+    .option("--scopes <csv>", "Comma-separated peer scopes (read_only,full,admin)", "full")
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       let publicKeyPem = typeof opts.pubkeyPem === "string" ? opts.pubkeyPem.trim() : "";
@@ -1128,13 +1157,49 @@ export function registerSystemCommands(ctx: CliContext): void {
           exitCode: 2,
         });
       }
+      const scopes = parseClientDeviceScopesCsv(String(opts.scopes ?? "full"), "--scopes");
       const body: Record<string, unknown> = {
         label: String(opts.label).trim(),
         publicKeyPem,
+        scopes,
         ...(opts.peerId ? { peerId: String(opts.peerId).trim() } : {}),
       };
       const res = await hubApi("/api/v1/relay/peers", {
         method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      printOut(res, g.json);
+    });
+  relayCmd
+    .command("update-peer <peerId>")
+    .description("Update a paired E2EE relay peer's label and/or permission scopes (admin-only)")
+    .option("--label <name>", "Updated human-readable peer label")
+    .option("--scopes <csv>", "Comma-separated peer scopes (read_only,full,admin)")
+    .action(async (peerId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const body: Record<string, unknown> = {};
+      if (opts.label !== undefined) {
+        const label = String(opts.label).trim();
+        if (!label) {
+          throw new CliError("Invalid --label: must be a non-empty string.", {
+            code: "CLI_USAGE_ERROR",
+            exitCode: 2,
+          });
+        }
+        body.label = label;
+      }
+      if (opts.scopes !== undefined) {
+        body.scopes = parseClientDeviceScopesCsv(String(opts.scopes), "--scopes");
+      }
+      if (Object.keys(body).length === 0) {
+        throw new CliError("Provide at least one of --label <name> or --scopes <csv>.", {
+          code: "CLI_USAGE_ERROR",
+          exitCode: 2,
+        });
+      }
+      const res = await hubApi(`/api/v1/relay/peers/${encodeURIComponent(peerId.trim())}`, {
+        method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });

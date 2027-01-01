@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+export const ClientDeviceScopeSchema = z.enum(["full", "read_only", "admin"]);
+export type ClientDeviceScope = z.infer<typeof ClientDeviceScopeSchema>;
+
 /**
  * Hard isolation error code emitted across all 4 enforcement layers whenever
  * E2EE CloudPort Relay is attempted on a `work` profile or `intranet_only` boundary.
@@ -128,12 +131,15 @@ export const RelayPeerRecordSchema = z.object({
   label: z.string().min(1).max(160),
   publicKeyPem: z.string().min(1),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/, "Expected 64-character lowercase SHA-256 hex"),
+  scopes: z.array(ClientDeviceScopeSchema).min(1).default(["full"]),
   status: RelayPeerStatusSchema,
   pairedAt: z.number().int().positive(),
   lastSeenAt: z.number().int().positive().nullable(),
   revokedAt: z.number().int().positive().nullable(),
 });
 export type RelayPeerRecord = z.infer<typeof RelayPeerRecordSchema>;
+export const RelayPeerSchema = RelayPeerRecordSchema;
+export type RelayPeer = RelayPeerRecord;
 
 export const PairRelayPeerInputSchema = z.object({
   peerId: z
@@ -144,8 +150,19 @@ export const PairRelayPeerInputSchema = z.object({
     .optional(),
   label: z.string().trim().min(1).max(160),
   publicKeyPem: z.string().trim().min(1),
+  scopes: z.array(ClientDeviceScopeSchema).min(1).default(["full"]),
 });
 export type PairRelayPeerInput = z.infer<typeof PairRelayPeerInputSchema>;
+
+export const UpdateRelayPeerInputSchema = z
+  .object({
+    label: z.string().trim().min(1).max(160).optional(),
+    scopes: z.array(ClientDeviceScopeSchema).min(1).optional(),
+  })
+  .refine((val) => val.label !== undefined || val.scopes !== undefined, {
+    message: "At least one of label or scopes must be provided",
+  });
+export type UpdateRelayPeerInput = z.infer<typeof UpdateRelayPeerInputSchema>;
 
 export const CloudPortKindSchema = z.enum(["null", "e2ee_relay"]);
 export type CloudPortKind = z.infer<typeof CloudPortKindSchema>;

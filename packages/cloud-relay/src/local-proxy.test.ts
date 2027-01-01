@@ -179,6 +179,7 @@ describe("@nous/cloud-relay local relay proxy reliability & token isolation", ()
       label: "Test Peer",
       publicKeyPem: identity.publicKeyPem,
       fingerprint: identity.fingerprint,
+      scopes: ["full"],
       status: "active",
       pairedAt: now,
       lastSeenAt: null,

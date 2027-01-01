@@ -1,5 +1,165 @@
 import Foundation
 
+private struct CliUpdateHttpErrorBody: Decodable {
+    let error: String?
+    let message: String?
+}
+
+// MARK: - HubTransport CLI Update & Device Scopes REST Extensions
+
+public extension HubTransport {
+    /// `GET /api/v1/devices/me`
+    func fetchDeviceMe() async throws -> DeviceMeResponse? {
+        let res = try await request(
+            method: "GET",
+            path: "/api/v1/devices/me",
+            headers: [:],
+            body: nil,
+            timeoutSeconds: 15
+        )
+        if res.status == 401 {
+            throw HubTransportError.unauthorized
+        }
+        if res.status == 400 || res.status == 404 {
+            return nil
+        }
+        guard (200..<300).contains(res.status) else {
+            throw HubTransportError.httpError(status: res.status, body: res.text)
+        }
+        return try res.decode(DeviceMeResponse.self)
+    }
+
+    /// `POST /api/v1/nodes/:nodeId/cli-versions/update`
+    /// Returns `CliUpdateResult` on both HTTP 200 (`ok == true`) and HTTP 422 (`ok == false`).
+    /// Maps HTTP 403 (`FORBIDDEN_SCOPE`), 409 (`PROVIDER_BUSY` / `CLI_UPDATE_IN_PROGRESS`), and 503 (`NODE_OFFLINE`)
+    /// into typed `CliUpdateError` cases.
+    func updateNodeCli(
+        nodeId: String,
+        cli: String,
+        forceIfBusy: Bool = false
+    ) async throws -> CliUpdateResult {
+        let escapedNode = SyncEngine.escapePathSegment(nodeId)
+        let encoded = try JSONEncoder().encode(CliUpdateRequest(cli: cli, forceIfBusy: forceIfBusy))
+        let res = try await request(
+            method: "POST",
+            path: "/api/v1/nodes/\(escapedNode)/cli-versions/update",
+            headers: [
+                "content-type": "application/json",
+                "idempotency-key": UUID().uuidString,
+            ],
+            body: encoded,
+            timeoutSeconds: 200
+        )
+        if res.status == 401 {
+            throw HubTransportError.unauthorized
+        }
+        if (200..<300).contains(res.status) {
+            return try res.decode(CliUpdateResult.self)
+        }
+        if res.status == 422 {
+            if let decoded = try? res.decode(CliUpdateResult.self) {
+                return decoded
+            }
+            let errBody = try? res.decode(CliUpdateHttpErrorBody.self)
+            throw CliUpdateError.failed(errBody?.message ?? errBody?.error ?? "CLI update failed (HTTP 422)")
+        }
+        let errBody = try? res.decode(CliUpdateHttpErrorBody.self)
+        let errorCode = errBody?.error?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let errorMsg = errBody?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch res.status {
+        case 403:
+            throw CliUpdateError.forbiddenScope(
+                errorMsg?.isEmpty == false
+                    ? errorMsg!
+                    : "Admin scope is required for CLI updates"
+            )
+        case 409:
+            if errorCode == "CLI_UPDATE_IN_PROGRESS" {
+                throw CliUpdateError.inProgress(
+                    errorMsg?.isEmpty == false
+                        ? errorMsg!
+                        : "CLI update for \"\(cli)\" is already in progress"
+                )
+            }
+            throw CliUpdateError.providerBusy(
+                errorMsg?.isEmpty == false
+                    ? errorMsg!
+                    : "An active session is using \"\(cli)\" on this node"
+            )
+        case 503:
+            throw CliUpdateError.nodeOffline(
+                errorMsg?.isEmpty == false
+                    ? errorMsg!
+                    : "Node \"\(nodeId)\" is offline"
+            )
+        default:
+            let fallback = errorMsg?.isEmpty == false
+                ? errorMsg!
+                : (errorCode?.isEmpty == false ? errorCode! : "HTTP \(res.status): \(res.text.prefix(200))")
+            throw CliUpdateError.failed(fallback)
+        }
+    }
+
+    /// Sequentially updates one or more CLI IDs on a node via `POST /api/v1/nodes/:nodeId/cli-versions/update`.
+    /// Stops early on `403 FORBIDDEN_SCOPE` or `503 NODE_OFFLINE`, and continues remaining CLIs on per-CLI
+    /// `409 PROVIDER_BUSY`, `409 CLI_UPDATE_IN_PROGRESS`, or `422` failures so batch updates report per-CLI outcomes cleanly.
+    func updateNodeCliVersions(
+        nodeId: String,
+        providers: [String],
+        forceIfBusy: Bool = false
+    ) async throws -> CliUpdateResponse {
+        var uniqueProviders: [String] = []
+        var seen: Set<String> = []
+        for raw in providers {
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty, seen.insert(cleaned).inserted else { continue }
+            uniqueProviders.append(cleaned)
+        }
+
+        var items: [CliUpdateItemStatus] = []
+        items.reserveCapacity(uniqueProviders.count)
+
+        for cli in uniqueProviders {
+            do {
+                let result = try await updateNodeCli(nodeId: nodeId, cli: cli, forceIfBusy: forceIfBusy)
+                if result.ok {
+                    items.append(.updated(result))
+                } else {
+                    let stderrTrimmed = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let msg = (result.error?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                        ?? (stderrTrimmed.isEmpty ? nil : stderrTrimmed)
+                        ?? "Failed to update \(cli)"
+                    items.append(.failed(cli: cli, message: msg, result: result))
+                }
+            } catch let err as HubTransportError where err.triggersSelfDestruct {
+                throw err
+            } catch let err as CliUpdateError {
+                switch err {
+                case .forbiddenScope(let msg):
+                    items.append(.forbiddenScope(cli: cli, message: msg))
+                    return CliUpdateResponse(nodeId: nodeId, items: items)
+                case .nodeOffline(let msg):
+                    items.append(.nodeOffline(cli: cli, message: msg))
+                    return CliUpdateResponse(nodeId: nodeId, items: items)
+                case .providerBusy(let msg):
+                    items.append(.busy(cli: cli, message: msg))
+                case .inProgress(let msg):
+                    items.append(.inProgress(cli: cli, message: msg))
+                case .biometricCancelled(let msg):
+                    throw CliUpdateError.biometricCancelled(msg)
+                case .failed(let msg):
+                    items.append(.failed(cli: cli, message: msg, result: nil))
+                }
+            } catch {
+                items.append(.failed(cli: cli, message: error.localizedDescription, result: nil))
+            }
+        }
+
+        return CliUpdateResponse(nodeId: nodeId, items: items)
+    }
+}
+
 // MARK: - SyncEngine Power-User Parity REST Extensions
 //
 // CRITICAL: Every request below strictly reuses `SyncEngine`'s shared `withTransportRetry`
@@ -264,6 +424,45 @@ public extension SyncEngine {
                 throw HubTransportError.httpError(status: res.status, body: res.text)
             }
             return try res.decode(FleetCliVersionsResponse.self)
+        }
+    }
+
+    func fetchDeviceMe() async throws -> DeviceMeResponse? {
+        let me = try await withTransportRetry { transport in
+            try await transport.fetchDeviceMe()
+        }
+        if let me {
+            setActiveDeviceScopes(me.effectiveScopes)
+        }
+        return me
+    }
+
+    func refreshActiveDeviceScopes() async -> [String]? {
+        _ = try? await fetchDeviceMe()
+        return activeDeviceScopes
+    }
+
+    func updateNodeCli(
+        nodeId: String,
+        cli: String,
+        forceIfBusy: Bool = false
+    ) async throws -> CliUpdateResult {
+        try await executeWithRevocationGuard { transport in
+            try await transport.updateNodeCli(nodeId: nodeId, cli: cli, forceIfBusy: forceIfBusy)
+        }
+    }
+
+    func updateNodeCliVersions(
+        nodeId: String,
+        providers: [String],
+        forceIfBusy: Bool = false
+    ) async throws -> CliUpdateResponse {
+        try await executeWithRevocationGuard { transport in
+            try await transport.updateNodeCliVersions(
+                nodeId: nodeId,
+                providers: providers,
+                forceIfBusy: forceIfBusy
+            )
         }
     }
 
@@ -624,6 +823,179 @@ public extension MultiHubStore {
         #endif
         guard let engine = sharedEngine else { return nil }
         return try? await engine.refreshProviderQuota(force: true)
+    }
+
+    @discardableResult
+    func refreshActiveDeviceScopes() async -> [String]? {
+        #if DEBUG
+        if isShowcaseMode {
+            if activeDeviceScopes == nil {
+                activeDeviceScopes = ["full", "admin"]
+            }
+            return activeDeviceScopes
+        }
+        #endif
+        if let engine = sharedEngine, let me = try? await engine.fetchDeviceMe() {
+            let scopes = me.effectiveScopes
+            self.activeDeviceScopes = scopes
+            return scopes
+        }
+        if activeDeviceScopes == nil,
+           let deviceId = activeHub?.deviceId,
+           let cached = pairedDevices.first(where: { $0.deviceId == deviceId }) {
+            self.activeDeviceScopes = cached.scopes
+        }
+        return activeDeviceScopes
+    }
+
+    /// Biometric-gated (when Face ID guard is enabled) remote CLI update for one or more CLIs on a single node.
+    func updateNodeCliVersions(
+        nodeId: String,
+        providers: [String],
+        forceIfBusy: Bool = false
+    ) async throws -> CliUpdateResponse {
+        let trimmedNode = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNode.isEmpty else {
+            throw CliUpdateError.failed("Missing target node ID")
+        }
+        let cleanedProviders = providers
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleanedProviders.isEmpty else {
+            return CliUpdateResponse(nodeId: trimmedNode, items: [])
+        }
+
+        if requireFaceIdForHardL2 {
+            let label = cleanedProviders.count == 1
+                ? cleanedProviders[0]
+                : "\(cleanedProviders.count) CLI tools"
+            let auth = await sharedBiometricGuard.authorizeHubMaintenance(
+                reason: "Authenticate to update \(label) on \(trimmedNode)"
+            )
+            switch auth {
+            case .authenticated, .unavailableFallbackAllowed:
+                break
+            case .cancelled:
+                throw CliUpdateError.biometricCancelled("Biometric authentication cancelled.")
+            case .failed(let detail):
+                throw CliUpdateError.biometricCancelled(detail)
+            }
+        }
+
+        #if DEBUG
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let items: [CliUpdateItemStatus] = cleanedProviders.map { cli in
+                .updated(CliUpdateResult(
+                    ok: true,
+                    nodeId: trimmedNode,
+                    cli: cli,
+                    previousVersion: "0.42.0",
+                    newVersion: "0.44.1",
+                    verified: true,
+                    command: "npm install -g @openai/\(cli)@latest",
+                    stdout: "Updated \(cli)",
+                    stderr: "",
+                    exitCode: 0,
+                    error: nil,
+                    updatedAt: nowMs
+                ))
+            }
+            return CliUpdateResponse(nodeId: trimmedNode, items: items)
+        }
+        #endif
+
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        let response = try await engine.updateNodeCliVersions(
+            nodeId: trimmedNode,
+            providers: cleanedProviders,
+            forceIfBusy: forceIfBusy
+        )
+        if response.hasForbiddenScope {
+            _ = await refreshActiveDeviceScopes()
+        }
+        return response
+    }
+
+    /// Single biometric prompt for batch updating CLIs across one or more Fleet nodes.
+    func updateFleetCliVersions(
+        targets: [(nodeId: String, providers: [String])],
+        forceIfBusy: Bool = false
+    ) async throws -> [CliUpdateResponse] {
+        let normalizedTargets: [(nodeId: String, providers: [String])] = targets.compactMap { target in
+            let nodeId = target.nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let providers = target.providers
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !nodeId.isEmpty, !providers.isEmpty else { return nil }
+            return (nodeId: nodeId, providers: providers)
+        }
+        guard !normalizedTargets.isEmpty else { return [] }
+
+        let totalClis = normalizedTargets.reduce(0) { $0 + $1.providers.count }
+        if requireFaceIdForHardL2 {
+            let auth = await sharedBiometricGuard.authorizeHubMaintenance(
+                reason: "Authenticate to update \(totalClis) CLI tool(s) across \(normalizedTargets.count) node(s)"
+            )
+            switch auth {
+            case .authenticated, .unavailableFallbackAllowed:
+                break
+            case .cancelled:
+                throw CliUpdateError.biometricCancelled("Biometric authentication cancelled.")
+            case .failed(let detail):
+                throw CliUpdateError.biometricCancelled(detail)
+            }
+        }
+
+        #if DEBUG
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            return normalizedTargets.map { target in
+                CliUpdateResponse(
+                    nodeId: target.nodeId,
+                    items: target.providers.map { cli in
+                        .updated(CliUpdateResult(
+                            ok: true,
+                            nodeId: target.nodeId,
+                            cli: cli,
+                            previousVersion: "0.42.0",
+                            newVersion: "0.44.1",
+                            verified: true,
+                            command: "npm install -g @openai/\(cli)@latest",
+                            stdout: "Updated \(cli)",
+                            stderr: "",
+                            exitCode: 0,
+                            error: nil,
+                            updatedAt: nowMs
+                        ))
+                    }
+                )
+            }
+        }
+        #endif
+
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+
+        var responses: [CliUpdateResponse] = []
+        responses.reserveCapacity(normalizedTargets.count)
+
+        for target in normalizedTargets {
+            let response = try await engine.updateNodeCliVersions(
+                nodeId: target.nodeId,
+                providers: target.providers,
+                forceIfBusy: forceIfBusy
+            )
+            responses.append(response)
+            if response.hasForbiddenScope {
+                _ = await refreshActiveDeviceScopes()
+                break
+            }
+        }
+        return responses
     }
 
     // MARK: 3. Contextual Side Chats
@@ -1060,7 +1432,12 @@ public extension MultiHubStore {
                             installed: true,
                             installedVersion: "0.42.0",
                             latestVersion: "0.44.1",
-                            status: .outdated
+                            status: .outdated,
+                            writable: true,
+                            updatePlan: CliUpdatePlan(
+                                runnable: true,
+                                command: "npm install -g @openai/codex@latest"
+                            )
                         ),
                     ],
                     outdatedCount: 1

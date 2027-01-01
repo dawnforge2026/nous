@@ -276,6 +276,7 @@ import {
   type ReconcileTerminalStatusResult,
   type RecordHookRunParams,
   type RelayPeerListFilter,
+  type UpdateRelayPeerParams,
   type ResolveBrowserTakeoverParams,
   type ResolveBrowserTakeoverResult,
   type RolloverAssessment,
@@ -2374,6 +2375,10 @@ export class CoreOrchestrator {
 
   public listRelayPeers(filter?: RelayPeerListFilter): RelayPeerRecord[] {
     return this.hooksAndRelay.listRelayPeers(filter);
+  }
+
+  public updateRelayPeer(peerId: string, patch: UpdateRelayPeerParams): RelayPeerRecord | null {
+    return this.hooksAndRelay.updateRelayPeer(peerId, patch);
   }
 
   public touchRelayPeerLastSeen(peerId: string, now?: number): boolean {

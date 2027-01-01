@@ -5242,6 +5242,7 @@ export interface RelayPeerRecord {
   label: string;
   publicKeyPem: string;
   fingerprint: string;
+  scopes?: string[];
   status: "active" | "revoked";
   pairedAt: number;
   lastSeenAt: number | null;
@@ -5379,7 +5380,7 @@ export async function fetchRelayPeers(
 
 export async function pairRelayPeer(
   hubUrl: string,
-  input: { peerId?: string; label: string; publicKeyPem: string },
+  input: { peerId?: string; label: string; publicKeyPem: string; scopes?: string[] },
 ): Promise<{ peer: RelayPeerRecord; fingerprint: string }> {
   return await hubFetch<{ peer: RelayPeerRecord; fingerprint: string }>(
     hubUrl,
@@ -5387,6 +5388,21 @@ export async function pairRelayPeer(
     {
       method: "POST",
       body: JSON.stringify(input),
+    },
+  );
+}
+
+export async function updateRelayPeer(
+  hubUrl: string,
+  peerId: string,
+  patch: { label?: string; scopes?: string[] },
+): Promise<{ ok: boolean; peer: RelayPeerRecord }> {
+  return await hubFetch<{ ok: boolean; peer: RelayPeerRecord }>(
+    hubUrl,
+    `/api/v1/relay/peers/${encodeURIComponent(peerId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
     },
   );
 }
@@ -5485,6 +5501,21 @@ export async function createDevicePairingTicket(
   return await hubFetch<PairingTicketResponse>(hubUrl, "/api/v1/devices/pairing-tickets", {
     method: "POST",
     body: JSON.stringify(opts ?? {}),
+  });
+}
+
+export async function updateClientDevice(
+  hubUrl: string,
+  deviceId: string,
+  patch: { label?: string; scopes?: string[] },
+): Promise<{ ok: boolean; device: ClientDeviceRecord; push?: DevicePushChannelSummary | null }> {
+  return await hubFetch<{
+    ok: boolean;
+    device: ClientDeviceRecord;
+    push?: DevicePushChannelSummary | null;
+  }>(hubUrl, `/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
   });
 }
 

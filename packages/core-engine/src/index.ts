@@ -32,6 +32,8 @@ export * from "./migrations/v43-knowledge-v2-reflection-attribution.js";
 export * from "./migrations/v44-provider-quota-snapshots.js";
 export * from "./provider-quota-snapshots.js";
 export * from "./migrations/v45-wakeup-sync-triggers.js";
+export * from "./migrations/v46-permission-mode.js";
+export * from "./migrations/v47-relay-peer-scopes.js";
 export * from "./orchestrator/knowledge-v2.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";

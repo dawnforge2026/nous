@@ -94,6 +94,7 @@ describe("@nous/cloud-relay: inner gzip tunnel responses & 20s keepalive default
       label: "Gzip Peer",
       publicKeyPem: peerId.publicKeyPem,
       fingerprint: peerId.fingerprint,
+      scopes: ["full"],
       status: "active",
       pairedAt: Date.now(),
       lastSeenAt: null,

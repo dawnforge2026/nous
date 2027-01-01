@@ -75,6 +75,19 @@ public actor SyncEngine {
     private var debouncedDeltaTask: Task<Void, Never>?
     private var isStopped = false
     private var revokedTriggered = false
+    private var activeDeviceScopesStorage: [String]? = nil
+
+    public var activeDeviceScopes: [String]? {
+        activeDeviceScopesStorage
+    }
+
+    public var activeDeviceHasAdminScope: Bool? {
+        activeDeviceScopesStorage.map { DeviceMeResponse.hasAdminScope($0) }
+    }
+
+    internal func setActiveDeviceScopes(_ scopes: [String]?) {
+        activeDeviceScopesStorage = scopes
+    }
 
     // ~50ms ephemeral delta coalescing state (strictly FIFO relative to durable events)
     private struct BufferedDelta {

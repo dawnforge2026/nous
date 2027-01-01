@@ -169,6 +169,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var cronJobs: [CronJobRecord] = []
     public private(set) var providerCatalog: [ProviderCatalogEntry] = []
     public private(set) var pairedDevices: [ClientDeviceRecord] = []
+    /// Scopes granted to the active paired device (populated from `GET /api/v1/devices/me` or cached `pairedDevices`).
+    public internal(set) var activeDeviceScopes: [String]? = nil
     public internal(set) var races: [SessionRaceRecord] = []
     public internal(set) var activeApprovalGrants: [ApprovalGrantRecord] = []
     public internal(set) var hubDrainStatus: HubDrainStatus? = nil
@@ -304,6 +306,18 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var activeHub: HubProfile? {
         guard let id = activeHubId else { return hubs.first }
         return hubs.first(where: { $0.id == id }) ?? hubs.first
+    }
+
+    /// Whether the active paired device carries the `admin` scope (`nil` when scopes have not been fetched yet).
+    public var activeDeviceHasAdminScope: Bool? {
+        if let scopes = activeDeviceScopes {
+            return DeviceMeResponse.hasAdminScope(scopes)
+        }
+        if let deviceId = activeHub?.deviceId,
+           let record = pairedDevices.first(where: { $0.deviceId == deviceId }) {
+            return record.hasAdminScope
+        }
+        return nil
     }
 
     internal var currentActiveEngine: SyncEngine? { activeEngine }
@@ -999,6 +1013,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         cronJobs = []
         providerCatalog = []
         pairedDevices = []
+        activeDeviceScopes = nil
         resetOpsAndKnowledgeState()
         activeSessionEvents = []
         activeSessionSubagentSummaries = []
@@ -1226,7 +1241,13 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         if let devices = try? await engine.fetchDevices() {
             self.pairedDevices = devices
+            if self.activeDeviceScopes == nil,
+               let deviceId = activeHub?.deviceId,
+               let match = devices.first(where: { $0.deviceId == deviceId }) {
+                self.activeDeviceScopes = match.scopes
+            }
         }
+        _ = await refreshActiveDeviceScopes()
         await refreshArenaAndGovernanceAuxiliary()
     }
 

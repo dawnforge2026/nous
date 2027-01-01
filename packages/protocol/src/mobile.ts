@@ -1,14 +1,14 @@
 import { z } from "zod";
+import { ClientDeviceScopeSchema, type ClientDeviceScope } from "./cloud-port.js";
 import { NetworkBoundarySchema } from "./profile.js";
+
+export { ClientDeviceScopeSchema, type ClientDeviceScope };
 
 export const ClientDevicePlatformSchema = z.enum(["ios", "android", "desktop", "web"]);
 export type ClientDevicePlatform = z.infer<typeof ClientDevicePlatformSchema>;
 
 export const ClientDeviceStatusSchema = z.enum(["active", "revoked"]);
 export type ClientDeviceStatus = z.infer<typeof ClientDeviceStatusSchema>;
-
-export const ClientDeviceScopeSchema = z.enum(["full", "read_only", "admin"]);
-export type ClientDeviceScope = z.infer<typeof ClientDeviceScopeSchema>;
 
 /**
  * Sanitized paired client device record (NEVER includes `tokenHash`).
