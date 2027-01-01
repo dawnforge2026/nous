@@ -67,9 +67,28 @@ public struct RelayTunnelHttpResPayload: Codable, Sendable, Equatable {
     public let status: Int
     public let headers: [String: String]
     public let bodyB64: String?
+    public let bodyEncoding: String?
     public let chunked: Bool
     public let totalBytes: Int?
     public let totalChunks: Int?
+
+    public init(
+        status: Int,
+        headers: [String: String],
+        bodyB64: String? = nil,
+        bodyEncoding: String? = nil,
+        chunked: Bool = false,
+        totalBytes: Int? = nil,
+        totalChunks: Int? = nil
+    ) {
+        self.status = status
+        self.headers = headers
+        self.bodyB64 = bodyB64
+        self.bodyEncoding = bodyEncoding
+        self.chunked = chunked
+        self.totalBytes = totalBytes
+        self.totalChunks = totalChunks
+    }
 }
 
 public struct RelayTunnelHttpResChunkPayload: Codable, Sendable, Equatable {

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import zlib
 
 /// Synchronous-enqueue, serialized FIFO outbound text frame queue ensuring monotonic E2EE `seq`
 /// frames are transmitted strictly in order without concurrent `URLSessionWebSocketTask.send` races.
@@ -101,6 +102,8 @@ final class OutboundTextSendQueue: @unchecked Sendable {
 ///    chunked 256 KiB `blob_init`/`blob_chunk`/`blob_done` uploads, and 25s `tunnel_ping`/`tunnel_pong` keepalive.
 public actor RelayTransport: HubTransport {
     public static let blobChunkSizeBytes = 256 * 1024
+    public static let tunnelAcceptEncodingHeader = "x-nous-tunnel-accept-encoding"
+    public static let maxDecompressedHttpBytes = 16 * 1024 * 1024 // 16 MiB
 
     public nonisolated let transportKind: ConnectionBadge = .e2eeRelay
     public nonisolated let endpointDescription: String
@@ -125,10 +128,12 @@ public actor RelayTransport: HubTransport {
     private var cipher: E2eeTunnelCipher?
     private var pendingHandshake: LocalHandshakeState?
     private var handshakeContinuation: CheckedContinuation<String, Error>?
+    private var testEnvelopeSender: (@Sendable (CloudPortEnvelope) -> Void)?
 
     private struct PendingHttp {
         var status: Int = 0
         var headers: [String: String] = [:]
+        var bodyEncoding: String? = nil
         var chunked: Bool = false
         var chunks: [Int: Data] = [:]
         let continuation: CheckedContinuation<HubHttpResponse, Error>
@@ -288,6 +293,16 @@ public actor RelayTransport: HubTransport {
         await handleRawRelayText(text)
     }
 
+    /// Test hook allowing unit tests to intercept outbound envelopes without a live WebSocket socket.
+    internal func installTestEnvelopeSender(_ sender: (@Sendable (CloudPortEnvelope) -> Void)?) {
+        self.testEnvelopeSender = sender
+    }
+
+    /// Test hook allowing unit tests to inject decrypted tunnel envelopes deterministically.
+    internal func injectDecryptedEnvelopeForTesting(_ envelope: CloudPortEnvelope) {
+        handleDecryptedEnvelope(envelope)
+    }
+
     private func cleanupConnectionResources() {
         handshakeTimeoutTask?.cancel()
         handshakeTimeoutTask = nil
@@ -419,6 +434,10 @@ public actor RelayTransport: HubTransport {
     }
 
     private func sendEncryptedEnvelope(_ envelope: CloudPortEnvelope) throws {
+        if let testEnvelopeSender {
+            testEnvelopeSender(envelope)
+            return
+        }
         guard let cipher, wsTask != nil else {
             throw HubTransportError.disconnected("E2EE_PEER_NOT_CONNECTED")
         }
@@ -577,6 +596,96 @@ public actor RelayTransport: HubTransport {
         }
     }
 
+    /// Bounded gzip decompression using Apple system `zlib` (`inflateInit2_` with `15 + 32`).
+    /// Guarantees `inflateEnd` cleanup in `defer` and rejects corrupt/truncated or oversized payloads.
+    internal static func gunzip(
+        _ compressed: Data,
+        maxOutputBytes: Int = maxDecompressedHttpBytes
+    ) throws -> Data {
+        guard !compressed.isEmpty else {
+            throw HubTransportError.decompressionFailed("RELAY_DECOMPRESS_ERROR: empty gzip payload")
+        }
+        guard maxOutputBytes > 0 else {
+            throw HubTransportError.decompressionFailed("RELAY_DECOMPRESS_LIMIT_EXCEEDED: invalid maxOutputBytes")
+        }
+        guard compressed.count <= Int(UInt32.max) else {
+            throw HubTransportError.decompressionFailed("RELAY_DECOMPRESS_LIMIT_EXCEEDED: input exceeds uInt range")
+        }
+
+        var stream = z_stream()
+        let initStatus = inflateInit2_(
+            &stream,
+            15 + 32,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        guard initStatus == Z_OK else {
+            throw HubTransportError.decompressionFailed("RELAY_DECOMPRESS_ERROR: inflateInit2 failed (\(initStatus))")
+        }
+        defer {
+            inflateEnd(&stream)
+        }
+
+        var output = Data()
+        let chunkSize = 64 * 1024
+        var chunk = [UInt8](repeating: 0, count: chunkSize)
+
+        return try compressed.withUnsafeBytes { rawBuf in
+            guard let basePtr = rawBuf.bindMemory(to: Bytef.self).baseAddress else {
+                throw HubTransportError.decompressionFailed("RELAY_DECOMPRESS_ERROR: invalid input buffer")
+            }
+            stream.next_in = UnsafeMutablePointer(mutating: basePtr)
+            stream.avail_in = uInt(compressed.count)
+
+            while true {
+                let step: (status: Int32, have: Int) = chunk.withUnsafeMutableBufferPointer { outBuf in
+                    stream.next_out = outBuf.baseAddress
+                    stream.avail_out = uInt(chunkSize)
+                    let status = inflate(&stream, Z_NO_FLUSH)
+                    let have = chunkSize - Int(stream.avail_out)
+                    return (status, have)
+                }
+
+                if step.status != Z_OK && step.status != Z_STREAM_END {
+                    throw HubTransportError.decompressionFailed(
+                        "RELAY_DECOMPRESS_ERROR: zlib inflate failed (\(step.status))"
+                    )
+                }
+
+                if step.have > 0 {
+                    if output.count + step.have > maxOutputBytes {
+                        throw HubTransportError.decompressionFailed(
+                            "RELAY_DECOMPRESS_LIMIT_EXCEEDED: decompressed response exceeds \(maxOutputBytes) bytes"
+                        )
+                    }
+                    output.append(chunk, count: step.have)
+                }
+
+                if step.status == Z_STREAM_END {
+                    return output
+                }
+
+                if step.have == 0 && stream.avail_in == 0 {
+                    throw HubTransportError.decompressionFailed("RELAY_DECOMPRESS_ERROR: truncated gzip stream")
+                }
+            }
+        }
+    }
+
+    internal static func decodeHttpResponseBody(
+        _ raw: Data,
+        bodyEncoding: String?,
+        maxOutputBytes: Int = maxDecompressedHttpBytes
+    ) throws -> Data {
+        guard let bodyEncoding else {
+            return raw
+        }
+        guard bodyEncoding == "gzip" else {
+            throw HubTransportError.decompressionFailed("RELAY_UNSUPPORTED_BODY_ENCODING: \(bodyEncoding)")
+        }
+        return try gunzip(raw, maxOutputBytes: maxOutputBytes)
+    }
+
     private func handleDecryptedEnvelope(_ envelope: CloudPortEnvelope) {
         let id = envelope.id ?? ""
         switch envelope.type {
@@ -596,19 +705,39 @@ public actor RelayTransport: HubTransport {
                     if let str = v.stringValue { headers[k.lowercased()] = str }
                 }
             }
+            var bodyEncoding: String? = nil
+            if let rawEncoding = envelope.payload["bodyEncoding"], rawEncoding != .null {
+                guard let encStr = rawEncoding.stringValue else {
+                    pendingHttp.removeValue(forKey: id)
+                    entry.timeoutTask?.cancel()
+                    entry.continuation.resume(
+                        throwing: HubTransportError.decompressionFailed(
+                            "RELAY_UNSUPPORTED_BODY_ENCODING: non-string bodyEncoding"
+                        )
+                    )
+                    return
+                }
+                bodyEncoding = encStr
+            }
             let chunked = envelope.payload["chunked"]?.boolValue ?? false
             if !chunked {
                 pendingHttp.removeValue(forKey: id)
                 entry.timeoutTask?.cancel()
-                let body = envelope.payload["bodyB64"]?.stringValue.flatMap { Data(base64Encoded: $0) } ?? Data()
                 if status == 401 {
                     entry.continuation.resume(throwing: HubTransportError.unauthorized)
                 } else {
-                    entry.continuation.resume(returning: HubHttpResponse(status: status, headers: headers, body: body))
+                    let rawBody = envelope.payload["bodyB64"]?.stringValue.flatMap { Data(base64Encoded: $0) } ?? Data()
+                    do {
+                        let body = try Self.decodeHttpResponseBody(rawBody, bodyEncoding: bodyEncoding)
+                        entry.continuation.resume(returning: HubHttpResponse(status: status, headers: headers, body: body))
+                    } catch {
+                        entry.continuation.resume(throwing: error)
+                    }
                 }
             } else {
                 entry.status = status
                 entry.headers = headers
+                entry.bodyEncoding = bodyEncoding
                 entry.chunked = true
                 pendingHttp[id] = entry
             }
@@ -622,14 +751,19 @@ public actor RelayTransport: HubTransport {
             if isFinal {
                 pendingHttp.removeValue(forKey: id)
                 entry.timeoutTask?.cancel()
-                var body = Data()
-                for key in entry.chunks.keys.sorted() {
-                    if let part = entry.chunks[key] { body.append(part) }
-                }
                 if entry.status == 401 {
                     entry.continuation.resume(throwing: HubTransportError.unauthorized)
                 } else {
-                    entry.continuation.resume(returning: HubHttpResponse(status: entry.status, headers: entry.headers, body: body))
+                    var rawBody = Data()
+                    for key in entry.chunks.keys.sorted() {
+                        if let part = entry.chunks[key] { rawBody.append(part) }
+                    }
+                    do {
+                        let body = try Self.decodeHttpResponseBody(rawBody, bodyEncoding: entry.bodyEncoding)
+                        entry.continuation.resume(returning: HubHttpResponse(status: entry.status, headers: entry.headers, body: body))
+                    } catch {
+                        entry.continuation.resume(throwing: error)
+                    }
                 }
             } else {
                 pendingHttp[id] = entry
@@ -780,13 +914,15 @@ public actor RelayTransport: HubTransport {
             _ = try await connect(timeoutSeconds: min(timeoutSeconds, 8))
         }
         let reqId = "http_\(UUID().uuidString.prefix(12))"
+        var outboundHeaders = headers
+        if !outboundHeaders.keys.contains(where: { $0.caseInsensitiveCompare(Self.tunnelAcceptEncodingHeader) == .orderedSame }) {
+            outboundHeaders[Self.tunnelAcceptEncodingHeader] = "gzip"
+        }
         var payloadMap: [String: JSONValue] = [
             "method": .string(method.uppercased()),
             "path": .string(path),
+            "headers": .object(outboundHeaders.mapValues { .string($0) }),
         ]
-        if !headers.isEmpty {
-            payloadMap["headers"] = .object(headers.mapValues { .string($0) })
-        }
         if let body, !body.isEmpty {
             payloadMap["bodyB64"] = .string(body.base64EncodedString())
         }

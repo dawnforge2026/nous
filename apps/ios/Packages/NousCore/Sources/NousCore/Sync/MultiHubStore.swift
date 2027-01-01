@@ -2528,7 +2528,8 @@ public final class MultiHubStore: SyncEngineDelegate {
             case .disconnected, .timeout:
                 return true
             case .unauthorized, .deviceRevoked, .relayForbiddenByBoundary,
-                 .relayInsecureTransport, .invalidUrl, .httpError, .handshakeFailed, .uploadFailed:
+                 .relayInsecureTransport, .invalidUrl, .httpError, .handshakeFailed, .uploadFailed,
+                 .decompressionFailed:
                 return false
             }
         }
