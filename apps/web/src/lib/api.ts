@@ -3767,6 +3767,9 @@ export async function deleteNode(
 
 export interface HubBootstrapPayload {
   authenticated: boolean;
+  hubName?: string;
+  profileName?: string;
+  networkBoundary?: string;
   webBundleId?: string | null;
   latestSyncSeq?: number;
   nodes: NodeSummary[];
@@ -3790,7 +3793,7 @@ export async function fetchHubBootstrap(
     return await hubFetch<HubBootstrapPayload>(baseUrl, "/api/v1/bootstrap", init);
   } catch (err) {
     if (err instanceof HubApiError && err.status === 404) {
-      const [nRes, bRes, sRes, pRes, wRes, iRes] = await Promise.all([
+      const [nRes, bRes, sRes, pRes, wRes, iRes, hRes] = await Promise.all([
         hubFetch<{ nodes: NodeSummary[] }>(baseUrl, "/api/v1/nodes", init),
         hubFetch<{ bots: BotSummary[] }>(baseUrl, "/api/v1/bots", init),
         hubFetch<{ sessions: SessionSummary[] }>(baseUrl, "/api/v1/sessions", init),
@@ -3801,9 +3804,15 @@ export async function fetchHubBootstrap(
           init,
         ).catch(() => ({ workstreams: [] as WorkstreamSummary[] })),
         hubFetch<InboxPayload>(baseUrl, "/api/v1/inbox", init),
+        hubFetch<{ profile?: string }>(baseUrl, "/api/v1/health", init).catch(() => null),
       ]);
+      const healthProfile =
+        typeof hRes?.profile === "string" && hRes.profile.trim().length > 0
+          ? hRes.profile.trim()
+          : undefined;
       return {
         authenticated: true,
+        ...(healthProfile ? { profileName: healthProfile } : {}),
         nodes: nRes.nodes,
         bots: bRes.bots,
         sessions: sRes.sessions,

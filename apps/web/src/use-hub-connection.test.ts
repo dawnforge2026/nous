@@ -173,7 +173,15 @@ const apiMocks = vi.hoisted(() => {
       persistedUrl = url;
     }),
     loadSavedHubs: vi.fn(() => []),
-    saveSavedHub: vi.fn((bookmark: { name: string; hubUrl: string }) => [bookmark]),
+    saveSavedHub: vi.fn(
+      (bookmark: {
+        id?: string;
+        name: string;
+        hubUrl: string;
+        profile?: string;
+        lastConnectedAt?: number;
+      }) => [bookmark],
+    ),
     authenticateHubSession: vi.fn(async (_url: string, token: string) => token),
     logoutHubSession: vi.fn(async () => undefined),
   };
@@ -261,7 +269,11 @@ function makeSession(id: string, title: string): SessionSummary {
   };
 }
 
-function makeBootstrap(hubLabel: string, latestSyncSeq?: number): HubBootstrapResponse {
+function makeBootstrap(
+  hubLabel: string,
+  latestSyncSeq?: number,
+  extra?: Partial<HubBootstrapResponse>,
+): HubBootstrapResponse {
   return {
     authenticated: true,
     ...(latestSyncSeq !== undefined ? { latestSyncSeq } : {}),
@@ -271,6 +283,7 @@ function makeBootstrap(hubLabel: string, latestSyncSeq?: number): HubBootstrapRe
     projects: [{ id: `proj_${hubLabel}`, name: `Project ${hubLabel}` } as unknown as ProjectSummary],
     workstreams: [{ id: `ws_${hubLabel}`, title: `WS ${hubLabel}` } as unknown as WorkstreamSummary],
     inbox: makeInbox(1, hubLabel),
+    ...extra,
   };
 }
 
@@ -705,5 +718,194 @@ describe("useHubConnection: Cross-Hub Isolation, Unsaved Draft Guard, Auth & War
       runAt: staleJob.runAt,
       count: 1,
     });
+  });
+
+  it("syncs activeProfile from bootstrap profileName on cold switch to bookmark without profile, backfills bookmark.profile, and preserves exact pill on warm switches", async () => {
+    const bootA = makeBootstrap("A", undefined, { profileName: "work" });
+    const bootB = makeBootstrap("B", undefined, { profileName: "home" });
+    let deferWarmHubB = false;
+    const warmHubBDeferred = createDeferred<HubBootstrapResponse>();
+
+    apiMocks.fetchHubBootstrap.mockImplementation(async (base: string) => {
+      if (base === "http://hub-a.test") return bootA;
+      if (base === "http://hub-b.test") {
+        if (deferWarmHubB) return await warmHubBDeferred.promise;
+        return bootB;
+      }
+      throw new Error(`Unexpected bootstrap URL: ${base}`);
+    });
+    stubDefaultSecondaryResponses();
+
+    const harness = mountUseHubConnection();
+    await harness.flush();
+    expect(harness.state.connState).toBe("connected");
+    expect(harness.state.hubUrl).toBe("http://hub-a.test");
+    expect(harness.state.activeProfile).toBe("work");
+
+    // 1. Cold switch to a manually added bookmark WITHOUT bookmark.profile
+    const bookmarkWithoutProfile = {
+      id: "bm_home",
+      name: "Home Relay",
+      hubUrl: "http://hub-b.test",
+    };
+    await harness.state.handleConnectSavedHub(bookmarkWithoutProfile);
+    await harness.flush();
+
+    expect(harness.state.hubUrl).toBe("http://hub-b.test");
+    expect(harness.state.activeProfile).toBe("home");
+    expect(apiMocks.saveSavedHub).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        id: "bm_home",
+        name: "Home Relay",
+        hubUrl: "http://hub-b.test",
+        profile: "home",
+      }),
+    );
+
+    // 2. Warm switch home -> work (Hub A)
+    await harness.state.handleConnectSavedHub({
+      id: "bm_work",
+      name: "Work Hub",
+      hubUrl: "http://hub-a.test",
+    });
+    await harness.flush();
+    expect(harness.state.hubUrl).toBe("http://hub-a.test");
+    expect(harness.state.activeProfile).toBe("work");
+
+    // 3. Warm switch work -> home (Hub B) with deferred revalidation:
+    //    MUST immediately show "home" from Hub B's unpoisoned cache even BEFORE revalidation finishes!
+    deferWarmHubB = true;
+    const warmSwitchPromise = harness.state.handleConnectSavedHub(bookmarkWithoutProfile);
+    await harness.flush();
+    expect(harness.state.hubUrl).toBe("http://hub-b.test");
+    expect(harness.state.activeProfile).toBe("home");
+
+    warmHubBDeferred.resolve(bootB);
+    await warmSwitchPromise;
+    await harness.flush();
+    expect(harness.state.hubUrl).toBe("http://hub-b.test");
+    expect(harness.state.activeProfile).toBe("home");
+  });
+
+  it("updates activeProfile from bootRes.profileName on manual URL switch (handleUpdateHubUrl), ConnectHubScreen auth (handleSubmitAuth), and retry (handleRetryConnection)", async () => {
+    const bootA = makeBootstrap("A", undefined, { profileName: "work" });
+    const bootB = makeBootstrap("B", undefined, { profileName: "home" });
+    const bootC = makeBootstrap("C", undefined, { profileName: "lab" });
+
+    apiMocks.fetchHubBootstrap.mockImplementation(async (base: string) => {
+      if (base === "http://hub-a.test") return bootA;
+      if (base === "http://hub-b.test") return bootB;
+      if (base === "http://hub-c.test") return bootC;
+      throw new Error(`Unexpected bootstrap URL: ${base}`);
+    });
+    stubDefaultSecondaryResponses();
+
+    const harness = mountUseHubConnection();
+    await harness.flush();
+    expect(harness.state.activeProfile).toBe("work");
+
+    // 1. SettingsView manual URL switch (handleUpdateHubUrl)
+    const ok = await harness.state.handleUpdateHubUrl("http://hub-b.test");
+    await harness.flush();
+    expect(ok).toBe(true);
+    expect(harness.state.hubUrl).toBe("http://hub-b.test");
+    expect(harness.state.activeProfile).toBe("home");
+    expect(apiMocks.saveSavedHub).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        hubUrl: "http://hub-b.test",
+        profile: "home",
+      }),
+    );
+
+    // 2. ConnectHubScreen manual URL + Token submit (handleSubmitAuth)
+    await harness.state.handleSubmitAuth("http://hub-c.test", "tok-c", {
+      rememberCredential: false,
+      label: "Lab Hub",
+    });
+    await harness.flush();
+    expect(harness.state.hubUrl).toBe("http://hub-c.test");
+    expect(harness.state.activeProfile).toBe("lab");
+    expect(apiMocks.saveSavedHub).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        name: "Lab Hub",
+        hubUrl: "http://hub-c.test",
+        profile: "lab",
+      }),
+    );
+
+    // 3. ConnectHubScreen retry connection (handleRetryConnection)
+    await harness.state.handleRetryConnection("http://hub-a.test", { label: "Work Hub" });
+    await harness.flush();
+    expect(harness.state.hubUrl).toBe("http://hub-a.test");
+    expect(harness.state.activeProfile).toBe("work");
+    expect(apiMocks.saveSavedHub).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        name: "Work Hub",
+        hubUrl: "http://hub-a.test",
+        profile: "work",
+      }),
+    );
+  });
+
+  it("restores previous Hub activeProfile on warm-switch 401 rollback and never poisons a legacy Hub cache with the previous Hub profile", async () => {
+    const bootA = makeBootstrap("A", undefined, { profileName: "work" });
+    const bootB = makeBootstrap("B", undefined, { profileName: "home" });
+    const bootLegacyC = makeBootstrap("C"); // no profileName
+    let hubBShould401 = false;
+
+    apiMocks.fetchHubBootstrap.mockImplementation(async (base: string) => {
+      if (base === "http://hub-a.test") return bootA;
+      if (base === "http://hub-b.test") {
+        if (hubBShould401) throw new apiMocks.MockHubApiError(401, "Token expired");
+        return bootB;
+      }
+      if (base === "http://hub-c.test") return bootLegacyC;
+      throw new Error(`Unexpected bootstrap URL: ${base}`);
+    });
+    stubDefaultSecondaryResponses();
+
+    const harness = mountUseHubConnection();
+    await harness.flush();
+    expect(harness.state.activeProfile).toBe("work");
+
+    // Populate Hub B in cache, then switch back to Hub A ("work")
+    expect(await harness.state.handleUpdateHubUrl("http://hub-b.test")).toBe(true);
+    await harness.flush();
+    expect(harness.state.activeProfile).toBe("home");
+
+    expect(await harness.state.handleUpdateHubUrl("http://hub-a.test")).toBe(true);
+    await harness.flush();
+    expect(harness.state.activeProfile).toBe("work");
+
+    // Warm-switch to Hub B fails with 401 -> rollback must restore Hub A's "work" profile pill
+    hubBShould401 = true;
+    expect(await harness.state.handleUpdateHubUrl("http://hub-b.test")).toBe(false);
+    await harness.flush();
+    expect(harness.state.connState).toBe("connected");
+    expect(harness.state.hubUrl).toBe("http://hub-a.test");
+    expect(harness.state.activeProfile).toBe("work");
+
+    // Cold switch to legacy Hub C (no profileName) must NOT backfill "work" onto Hub C's bookmark or cache
+    apiMocks.saveSavedHub.mockClear();
+    expect(await harness.state.handleUpdateHubUrl("http://hub-c.test")).toBe(true);
+    await harness.flush();
+    expect(harness.state.hubUrl).toBe("http://hub-c.test");
+    const savedCall = apiMocks.saveSavedHub.mock.calls.at(-1)?.[0] as
+      | { hubUrl?: string; profile?: string }
+      | undefined;
+    expect(savedCall?.hubUrl).toBe("http://hub-c.test");
+    expect(savedCall?.profile).toBeUndefined();
+  });
+
+  it("updates activeProfile from bootstrap profileName on cold browser boot", async () => {
+    apiMocks.fetchHubBootstrap.mockResolvedValue(
+      makeBootstrap("A", undefined, { profileName: "home" }),
+    );
+    stubDefaultSecondaryResponses();
+
+    const harness = mountUseHubConnection();
+    await harness.flush();
+    expect(harness.state.connState).toBe("connected");
+    expect(harness.state.activeProfile).toBe("home");
   });
 });

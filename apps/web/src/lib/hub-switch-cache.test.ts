@@ -1,5 +1,12 @@
-import { describe, expect, it } from "vitest";
-import type { BotSummary, InboxPayload, ProjectSummary, SessionSummary, WorkstreamSummary } from "./api.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  fetchHubBootstrap,
+  type BotSummary,
+  type InboxPayload,
+  type ProjectSummary,
+  type SessionSummary,
+  type WorkstreamSummary,
+} from "./api.js";
 import {
   HubSnapshotCache,
   SwitchSequenceGuard,
@@ -187,5 +194,83 @@ describe("v0.7.4 HubSnapshotCache, safe route resolution & out-of-order switch c
     guard.cancel();
     expect(s2.signal.aborted).toBe(true);
     expect(guard.isCurrent(s2.seq)).toBe(false);
+  });
+});
+
+describe("fetchHubBootstrap legacy 404 fallback profileName resolution", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("best-effort populates profileName from /api/v1/health when /api/v1/bootstrap returns 404", async () => {
+    const mockFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/bootstrap")) {
+        return new Response(JSON.stringify({ error: "Not Found" }), { status: 404 });
+      }
+      if (url.endsWith("/api/v1/nodes")) {
+        return new Response(JSON.stringify({ nodes: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/bots")) {
+        return new Response(JSON.stringify({ bots: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/sessions")) {
+        return new Response(JSON.stringify({ sessions: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/workstreams?status=all")) {
+        return new Response(JSON.stringify({ workstreams: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/inbox")) {
+        return new Response(JSON.stringify(makeEmptyInbox()), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/health")) {
+        return new Response(JSON.stringify({ ok: true, profile: "home" }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const payload = await fetchHubBootstrap("http://legacy-hub.test");
+    expect(payload.authenticated).toBe(true);
+    expect(payload.profileName).toBe("home");
+  });
+
+  it("stays resilient and omits profileName when /api/v1/health fails during 404 fallback", async () => {
+    const mockFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/bootstrap")) {
+        return new Response(JSON.stringify({ error: "Not Found" }), { status: 404 });
+      }
+      if (url.endsWith("/api/v1/nodes")) {
+        return new Response(JSON.stringify({ nodes: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/bots")) {
+        return new Response(JSON.stringify({ bots: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/sessions")) {
+        return new Response(JSON.stringify({ sessions: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/projects")) {
+        return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/workstreams?status=all")) {
+        return new Response(JSON.stringify({ workstreams: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/inbox")) {
+        return new Response(JSON.stringify(makeEmptyInbox()), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/health")) {
+        return new Response(JSON.stringify({ error: "Not Found" }), { status: 404 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const payload = await fetchHubBootstrap("http://legacy-hub.test");
+    expect(payload.authenticated).toBe(true);
+    expect(payload.profileName).toBeUndefined();
   });
 });

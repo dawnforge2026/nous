@@ -77,6 +77,12 @@ export interface HubStateSnapshot {
   activeProfile: string;
 }
 
+function normalizeProfileName(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /**
  * Applies incremental `/api/v1/sync/delta` upserts and deletes to an entity array
  * keyed by `id`, returning the original array reference when unchanged.
@@ -221,6 +227,12 @@ export function useHubConnection({
     cronJobs,
     activeProfile,
   };
+  const updateActiveProfile = useCallback((next: string) => {
+    const clean = normalizeProfileName(next);
+    if (!clean) return;
+    stateSnapshotRef.current.activeProfile = clean;
+    setActiveProfile(clean);
+  }, []);
 
   // Authoritative session commit: updates sessions, prunes stale live streaming state for any
   // non-active session, and triggers ConversationStage reload if the active route session finished
@@ -514,8 +526,12 @@ export function useHubConnection({
     const base = normalizeHubCacheKey(hubUrlRef.current);
     if (!base) return;
     const snap = stateSnapshotRef.current;
+    const existingCached = hubCacheRef.current.get(base);
+    const profileToSave = existingCached
+      ? existingCached.profile
+      : normalizeProfileName(snap.activeProfile);
     hubCacheRef.current.set(base, {
-      profile: snap.activeProfile,
+      ...(profileToSave ? { profile: profileToSave } : {}),
       nodes: snap.nodes,
       bots: snap.bots,
       sessions: snap.sessions,
@@ -658,6 +674,7 @@ export function useHubConnection({
         profileLabel?: string;
         tokenToCache?: string | null;
         onSuccessBeforeCommit?: () => void;
+        onProfileResolved?: (profile: string | undefined) => void;
         checkWebBundleOnLegacyHub?: boolean;
         webBundleTrigger?: WebBundleCheckTrigger;
       },
@@ -668,8 +685,10 @@ export function useHubConnection({
         return "aborted";
       }
       const connStateAtStart = connStateRef.current;
+      const prevHubBaseAtStart = normalizeHubCacheKey(hubUrlRef.current);
       const isIntentionalSwitch =
         opts?.switchSeq !== undefined && Boolean(opts?.onSuccessBeforeCommit);
+      const isDifferentHubTarget = Boolean(prevHubBaseAtStart && prevHubBaseAtStart !== base);
       const commitStateOnError = opts?.commitStateOnError ?? true;
       const fetchInit: HubFetchInit | undefined =
         opts && ("explicitToken" in opts || opts.signal)
@@ -701,6 +720,13 @@ export function useHubConnection({
           return "aborted";
         }
         const prevCached = hubCacheRef.current.get(base);
+        const resolvedProfile =
+          normalizeProfileName(bootRes.profileName) ??
+          normalizeProfileName(opts?.profileLabel) ??
+          normalizeProfileName(prevCached?.profile) ??
+          (!isIntentionalSwitch && !isDifferentHubTarget
+            ? normalizeProfileName(stateSnapshotRef.current.activeProfile)
+            : undefined);
         const nextNodes = bootRes.nodes ?? [];
         const nextBots = bootRes.bots ?? [];
         const nextSessions = bootRes.sessions ?? [];
@@ -708,6 +734,9 @@ export function useHubConnection({
         const nextWorkstreams = bootRes.workstreams ?? [];
         const nextInbox = bootRes.inbox;
 
+        if (resolvedProfile) {
+          updateActiveProfile(resolvedProfile);
+        }
         setNodes(nextNodes);
         setBots(nextBots);
         reconcileFreshSessions(nextSessions, {
@@ -766,7 +795,7 @@ export function useHubConnection({
               : getHubApiToken();
 
         hubCacheRef.current.set(base, {
-          profile: opts?.profileLabel ?? prevCached?.profile ?? stateSnapshotRef.current.activeProfile,
+          ...(resolvedProfile ? { profile: resolvedProfile } : {}),
           nodes: nextNodes,
           bots: nextBots,
           sessions: nextSessions,
@@ -780,6 +809,7 @@ export function useHubConnection({
           cachedToken: effectiveToken,
           updatedAt: Date.now(),
         });
+        opts?.onProfileResolved?.(resolvedProfile);
 
         if (typeof bootRes.webBundleId === "string" && bootRes.webBundleId.trim().length > 0) {
           const remoteBundleId = bootRes.webBundleId.trim();
@@ -853,6 +883,7 @@ export function useHubConnection({
       refreshSecondaryAsync,
       routeRef,
       setRoute,
+      updateActiveProfile,
       updateConnState,
     ],
   );
@@ -874,8 +905,8 @@ export function useHubConnection({
       targetUrl: string;
       profileLabel?: string;
       resolveRawToken: () => Promise<string | null>;
-      onColdSuccessExtra?: () => void;
-      onWarmRevalidateSuccessExtra?: () => void;
+      onColdSuccessExtra?: (info: { resolvedProfile?: string }) => void;
+      onWarmRevalidateSuccessExtra?: (info: { resolvedProfile?: string }) => void;
       successToast: string;
       authRequiredToast: string;
       failureToast: string;
@@ -910,9 +941,11 @@ export function useHubConnection({
           workstreams: cached.workstreams,
           inbox: cached.inbox,
         });
+        const warmProfile =
+          normalizeProfileName(params.profileLabel) ?? normalizeProfileName(cached.profile);
         setHubApiToken(cached.cachedToken);
-        if (params.profileLabel ?? cached.profile) {
-          setActiveProfile(params.profileLabel ?? cached.profile!);
+        if (warmProfile) {
+          updateActiveProfile(warmProfile);
         }
         savePersistedHubUrl(targetUrl);
         setHubUrl(targetUrl);
@@ -948,13 +981,14 @@ export function useHubConnection({
           }
           if (!switchGuardRef.current.isCurrent(seq)) return false;
 
+          let resolvedProfile: string | undefined;
           const status = await refreshAll(targetUrl, {
             explicitToken: probeToken,
             signal,
             switchSeq: seq,
             restoreRouteForHub: true,
             preferredRoute: routeRef.current,
-            profileLabel: params.profileLabel ?? cached.profile,
+            profileLabel: warmProfile,
             tokenToCache: probeToken,
             commitStateOnError: false,
             onSuccessBeforeCommit: () => {
@@ -963,10 +997,13 @@ export function useHubConnection({
                 setAuthEpoch((n) => n + 1);
               }
             },
+            onProfileResolved: (profile) => {
+              resolvedProfile = profile;
+            },
           });
           if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return false;
           if (status === "connected") {
-            params.onWarmRevalidateSuccessExtra?.();
+            params.onWarmRevalidateSuccessExtra?.({ resolvedProfile });
             return true;
           }
           if (status === "auth_required") {
@@ -974,7 +1011,7 @@ export function useHubConnection({
             if (wasConnected && prevSnapshot && prevHubUrl && prevHubUrl !== targetUrl) {
               setHubApiToken(prevSnapshot.cachedToken);
               if (prevSnapshot.profile) {
-                setActiveProfile(prevSnapshot.profile);
+                updateActiveProfile(prevSnapshot.profile);
               }
               savePersistedHubUrl(prevHubUrl);
               setHubUrl(prevHubUrl);
@@ -1032,6 +1069,7 @@ export function useHubConnection({
 
         const probeToken =
           candidateToken ?? (wasConnected && isSameHub ? getHubApiToken() : null);
+        let resolvedProfile: string | undefined;
         const status = await refreshAll(targetUrl, {
           explicitToken: probeToken,
           signal,
@@ -1043,7 +1081,7 @@ export function useHubConnection({
           onSuccessBeforeCommit: () => {
             setHubApiToken(probeToken);
             if (params.profileLabel) {
-              setActiveProfile(params.profileLabel);
+              updateActiveProfile(params.profileLabel);
             }
             savePersistedHubUrl(targetUrl);
             setHubUrl(targetUrl);
@@ -1051,10 +1089,13 @@ export function useHubConnection({
             onClearLiveOnHubSwitchRef.current();
             setAuthEpoch((n) => n + 1);
           },
+          onProfileResolved: (profile) => {
+            resolvedProfile = profile;
+          },
         });
         if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return false;
         if (status === "connected") {
-          params.onColdSuccessExtra?.();
+          params.onColdSuccessExtra?.({ resolvedProfile });
           toast.success(params.successToast);
           return true;
         }
@@ -1089,6 +1130,7 @@ export function useHubConnection({
       saveCurrentHubToCache,
       setHubSwitcherOpen,
       setRoute,
+      updateActiveProfile,
       updateConnState,
     ],
   );
@@ -1106,11 +1148,23 @@ export function useHubConnection({
       return await performHubSwitch({
         targetUrl: target,
         resolveRawToken: async () => (isTauriDesktop() ? await loadHubCredential(target) : null),
-        onColdSuccessExtra: () => {
-          setSavedHubs(saveSavedHub({ name: deriveHubDisplayName(target), hubUrl: target }));
+        onColdSuccessExtra: ({ resolvedProfile }) => {
+          setSavedHubs(
+            saveSavedHub({
+              name: deriveHubDisplayName(target),
+              hubUrl: target,
+              ...(resolvedProfile ? { profile: resolvedProfile } : {}),
+            }),
+          );
         },
-        onWarmRevalidateSuccessExtra: () => {
-          setSavedHubs(saveSavedHub({ name: deriveHubDisplayName(target), hubUrl: target }));
+        onWarmRevalidateSuccessExtra: ({ resolvedProfile }) => {
+          setSavedHubs(
+            saveSavedHub({
+              name: deriveHubDisplayName(target),
+              hubUrl: target,
+              ...(resolvedProfile ? { profile: resolvedProfile } : {}),
+            }),
+          );
         },
         successToast: `已切换到 ${deriveHubDisplayName(target)}`,
         authRequiredToast: `目标 Hub (${target}) 需要新的 API Token，已保留当前在线连接；如需切换请先断开连接后重新登录`,
@@ -1131,13 +1185,17 @@ export function useHubConnection({
 
       if (info) {
         setDesktopInfo(info);
-        setActiveProfile(info.profile);
         const discovered = info.availableProfiles ?? [];
         setLocalProfiles(discovered);
 
         const savedCustomUrl = loadPersistedHubUrl();
         const existingBookmarks = loadSavedHubs();
         const resolvedUrl = normalizeHubCacheKey(savedCustomUrl || info.hubUrl);
+        const bootProfileHint =
+          discovered.find((p) => normalizeHubCacheKey(p.hubUrl) === resolvedUrl)?.profile ??
+          existingBookmarks.find((b) => normalizeHubCacheKey(b.hubUrl) === resolvedUrl)?.profile ??
+          (resolvedUrl === normalizeHubCacheKey(info.hubUrl) ? info.profile : undefined);
+        updateActiveProfile(bootProfileHint ?? info.profile);
         if (resolvedUrl && resolvedUrl !== normalizeHubCacheKey(hubUrlRef.current)) {
           setHubUrl(resolvedUrl);
           hubUrlRef.current = resolvedUrl;
@@ -1168,7 +1226,7 @@ export function useHubConnection({
 
         const firstStatus = await refreshAll(resolvedUrl, {
           ...(bootToken ? { explicitToken: bootToken, tokenToCache: bootToken } : {}),
-          profileLabel: info.profile,
+          profileLabel: bootProfileHint,
           onSuccessBeforeCommit: bootToken
             ? () => {
                 setHubApiToken(bootToken);
@@ -1204,7 +1262,7 @@ export function useHubConnection({
               const afterKeychain = await refreshAll(resolvedUrl, {
                 explicitToken: resolvedTok,
                 tokenToCache: resolvedTok,
-                profileLabel: info.profile,
+                profileLabel: bootProfileHint,
                 onSuccessBeforeCommit: () => {
                   setHubApiToken(resolvedTok);
                   setAuthEpoch((n) => n + 1);
@@ -1237,7 +1295,7 @@ export function useHubConnection({
                   profileLabel: matchingProf.profile,
                   onSuccessBeforeCommit: () => {
                     setHubApiToken(resolvedTok);
-                    setActiveProfile(matchingProf.profile);
+                    updateActiveProfile(matchingProf.profile);
                     setAuthEpoch((n) => n + 1);
                   },
                 });
@@ -1354,6 +1412,7 @@ export function useHubConnection({
         persistToken: false,
       });
       if (!switchGuardRef.current.isCurrent(seq)) return;
+      let resolvedProfile: string | undefined;
       const status = await refreshAll(normalizedTarget, {
         explicitToken: resolvedToken,
         tokenToCache: resolvedToken,
@@ -1370,12 +1429,16 @@ export function useHubConnection({
           }
           setAuthEpoch((n) => n + 1);
         },
+        onProfileResolved: (profile) => {
+          resolvedProfile = profile;
+        },
       });
       if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return;
       if (status === "connected") {
         const updated = saveSavedHub({
           name: opts.label || deriveHubDisplayName(normalizedTarget),
           hubUrl: normalizedTarget,
+          ...(resolvedProfile ? { profile: resolvedProfile } : {}),
         });
         setSavedHubs(updated);
         if (isTauriDesktop() && opts.rememberCredential) {
@@ -1422,6 +1485,7 @@ export function useHubConnection({
         }
       }
       if (!switchGuardRef.current.isCurrent(seq)) return;
+      let resolvedProfile: string | undefined;
       const status = await refreshAll(normalizedTarget, {
         explicitToken: candidateToken,
         tokenToCache: candidateToken,
@@ -1439,12 +1503,16 @@ export function useHubConnection({
           }
           setAuthEpoch((n) => n + 1);
         },
+        onProfileResolved: (profile) => {
+          resolvedProfile = profile;
+        },
       });
       if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return;
       if (status === "connected") {
         const updated = saveSavedHub({
           name: opts?.label || deriveHubDisplayName(normalizedTarget),
           hubUrl: normalizedTarget,
+          ...(resolvedProfile ? { profile: resolvedProfile } : {}),
         });
         setSavedHubs(updated);
       }
@@ -1482,11 +1550,25 @@ export function useHubConnection({
       targetUrl,
       profileLabel: bookmark.profile,
       resolveRawToken: async () => (isTauriDesktop() ? await loadHubCredential(targetUrl) : null),
-      onColdSuccessExtra: () => {
-        setSavedHubs(saveSavedHub({ ...bookmark, hubUrl: targetUrl, lastConnectedAt: Date.now() }));
+      onColdSuccessExtra: ({ resolvedProfile }) => {
+        setSavedHubs(
+          saveSavedHub({
+            ...bookmark,
+            hubUrl: targetUrl,
+            ...(resolvedProfile ? { profile: resolvedProfile } : {}),
+            lastConnectedAt: Date.now(),
+          }),
+        );
       },
-      onWarmRevalidateSuccessExtra: () => {
-        setSavedHubs(saveSavedHub({ ...bookmark, hubUrl: targetUrl, lastConnectedAt: Date.now() }));
+      onWarmRevalidateSuccessExtra: ({ resolvedProfile }) => {
+        setSavedHubs(
+          saveSavedHub({
+            ...bookmark,
+            hubUrl: targetUrl,
+            ...(resolvedProfile ? { profile: resolvedProfile } : {}),
+            lastConnectedAt: Date.now(),
+          }),
+        );
       },
       successToast: `已切换到 ${bookmark.name}`,
       authRequiredToast: `${bookmark.name} 需要重新认证，请先断开连接或输入新的 API Token`,
