@@ -4,7 +4,9 @@ import type {
   ApprovalRiskTier,
   ApprovalRulesConfig,
   ArtifactRef,
+  BrowserLaunchMode,
   BrowserSsoStatus,
+  BrowserTakeoverHandoffKind,
   BrowserTakeoverOrigin,
   BrowserTakeoverRecord,
   BrowserTakeoverStatus,
@@ -592,8 +594,17 @@ export interface CreateBrowserTakeoverParams {
   checkUrl?: string;
   loginUrlPattern?: string;
   screenshotArtifactId?: string;
+  handoffKind?: BrowserTakeoverHandoffKind;
+  launchMode?: BrowserLaunchMode | null;
+  autoResumeOnClear?: boolean;
   turnIndex?: number;
   expiresInMs?: number;
+}
+
+export interface UpdateBrowserTakeoverHandoffParams {
+  handoffKind?: BrowserTakeoverHandoffKind;
+  launchMode?: BrowserLaunchMode | null;
+  autoResumeOnClear?: boolean;
 }
 
 export interface ResolveBrowserTakeoverParams {

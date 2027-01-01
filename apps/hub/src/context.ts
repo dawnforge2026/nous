@@ -26,6 +26,10 @@ import type {
   ApprovalGrantRecord,
   ApprovalRequest,
   ArtifactRef,
+  BrowserEscalateModeParams,
+  BrowserEscalateModeResult,
+  BrowserFocusWindowParams,
+  BrowserFocusWindowResult,
   BrowserSsoHealth,
   BrowserTabLease,
   BrowserTakeoverRecord,
@@ -354,6 +358,10 @@ export interface HubServerOptions {
   browserLeaseIdleTtlMs?: number;
   /** Inactivity TTL (ms) after which an interactive browser profile lock auto-releases. Default 10 minutes. */
   interactiveProfileLockTtlMs?: number;
+  /** Poll interval (ms) for bounded browser takeover auto-resume-on-clear checks. Default 2000ms. */
+  browserTakeoverAutoClearPollIntervalMs?: number;
+  /** Max TTL (ms) for bounded browser takeover auto-resume-on-clear polling. Default 10 minutes. */
+  browserTakeoverAutoClearMaxTtlMs?: number;
   /** Unified opt-in to allow plaintext ws:// CUA RPCs over public non-private IP addresses (private LAN / Tailscale / loopback are permitted directly). Default false. */
   allowPublicInsecureCuaTransport?: boolean;
   /** @deprecated Backward-compatible alias for `allowPublicInsecureCuaTransport` (Desktop CUA). Default false. */
@@ -686,6 +694,8 @@ export interface BrowserServiceFacade {
     runSsoProbe?: boolean;
     checkUrl?: string;
     loginUrlPattern?: string;
+    prefetchedResolvedUrl?: string;
+    prefetchedSso?: BrowserSsoHealth;
   }): Promise<{
     ok: true;
     takeover: EnrichedBrowserTakeover;
@@ -693,6 +703,19 @@ export interface BrowserServiceFacade {
     supersededReason?: string;
     sso?: BrowserSsoHealth;
   }>;
+  escalateBrowserProfileMode(
+    nodeId: string,
+    params: BrowserEscalateModeParams,
+  ): Promise<BrowserEscalateModeResult>;
+  focusBrowserWindow(
+    nodeId: string,
+    params: BrowserFocusWindowParams,
+  ): Promise<BrowserFocusWindowResult>;
+  startTakeoverAutoClearPoller(takeover: BrowserTakeoverRecord): void;
+  stopTakeoverAutoClearPoller(takeoverId: string): void;
+  stopAutoClearPollersForNode(nodeId: string): void;
+  stopAutoClearPollersForLease(leaseId: string): void;
+  stopAllAutoClearPollers(): void;
   sweepBrowserTakeoversAndLocks(
     now?: number,
   ): Promise<{ expiredTakeoverIds: string[]; releasedLocks: number }>;

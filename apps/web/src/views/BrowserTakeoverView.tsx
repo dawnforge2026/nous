@@ -21,6 +21,7 @@ import {
   isCrossOriginHub,
   toWsUrl,
   type BotSummary,
+  type BrowserLaunchMode,
   type BrowserProfileSummary,
   type BrowserSsoHealth,
   type BrowserStreamEvent,
@@ -35,6 +36,7 @@ import {
   mapRemoteKeyboardEvent,
   normalizeBrowserNavigateUrl,
   resolveInboundDeepLinkLeaseOwnership,
+  shouldForwardThrottledMouseMove,
   shouldReleaseLeaseOnUnmount,
   type ActiveBrowserLeaseRef,
   type BrowserLeaseOwnership,
@@ -203,6 +205,7 @@ export function BrowserTakeoverView({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [ssoHealth, setSsoHealth] = useState<BrowserSsoHealth | null>(null);
   const [runSsoProbeOnComplete, setRunSsoProbeOnComplete] = useState(false);
+  const [launchModeOverride, setLaunchModeOverride] = useState<BrowserLaunchMode | null>(null);
 
   // Bottom IME/OTP/Password helper bar & hidden IME anchor
   const [pasteText, setPasteText] = useState("");
@@ -295,6 +298,18 @@ export function BrowserTakeoverView({
   }, [activeTakeoverId, openTakeovers, leaseId, nodeId, profileId]);
 
   const activeTab = useMemo(() => tabs.find((t) => t.active) ?? tabs[0] ?? null, [tabs]);
+
+  const activeLaunchMode = useMemo<BrowserLaunchMode | null>(() => {
+    if (launchModeOverride) return launchModeOverride;
+    if (leaseId) {
+      const leaseMatch = selectedProfile?.leases?.find((l) => l.leaseId === leaseId);
+      if (leaseMatch?.launchMode) return leaseMatch.launchMode;
+    }
+    if (selectedProfile?.launchMode) return selectedProfile.launchMode;
+    if (activeTakeover?.launchMode) return activeTakeover.launchMode;
+    const anyLeaseMode = selectedProfile?.leases?.find((l) => l.launchMode)?.launchMode;
+    return anyLeaseMode ?? null;
+  }, [launchModeOverride, leaseId, selectedProfile, activeTakeover]);
 
   const activeBotLease = useMemo<ActiveBotLeaseInfo | null>(() => {
     if (activeTab?.owner === "bot" && activeTab.sessionId) {
@@ -664,6 +679,7 @@ export function BrowserTakeoverView({
     handleOpenProfile: (target, opts) => handleOpenProfile(target, opts),
     onRefreshInbox,
     onRefreshSessions,
+    onLaunchModeChanged: (nextMode) => setLaunchModeOverride(nextMode),
   });
 
   const { refreshTakeovers, refreshProfiles, refreshTabs, tabsBusy, setTabsBusy } = actions;
@@ -724,6 +740,10 @@ export function BrowserTakeoverView({
       setNodeId((firstReady ?? nodes[0]).id);
     }
   }, [nodes, nodeId, streaming, leaseId]);
+
+  useEffect(() => {
+    setLaunchModeOverride(null);
+  }, [nodeId, profileId]);
 
   useEffect(() => {
     const hasCheckUrl = Boolean(activeTakeover?.checkUrl || selectedProfile?.meta?.checkUrl);
@@ -1175,13 +1195,13 @@ export function BrowserTakeoverView({
     sendMouse("mouseReleased", e);
   }
 
-  // Throttled (~50ms) mouseMove forwarding so hover menus & tooltips work on remote Chrome
+  // Throttled (16ms, ~60Hz) mouseMove forwarding so hover menus & slider drags feel fluid on remote Chrome
   function handleCanvasMouseMove(e: React.MouseEvent<HTMLCanvasElement>) {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (streamModeRef.current === "spectate") return;
     const now = Date.now();
-    if (now - lastMouseMoveAtRef.current < 50) return;
+    if (!shouldForwardThrottledMouseMove(lastMouseMoveAtRef.current, now)) return;
     lastMouseMoveAtRef.current = now;
     sendMouse("mouseMoved", e);
   }
@@ -1423,6 +1443,11 @@ export function BrowserTakeoverView({
                     setUrlInput(currentUrl);
                     focusCanvasImeTrap();
                   }}
+                  launchMode={activeLaunchMode}
+                  hasGraphicalDesktop={selectedProfile?.hasGraphicalDesktop}
+                  modeActionBusy={actions.modeActionBusy}
+                  onFocusWindow={actions.handleFocusBrowserWindow}
+                  onEscalateHeaded={actions.handleEscalateHeadedMode}
                   connectionControls={
                     !streaming ? (
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>

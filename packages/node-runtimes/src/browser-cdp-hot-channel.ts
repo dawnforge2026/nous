@@ -1,3 +1,4 @@
+import type { BrowserInputMode } from "@nous/protocol";
 import WebSocket from "ws";
 
 const DEFAULT_CDP_CONNECT_TIMEOUT_MS = 5_000;
@@ -108,6 +109,121 @@ export function assertLoopbackCdpUrl(rawUrl: string): string {
     );
   }
   return parsed.toString();
+}
+
+/**
+ * Fail-closed validator for explicit `attach` mode `--cdp <url>` endpoints.
+ * Permits loopback `ws://` (via `assertLoopbackCdpUrl`) or loopback `http://`
+ * on `127.0.0.1`, `[::1]`, or `localhost` with no embedded credentials.
+ */
+export function assertLoopbackAttachCdpUrl(rawUrl: string): string {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    throw new CdpNonLoopbackError("CDP endpoint URL is empty");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CdpNonLoopbackError(`Invalid CDP endpoint URL: "${trimmed}"`);
+  }
+  if (parsed.protocol === "ws:") {
+    return assertLoopbackCdpUrl(trimmed);
+  }
+  if (parsed.protocol !== "http:") {
+    throw new CdpNonLoopbackError(
+      `Disallowed CDP attach protocol "${parsed.protocol}"; only loopback ws: or http: is permitted`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new CdpNonLoopbackError("CDP endpoint URL must not contain embedded credentials");
+  }
+  const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!LOOPBACK_HOSTS.has(normalizedHost)) {
+    throw new CdpNonLoopbackError(
+      `Disallowed non-loopback CDP host "${parsed.hostname}"; only 127.0.0.1, [::1], or localhost are permitted`,
+    );
+  }
+  return parsed.toString();
+}
+
+export interface PointerBoxRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Picks a bounded slightly off-center point strictly inside an element's safe inner box
+ * so humanized pointer input avoids robotic exact-center clicks.
+ */
+export function computeHumanPointerTarget(
+  rect: PointerBoxRect,
+  rng: () => number = Math.random,
+): { x: number; y: number } {
+  const width = Math.max(1, rect.width);
+  const height = Math.max(1, rect.height);
+  const cx = rect.left + width / 2;
+  const cy = rect.top + height / 2;
+  if (width < 8 && height < 8) {
+    return { x: cx, y: cy };
+  }
+  const rx = (rng() * 2 - 1) * 0.25;
+  const ry = (rng() * 2 - 1) * 0.25;
+  let offsetX = rx * width;
+  let offsetY = ry * height;
+  // Avoid landing on exact center for targets >= 8px wide/tall
+  if (width >= 8 && Math.abs(offsetX) < 1) {
+    offsetX = offsetX >= 0 ? Math.min(2, width * 0.15) : -Math.min(2, width * 0.15);
+  }
+  if (height >= 8 && Math.abs(offsetY) < 1) {
+    offsetY = offsetY >= 0 ? Math.min(2, height * 0.15) : -Math.min(2, height * 0.15);
+  }
+  const minX = rect.left + Math.min(1, width / 4);
+  const maxX = rect.left + width - Math.min(1, width / 4);
+  const minY = rect.top + Math.min(1, height / 4);
+  const maxY = rect.top + height - Math.min(1, height / 4);
+  return {
+    x: Math.max(minX, Math.min(maxX, cx + offsetX)),
+    y: Math.max(minY, Math.min(maxY, cy + offsetY)),
+  };
+}
+
+/**
+ * Generates a smooth quadratic-Bezier pointer trajectory from `from` to `to` with ease-in-out
+ * pacing and a slight perpendicular arc.
+ */
+export function buildPointerTrajectory(
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  steps: number,
+  rng: () => number = Math.random,
+): Array<{ x: number; y: number }> {
+  const count = Math.max(2, Math.min(32, Math.trunc(steps)));
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const dist = Math.hypot(dx, dy);
+  const arcSign = rng() >= 0.5 ? 1 : -1;
+  const arcMag = Math.min(36, Math.max(3, dist * (0.06 + rng() * 0.08))) * arcSign;
+  const nx = dist > 0.001 ? -dy / dist : 0;
+  const ny = dist > 0.001 ? dx / dist : 0;
+  const ctrlX = (from.x + to.x) / 2 + nx * arcMag;
+  const ctrlY = (from.y + to.y) / 2 + ny * arcMag;
+
+  const points: Array<{ x: number; y: number }> = [];
+  for (let i = 1; i <= count; i += 1) {
+    const rawT = i / count;
+    // Smoothstep ease-in-out
+    const t = rawT * rawT * (3 - 2 * rawT);
+    const inv = 1 - t;
+    const x =
+      i === count ? to.x : inv * inv * from.x + 2 * inv * t * ctrlX + t * t * to.x;
+    const y =
+      i === count ? to.y : inv * inv * from.y + 2 * inv * t * ctrlY + t * t * to.y;
+    points.push({ x: Math.max(0, x), y: Math.max(0, y) });
+  }
+  return points;
 }
 
 export function isAgentBrowserRefTarget(target: string | undefined): boolean {
@@ -714,6 +830,7 @@ export class CdpBrowserConnection {
   private readonly attachInFlight = new Map<string, Promise<string>>();
   private readonly openDialogs = new Map<string, CdpOpenDialogInfo>();
   private readonly refBackendNodes = new Map<string, Map<string, number>>();
+  private readonly lastPointerPos = new Map<string, { x: number; y: number }>();
   private readonly eventWaiters = new Set<SessionEventWaiter>();
 
   private constructor(
@@ -858,6 +975,14 @@ export class CdpBrowserConnection {
     this.refBackendNodes.delete(sessionId);
   }
 
+  public getLastPointerPosition(sessionId: string): { x: number; y: number } | undefined {
+    return this.lastPointerPos.get(sessionId);
+  }
+
+  public setLastPointerPosition(sessionId: string, pos: { x: number; y: number }): void {
+    this.lastPointerPos.set(sessionId, { x: pos.x, y: pos.y });
+  }
+
   public invalidateTarget(targetId: string): void {
     const sid = this.targetToSession.get(targetId);
     this.targetToSession.delete(targetId);
@@ -865,6 +990,7 @@ export class CdpBrowserConnection {
       this.sessionToTarget.delete(sid);
       this.openDialogs.delete(sid);
       this.refBackendNodes.delete(sid);
+      this.lastPointerPos.delete(sid);
     }
   }
 
@@ -1177,6 +1303,7 @@ export class CdpBrowserConnection {
     this.attachInFlight.clear();
     this.openDialogs.clear();
     this.refBackendNodes.clear();
+    this.lastPointerPos.clear();
 
     for (const [id, pending] of [...this.pending.entries()]) {
       clearTimeout(pending.timer);
@@ -1603,18 +1730,128 @@ export class BrowserCdpHotChannelPool {
     conn.clearRefCache(sessionId);
   }
 
+  public async bringToFront(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<void> {
+    await conn.send("Page.bringToFront", {}, {
+      sessionId,
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs ?? 5_000,
+    });
+  }
+
+  private async dispatchPointerSequence(
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    box: { x: number; y: number; left?: number; top?: number; width?: number; height?: number },
+    kind: "click" | "dblclick" | "hover",
+    opts: { inputMode?: BrowserInputMode; signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<void> {
+    const cmdOpts = { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs };
+    const mode: BrowserInputMode = opts.inputMode ?? "instant";
+
+    if (mode === "instant") {
+      await conn.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseMoved", x: box.x, y: box.y, button: "none", buttons: 0 },
+        cmdOpts,
+      );
+      conn.setLastPointerPosition(sessionId, { x: box.x, y: box.y });
+      if (kind === "hover") return;
+      const clicks = kind === "dblclick" ? 2 : 1;
+      for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
+        await conn.send(
+          "Input.dispatchMouseEvent",
+          { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount },
+          cmdOpts,
+        );
+        await conn.send(
+          "Input.dispatchMouseEvent",
+          { type: "mouseReleased", x: box.x, y: box.y, button: "left", buttons: 0, clickCount },
+          cmdOpts,
+        );
+      }
+      return;
+    }
+
+    const target =
+      typeof box.left === "number" &&
+      typeof box.top === "number" &&
+      typeof box.width === "number" &&
+      typeof box.height === "number"
+        ? computeHumanPointerTarget({
+            left: box.left,
+            top: box.top,
+            width: box.width,
+            height: box.height,
+          })
+        : { x: box.x, y: box.y };
+
+    const prev = conn.getLastPointerPosition(sessionId);
+    const start = prev ?? {
+      x: Math.max(0, target.x - (45 + Math.random() * 45)),
+      y: Math.max(0, target.y - (25 + Math.random() * 35)),
+    };
+
+    const steps = mode === "human" ? 10 : 6;
+    const trajectory = buildPointerTrajectory(start, target, steps);
+    for (let i = 0; i < trajectory.length; i += 1) {
+      const pt = trajectory[i]!;
+      await conn.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseMoved", x: pt.x, y: pt.y, button: "none", buttons: 0 },
+        cmdOpts,
+      );
+      if (i < trajectory.length - 1) {
+        const stepDelayMs = mode === "human" ? 6 + Math.floor(Math.random() * 8) : 4 + Math.floor(Math.random() * 5);
+        await sleepAbortable(stepDelayMs, opts.signal);
+      }
+    }
+    conn.setLastPointerPosition(sessionId, target);
+
+    if (kind === "hover") return;
+
+    const clicks = kind === "dblclick" ? 2 : 1;
+    for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
+      await conn.send(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed", x: target.x, y: target.y, button: "left", buttons: 1, clickCount },
+        cmdOpts,
+      );
+      const dwellMs =
+        mode === "human"
+          ? 35 + Math.floor(Math.random() * 61)
+          : 20 + Math.floor(Math.random() * 26);
+      await sleepAbortable(dwellMs, opts.signal);
+      await conn.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseReleased", x: target.x, y: target.y, button: "left", buttons: 0, clickCount },
+        cmdOpts,
+      );
+      if (clickCount < clicks) {
+        await sleepAbortable(45 + Math.floor(Math.random() * 41), opts.signal);
+      }
+    }
+  }
+
   public async pointerAction(
     conn: CdpBrowserConnection,
     sessionId: string,
     selector: string,
     kind: "click" | "dblclick" | "hover",
-    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+    opts: { inputMode?: BrowserInputMode; signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<CdpPointerActionResult> {
     const selJson = JSON.stringify(selector);
     const box = await this.evaluateValue<{
       ok: boolean;
       x?: number;
       y?: number;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
       stableLocators?: string[];
       tagName?: string;
       reason?: string;
@@ -1636,6 +1873,10 @@ export class BrowserCdpHotChannelPool {
           ok: true,
           x: rect.left + rect.width / 2,
           y: rect.top + rect.height / 2,
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
           stableLocators: __stable(el),
           tagName: (el.tagName || "").toLowerCase(),
         };
@@ -1647,33 +1888,20 @@ export class BrowserCdpHotChannelPool {
       throw new Error(`${box?.reason || "Element not found"}: ${selector}`);
     }
 
-    const cmdOpts = { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs };
-    await conn.send(
-      "Input.dispatchMouseEvent",
-      { type: "mouseMoved", x: box.x, y: box.y, button: "none", buttons: 0 },
-      cmdOpts,
+    await this.dispatchPointerSequence(
+      conn,
+      sessionId,
+      {
+        x: box.x,
+        y: box.y,
+        left: box.left,
+        top: box.top,
+        width: box.width,
+        height: box.height,
+      },
+      kind,
+      opts,
     );
-    if (kind === "hover") {
-      return {
-        matchedLocator: selector,
-        stableLocators: box.stableLocators,
-        tagName: box.tagName,
-      };
-    }
-
-    const clicks = kind === "dblclick" ? 2 : 1;
-    for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
-      await conn.send(
-        "Input.dispatchMouseEvent",
-        { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount },
-        cmdOpts,
-      );
-      await conn.send(
-        "Input.dispatchMouseEvent",
-        { type: "mouseReleased", x: box.x, y: box.y, button: "left", buttons: 0, clickCount },
-        cmdOpts,
-      );
-    }
     return {
       matchedLocator: selector,
       stableLocators: box.stableLocators,
@@ -1686,13 +1914,17 @@ export class BrowserCdpHotChannelPool {
     sessionId: string,
     locators: readonly string[],
     kind: "click" | "dblclick" | "hover",
-    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+    opts: { inputMode?: BrowserInputMode; signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<CdpPointerActionResult> {
     const locsJson = JSON.stringify(locators);
     const box = await this.evaluateValue<{
       ok: boolean;
       x?: number;
       y?: number;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
       matchedLocator?: string;
       stableLocators?: string[];
       tagName?: string;
@@ -1716,6 +1948,10 @@ export class BrowserCdpHotChannelPool {
           ok: true,
           x: rect.left + rect.width / 2,
           y: rect.top + rect.height / 2,
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
           matchedLocator: resolved.matchedLocator,
           stableLocators: extractStableLocators(el),
           tagName: (el.tagName || "").toLowerCase(),
@@ -1728,33 +1964,20 @@ export class BrowserCdpHotChannelPool {
       throw new Error(`${box?.reason || "Element not found"}: ${locators.join(" | ")}`);
     }
 
-    const cmdOpts = { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs };
-    await conn.send(
-      "Input.dispatchMouseEvent",
-      { type: "mouseMoved", x: box.x, y: box.y, button: "none", buttons: 0 },
-      cmdOpts,
+    await this.dispatchPointerSequence(
+      conn,
+      sessionId,
+      {
+        x: box.x,
+        y: box.y,
+        left: box.left,
+        top: box.top,
+        width: box.width,
+        height: box.height,
+      },
+      kind,
+      opts,
     );
-    if (kind === "hover") {
-      return {
-        matchedLocator: box.matchedLocator,
-        stableLocators: box.stableLocators,
-        tagName: box.tagName,
-      };
-    }
-
-    const clicks = kind === "dblclick" ? 2 : 1;
-    for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
-      await conn.send(
-        "Input.dispatchMouseEvent",
-        { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount },
-        cmdOpts,
-      );
-      await conn.send(
-        "Input.dispatchMouseEvent",
-        { type: "mouseReleased", x: box.x, y: box.y, button: "left", buttons: 0, clickCount },
-        cmdOpts,
-      );
-    }
     return {
       matchedLocator: box.matchedLocator,
       stableLocators: box.stableLocators,
@@ -2582,13 +2805,17 @@ export class BrowserCdpHotChannelPool {
     sessionId: string,
     ref: string,
     kind: "click" | "dblclick" | "hover",
-    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+    opts: { inputMode?: BrowserInputMode; signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<CdpPointerActionResult> {
     const box = await this.callOnRefNode<{
       ok: boolean;
       stale?: boolean;
       x?: number;
       y?: number;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
       stableLocators?: string[];
       tagName?: string;
       reason?: string;
@@ -2613,6 +2840,10 @@ export class BrowserCdpHotChannelPool {
           ok: true,
           x: rect.left + rect.width / 2,
           y: rect.top + rect.height / 2,
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
           stableLocators: __stable(el),
           tagName: (el.tagName || "").toLowerCase(),
         };
@@ -2626,28 +2857,20 @@ export class BrowserCdpHotChannelPool {
       throw new CdpFallbackError(`${box?.reason || "Stale ref"}: ${ref}`);
     }
 
-    const cmdOpts = { sessionId, signal: opts.signal, timeoutMs: opts.timeoutMs };
-    await conn.send(
-      "Input.dispatchMouseEvent",
-      { type: "mouseMoved", x: box.x, y: box.y, button: "none", buttons: 0 },
-      cmdOpts,
+    await this.dispatchPointerSequence(
+      conn,
+      sessionId,
+      {
+        x: box.x,
+        y: box.y,
+        left: box.left,
+        top: box.top,
+        width: box.width,
+        height: box.height,
+      },
+      kind,
+      opts,
     );
-    if (kind === "hover") {
-      return { matchedLocator: ref, stableLocators: box.stableLocators, tagName: box.tagName };
-    }
-    const clicks = kind === "dblclick" ? 2 : 1;
-    for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
-      await conn.send(
-        "Input.dispatchMouseEvent",
-        { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount },
-        cmdOpts,
-      );
-      await conn.send(
-        "Input.dispatchMouseEvent",
-        { type: "mouseReleased", x: box.x, y: box.y, button: "left", buttons: 0, clickCount },
-        cmdOpts,
-      );
-    }
     return { matchedLocator: ref, stableLocators: box.stableLocators, tagName: box.tagName };
   }
 

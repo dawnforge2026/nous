@@ -279,6 +279,7 @@ import {
   type UpdateRelayPeerParams,
   type ResolveBrowserTakeoverParams,
   type ResolveBrowserTakeoverResult,
+  type UpdateBrowserTakeoverHandoffParams,
   type RolloverAssessment,
   type SessionLifecycleEvent,
   type SessionMetricsUpdatedNotification,
@@ -2015,6 +2016,13 @@ export class CoreOrchestrator {
 
   public markBrowserTakeoverInProgress(takeoverId: string): BrowserTakeoverRecord | null {
     return this.browserTakeovers.markBrowserTakeoverInProgress(takeoverId);
+  }
+
+  public updateBrowserTakeoverHandoff(
+    takeoverId: string,
+    patch: UpdateBrowserTakeoverHandoffParams,
+  ): BrowserTakeoverRecord | null {
+    return this.browserTakeovers.updateBrowserTakeoverHandoff(takeoverId, patch);
   }
 
   public resolveBrowserTakeover(

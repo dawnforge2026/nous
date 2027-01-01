@@ -22,6 +22,7 @@ import {
   type NodeSummary,
 } from "../../lib/api.js";
 import {
+  getBrowserLaunchModeMeta,
   getTakeoverStatusMeta,
   normalizeBrowserNavigateUrl,
 } from "../../lib/browser-takeover-ux.js";
@@ -369,6 +370,10 @@ export function BrowserSidebarPanel({
             const checkedAt = p.lastSsoHealth?.checkedAt ?? p.meta?.lastCheckedAt ?? null;
             const isSelected = p.profileId === profileId.trim();
             const statusBadge = getProfileSsoStatusBadge(ssoStatus);
+            const launchModeMeta =
+              p.launchMode === "headed" || p.launchMode === "attach"
+                ? getBrowserLaunchModeMeta(p.launchMode)
+                : null;
 
             return (
               <div
@@ -397,8 +402,15 @@ export function BrowserSidebarPanel({
                   >
                     {p.profileId}
                   </span>
-                  <span className={`ui-badge ${statusBadge.cls}`.trim()}>
-                    {statusBadge.label}
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    {launchModeMeta && (
+                      <span className={`ui-badge ${launchModeMeta.badgeClass}`.trim()}>
+                        {launchModeMeta.label}
+                      </span>
+                    )}
+                    <span className={`ui-badge ${statusBadge.cls}`.trim()}>
+                      {statusBadge.label}
+                    </span>
                   </span>
                 </div>
 

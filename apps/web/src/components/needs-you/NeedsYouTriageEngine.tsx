@@ -1098,6 +1098,7 @@ export function NeedsYouTriageEngine({
                       <BrowserTakeoverCard
                         hubUrl={hubUrl}
                         takeover={toTakeoverCardItem(item)}
+                        liveTakeover={item}
                         nodeLabel={nodeLabel}
                         cancelling={actions.busyId === `takeover:${item.id}`}
                         onTakeover={(params) => {
@@ -1105,6 +1106,7 @@ export function NeedsYouTriageEngine({
                           onOpenBrowserTakeover?.(params);
                         }}
                         onCancel={(id) => void actions.handleCancelTakeover(id)}
+                        onCompleted={() => onRefresh?.()}
                       />
                     </div>
                   );

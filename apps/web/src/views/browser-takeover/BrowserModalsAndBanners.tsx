@@ -26,7 +26,10 @@ import {
   type NodeDoctorSyncResult,
   type NodeSummary,
 } from "../../lib/api.js";
-import { getBrowserInstallCliCommand } from "../../lib/browser-takeover-ux.js";
+import {
+  getBrowserInstallCliCommand,
+  getBrowserLaunchModeMeta,
+} from "../../lib/browser-takeover-ux.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
 import { useConfirm } from "../../components/ConfirmDialog.js";
 import type { ActiveBotLeaseInfo } from "./helpers.js";
@@ -415,6 +418,7 @@ export function BrowserContextBanners({
   statusMsg,
   ssoHealth,
 }: BrowserContextBannersProps) {
+  const activeTakeoverLaunchModeMeta = getBrowserLaunchModeMeta(activeTakeover?.launchMode);
   return (
     <>
       {activeTakeover ? (
@@ -431,6 +435,11 @@ export function BrowserContextBanners({
                 <span>{activeTakeoverBotName}</span>
               </span>
               <span className="ui-badge mono">{activeTakeover.profileId}</span>
+              {activeTakeoverLaunchModeMeta && (
+                <span className={`ui-badge ${activeTakeoverLaunchModeMeta.badgeClass}`.trim()}>
+                  {activeTakeoverLaunchModeMeta.label}
+                </span>
+              )}
               {onOpenSession && (
                 <button
                   type="button"
@@ -445,6 +454,11 @@ export function BrowserContextBanners({
             <div style={{ fontSize: 12.5, color: "var(--text-primary)", lineHeight: 1.45 }}>
               请求人工登录：{activeTakeover.reason}
             </div>
+            {activeTakeover.handoffKind === "native_window" && activeTakeover.autoResumeOnClear && (
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                在本机浏览器窗口完成验证后，系统将自动检测并恢复 Bot 执行。
+              </div>
+            )}
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

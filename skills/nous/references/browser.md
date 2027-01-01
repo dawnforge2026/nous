@@ -8,12 +8,12 @@ Agents running inside Nous sessions receive 7 native Hub-controlled MCP tools vi
 
 | MCP Tool | Purpose | Security & Lifecycle |
 | :--- | :--- | :--- |
-| `nous_browser_open` | Open a URL in a session-bound tab lease (`nodeId?`, `profileId`, `url`, `allowedDomains?`, `ephemeral?`) and return initial `snapshot -i` + `stateSummary` in 1 Node RPC (`includeInitialSnapshot: true`) | Owner write-capable sessions only (**`read_only` blocked**). Auto-reuses matching session lease; max 5 active leases per session. |
+| `nous_browser_open` | Open a URL in a session-bound tab lease (`nodeId?`, `profileId`, `url`, `allowedDomains?`, `ephemeral?`, `launchMode?`, `inputMode?`, `autoEscalateHeaded?`, `cdpUrl?`) and return initial `snapshot -i` + `stateSummary` (including `stateSummary.challenge` detection) in 1 Node RPC (`includeInitialSnapshot: true`) | Owner write-capable sessions only (**`read_only` blocked**). Auto-reuses matching session lease; max 5 active leases per session. `launchMode: "attach"` forbids `ephemeral: true`, accepts loopback-only `cdpUrl`, and never closes user Chrome. |
 | `nous_browser_act` | Execute any of the 25 structured actions on `leaseId` (defaults to session's most recent lease), including sandboxed Code-Mode `action: "script"` and read-only `action: "extract"`, returning compact `stateSummary` | Owner write-capable sessions only (**`read_only` blocked**). Enforces `lease.sessionId === ctx.sessionId`. **`action: "upload"`** runs directly under `full_access` (asks Owner confirmation under `ask`/`auto_edit`; never exposed inside `script`) while ALWAYS enforcing the non-bypassable hardened credential/path denylist (`.env*`, `Cookies`, `Login Data`, `Local State`, `*.sqlite`, `*.db`, `*.kdbx`, `id_rsa*`, `*.pem`, `~/.nous*`, `.git/`, `realpath` resolution, and optional `allowedRoots` when configured; max 10 files, `<= 50 MiB` each). Fast-fails if lease is paused or profile is locked by human takeover (`PROFILE_IN_HUMAN_TAKEOVER`). |
 | `nous_browser_inspect` | Read-only inspection (`kind`: `snapshot` \| `screenshot` \| `errors` \| `console` \| `network` \| `url`) | Owner write-capable sessions only (**`read_only` blocked**). `screenshot` captures directly over CDP `Page.captureScreenshot` (zero CLI spawn, zero tmpdir; supports `format`, `quality`, `maxWidth`, `crop: { x, y, width, height }`, and progressive `<= 512 KiB` compaction for inline MCP `image` blocks), persists in Hub `ArtifactStore` (24h TTL), and returns compact **`ArtifactRef`** (never raw base64 in JSON). `network` returns safe summaries only (zero headers/cookies/body, URLs redacted). |
 | `nous_browser_sso_probe` | Check SSO cookie health (`healthy` \| `expired` \| `error`) for a profile | Owner write-capable sessions only (**`read_only` blocked**). Redacts sensitive URL query parameters before returning and persists health metadata in `browser_profiles_meta`. |
 | `nous_browser_close` | Release a specific `leaseId` or `closeAll: true` for the caller session | Owner write-capable sessions only (**`read_only` blocked**). Ownership-checked; keeps shared Chrome daemon alive for sibling tabs. |
-| `nous_browser_request_takeover` | Request non-blocking human takeover (`nodeId?`, `profileId`, `leaseId?`, `reason`, `hintUrl?`, `checkUrl?`, `loginUrlPattern?`) for SSO login, 2FA, or CAPTCHA | Owner write-capable sessions only (**`read_only` blocked**). **Never blocks synchronously** — pauses the lease, captures an optional redacted thumbnail (`ArtifactRef`), returns an immediate `async_handoff` receipt, and auto-resumes the Bot once the user hands back. |
+| `nous_browser_request_takeover` | Request non-blocking human takeover (`nodeId?`, `profileId`, `leaseId?`, `reason`, `hintUrl?`, `checkUrl?`, `loginUrlPattern?`, `handoffKind?`, `launchMode?`, `autoResumeOnClear?`) for SSO login, 2FA, or CAPTCHA | Owner write-capable sessions only (**`read_only` blocked**). **Never blocks synchronously** — pauses the lease, captures an optional redacted thumbnail (`ArtifactRef`), focuses the native Chrome window when `handoffKind: "native_window"`, returns an immediate `async_handoff` receipt, and auto-resumes the Bot once the user hands back (or when the challenge clears if `autoResumeOnClear: true`). |
 | `nous_browser_flow` | Manage and execute compiled 0-LLM deterministic `BrowserFlow` specs (`operation`: `list` \| `get` \| `save` \| `compile` \| `run` \| `heal` \| `delete`) stored in the user's private Knowledge repo (`browser-flows/<slug>.json`) | Owner write-capable sessions only (**`read_only` blocked**). Rejects `@eN` refs, `upload`/`eval`/`cdp`/`script`, and any hardcoded secrets (`assertNoSecrets`). Runs deterministically over the loopback CDP hot channel (0 LLM turns, 0 CLI spawns), enforces strict domain intersection + Hard-Stop pause, and returns single-point `needs_heal` payloads on UI drift. |
 
 - **Async Human Takeover Handoff (`nous_browser_request_takeover`)**:
@@ -22,6 +22,13 @@ Agents running inside Nous sessions receive 7 native Hub-controlled MCP tools vi
   3. When the user opens interactive mode, Hub acquires an exclusive `interactiveProfileLock` (auto-released on WS close, `spectate` switch, resolve, or 10m inactivity) so sibling Bots on the same profile fast-fail (`PROFILE_IN_HUMAN_TAKEOVER`) and never hijack input focus while passwords/OTP are typed.
   4. When the user completes login and clicks **Hand Back** (or calls `nous browser takeovers complete <takeoverId>`), Hub resolves the takeover via CAS + generation fencing (`superseded` if rolled back/closed), optionally runs an in-place SSO probe, unpauses (or re-acquires after a Node restart reusing persistent Chrome cookies), and automatically dispatches an idempotent continuation turn (`takeover_resume_<takeoverId>`) to resume the Bot.
 - **Automatic Session Lease Lifecycle**: Leases are bound to `sessionId`, bidirectionally reconciled on `node.register` (`activeBrowserLeases`) across Hub restarts/reconnects, immediately reclaimed on session cancel / archive / delete / rollover, and swept automatically when idle (`> 30m` on Hub skipping open takeovers, `> 35m` fallback on Node).
+- **Launch Modes (`headless` | `headed` | `attach`), Challenge Detection, Hot Escalation & Native-Window Takeover**:
+  - `launchMode`: `headless` (default), `headed` (visible native Chrome window on desktop nodes), or `attach` (attaches to a user's already-running Chrome over loopback CDP).
+  - `inputMode`: `instant` (default), `smooth`, or `human` (human-paced interaction timing).
+  - `stateSummary.challenge`: automatically flags anti-bot/interstitial challenges (`cloudflare_turnstile`, `captcha`, `interstitial`, `waf_block`, `unknown`) with `recommendedLaunchMode` (`headed` | `attach`) and `recommendedHandoffKind` (`native_window` | `canvas_stream`).
+  - **Hot Escalation**: pass `autoEscalateHeaded: true` / `--auto-escalate-headed` on acquire, or call `nous browser escalate` (`POST /api/v1/nodes/:nodeId/browser/profiles/:profileId/escalate`) to upgrade a headless profile to `headed` while preserving cookies/tabs and optionally focusing the native window (`--focus-window`); call `nous browser focus-window` (`POST /api/v1/nodes/:nodeId/browser/profiles/:profileId/focus-window`) to foreground an active headed/attached window and leased tab.
+  - **Native-Window vs Canvas Takeover**: pass `handoffKind: "native_window"` (with optional `autoResumeOnClear: true`) on `nous_browser_request_takeover` or `nous browser takeovers request` when a desktop user should complete SSO/Turnstile/CAPTCHA directly in the real Chrome window; use `handoffKind: "canvas_stream"` for remote/headless Cockpit streaming.
+  - **Attach Safety Invariants**: `attach` mode NEVER allows `ephemeral: true` / `--ephemeral`, enforces **loopback-only** `cdpUrl` (`http://` or `ws://` on `127.0.0.1`, `localhost`, or `::1` with zero embedded credentials), and **never closes or terminates the user's Chrome browser** on lease release or idle sweep (only detaches/closes Bot-owned tabs).
 - **Dual-Instance & Domain Containment**: `--session` names are hashed by `profilesDir` so `work`/`home` instances never collide on Chrome sockets or cookies. Persistent `--profile` mode enforces `http:`/`https:` scheme checks plus pre/post-navigation URL and popup containment (without passing incompatible `--allowed-domains` to `--profile`). Pass `ephemeral: true` / `--ephemeral` for stateless sessions that require strict native `--allowed-domains` containment.
 
 ## CLI Workflow (`nous browser`)
@@ -37,9 +44,11 @@ nous browser tabs close --profile work-sso --target <tabId|label> [--node <nodeI
 nous browser navigate --profile work-sso --action open --url https://app.example.com [--lease <leaseId>] [--node <nodeId>] --json
 nous browser navigate --profile work-sso --action reload [--lease <leaseId>] [--node <nodeId>] --json
 
-# 0c. Manage async human takeovers (list, complete with optional in-place SSO probe, or cancel)
+# 0c. Manage async human takeovers (list, request canvas_stream or native_window handoff, complete with optional in-place SSO probe, or cancel)
 nous browser takeovers list [--status open|all|waiting_human|in_progress|completed|cancelled|expired|superseded] \
   [--session <sessionId>] [--node <nodeId>] [--profile <profileId>] --json
+nous browser takeovers request --session <sessionId> --profile work-sso --reason "Solve verification challenge" \
+  [--node <nodeId>] [--lease <leaseId>] [--handoff-kind native_window] [--launch-mode headed] [--auto-resume-on-clear] --json
 nous browser takeovers complete <takeoverId> [--probe] [--check-url https://app.example.com] \
   [--login-pattern "/login"] [--note "SSO login verified"] --json
 nous browser takeovers cancel <takeoverId> [--reason "No longer needed"] --json
@@ -50,7 +59,17 @@ nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 # 1. Acquire a persistent profile tab lease (shares 1 Chrome safely; --include-initial-snapshot merges snapshot -i into 1 RPC)
 nous browser lease --node <nodeId> --profile work-sso --session <sessionId> --url https://example.com --include-initial-snapshot --json
 
-# 1b. Or acquire a stateless ephemeral lease with strict native --allowed-domains containment
+# 1b. Acquire with headed/human pacing + auto-escalation, or attach to a local loopback Chrome CDP endpoint (never ephemeral; never closes user Chrome)
+nous browser lease --node <nodeId> --profile work-sso --session <sessionId> \
+  --url https://example.com --launch-mode headed --input-mode human --auto-escalate-headed --json
+nous browser lease --node <nodeId> --profile user-chrome --session <sessionId> \
+  --launch-mode attach --cdp-url http://127.0.0.1:9222 --json
+
+# 1c. Hot-escalate a headless profile to headed mode or bring a native browser window to the foreground
+nous browser escalate --profile work-sso [--node <nodeId>] [--lease <leaseId>] [--input-mode human] [--focus-window] --json
+nous browser focus-window --profile work-sso [--node <nodeId>] [--lease <leaseId>] --json
+
+# 1d. Or acquire a stateless ephemeral lease with strict native --allowed-domains containment
 nous browser lease --node <nodeId> --profile scratch --session <sessionId> \
   --url https://docs.example.com --allowed-domains docs.example.com --ephemeral --json
 

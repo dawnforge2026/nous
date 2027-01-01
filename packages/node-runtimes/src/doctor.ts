@@ -43,6 +43,7 @@ import {
   probeDesktopCuaCapabilities,
   resolveDesktopCuaHelperBinary,
 } from "./desktop-cua.js";
+import { hasGraphicalDesktopSession } from "./platform/browser-window.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1060,6 +1061,7 @@ export async function runDoctor(opts: {
       agentBrowser: Boolean(abBin),
       chromiumAvailable: Boolean(chromeBin),
       agentBrowserVersion: extractSemver(abVer),
+      hasGraphicalDesktop: hasGraphicalDesktopSession(),
       desktopCua: desktopCuaCaps,
       osSandbox,
       cow: process.platform === "darwin" ? "apfs" : "none",

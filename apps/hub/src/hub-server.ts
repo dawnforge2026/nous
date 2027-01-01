@@ -894,6 +894,7 @@ export class HubServer {
         onNodeDisconnected: (nodeId, reason) => {
           this.ptyProxy.closeForNode(nodeId, reason);
           this.mobileDeviceRouteTable.invalidateNode(nodeId);
+          services.browser.stopAutoClearPollersForNode(nodeId);
         },
         onPtyOutput: (nodeId, name, data) => this.ptyProxy.deliverOutput(nodeId, name, data),
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
@@ -1209,7 +1210,14 @@ export class HubServer {
       defaultRelayIdentityKeyPath,
     });
     services.workstream = new WorkstreamService(this.ctx);
-    services.browser = new BrowserService(this.ctx);
+    services.browser = new BrowserService(this.ctx, {
+      ...(opts.browserTakeoverAutoClearPollIntervalMs !== undefined
+        ? { autoClearPollIntervalMs: opts.browserTakeoverAutoClearPollIntervalMs }
+        : {}),
+      ...(opts.browserTakeoverAutoClearMaxTtlMs !== undefined
+        ? { autoClearMaxTtlMs: opts.browserTakeoverAutoClearMaxTtlMs }
+        : {}),
+    });
     services.decisions = new DecisionService(this.ctx);
     services.knowledge = new KnowledgeService(this.ctx);
     services.memory = new MemoryService(this.ctx);
@@ -1854,6 +1862,7 @@ export class HubServer {
     }
     getAnomalyService(this.ctx).stop();
     this.ctx.services.lifecycle.stopTimers();
+    this.ctx.services.browser.stopAllAutoClearPollers();
     await this.ctx.services.federation.dispose();
     this.ctx.services.memoryConsolidator.stopGcScheduler();
     this.ctx.services.sleepReflection.stopScheduler();

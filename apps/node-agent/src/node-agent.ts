@@ -73,9 +73,11 @@ import {
   type CanonicalTurnEvent,
   BrowserActionParamsSchema,
   BrowserCloseTabParamsSchema,
+  BrowserEscalateModeParamsSchema,
   BrowserFlowCompileParamsSchema,
   BrowserFlowRunParamsSchema,
   BrowserFocusTabParamsSchema,
+  BrowserFocusWindowParamsSchema,
   BrowserLeaseRequestSchema,
   BrowserListProfilesParamsSchema,
   BrowserListTabsParamsSchema,
@@ -1930,6 +1932,7 @@ export class NodeAgent {
       herdrCore: Boolean(this.pty),
       agentBrowser: agentBrowserAvailable,
       chromiumAvailable: probe?.chromiumAvailable ?? false,
+      hasGraphicalDesktop: this.browser.hasGraphicalDesktop(),
       ...(agentBrowserAvailable && probe?.agentBrowserVersion
         ? { agentBrowserVersion: probe.agentBrowserVersion }
         : {}),
@@ -4050,12 +4053,38 @@ export class NodeAgent {
 
         case "browser.acquire": {
           const parsed = BrowserLeaseRequestSchema.parse(params);
-          if (parsed.includeInitialSnapshot) {
-            const acquired = await this.browser.acquireTabLeaseWithSnapshot(parsed);
-            replyOk(acquired);
-          } else {
-            const lease = await this.browser.acquireTabLease(parsed);
-            replyOk({ lease });
+          try {
+            if (parsed.includeInitialSnapshot) {
+              const acquired = await this.browser.acquireTabLeaseWithSnapshot(parsed);
+              replyOk(acquired);
+            } else {
+              const lease = await this.browser.acquireTabLease(parsed);
+              replyOk({ lease });
+            }
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
+        case "browser.escalate_mode": {
+          const parsed = BrowserEscalateModeParamsSchema.parse(params);
+          try {
+            const result = await this.browser.escalateProfileMode(parsed);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
+        case "browser.focus_window": {
+          const parsed = BrowserFocusWindowParamsSchema.parse(params);
+          try {
+            const result = await this.browser.focusWindow(parsed);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
           }
           return;
         }

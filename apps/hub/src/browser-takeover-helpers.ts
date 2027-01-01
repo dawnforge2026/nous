@@ -4,7 +4,9 @@ import { sanitizeTakeoverUrl } from "@nous/channel-sdk";
 import { redactSecrets } from "@nous/knowledge";
 import {
   AcpWarmPoolDiagnosticsSchema,
+  BrowserLaunchModeSchema,
   BrowserStreamFrameSchema,
+  BrowserTakeoverHandoffKindSchema,
   BrowserTakeoverOriginSchema,
   BrowserTakeoverStatusSchema,
   NodeCapabilitiesSchema,
@@ -22,6 +24,8 @@ import {
 } from "@nous/protocol";
 
 export const DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS = 10 * 60_000;
+export const DEFAULT_BROWSER_TAKEOVER_AUTO_CLEAR_POLL_MS = 2_000;
+export const DEFAULT_BROWSER_TAKEOVER_AUTO_CLEAR_MAX_TTL_MS = 10 * 60_000;
 export const MAX_BROWSER_VIEWERS_PER_PROFILE = 8;
 
 export const BROWSER_TAKEOVER_REQUEST_INSTRUCTION =
@@ -81,6 +85,9 @@ export const CreateBrowserTakeoverRestBodySchema = z.object({
   checkUrl: z.string().url().optional(),
   loginUrlPattern: z.string().max(256).optional(),
   origin: BrowserTakeoverOriginSchema.default("human_interrupt"),
+  handoffKind: BrowserTakeoverHandoffKindSchema.optional(),
+  launchMode: BrowserLaunchModeSchema.optional(),
+  autoResumeOnClear: z.boolean().optional(),
 });
 export type CreateBrowserTakeoverRestBody = z.infer<typeof CreateBrowserTakeoverRestBodySchema>;
 

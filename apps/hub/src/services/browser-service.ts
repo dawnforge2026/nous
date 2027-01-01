@@ -1,13 +1,24 @@
 import { ChannelGateway, sanitizeTakeoverUrl } from "@nous/channel-sdk";
 import { GuardrailError, type NodeRecord } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
+import { detectBrowserChallenge } from "@nous/node-runtimes";
 import {
   BrowserActionParamsSchema,
+  BrowserEscalateModeParamsSchema,
+  BrowserEscalateModeResultSchema,
+  BrowserFocusWindowParamsSchema,
+  BrowserFocusWindowResultSchema,
   BrowserLeaseRequestSchema,
+  BrowserListTabsParamsSchema,
   BrowserSsoHealthSchema,
   BrowserSsoProbeParamsSchema,
   DesktopCuaScreenshotResultSchema,
   type ArtifactRef,
+  type BrowserEscalateModeParams,
+  type BrowserEscalateModeResult,
+  type BrowserFocusWindowParams,
+  type BrowserFocusWindowResult,
+  type BrowserListTabsResult,
   type BrowserSsoHealth,
   type BrowserSsoStatus,
   type BrowserTabLease,
@@ -17,6 +28,8 @@ import {
 import {
   buildTakeoverDeepLinkUrl,
   buildTakeoverResumePrompt,
+  DEFAULT_BROWSER_TAKEOVER_AUTO_CLEAR_MAX_TTL_MS,
+  DEFAULT_BROWSER_TAKEOVER_AUTO_CLEAR_POLL_MS,
   type EnrichedBrowserTakeover,
   type InteractiveProfileLock,
 } from "../browser-takeover-helpers.js";
@@ -28,12 +41,69 @@ import {
 } from "../desktop-cua-helpers.js";
 import {
   BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+  STALE_BROWSER_LEASE_RE,
   unwrapAcquiredBrowserLease,
 } from "../utils/browser-lease-registry.js";
 import { extractBindingChannelMeta } from "../utils/http-helpers.js";
 
+const AUTO_CLEAR_CHALLENGE_URL_RE =
+  /__cf_chl_|challenges\.cloudflare\.com|cdn-cgi\/challenge-platform|captcha-delivery\.com|\/captcha(?:[/?#]|$)/i;
+
+const AUTO_CLEAR_CHALLENGE_TITLE_RE =
+  /just a moment|attention required|verify you are human|access denied|checking your browser|one more step|human verification|security check|bot verification|人机验证|安全验证/i;
+
+interface AutoClearPollerEntry {
+  takeoverId: string;
+  nodeId: string;
+  profileId: string;
+  leaseId?: string;
+  initialHintUrl?: string;
+  initialChallengeUrl?: string;
+  initialChallengeTitle?: string;
+  startedAt: number;
+  deadlineAt: number;
+  timer: NodeJS.Timeout | null;
+  inFlight: boolean;
+  stopped: boolean;
+}
+
+function normalizeUrlForCompare(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const pathname =
+      parsed.pathname.length > 1 && parsed.pathname.endsWith("/")
+        ? parsed.pathname.slice(0, -1)
+        : parsed.pathname;
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}${parsed.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
+export interface BrowserServiceOptions {
+  autoClearPollIntervalMs?: number;
+  autoClearMaxTtlMs?: number;
+}
+
 export class BrowserService implements BrowserServiceFacade {
-  constructor(private readonly ctx: HubContext) {}
+  private readonly autoClearPollIntervalMs: number;
+  private readonly autoClearMaxTtlMs: number;
+  private readonly autoClearPollers = new Map<string, AutoClearPollerEntry>();
+
+  constructor(
+    private readonly ctx: HubContext,
+    opts?: BrowserServiceOptions,
+  ) {
+    this.autoClearPollIntervalMs = Math.max(
+      20,
+      Math.trunc(opts?.autoClearPollIntervalMs ?? DEFAULT_BROWSER_TAKEOVER_AUTO_CLEAR_POLL_MS),
+    );
+    this.autoClearMaxTtlMs = Math.max(
+      100,
+      Math.trunc(opts?.autoClearMaxTtlMs ?? DEFAULT_BROWSER_TAKEOVER_AUTO_CLEAR_MAX_TTL_MS),
+    );
+  }
 
   public getActiveInteractiveProfileLock(
     nodeId: string,
@@ -223,6 +293,14 @@ export class BrowserService implements BrowserServiceFacade {
       if (lock.takeoverId && remainingOpenIds.has(lock.takeoverId)) continue;
       this.ctx.interactiveProfileLocks.delete(key);
       changed = true;
+    }
+
+    for (const [takeoverId, entry] of [...this.autoClearPollers.entries()]) {
+      const tk = this.ctx.orchestrator.getBrowserTakeover(takeoverId);
+      if (tk && tk.sessionId === sessionId && !remainingOpenIds.has(takeoverId)) {
+        this.stopTakeoverAutoClearPoller(entry.takeoverId);
+        changed = true;
+      }
     }
 
     return changed;
@@ -496,6 +574,7 @@ export class BrowserService implements BrowserServiceFacade {
               profileId: rec.profileId,
               sessionId: sess.id,
               ...(targetUrl ? { initialUrl: targetUrl } : {}),
+              ...(rec.launchMode ? { launchMode: rec.launchMode } : {}),
               allowedDomains: [],
             });
             const acquiredRaw = await this.ctx.nodeBridge.callNodeRpc<unknown>(
@@ -518,6 +597,11 @@ export class BrowserService implements BrowserServiceFacade {
                 tabIndex: acquired.tabIndex,
                 targetId: acquired.targetId,
                 url: acquired.url ?? targetUrl,
+                ...(acquired.launchMode ?? rec.launchMode
+                  ? { launchMode: acquired.launchMode ?? rec.launchMode ?? undefined }
+                  : {}),
+                ...(acquired.inputMode ? { inputMode: acquired.inputMode } : {}),
+                ...(acquired.challenge ? { challenge: acquired.challenge } : {}),
               });
               effectiveLeaseId = acquired.leaseId;
               reacquiredLease = true;
@@ -572,6 +656,8 @@ export class BrowserService implements BrowserServiceFacade {
     runSsoProbe?: boolean;
     checkUrl?: string;
     loginUrlPattern?: string;
+    prefetchedResolvedUrl?: string;
+    prefetchedSso?: BrowserSsoHealth;
   }): Promise<{
     ok: true;
     takeover: EnrichedBrowserTakeover;
@@ -579,6 +665,7 @@ export class BrowserService implements BrowserServiceFacade {
     supersededReason?: string;
     sso?: BrowserSsoHealth;
   }> {
+    this.stopTakeoverAutoClearPoller(params.takeoverId);
     const existing = this.ctx.orchestrator.getBrowserTakeover(params.takeoverId);
     if (!existing) {
       throw new GuardrailError("TAKEOVER_NOT_FOUND", `Unknown browser takeover: ${params.takeoverId}`);
@@ -590,9 +677,14 @@ export class BrowserService implements BrowserServiceFacade {
       );
     }
 
-    let resolvedUrl: string | undefined;
-    let ssoStatus: BrowserSsoStatus | undefined;
-    let ssoResult: BrowserSsoHealth | undefined;
+    let resolvedUrl: string | undefined = params.prefetchedResolvedUrl;
+    let ssoStatus: BrowserSsoStatus | undefined = params.prefetchedSso?.status;
+    let ssoResult: BrowserSsoHealth | undefined = params.prefetchedSso;
+    if (!resolvedUrl && params.prefetchedSso?.currentUrl) {
+      resolvedUrl =
+        sanitizeTakeoverUrl(params.prefetchedSso.currentUrl) ??
+        redactSecrets(params.prefetchedSso.currentUrl);
+    }
 
     if (params.decision === "complete" && this.ctx.nodeBridge.isNodeConnected(existing.nodeId)) {
       const profileMeta = this.ctx.orchestrator.getBrowserProfileMeta(
@@ -705,6 +797,7 @@ export class BrowserService implements BrowserServiceFacade {
     const releasedLocks = this.sweepStaleInteractiveProfileLocks(now);
     const expired = this.ctx.orchestrator.expireStaleBrowserTakeovers(now);
     for (const rec of expired) {
+      this.stopTakeoverAutoClearPoller(rec.id);
       this.unpauseLease(rec.leaseId, rec.id, { notifyNode: true });
       this.releaseInteractiveProfileLockForTakeover(rec);
     }
@@ -719,9 +812,382 @@ export class BrowserService implements BrowserServiceFacade {
     };
   }
 
+  public async escalateBrowserProfileMode(
+    nodeId: string,
+    params: BrowserEscalateModeParams,
+  ): Promise<BrowserEscalateModeResult> {
+    const parsedParams = BrowserEscalateModeParamsSchema.parse(params);
+    const rawRes = await this.ctx.nodeBridge.callNodeRpc<unknown>(
+      nodeId,
+      "browser.escalate_mode",
+      parsedParams,
+      { priority: "control", timeoutMs: 45_000 },
+    );
+    const res = BrowserEscalateModeResultSchema.parse(rawRes);
+
+    this.ctx.browserLeases.updateProfileMode(nodeId, parsedParams.profileId, {
+      launchMode: res.launchMode,
+      ...(res.inputMode !== undefined ? { inputMode: res.inputMode } : {}),
+      leaseIds: res.leaseIds,
+      ...(res.leases ? { leases: res.leases } : {}),
+    });
+
+    const openTakeovers = this.ctx.orchestrator.listPendingBrowserTakeovers({
+      nodeId,
+      profileId: parsedParams.profileId,
+    });
+    const escalatedLeaseIdSet = new Set(res.leaseIds);
+    for (const tk of openTakeovers) {
+      if (
+        parsedParams.leaseId &&
+        tk.leaseId &&
+        tk.leaseId !== parsedParams.leaseId &&
+        !escalatedLeaseIdSet.has(tk.leaseId)
+      ) {
+        continue;
+      }
+      const updated = this.ctx.orchestrator.updateBrowserTakeoverHandoff(tk.id, {
+        launchMode: res.launchMode,
+        handoffKind: "native_window",
+      });
+      if (updated) {
+        this.broadcastBrowserTakeoversUpdated("updated", updated);
+        if (updated.autoResumeOnClear) {
+          this.startTakeoverAutoClearPoller(updated);
+        }
+      }
+    }
+
+    return res;
+  }
+
+  public async focusBrowserWindow(
+    nodeId: string,
+    params: BrowserFocusWindowParams,
+  ): Promise<BrowserFocusWindowResult> {
+    const parsedParams = BrowserFocusWindowParamsSchema.parse(params);
+    const rawRes = await this.ctx.nodeBridge.callNodeRpc<unknown>(
+      nodeId,
+      "browser.focus_window",
+      parsedParams,
+      { priority: "control", timeoutMs: 20_000 },
+    );
+    return BrowserFocusWindowResultSchema.parse(rawRes);
+  }
+
+  public startTakeoverAutoClearPoller(takeover: BrowserTakeoverRecord): void {
+    if (!takeover.autoResumeOnClear) return;
+    if (takeover.status !== "waiting_human" && takeover.status !== "in_progress") return;
+    if (this.autoClearPollers.has(takeover.id)) return;
+    if (!takeover.checkUrl && !takeover.leaseId) return;
+
+    const now = Date.now();
+    const maxDeadline = now + this.autoClearMaxTtlMs;
+    const deadlineAt =
+      takeover.expiresAt !== null && takeover.expiresAt !== undefined
+        ? Math.min(maxDeadline, takeover.expiresAt)
+        : maxDeadline;
+    if (deadlineAt <= now) return;
+
+    const trackedLease = takeover.leaseId ? this.ctx.browserLeases.get(takeover.leaseId) : undefined;
+    const entry: AutoClearPollerEntry = {
+      takeoverId: takeover.id,
+      nodeId: takeover.nodeId,
+      profileId: takeover.profileId,
+      ...(takeover.leaseId ? { leaseId: takeover.leaseId } : {}),
+      ...(takeover.hintUrl
+        ? { initialHintUrl: takeover.hintUrl }
+        : trackedLease?.url
+          ? { initialHintUrl: trackedLease.url }
+          : {}),
+      ...(trackedLease?.challenge?.url ? { initialChallengeUrl: trackedLease.challenge.url } : {}),
+      ...(trackedLease?.challenge?.title
+        ? { initialChallengeTitle: trackedLease.challenge.title }
+        : {}),
+      startedAt: now,
+      deadlineAt,
+      timer: null,
+      inFlight: false,
+      stopped: false,
+    };
+
+    this.autoClearPollers.set(takeover.id, entry);
+    this.scheduleNextAutoClearPoll(entry);
+  }
+
+  public stopTakeoverAutoClearPoller(takeoverId: string): void {
+    const entry = this.autoClearPollers.get(takeoverId);
+    if (!entry) return;
+    entry.stopped = true;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    this.autoClearPollers.delete(takeoverId);
+  }
+
+  public stopAutoClearPollersForNode(nodeId: string): void {
+    for (const [id, entry] of [...this.autoClearPollers.entries()]) {
+      if (entry.nodeId === nodeId) {
+        this.stopTakeoverAutoClearPoller(id);
+      }
+    }
+  }
+
+  public stopAutoClearPollersForLease(leaseId: string): void {
+    for (const [id, entry] of [...this.autoClearPollers.entries()]) {
+      if (entry.leaseId === leaseId) {
+        this.stopTakeoverAutoClearPoller(id);
+      }
+    }
+  }
+
+  public stopAllAutoClearPollers(): void {
+    for (const id of [...this.autoClearPollers.keys()]) {
+      this.stopTakeoverAutoClearPoller(id);
+    }
+  }
+
+  private scheduleNextAutoClearPoll(entry: AutoClearPollerEntry): void {
+    if (entry.stopped) return;
+    const remainingMs = entry.deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      this.stopTakeoverAutoClearPoller(entry.takeoverId);
+      return;
+    }
+    const delayMs = Math.min(this.autoClearPollIntervalMs, remainingMs);
+    const timer = setTimeout(() => {
+      entry.timer = null;
+      void this.runAutoClearPollTick(entry);
+    }, delayMs);
+    timer.unref?.();
+    entry.timer = timer;
+  }
+
+  private async runAutoClearPollTick(entry: AutoClearPollerEntry): Promise<void> {
+    if (entry.stopped || entry.inFlight) return;
+    if (Date.now() >= entry.deadlineAt) {
+      this.stopTakeoverAutoClearPoller(entry.takeoverId);
+      return;
+    }
+
+    const current = this.ctx.orchestrator.getBrowserTakeover(entry.takeoverId);
+    if (!current || (current.status !== "waiting_human" && current.status !== "in_progress")) {
+      this.stopTakeoverAutoClearPoller(entry.takeoverId);
+      return;
+    }
+    if (!this.ctx.nodeBridge.isNodeConnected(current.nodeId)) {
+      this.stopTakeoverAutoClearPoller(entry.takeoverId);
+      return;
+    }
+    if (current.leaseId && !this.ctx.browserLeases.get(current.leaseId)) {
+      this.stopTakeoverAutoClearPoller(entry.takeoverId);
+      return;
+    }
+
+    entry.inFlight = true;
+    try {
+      // Branch A: Explicit `checkUrl` configured -> strictly rely on `browser.sso_probe` returning `healthy`
+      if (current.checkUrl) {
+        const probeParams = BrowserSsoProbeParamsSchema.parse({
+          profileId: current.profileId,
+          checkUrl: current.checkUrl,
+          ...(current.loginUrlPattern ? { loginUrlPattern: current.loginUrlPattern } : {}),
+          ...(current.leaseId ? { leaseId: current.leaseId } : {}),
+        });
+        try {
+          const rawProbe = await this.ctx.nodeBridge.callNodeRpc<unknown>(
+            current.nodeId,
+            "browser.sso_probe",
+            probeParams,
+            { timeoutMs: 15_000 },
+          );
+          if (entry.stopped) return;
+          const health = this.persistSsoProbeMeta(current.nodeId, current.profileId, rawProbe, {
+            checkUrl: current.checkUrl,
+            ...(current.loginUrlPattern ? { loginUrlPattern: current.loginUrlPattern } : {}),
+          });
+          if (health?.status === "healthy") {
+            this.stopTakeoverAutoClearPoller(entry.takeoverId);
+            await this.completeOrCancelBrowserTakeover({
+              takeoverId: entry.takeoverId,
+              decision: "complete",
+              resolvedBy: "system:auto_clear",
+              note: "Browser challenge/login cleared automatically (SSO probe healthy)",
+              runSsoProbe: false,
+              prefetchedSso: health,
+            }).catch(() => undefined);
+            return;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (STALE_BROWSER_LEASE_RE.test(msg)) {
+            this.stopTakeoverAutoClearPoller(entry.takeoverId);
+            return;
+          }
+        }
+        return;
+      }
+
+      // Branch B: No `checkUrl`, but `leaseId` present -> strict live tab + URL + title + transition checks
+      if (!current.leaseId) {
+        this.stopTakeoverAutoClearPoller(entry.takeoverId);
+        return;
+      }
+
+      const trackedLease = this.ctx.browserLeases.get(current.leaseId);
+      let liveUrl = "";
+      let liveTitle = "";
+      let tabVerified = false;
+
+      try {
+        const tabsRes = await this.ctx.nodeBridge.callNodeRpc<BrowserListTabsResult>(
+          current.nodeId,
+          "browser.list_tabs",
+          BrowserListTabsParamsSchema.parse({ profileId: current.profileId }),
+          { timeoutMs: 10_000 },
+        );
+        if (entry.stopped) return;
+        if (tabsRes && typeof tabsRes === "object" && Array.isArray(tabsRes.tabs)) {
+          if (tabsRes.daemonRunning === false) {
+            return;
+          }
+          const matchedTab =
+            tabsRes.tabs.find((t) => t.leaseId === current.leaseId) ??
+            (trackedLease?.targetId
+              ? tabsRes.tabs.find((t) => t.targetId === trackedLease.targetId)
+              : undefined);
+          if (!matchedTab) {
+            // Tab no longer exists; never auto-complete
+            return;
+          }
+          tabVerified = true;
+          liveUrl = typeof matchedTab.url === "string" ? matchedTab.url.trim() : "";
+          liveTitle = typeof matchedTab.title === "string" ? matchedTab.title.trim() : "";
+        }
+      } catch {
+        // Fallback to get_url below when list_tabs is unavailable
+      }
+
+      if (!tabVerified) {
+        try {
+          const urlRes = await this.ctx.nodeBridge.callNodeRpc<{
+            output?: unknown;
+            url?: unknown;
+            title?: unknown;
+            stateSummary?: { currentUrl?: unknown; title?: unknown };
+          }>(
+            current.nodeId,
+            "browser.action",
+            BrowserActionParamsSchema.parse({
+              leaseId: current.leaseId,
+              action: "get_url",
+              observe: false,
+            }),
+            { timeoutMs: 10_000 },
+          );
+          if (entry.stopped) return;
+          const rawUrl =
+            typeof urlRes?.url === "string"
+              ? urlRes.url
+              : typeof urlRes?.stateSummary?.currentUrl === "string"
+                ? urlRes.stateSummary.currentUrl
+                : typeof urlRes?.output === "string"
+                  ? urlRes.output
+                  : "";
+          liveUrl = rawUrl.trim();
+          liveTitle =
+            typeof urlRes?.title === "string"
+              ? urlRes.title.trim()
+              : typeof urlRes?.stateSummary?.title === "string"
+                ? urlRes.stateSummary.title.trim()
+                : "";
+          if (!liveUrl) return;
+          tabVerified = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (STALE_BROWSER_LEASE_RE.test(msg)) {
+            this.stopTakeoverAutoClearPoller(entry.takeoverId);
+          }
+          return;
+        }
+      }
+
+      if (!tabVerified || !liveUrl) return;
+
+      // Guard (b): Must be a valid http(s) URL
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(liveUrl);
+      } catch {
+        return;
+      }
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        return;
+      }
+
+      // Guard (b) & (c): Must NOT match challenge URL markers, loginUrlPattern, challenge titles, or challenge detector
+      const hasChallengeUrl = AUTO_CLEAR_CHALLENGE_URL_RE.test(liveUrl);
+      const hasLoginPattern = Boolean(
+        current.loginUrlPattern &&
+          liveUrl.toLowerCase().includes(current.loginUrlPattern.toLowerCase()),
+      );
+      const hasChallengeTitle = Boolean(liveTitle && AUTO_CLEAR_CHALLENGE_TITLE_RE.test(liveTitle));
+      const detectedChallenge = detectBrowserChallenge({
+        url: liveUrl,
+        ...(liveTitle ? { title: liveTitle } : {}),
+      });
+
+      if (hasChallengeUrl || hasLoginPattern || hasChallengeTitle || detectedChallenge?.detected) {
+        if (!entry.initialChallengeUrl) {
+          entry.initialChallengeUrl = liveUrl;
+        }
+        if (liveTitle) {
+          entry.initialChallengeTitle = liveTitle;
+        }
+        return;
+      }
+
+      // Guard (d): Require observable transition (URL changed from original challenge/hintUrl OR title cleared from challenge title)
+      const baselineUrl = entry.initialChallengeUrl ?? entry.initialHintUrl;
+      const urlChanged = Boolean(
+        baselineUrl && normalizeUrlForCompare(liveUrl) !== normalizeUrlForCompare(baselineUrl),
+      );
+      const titleChangedFromChallenge = Boolean(
+        entry.initialChallengeTitle &&
+          liveTitle &&
+          liveTitle.toLowerCase() !== entry.initialChallengeTitle.trim().toLowerCase(),
+      );
+
+      if (!urlChanged && !titleChangedFromChallenge) {
+        if (!entry.initialHintUrl) {
+          entry.initialHintUrl = liveUrl;
+        }
+        return;
+      }
+
+      this.stopTakeoverAutoClearPoller(entry.takeoverId);
+      const safeResolvedUrl = sanitizeTakeoverUrl(liveUrl) ?? undefined;
+      await this.completeOrCancelBrowserTakeover({
+        takeoverId: entry.takeoverId,
+        decision: "complete",
+        resolvedBy: "system:auto_clear",
+        note: "Browser challenge cleared automatically",
+        runSsoProbe: false,
+        ...(safeResolvedUrl ? { prefetchedResolvedUrl: safeResolvedUrl } : {}),
+      }).catch(() => undefined);
+    } finally {
+      entry.inFlight = false;
+      if (!entry.stopped && this.autoClearPollers.has(entry.takeoverId)) {
+        this.scheduleNextAutoClearPoll(entry);
+      }
+    }
+  }
+
   public reclaimSessionBrowserLeases(sessionId: string): void {
     const removed = this.ctx.browserLeases.deleteBySession(sessionId);
     for (const lease of removed) {
+      this.stopAutoClearPollersForLease(lease.leaseId);
       this.ctx.pausedLeases.delete(lease.leaseId);
       if (this.ctx.nodeBridge.isNodeConnected(lease.nodeId)) {
         void this.ctx.nodeBridge
@@ -760,6 +1226,7 @@ export class BrowserService implements BrowserServiceFacade {
     );
     const reapedIds: string[] = [];
     for (const lease of expired) {
+      this.stopAutoClearPollersForLease(lease.leaseId);
       this.ctx.browserLeases.delete(lease.leaseId);
       this.ctx.pausedLeases.delete(lease.leaseId);
       reapedIds.push(lease.leaseId);
@@ -790,6 +1257,7 @@ export class BrowserService implements BrowserServiceFacade {
     // 1. Drop Hub-side leases for this node that are no longer reported by the node
     for (const hubLease of this.ctx.browserLeases.listByNode(nodeId)) {
       if (!reportedIds.has(hubLease.leaseId)) {
+        this.stopAutoClearPollersForLease(hubLease.leaseId);
         this.ctx.browserLeases.delete(hubLease.leaseId);
         this.ctx.pausedLeases.delete(hubLease.leaseId);
       }
@@ -820,12 +1288,22 @@ export class BrowserService implements BrowserServiceFacade {
           tabIndex: reported.tabIndex,
           targetId: reported.targetId,
           url: reported.url ?? existing?.url,
+          ...(reported.launchMode ?? existing?.launchMode
+            ? { launchMode: reported.launchMode ?? existing?.launchMode }
+            : {}),
+          ...(reported.inputMode ?? existing?.inputMode
+            ? { inputMode: reported.inputMode ?? existing?.inputMode }
+            : {}),
+          ...(reported.challenge ?? existing?.challenge
+            ? { challenge: reported.challenge ?? existing?.challenge }
+            : {}),
         });
         continue;
       }
 
       const sess = this.ctx.orchestrator.getSession(reported.sessionId);
       if (!sess || sess.status === "closed" || sess.archived) {
+        this.stopAutoClearPollersForLease(reported.leaseId);
         this.ctx.browserLeases.delete(reported.leaseId);
         this.ctx.pausedLeases.delete(reported.leaseId);
         void this.ctx.nodeBridge
@@ -855,6 +1333,15 @@ export class BrowserService implements BrowserServiceFacade {
         tabIndex: reported.tabIndex,
         targetId: reported.targetId,
         url: reported.url ?? existing?.url,
+        ...(reported.launchMode ?? existing?.launchMode
+          ? { launchMode: reported.launchMode ?? existing?.launchMode }
+          : {}),
+        ...(reported.inputMode ?? existing?.inputMode
+          ? { inputMode: reported.inputMode ?? existing?.inputMode }
+          : {}),
+        ...(reported.challenge ?? existing?.challenge
+          ? { challenge: reported.challenge ?? existing?.challenge }
+          : {}),
       });
 
       const openTakeover = openTakeoversByLease.get(reported.leaseId);
@@ -875,6 +1362,9 @@ export class BrowserService implements BrowserServiceFacade {
               { priority: "control", timeoutMs: 10_000 },
             )
             .catch(() => undefined);
+        }
+        if (openTakeover.autoResumeOnClear) {
+          this.startTakeoverAutoClearPoller(openTakeover);
         }
       } else if (reported.paused) {
         this.ctx.pausedLeases.delete(reported.leaseId);

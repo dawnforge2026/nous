@@ -35,8 +35,9 @@ import { applyMigrationV44 } from "./migrations/v44-provider-quota-snapshots.js"
 import { applyMigrationV45 } from "./migrations/v45-wakeup-sync-triggers.js";
 import { applyMigrationV46 } from "./migrations/v46-permission-mode.js";
 import { applyMigrationV47 } from "./migrations/v47-relay-peer-scopes.js";
+import { applyMigrationV48 } from "./migrations/v48-browser-takeover-handoff.js";
 
-export const SCHEMA_VERSION = 47;
+export const SCHEMA_VERSION = 48;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -410,7 +411,10 @@ CREATE TABLE IF NOT EXISTS browser_takeovers (
   resume_dispatched_at   INTEGER,
   created_at             INTEGER NOT NULL,
   updated_at             INTEGER NOT NULL,
-  expires_at             INTEGER
+  expires_at             INTEGER,
+  handoff_kind           TEXT NOT NULL DEFAULT 'canvas_stream',
+  launch_mode            TEXT,
+  auto_resume_on_clear   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_browser_takeovers_status_created ON browser_takeovers(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_browser_takeovers_session_status ON browser_takeovers(session_id, status);
@@ -962,6 +966,8 @@ export class CoreDatabase {
     if (prevSchemaVersion < 46) applyMigrationV46(this.db);
     // Idempotent v47 migration: relay_peers.scopes_json for opt-in E2EE relay peer scopes
     if (prevSchemaVersion < 47) applyMigrationV47(this.db);
+    // Idempotent v48 migration: browser_takeovers.{handoff_kind,launch_mode,auto_resume_on_clear}
+    if (prevSchemaVersion < 48) applyMigrationV48(this.db);
 
     if (prevSchemaVersion < SCHEMA_VERSION) {
       this.db

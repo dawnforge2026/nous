@@ -10,6 +10,35 @@ import { RecipeInputFieldSchema } from "./recipes.js";
 export const BrowserTabOwnerSchema = z.enum(["bot", "human", "unmanaged"]);
 export type BrowserTabOwner = z.infer<typeof BrowserTabOwnerSchema>;
 
+export const BrowserLaunchModeSchema = z.enum(["headless", "headed", "attach"]);
+export type BrowserLaunchMode = z.infer<typeof BrowserLaunchModeSchema>;
+
+export const BrowserInputModeSchema = z.enum(["instant", "smooth", "human"]);
+export type BrowserInputMode = z.infer<typeof BrowserInputModeSchema>;
+
+export const BrowserTakeoverHandoffKindSchema = z.enum(["canvas_stream", "native_window"]);
+export type BrowserTakeoverHandoffKind = z.infer<typeof BrowserTakeoverHandoffKindSchema>;
+
+export const BrowserChallengeKindSchema = z.enum([
+  "cloudflare_turnstile",
+  "captcha",
+  "interstitial",
+  "waf_block",
+  "unknown",
+]);
+export type BrowserChallengeKind = z.infer<typeof BrowserChallengeKindSchema>;
+
+export const BrowserChallengeInfoSchema = z.object({
+  detected: z.boolean(),
+  kind: BrowserChallengeKindSchema.optional(),
+  url: z.string().optional(),
+  title: z.string().optional(),
+  reason: z.string().optional(),
+  recommendedLaunchMode: z.enum(["headed", "attach"]).optional(),
+  recommendedHandoffKind: BrowserTakeoverHandoffKindSchema.optional(),
+});
+export type BrowserChallengeInfo = z.infer<typeof BrowserChallengeInfoSchema>;
+
 export const BrowserTabLeaseSchema = z.object({
   leaseId: z.string().min(1),
   profileId: z.string().min(1),
@@ -22,6 +51,9 @@ export const BrowserTabLeaseSchema = z.object({
   owner: BrowserTabOwnerSchema.optional(),
   paused: z.boolean().optional(),
   takeoverId: z.string().min(1).nullable().optional(),
+  launchMode: BrowserLaunchModeSchema.optional(),
+  inputMode: BrowserInputModeSchema.optional(),
+  challenge: BrowserChallengeInfoSchema.optional(),
 });
 export type BrowserTabLease = z.infer<typeof BrowserTabLeaseSchema>;
 
@@ -32,6 +64,10 @@ export const BrowserLeaseRequestSchema = z.object({
   allowedDomains: z.array(z.string()).default([]),
   ephemeral: z.boolean().optional(),
   includeInitialSnapshot: z.boolean().optional(),
+  launchMode: BrowserLaunchModeSchema.optional(),
+  inputMode: BrowserInputModeSchema.optional(),
+  autoEscalateHeaded: z.boolean().optional(),
+  cdpUrl: z.string().trim().min(1).max(2048).optional(),
 });
 export type BrowserLeaseRequest = z.infer<typeof BrowserLeaseRequestSchema>;
 
@@ -98,6 +134,9 @@ export const BrowserStateSummarySchema = z.object({
   hotChannelOps: z.number().int().nonnegative().optional(),
   cliFallbackOps: z.number().int().nonnegative().optional(),
   durationMs: z.number().int().nonnegative().optional(),
+  launchMode: BrowserLaunchModeSchema.optional(),
+  inputMode: BrowserInputModeSchema.optional(),
+  challenge: BrowserChallengeInfoSchema.optional(),
 });
 export type BrowserStateSummary = z.infer<typeof BrowserStateSummarySchema>;
 
@@ -266,6 +305,9 @@ export const BrowserTakeoverRecordSchema = z.object({
   createdAt: z.number().int().positive(),
   updatedAt: z.number().int().positive(),
   expiresAt: z.number().int().positive().nullable().optional(),
+  handoffKind: BrowserTakeoverHandoffKindSchema.optional(),
+  launchMode: BrowserLaunchModeSchema.nullable().optional(),
+  autoResumeOnClear: z.boolean().optional(),
   parentSessionId: z.string().min(1).nullable().optional(),
   rootSessionId: z.string().min(1).nullable().optional(),
   workstreamId: z.string().min(1).nullable().optional(),
@@ -282,6 +324,9 @@ export const BrowserTakeoverRequestInputSchema = z.object({
   checkUrl: z.string().url().optional(),
   loginUrlPattern: z.string().max(256).optional(),
   origin: BrowserTakeoverOriginSchema.optional(),
+  handoffKind: BrowserTakeoverHandoffKindSchema.optional(),
+  launchMode: BrowserLaunchModeSchema.optional(),
+  autoResumeOnClear: z.boolean().optional(),
 });
 export type BrowserTakeoverRequestInput = z.infer<typeof BrowserTakeoverRequestInputSchema>;
 
@@ -319,6 +364,8 @@ export const BrowserProfileSummarySchema = z.object({
   lastSsoHealth: BrowserSsoHealthSchema.nullable().optional(),
   meta: BrowserProfileMetaSchema.nullable().optional(),
   leases: z.array(BrowserTabLeaseSchema).optional(),
+  launchMode: BrowserLaunchModeSchema.optional(),
+  hasGraphicalDesktop: z.boolean().optional(),
 });
 export type BrowserProfileSummary = z.infer<typeof BrowserProfileSummarySchema>;
 
@@ -568,6 +615,43 @@ export const BrowserCloseTabParamsSchema = z.object({
   target: z.string().min(1),
 });
 export type BrowserCloseTabParams = z.infer<typeof BrowserCloseTabParamsSchema>;
+
+export const BrowserEscalateModeParamsSchema = z.object({
+  profileId: z.string().min(1),
+  leaseId: z.string().min(1).optional(),
+  targetMode: z.literal("headed").default("headed"),
+  inputMode: BrowserInputModeSchema.optional(),
+  focusWindow: z.boolean().optional(),
+});
+export type BrowserEscalateModeParams = z.infer<typeof BrowserEscalateModeParamsSchema>;
+
+export const BrowserEscalateModeResultSchema = z.object({
+  profileId: z.string().min(1),
+  launchMode: BrowserLaunchModeSchema,
+  inputMode: BrowserInputModeSchema.optional(),
+  escalated: z.boolean(),
+  focused: z.boolean().optional(),
+  leaseIds: z.array(z.string().min(1)),
+  leases: z.array(BrowserTabLeaseSchema).optional(),
+  detail: z.string().optional(),
+});
+export type BrowserEscalateModeResult = z.infer<typeof BrowserEscalateModeResultSchema>;
+
+export const BrowserFocusWindowParamsSchema = z.object({
+  profileId: z.string().min(1),
+  leaseId: z.string().min(1).optional(),
+});
+export type BrowserFocusWindowParams = z.infer<typeof BrowserFocusWindowParamsSchema>;
+
+export const BrowserFocusWindowResultSchema = z.object({
+  profileId: z.string().min(1),
+  leaseId: z.string().min(1).optional(),
+  focused: z.boolean(),
+  tabBroughtToFront: z.boolean().optional(),
+  method: z.string().optional(),
+  detail: z.string().optional(),
+});
+export type BrowserFocusWindowResult = z.infer<typeof BrowserFocusWindowResultSchema>;
 
 export const BrowserNavigateActionSchema = z.enum(["open", "back", "forward", "reload"]);
 export type BrowserNavigateAction = z.infer<typeof BrowserNavigateActionSchema>;
