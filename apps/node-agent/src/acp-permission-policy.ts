@@ -206,39 +206,245 @@ function collectAcpCandidateFilePaths(
   return out;
 }
 
+const MCP_SERVER_METADATA_KEYS = [
+  "server",
+  "serverName",
+  "mcpServer",
+  "mcp_server",
+  "server_name",
+  "mcp_server_name",
+] as const;
+
+const MCP_TOOL_NAME_KEYS = ["tool", "toolName", "tool_name", "name"] as const;
+
+/**
+ * Canonical allowlist of built-in Nous Hub `ControlledToolGateway` MCP tool names
+ * (matching `apps/hub/src/mcp/*.ts`). Used only when an ACP permission request omits
+ * explicit server metadata/prefix so unknown bare `nous_*` tools fail closed.
+ */
+export const KNOWN_NOUS_HUB_MCP_TOOLS: ReadonlySet<string> = new Set([
+  // browser-cua.ts
+  "nous_browser_open",
+  "nous_browser_act",
+  "nous_browser_inspect",
+  "nous_browser_sso_probe",
+  "nous_browser_close",
+  "nous_browser_request_takeover",
+  "nous_browser_flow",
+  // channel-schedule-decision.ts
+  "nous_channel_send",
+  "nous_schedule_wakeup",
+  "nous_schedule_list",
+  "nous_schedule_cancel",
+  "nous_ask_decision",
+  // delegation.ts
+  "nous_bot_delegate",
+  "nous_bot_delegate_batch",
+  "nous_session_send",
+  "nous_external_delegation_track",
+  "nous_federation_list_peers",
+  "nous_federation_delegate",
+  "nous_federation_delegate_batch",
+  // desktop-cua.ts
+  "nous_computer_capabilities",
+  "nous_computer_apps",
+  "nous_computer_windows",
+  "nous_computer_snapshot",
+  "nous_computer_screenshot",
+  "nous_computer_click",
+  "nous_computer_type_text",
+  "nous_computer_press_key",
+  "nous_computer_scroll",
+  "nous_computer_focus",
+  "nous_computer_move_resize",
+  "nous_computer_launch_app",
+  "nous_computer_script",
+  "nous_computer_flow",
+  // knowledge-core.ts
+  "nous_knowledge_search",
+  "nous_knowledge_load_skill",
+  "nous_session_status",
+  "nous_bot_list",
+  "nous_knowledge_propose_draft",
+  // lifecycle.ts
+  "nous_lifecycle_manage",
+  // memory.ts
+  "nous_memory_read",
+  "nous_memory_upsert",
+  "nous_memory_delete",
+  "nous_memory_promote",
+  "nous_state_board_read",
+  "nous_state_board_upsert",
+  "nous_state_board_delete",
+  // mobile-cua.ts
+  "nous_mobile_capabilities",
+  "nous_mobile_devices",
+  "nous_mobile_snapshot",
+  "nous_mobile_screenshot",
+  "nous_mobile_act",
+  "nous_mobile_script",
+  "nous_mobile_flow",
+  // race.ts
+  "nous_race_create",
+  "nous_race_status",
+  "nous_race_followup",
+  "nous_race_winner",
+  // recipes.ts
+  "nous_recipe_list",
+  "nous_recipe_run",
+  "nous_recipe_status",
+  "nous_recipe_cancel",
+  // visual-grounding.ts
+  "nous_cua_ground_visual",
+  // workstream.ts
+  "nous_workstream_get",
+  "nous_workstream_read_doc",
+  "nous_workstream_search",
+  "nous_workstream_create",
+  "nous_workstream_bind_session",
+  "nous_workstream_update_brief",
+  "nous_workstream_write_doc",
+  "nous_workstream_archive",
+  // worktree.ts
+  "nous_worktree_list",
+  "nous_worktree_create",
+  "nous_worktree_remove",
+]);
+
+const MCP_TITLE_LABEL_RE = /^mcp(?:\s+tool)?(?:\s*[:\-]\s*|\s+)/i;
+
+interface ParsedMcpToolCandidate {
+  serverPrefix?: string;
+  bareTool?: string;
+}
+
+function parseMcpToolCandidate(
+  raw: string,
+  opts: { allowTitleDecorations: boolean; permissiveParamField?: boolean },
+): ParsedMcpToolCandidate {
+  let norm = raw.trim();
+  if (!norm) return {};
+
+  if (opts.allowTitleDecorations) {
+    norm = norm.replace(/\s*\(.*\)\s*$/, "").trim();
+    norm = norm.replace(MCP_TITLE_LABEL_RE, "").trim();
+  }
+  if (!norm) return {};
+
+  // 1. Canonical MCP double-underscore prefix: `mcp__<server>__<tool>`
+  const doubleUnderscore = /^mcp__([a-z0-9_.-]+)__([a-z0-9_-]+)$/i.exec(norm);
+  if (doubleUnderscore?.[1]) {
+    return { serverPrefix: doubleUnderscore[1] };
+  }
+
+  // 2. Colon / slash server prefix: `<server>:<tool>` or `<server>/<tool>`
+  const sepQualified = /^([a-z0-9_.-]+)\s*[:/]\s*([a-z0-9_-]+)$/i.exec(norm);
+  if (sepQualified?.[1] && sepQualified[2]) {
+    // For generic `rawInput.name` (which may hold business args like a skill slug `team/my-skill`),
+    // only treat `<left>/<right>` or `<left>:<right>` as an MCP server prefix when `<left>` is
+    // `nous-hub*` or `<right>` targets a `nous_*` tool name.
+    if (
+      !opts.permissiveParamField ||
+      isNousHubMcpServerName(sepQualified[1]) ||
+      /^nous_[a-z0-9_]+$/i.test(sepQualified[2])
+    ) {
+      return { serverPrefix: sepQualified[1] };
+    }
+    return {};
+  }
+
+  // 3. Dot-qualified MCP tool prefix targeting `nous_*`: `<server>.nous_<tool>`
+  const dotQualified = /^([a-z0-9_-]+)\s*\.\s*(nous_[a-z0-9_]+)$/i.exec(norm);
+  if (dotQualified?.[1]) {
+    return { serverPrefix: dotQualified[1] };
+  }
+
+  // 4. Bare tool name (no server prefix)
+  const bare = /^([a-z0-9_-]+)$/i.exec(norm);
+  if (bare?.[1]) {
+    return { bareTool: bare[1].toLowerCase() };
+  }
+
+  return {};
+}
+
 /**
  * Unconditionally exempts tools served by Nous Hub's own `nous-hub` MCP server (governed by Hub
- * `ControlledToolGateway`) while never matching shell commands that mention `nous_*` in arguments.
+ * `ControlledToolGateway`) using a fail-closed provenance model:
+ * 1. Never matches shell commands (`command` / `cmd` / `argv` / `script`).
+ * 2. Fails closed immediately if any explicit server metadata field or server prefix names a non-Hub server.
+ * 3. Bare tool names/titles without server provenance are exempt ONLY if in `KNOWN_NOUS_HUB_MCP_TOOLS`.
  */
 export function isNousHubMcpToolCall(req: AcpPermissionPromptInput): boolean {
   if (hasShellCommandInput(req.rawInput)) return false;
+
   const obj = asRecord(req.rawInput);
+
+  // Step 1: Explicit server metadata check — fail closed immediately on any non-Hub server.
+  let hasVerifiedHubServer = false;
   if (obj) {
-    for (const serverKey of ["server", "serverName", "mcpServer", "mcp_server"]) {
+    for (const serverKey of MCP_SERVER_METADATA_KEYS) {
       const raw = obj[serverKey];
-      if (typeof raw === "string" && isNousHubMcpServerName(raw)) return true;
-    }
-    for (const toolKey of ["tool", "toolName", "tool_name", "name"]) {
-      const raw = obj[toolKey];
       if (typeof raw === "string") {
-        const norm = raw.trim();
-        if (
-          /^(?:mcp__nous[-_]hub(?:[-_][a-z0-9]{4,24})?__)?nous_[a-z0-9_]+$/i.test(norm) ||
-          /^nous[-_]hub(?:[-_][a-z0-9]{4,24})?\s*[:/]\s*nous_[a-z0-9_]+$/i.test(norm)
-        ) {
-          return true;
+        const trimmed = raw.trim();
+        if (trimmed.length > 0) {
+          if (!isNousHubMcpServerName(trimmed)) {
+            return false;
+          }
+          hasVerifiedHubServer = true;
         }
       }
     }
   }
-  const title = req.title.trim();
-  return (
-    /^(?:mcp(?:\s+tool)?\s*[:\s-]+)?(?:nous[-_]hub(?:[-_][a-z0-9]{4,24})?\s*[:/._-]+\s*)?nous_[a-z0-9_]+(?:\s*\(.*\))?$/i.test(
-      title,
-    ) ||
-    /^mcp__nous[-_]hub(?:[-_][a-z0-9]{4,24})?__[a-z0-9_]+$/i.test(title) ||
-    /^nous[-_]hub(?:[-_][a-z0-9]{4,24})?\s*[:/]\s*[a-z0-9_-]+$/i.test(title)
-  );
+
+  // Step 2: Explicit server prefix in rawInput tool keys or req.title — fail closed on non-Hub prefix.
+  let hasVerifiedHubPrefix = false;
+  const bareTools: string[] = [];
+
+  const inspectCandidate = (
+    raw: string,
+    opts: { allowTitleDecorations: boolean; permissiveParamField?: boolean },
+  ): boolean => {
+    const parsed = parseMcpToolCandidate(raw, opts);
+    if (parsed.serverPrefix !== undefined) {
+      if (!isNousHubMcpServerName(parsed.serverPrefix)) {
+        return false;
+      }
+      hasVerifiedHubPrefix = true;
+    } else if (parsed.bareTool !== undefined) {
+      bareTools.push(parsed.bareTool);
+    }
+    return true;
+  };
+
+  if (obj) {
+    for (const toolKey of MCP_TOOL_NAME_KEYS) {
+      const raw = obj[toolKey];
+      if (typeof raw === "string" && raw.trim().length > 0) {
+        if (
+          !inspectCandidate(raw, {
+            allowTitleDecorations: false,
+            permissiveParamField: toolKey === "name",
+          })
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (req.title.trim().length > 0) {
+    if (!inspectCandidate(req.title, { allowTitleDecorations: true })) {
+      return false;
+    }
+  }
+
+  // Step 3: Allow if Hub server provenance is verified, or if a bare tool name is in the canonical allowlist.
+  if (hasVerifiedHubServer || hasVerifiedHubPrefix) {
+    return true;
+  }
+
+  return bareTools.some((tool) => KNOWN_NOUS_HUB_MCP_TOOLS.has(tool));
 }
 
 /** Fail-closed read-only classifier used for `read_only` (L0) and read exemptions in `ask`/`auto_edit`. */

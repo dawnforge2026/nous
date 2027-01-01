@@ -1,9 +1,18 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, posix as pathPosix, resolve, win32 as pathWin32 } from "node:path";
+import { dirname, join, posix as pathPosix, resolve, win32 as pathWin32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DESKTOP_CUA_JSONRPC_ERROR_CODES,
@@ -644,6 +653,7 @@ interface ActiveDaemon {
   socketPath: string | null;
   cleanupSocketPath: boolean;
   cleanupSocketDir: string | null;
+  cleanupTokenFilePath: string | null;
   writer: NodeJS.WritableStream;
   closePromise: Promise<void>;
   transportClosed: boolean;
@@ -684,7 +694,7 @@ export function extractMacOsAppBundlePath(binaryPath: string): string | null {
 export function buildMacOsLaunchServicesSpec(opts: {
   appBundlePath: string;
   socketPath: string;
-  socketToken: string;
+  socketTokenFile: string;
   parentPid?: number;
   openBinaryPath?: string;
   extraArgs?: readonly string[];
@@ -695,8 +705,8 @@ export function buildMacOsLaunchServicesSpec(opts: {
   if (!hasFlag("--socket")) {
     appArgs.push("--socket", opts.socketPath);
   }
-  if (!hasFlag("--token")) {
-    appArgs.push("--token", opts.socketToken);
+  if (!hasFlag("--token-file") && !hasFlag("--token")) {
+    appArgs.push("--token-file", opts.socketTokenFile);
   }
   if (opts.parentPid && opts.parentPid > 0 && !hasFlag("--parent-pid")) {
     appArgs.push("--parent-pid", String(opts.parentPid));
@@ -3443,6 +3453,7 @@ export class DesktopCuaBridge {
       socketPath: null,
       cleanupSocketPath: false,
       cleanupSocketDir: null,
+      cleanupTokenFilePath: null,
       writer: child.stdin,
       closePromise,
       transportClosed: false,
@@ -3550,6 +3561,18 @@ export class DesktopCuaBridge {
       });
 
     let socket: Socket | null = null;
+    let tokenFilePath: string | null = null;
+    const cleanupTokenFile = (): void => {
+      if (!tokenFilePath) return;
+      const target = tokenFilePath;
+      tokenFilePath = null;
+      try {
+        rmSync(target, { force: true });
+      } catch {
+        // ignore ENOENT / best-effort cleanup
+      }
+    };
+
     if (!launchViaOpen || spec.attachExistingSocket) {
       try {
         socket = await tryConnectOnce();
@@ -3577,10 +3600,31 @@ export class DesktopCuaBridge {
       let spawnCommand = spec.command;
       let spawnArgs = spec.args.length > 0 ? spec.args : ["--socket", socketPath];
       if (launchViaOpen && spec.appBundlePath) {
+        const tokenFileName = `helper-${process.pid}-${randomBytes(8).toString("hex")}.token`;
+        tokenFilePath = join(socketDir, tokenFileName);
+        try {
+          writeFileSync(tokenFilePath, `${socketToken!}\n`, {
+            encoding: "utf8",
+            mode: 0o600,
+            flag: "wx",
+          });
+          if (process.platform !== "win32") {
+            chmodSync(tokenFilePath, 0o600);
+          }
+        } catch (err) {
+          cleanupTokenFile();
+          throw new DesktopCuaError(
+            "HELPER_UNAVAILABLE",
+            scrubSensitiveString(
+              `Failed to write Desktop CUA single-use token file: ${err instanceof Error ? err.message : String(err)}`,
+              socketToken,
+            ),
+          );
+        }
         const openSpec = buildMacOsLaunchServicesSpec({
           appBundlePath: spec.appBundlePath,
           socketPath,
-          socketToken: socketToken!,
+          socketTokenFile: tokenFilePath,
           parentPid: process.pid,
           openBinaryPath: this.macOsOpenCommand,
           extraArgs: spec.args,
@@ -3594,10 +3638,12 @@ export class DesktopCuaBridge {
           cwd: tmpdir(),
           shell: false,
           detached: !launchViaOpen && process.platform !== "win32",
+          windowsHide: true,
           stdio: ["ignore", "ignore", "pipe"],
           env: sanitizeSubprocessEnv(process.env),
         });
       } catch (err) {
+        cleanupTokenFile();
         throw new DesktopCuaError(
           "HELPER_UNAVAILABLE",
           scrubSensitiveString(
@@ -3661,6 +3707,7 @@ export class DesktopCuaBridge {
           await killProcessTree(child.pid, 1000);
           await childClosePromise;
         }
+        cleanupTokenFile();
         if (spec.cleanupSocketPath) {
           try {
             rmSync(socketPath, { force: true });
@@ -3694,6 +3741,7 @@ export class DesktopCuaBridge {
         }
       } catch {
         socket.destroy();
+        cleanupTokenFile();
         if (!launchViaOpen && child?.pid && !childClosed) {
           await killProcessTree(child.pid, 1000);
           await childClosePromise;
@@ -3722,6 +3770,7 @@ export class DesktopCuaBridge {
       socketPath,
       cleanupSocketPath: Boolean(spec.cleanupSocketPath),
       cleanupSocketDir: spec.cleanupSocketDir ?? null,
+      cleanupTokenFilePath: tokenFilePath,
       writer: socket,
       closePromise,
       transportClosed: false,
@@ -3798,9 +3847,14 @@ export class DesktopCuaBridge {
           daemon.pid = extractPositivePid(authRaw);
         }
       } catch (err) {
+        cleanupTokenFile();
+        daemon.cleanupTokenFilePath = null;
         await this.stopDaemon(daemon, "Desktop CUA socket auth failed");
         if (err instanceof DesktopCuaError) throw err;
         throw new DesktopCuaError("PERMISSION_DENIED", "Desktop CUA socket authentication failed");
+      } finally {
+        cleanupTokenFile();
+        daemon.cleanupTokenFilePath = null;
       }
     }
 
@@ -4066,6 +4120,15 @@ export class DesktopCuaBridge {
         }
       }
 
+      if (daemon.cleanupTokenFilePath) {
+        const tokenTarget = daemon.cleanupTokenFilePath;
+        daemon.cleanupTokenFilePath = null;
+        try {
+          rmSync(tokenTarget, { force: true });
+        } catch {
+          // ignore ENOENT
+        }
+      }
       if (daemon.cleanupSocketPath && daemon.socketPath) {
         try {
           rmSync(daemon.socketPath, { force: true });

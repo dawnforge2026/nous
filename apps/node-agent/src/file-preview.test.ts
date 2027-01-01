@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -629,5 +629,78 @@ describe("@nous/node-agent Wave B1: file-preview & open_external security and ki
       { headers: authHeaders },
     );
     expect(readEscapeRes.status).toBe(400);
+  });
+
+  it("strips Hub, IM, Git, and LLM secrets from defaultSpawnDetached child env in openFileExternally", async () => {
+    const base = makeDir("spawn-env-isolation");
+    const outFile = join(base, "child-env.json");
+    const tmpOutFile = join(base, "child-env.json.tmp");
+    const probeScript = join(base, "dump-env.mjs");
+    writeFileSync(
+      probeScript,
+      [
+        'import { renameSync, writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(tmpOutFile)}, JSON.stringify(process.env), "utf-8");`,
+        `renameSync(${JSON.stringify(tmpOutFile)}, ${JSON.stringify(outFile)});`,
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const injectedVars: Record<string, string> = {
+      FEISHU_APP_SECRET: "synthetic-feishu-secret-val",
+      TELEGRAM_BOT_TOKEN: "synthetic-telegram-token-val",
+      GITHUB_TOKEN: "synthetic-github-token-val",
+      NOUS_API_TOKEN: "synthetic-nous-api-token-val",
+      NOUS_HUB_TOKEN: "synthetic-nous-hub-token-val",
+      ANTHROPIC_API_KEY: "synthetic-anthropic-key-val",
+      OPENAI_API_KEY: "synthetic-openai-key-val",
+      NOUS_FILE_PREVIEW_SAFE_MARKER: "safe-marker-preserved",
+    };
+
+    const previousValues = new Map<string, string | undefined>();
+    for (const [k, v] of Object.entries(injectedVars)) {
+      previousValues.set(k, process.env[k]);
+      process.env[k] = v;
+    }
+
+    try {
+      // Exercise the real `defaultSpawnDetached` (no custom spawnDetached override)
+      const res = await openFileExternally(
+        { path: probeScript, app: "vscode" },
+        {
+          allowedRoots: [base],
+          platform: "linux",
+          env: { DISPLAY: ":0" },
+          isVirtualXvfbDisplay: () => false,
+          findExecutable: () => process.execPath,
+        },
+      );
+      expect(res.ok).toBe(true);
+      expect(res.opened).toBe(true);
+
+      const deadline = Date.now() + 5_000;
+      while (!existsSync(outFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(existsSync(outFile)).toBe(true);
+
+      const childEnv = JSON.parse(readFileSync(outFile, "utf-8")) as Record<string, string | undefined>;
+      expect(childEnv.FEISHU_APP_SECRET).toBeUndefined();
+      expect(childEnv.TELEGRAM_BOT_TOKEN).toBeUndefined();
+      expect(childEnv.GITHUB_TOKEN).toBeUndefined();
+      expect(childEnv.NOUS_API_TOKEN).toBeUndefined();
+      expect(childEnv.NOUS_HUB_TOKEN).toBeUndefined();
+      expect(childEnv.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(childEnv.OPENAI_API_KEY).toBeUndefined();
+      expect(childEnv.NOUS_FILE_PREVIEW_SAFE_MARKER).toBe("safe-marker-preserved");
+    } finally {
+      for (const [k, prev] of previousValues.entries()) {
+        if (prev === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = prev;
+        }
+      }
+    }
   });
 });

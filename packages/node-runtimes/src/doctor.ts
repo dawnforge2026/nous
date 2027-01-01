@@ -161,7 +161,9 @@ async function probeVersion(bin: string, args: string[] = ["--version"]): Promis
       {
         timeout: 6000,
         shell: false,
+        windowsHide: true,
         env: sanitizeSubprocessEnv(process.env, {
+          ...resolved.extraEnv,
           AGENT_BROWSER_NO_VERSION_CHECK: "1",
           PI_SKIP_VERSION_CHECK: "1",
         }),
@@ -1156,7 +1158,12 @@ export async function syncManifestDependencies(
         if (fileName.endsWith(".tar.gz") || fileName.endsWith(".tgz")) {
           const extractDir = join(scratch, "extract");
           mkdirSync(extractDir, { recursive: true });
-          await execFileAsync("tar", ["-xzf", downloadPath, "-C", extractDir], { timeout: 30_000 });
+          await execFileAsync("tar", ["-xzf", downloadPath, "-C", extractDir], {
+            timeout: 30_000,
+            shell: false,
+            windowsHide: true,
+            env: sanitizeSubprocessEnv(process.env),
+          });
           for (const f of findExtractedFiles(extractDir).filter(isInstallableArchiveBinary)) {
             const dest = join(installBinDir, basename(f));
             copyFileSync(f, dest);
@@ -1174,10 +1181,20 @@ export async function syncManifestDependencies(
                 "-Command",
                 `Expand-Archive -Path '${downloadPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
               ],
-              { timeout: 30_000 },
+              {
+                timeout: 30_000,
+                shell: false,
+                windowsHide: true,
+                env: sanitizeSubprocessEnv(process.env),
+              },
             );
           } else {
-            await execFileAsync("unzip", ["-o", downloadPath, "-d", extractDir], { timeout: 30_000 });
+            await execFileAsync("unzip", ["-o", downloadPath, "-d", extractDir], {
+              timeout: 30_000,
+              shell: false,
+              windowsHide: true,
+              env: sanitizeSubprocessEnv(process.env),
+            });
           }
           for (const f of findExtractedFiles(extractDir).filter(isInstallableArchiveBinary)) {
             const dest = join(installBinDir, basename(f));
@@ -1282,7 +1299,8 @@ export async function syncManifestDependencies(
         {
           timeout: 120_000,
           shell: false,
-          env: sanitizeSubprocessEnv(process.env),
+          windowsHide: true,
+          env: sanitizeSubprocessEnv(process.env, unwrappedNpm.extraEnv),
         },
       );
       actions.push({

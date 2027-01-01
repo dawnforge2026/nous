@@ -153,6 +153,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     profileCfg,
     credentials,
     artifactBridge,
+    { getNonOwnerMode: () => hub.channels.getNonOwnerMode() },
   );
   for (const adapter of adapters) {
     hub.registerChannel(adapter, { defaultBotId: defaultBots[adapter.id] });

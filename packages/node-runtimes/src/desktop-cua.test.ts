@@ -2,6 +2,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -73,7 +74,7 @@ function readTrace(tracePath: string): HelperTraceEntry[] {
  */
 function createMockHelperScript(dir: string): string {
   const scriptPath = join(dir, "mock-cua-helper.mjs");
-  const script = `import { appendFileSync, chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
+  const script = `import { appendFileSync, chmodSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 
 const args = process.argv.slice(2);
@@ -86,7 +87,20 @@ const hasFlag = (flag) => args.includes(flag);
 const fixturePath = getArg("--fixture");
 const tracePath = getArg("--trace");
 const socketPath = getArg("--socket");
-const expectToken = getArg("--expect-token") || getArg("--token");
+const tokenFilePath = getArg("--token-file");
+let tokenFileMode;
+let expectToken = getArg("--expect-token");
+if (!expectToken && tokenFilePath) {
+  try {
+    tokenFileMode = statSync(tokenFilePath).mode & 0o777;
+    expectToken = readFileSync(tokenFilePath, "utf8").trim();
+  } finally {
+    try { rmSync(tokenFilePath, { force: true }); } catch {}
+  }
+}
+if (!expectToken) {
+  expectToken = getArg("--token");
+}
 const crashImmediately = hasFlag("--crash-immediately");
 const hangShutdown = hasFlag("--hang-shutdown");
 const probeMode = hasFlag("--probe");
@@ -1482,7 +1496,7 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     const spec = buildMacOsLaunchServicesSpec({
       appBundlePath: "/Users/example/.nous/tools/NousCuaHelper.app",
       socketPath: "/tmp/nous-cua-abc123/cua.sock",
-      socketToken: "tok_secret_123",
+      socketTokenFile: "/tmp/nous-cua-abc123/helper-4242.token",
       parentPid: 4242,
     });
     expect(spec).toEqual({
@@ -1496,12 +1510,13 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
         "--args",
         "--socket",
         "/tmp/nous-cua-abc123/cua.sock",
-        "--token",
-        "tok_secret_123",
+        "--token-file",
+        "/tmp/nous-cua-abc123/helper-4242.token",
         "--parent-pid",
         "4242",
       ],
     });
+    expect(spec.args).not.toContain("--token");
   });
 
   it("launches macOS .app bundles via LaunchServices socket transport (both daemon & probe), captures helper PID, scrubs tokens, and cleans up without orphans", async () => {
@@ -1529,12 +1544,15 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     const mockOpenJs = join(dir, "mock-open.mjs");
     writeFileSync(
       mockOpenJs,
-      `import { appendFileSync } from "node:fs";
+      `import { appendFileSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 
 const argv = process.argv.slice(2);
-appendFileSync(${JSON.stringify(openLogPath)}, JSON.stringify({ pid: process.pid, argv }) + "\\n");
+const tfIdx = argv.indexOf("--token-file");
+const tokenFilePath = tfIdx >= 0 ? argv[tfIdx + 1] : null;
+const tokenFileMode = tokenFilePath ? statSync(tokenFilePath).mode & 0o777 : null;
+appendFileSync(${JSON.stringify(openLogPath)}, JSON.stringify({ pid: process.pid, argv, tokenFilePath, tokenFileMode }) + "\\n");
 
 const aIdx = argv.indexOf("-a");
 const argsIdx = argv.indexOf("--args");
@@ -1575,12 +1593,24 @@ process.exit(0);
     const probeOpenLogs = readFileSync(openLogPath, "utf8")
       .trim()
       .split("\n")
-      .map((l) => JSON.parse(l) as { pid: number; argv: string[] });
+      .map(
+        (l) =>
+          JSON.parse(l) as {
+            pid: number;
+            argv: string[];
+            tokenFilePath: string | null;
+            tokenFileMode: number | null;
+          },
+      );
     expect(probeOpenLogs).toHaveLength(1);
     expect(probeOpenLogs[0]!.argv.slice(0, 5)).toEqual(["-g", "-n", "-a", appBundlePath, "--args"]);
     expect(probeOpenLogs[0]!.argv).toContain("--socket");
-    expect(probeOpenLogs[0]!.argv).toContain("--token");
+    expect(probeOpenLogs[0]!.argv).toContain("--token-file");
+    expect(probeOpenLogs[0]!.argv).not.toContain("--token");
     expect(probeOpenLogs[0]!.argv).toContain("--parent-pid");
+    expect(probeOpenLogs[0]!.tokenFileMode).toBe(0o600);
+    expect(probeOpenLogs[0]!.tokenFilePath).toBeTruthy();
+    expect(existsSync(probeOpenLogs[0]!.tokenFilePath!)).toBe(false);
 
     const afterProbeTrace = readTrace(tracePath);
     const probeHelperPid = afterProbeTrace[0]?.pid;
@@ -1635,21 +1665,23 @@ process.exit(0);
       expect(existsSync(resolvedFallbackDir)).toBe(false);
     }
 
-    // 3. Failing LaunchServices launcher that echoes `--token` on stderr MUST scrub the token from errors!
+    // 3. Failing LaunchServices launcher never sees raw token in argv and cleans up single-use token file!
     const failingOpenPath = join(dir, "mock-open-fail.sh");
+    const failArgvPath = join(dir, "fail-open-argv.txt");
     writeFileSync(
       failingOpenPath,
-      `#!/usr/bin/env bash\necho "LSOpenURLsWithRole failed args: $*" >&2\nexit 1\n`,
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" > "${failArgvPath}"\necho "LSOpenURLsWithRole failed args: $*" >&2\nexit 1\n`,
       "utf8",
     );
     chmodSync(failingOpenPath, 0o755);
 
+    const failSocketDir = join(dir, "fail-sock-dir");
     const failBridge = new DesktopCuaBridge({
       policy: { enabled: true, mode: "allowlist_with_l2" },
       platform: "darwin",
       helperCommand: {
         command: bundleExePath,
-        socketPath: join(dir, "fail.sock"),
+        socketPath: join(failSocketDir, "fail.sock"),
         socketToken: "tok_never_leak_launchservices_999",
       },
       macOsOpenCommand: failingOpenPath,
@@ -1665,6 +1697,62 @@ process.exit(0);
     expect(failErr).toBeInstanceOf(DesktopCuaError);
     expect((failErr as DesktopCuaError).code).toBe("HELPER_UNAVAILABLE");
     expect((failErr as DesktopCuaError).message).not.toContain("tok_never_leak_launchservices_999");
+    const recordedFailArgv = readFileSync(failArgvPath, "utf8");
+    expect(recordedFailArgv).toContain("--token-file");
+    expect(recordedFailArgv).not.toContain("--token ");
+    expect(recordedFailArgv).not.toContain("tok_never_leak_launchservices_999");
+    expect(readdirSync(failSocketDir).filter((f) => f.endsWith(".token"))).toEqual([]);
+
+    // 3b. Auth failure where helper leaves token file untouched -> DesktopCuaBridge still cleans it up!
+    const authFailDir = join(dir, "auth-fail-sock-dir");
+    const authRejectHelperJs = join(dir, "auth-reject-helper.mjs");
+    const authRejectBundlePath = join(dir, "AuthRejectHelper.app");
+    const authRejectExePath = join(authRejectBundlePath, "Contents", "MacOS", "nous-cua-macos");
+    mkdirSync(dirname(authRejectExePath), { recursive: true });
+    writeFileSync(
+      authRejectHelperJs,
+      `import { createServer } from "node:net";
+import { rmSync } from "node:fs";
+const argv = process.argv.slice(2);
+const sockPath = argv[argv.indexOf("--socket") + 1];
+try { rmSync(sockPath, { force: true }); } catch {}
+const server = createServer((sock) => {
+  let buf = "";
+  sock.setEncoding("utf8");
+  sock.on("data", (chunk) => {
+    buf += chunk;
+    if (buf.includes("\\n")) {
+      const req = JSON.parse(buf.trim());
+      sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32001, message: "bad token" } }) + "\\n");
+      sock.end();
+      server.close(() => process.exit(0));
+    }
+  });
+});
+server.listen(sockPath);
+`,
+      "utf8",
+    );
+    writeFileSync(
+      authRejectExePath,
+      `#!/usr/bin/env bash\nexec "${process.execPath}" "${authRejectHelperJs}" "$@"\n`,
+      "utf8",
+    );
+    chmodSync(authRejectExePath, 0o755);
+
+    const authFailBridge = new DesktopCuaBridge({
+      policy: { enabled: true, mode: "allowlist_with_l2" },
+      platform: "darwin",
+      helperCommand: {
+        command: authRejectExePath,
+        socketPath: join(authFailDir, "auth-fail.sock"),
+        socketToken: "tok_auth_fail_cleanup_777",
+      },
+      macOsOpenCommand: mockOpenPath,
+    });
+    activeBridges.push(authFailBridge);
+    await expect(authFailBridge.apps()).rejects.toThrow(/bad token|authentication failed/i);
+    expect(readdirSync(authFailDir).filter((f) => f.endsWith(".token"))).toEqual([]);
 
     // 4. Bare non-bundle executable on darwin falls back to direct stdio/probe spawn without invoking `open`
     const bareBin = join(dir, "nous-cua-macos");
@@ -1704,10 +1792,21 @@ process.exit(0);
       wedgingHelperJs,
       `
 import { createServer } from "node:net";
-import { appendFileSync, rmSync } from "node:fs";
+import { appendFileSync, readFileSync, rmSync } from "node:fs";
 const argv = process.argv.slice(2);
 const sockPath = argv[argv.indexOf("--socket") + 1];
-const token = argv[argv.indexOf("--token") + 1];
+const tokenFileIdx = argv.indexOf("--token-file");
+let token;
+if (tokenFileIdx >= 0 && argv[tokenFileIdx + 1]) {
+  const tokenFilePath = argv[tokenFileIdx + 1];
+  try {
+    token = readFileSync(tokenFilePath, "utf8").trim();
+  } finally {
+    try { rmSync(tokenFilePath, { force: true }); } catch {}
+  }
+} else {
+  token = argv[argv.indexOf("--token") + 1];
+}
 appendFileSync(${JSON.stringify(pidLogPath)}, String(process.pid) + "\\n");
 try { rmSync(sockPath, { force: true }); } catch {}
 const server = createServer((sock) => {

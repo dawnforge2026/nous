@@ -227,7 +227,7 @@ export function resolvePiToolPath(
     : pathApi.resolve(normalizedBase, normalizedTarget);
 }
 
-const PLAN_SHELL_FORBIDDEN_META_RE = /[;&|<>`$\r\n(){}\\]/;
+const PLAN_SHELL_FORBIDDEN_META_RE = /[;&|<>`$\r\n(){}\\\0]/;
 const PLAN_READONLY_VERBS = new Set([
   "pwd",
   "ls",
@@ -267,6 +267,29 @@ const PLAN_GIT_READONLY_SUBCMDS = new Set([
   "grep",
   "cat-file",
 ]);
+const PLAN_GIT_SAFE_GLOBAL_FLAGS = new Set([
+  "-P",
+  "--no-pager",
+  "--no-replace-objects",
+  "--no-lazy-fetch",
+  "--no-optional-locks",
+  "--no-advice",
+  "--bare",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+]);
+const PLAN_GIT_DANGEROUS_FLAGS = new Set([
+  "--config-env",
+  "--exec-path",
+  "--upload-pack",
+  "--ext-diff",
+  "--textconv",
+  "--output",
+  "--git-dir",
+  "--work-tree",
+]);
 const PLAN_GIT_BRANCH_MUTATING_FLAGS = new Set([
   "-d",
   "-D",
@@ -283,6 +306,8 @@ const PLAN_GIT_BRANCH_MUTATING_FLAGS = new Set([
   "--unset-upstream",
   "--edit-description",
 ]);
+const PLAN_RG_DANGEROUS_FLAGS = new Set(["--pre", "--pre-glob"]);
+const PLAN_FD_DANGEROUS_FLAGS = new Set(["-x", "-X", "--exec", "--exec-batch"]);
 const PLAN_FIND_MUTATING_FLAGS = new Set([
   "-exec",
   "-execdir",
@@ -296,6 +321,76 @@ const PLAN_FIND_MUTATING_FLAGS = new Set([
 ]);
 
 /**
+ * Quote-aware shell word splitter for Plan-mode commands (backslash and shell
+ * metacharacters are already rejected beforehand). Returns `null` on unbalanced
+ * quotes so callers fail closed.
+ */
+function tokenizePlanShellCommand(command: string): string[] | null {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let idx = 0; idx < command.length; idx += 1) {
+    const ch = command[idx]!;
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+
+    current += ch;
+    inToken = true;
+  }
+
+  if (quote !== null) {
+    return null;
+  }
+  if (inToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function matchesFlagWithOptionalEquals(token: string, flags: ReadonlySet<string>): boolean {
+  const lower = token.toLowerCase();
+  if (flags.has(lower)) return true;
+  const eqIdx = lower.indexOf("=");
+  if (eqIdx > 0 && flags.has(lower.slice(0, eqIdx))) return true;
+  return false;
+}
+
+function isGitBranchMutatingArg(arg: string): boolean {
+  const eqIdx = arg.indexOf("=");
+  const flagName = eqIdx > 0 ? arg.slice(0, eqIdx) : arg;
+  if (PLAN_GIT_BRANCH_MUTATING_FLAGS.has(flagName)) return true;
+  if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 2) {
+    for (const ch of arg.slice(1)) {
+      if (PLAN_GIT_BRANCH_MUTATING_FLAGS.has(`-${ch}`)) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Strict fail-closed check for shell commands permitted during Plan mode (`currentModeId === "plan"`).
  * Rejects any shell metacharacters, redirections, pipes, expansions, or mutating commands;
  * permits only plain read-only inspection commands (e.g. `git status`, `git diff`, `ls`, `cat`, `rg`).
@@ -305,26 +400,44 @@ export function isReadOnlyPlanShellCommand(command: string): boolean {
   if (!trimmed) return false;
   if (PLAN_SHELL_FORBIDDEN_META_RE.test(trimmed)) return false;
 
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return false;
+  const tokens = tokenizePlanShellCommand(trimmed);
+  if (!tokens || tokens.length === 0) return false;
 
-  const firstRaw = tokens[0]!.replace(/^['"]|['"]$/g, "");
+  const firstRaw = tokens[0]!;
+  if (!firstRaw) return false;
   const verb = (firstRaw.split("/").pop() ?? firstRaw).toLowerCase();
 
   if (verb === "git") {
+    for (const tok of tokens.slice(1)) {
+      if (matchesFlagWithOptionalEquals(tok, PLAN_GIT_DANGEROUS_FLAGS)) {
+        return false;
+      }
+    }
+
     let i = 1;
     while (i < tokens.length) {
       const tok = tokens[i]!;
-      if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") {
+      if (tok === "-C") {
+        const dirArg = tokens[i + 1];
+        if (!dirArg || dirArg.startsWith("-")) {
+          return false;
+        }
         i += 2;
         continue;
       }
+      if (tok === "-c" || tok.startsWith("-c")) {
+        return false;
+      }
       if (tok.startsWith("-")) {
+        if (!PLAN_GIT_SAFE_GLOBAL_FLAGS.has(tok)) {
+          return false;
+        }
         i += 1;
         continue;
       }
       break;
     }
+
     const subcmd = tokens[i]?.toLowerCase();
     if (!subcmd) return false;
     if (PLAN_GIT_READONLY_SUBCMDS.has(subcmd)) return true;
@@ -332,7 +445,7 @@ export function isReadOnlyPlanShellCommand(command: string): boolean {
       const rest = tokens.slice(i + 1);
       if (rest.length === 0) return true;
       for (const arg of rest) {
-        if (PLAN_GIT_BRANCH_MUTATING_FLAGS.has(arg)) return false;
+        if (isGitBranchMutatingArg(arg)) return false;
         if (!arg.startsWith("-")) return false;
       }
       return true;
@@ -342,6 +455,25 @@ export function isReadOnlyPlanShellCommand(command: string): boolean {
 
   if (!PLAN_READONLY_VERBS.has(verb)) {
     return false;
+  }
+
+  if (verb === "rg") {
+    for (const tok of tokens.slice(1)) {
+      if (matchesFlagWithOptionalEquals(tok, PLAN_RG_DANGEROUS_FLAGS)) {
+        return false;
+      }
+    }
+  }
+
+  if (verb === "fd") {
+    for (const tok of tokens.slice(1)) {
+      if (
+        matchesFlagWithOptionalEquals(tok, PLAN_FD_DANGEROUS_FLAGS) ||
+        (tok.startsWith("-") && !tok.startsWith("--") && (tok.includes("x") || tok.includes("X")))
+      ) {
+        return false;
+      }
+    }
   }
 
   if (verb === "find") {

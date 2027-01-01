@@ -4779,6 +4779,7 @@ export class BrowserBridge {
     const resolved = unwrapWindowsCommandShim(bin, { rejectUnwrappedBatch: true });
 
     const sanitizedEnv = sanitizeSubprocessEnv(process.env, {
+      ...resolved.extraEnv,
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
       AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
       AGENT_BROWSER_MAX_OUTPUT: "24000",
@@ -4794,6 +4795,7 @@ export class BrowserBridge {
     const hasStdin = runOpts?.stdin !== undefined;
     const child = spawn(resolved.command, [...resolved.argsPrefix, ...args], {
       shell: false,
+      windowsHide: true,
       stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
       env: sanitizedEnv,
       detached: process.platform !== "win32",

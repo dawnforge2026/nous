@@ -1,6 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { Bot, InlineKeyboard, InputFile } from "grammy";
-import type { ArtifactBridge, ChannelAdapter, NonOwnerPolicyMode } from "@nous/channel-sdk";
+import type {
+  ArtifactBridge,
+  ChannelAdapter,
+  ChannelAdapterHealthSnapshot,
+  NonOwnerPolicyMode,
+} from "@nous/channel-sdk";
 import type {
   ChannelCapabilities,
   InboundAttachment,
@@ -308,22 +313,87 @@ export function redactTelegramBotToken(text: string, botToken: string): string {
   if (botToken) {
     redacted = redacted.split(`bot${botToken}`).join("bot[REDACTED]");
     redacted = redacted.split(botToken).join("[REDACTED]");
+    const encoded = encodeURIComponent(botToken);
+    if (encoded && encoded !== botToken) {
+      redacted = redacted.split(`bot${encoded}`).join("bot[REDACTED]");
+      redacted = redacted.split(encoded).join("[REDACTED]");
+    }
   }
-  redacted = redacted.replace(/\/bot\d+:[A-Za-z0-9_-]+/g, "/bot[REDACTED]");
+  redacted = redacted.replace(/\bbot\d+:[A-Za-z0-9_-]+/g, "bot[REDACTED]");
+  redacted = redacted.replace(/\bbot\d+%3A[A-Za-z0-9_%-]+/gi, "bot[REDACTED]");
   return redacted;
 }
 
-function sanitizeTelegramError(err: unknown, botToken: string, prefix?: string): Error {
-  const rawMsg = err instanceof Error ? err.message : String(err ?? "unknown error");
+export function sanitizeTelegramError(
+  err: unknown,
+  botToken: string,
+  prefix?: string,
+  seen = new WeakSet<object>(),
+): Error {
+  let rawMsg: string;
+  if (err instanceof Error) {
+    rawMsg = err.message;
+  } else if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === "string" && rec.message) {
+      rawMsg = rec.message;
+    } else if (typeof rec.description === "string" && rec.description) {
+      rawMsg = rec.description;
+    } else {
+      rawMsg = String(err);
+    }
+  } else {
+    rawMsg = String(err ?? "unknown error");
+  }
+
   const safeMsg = redactTelegramBotToken(rawMsg, botToken);
   const message = prefix ? `${prefix}: ${safeMsg}` : safeMsg;
-  const causeRaw =
-    err instanceof Error && "cause" in err ? (err as { cause?: unknown }).cause : undefined;
-  if (causeRaw !== undefined) {
-    const safeCause = sanitizeTelegramError(causeRaw, botToken);
-    return new Error(message, { cause: safeCause });
+
+  let safeCause: Error | undefined;
+  if (err && typeof err === "object" && !seen.has(err)) {
+    seen.add(err);
+    const rec = err as Record<string, unknown>;
+    const nested =
+      rec.cause !== undefined
+        ? rec.cause
+        : rec.error !== undefined && rec.error !== err
+          ? rec.error
+          : undefined;
+    if (nested !== undefined) {
+      safeCause = sanitizeTelegramError(nested, botToken, undefined, seen);
+    }
   }
-  return new Error(message);
+
+  const sanitized = safeCause ? new Error(message, { cause: safeCause }) : new Error(message);
+
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    const out = sanitized as Error & Record<string, unknown>;
+    if (typeof rec.name === "string" && rec.name && rec.name !== "Error") {
+      out.name = redactTelegramBotToken(rec.name, botToken);
+    }
+    if (typeof rec.error_code === "number" && Number.isFinite(rec.error_code)) {
+      out.error_code = rec.error_code;
+    }
+    if (typeof rec.status === "number" && Number.isFinite(rec.status)) {
+      out.status = rec.status;
+    }
+    if (typeof rec.code === "string" || typeof rec.code === "number") {
+      out.code =
+        typeof rec.code === "string" ? redactTelegramBotToken(rec.code, botToken) : rec.code;
+    }
+    if (typeof rec.description === "string") {
+      out.description = redactTelegramBotToken(rec.description, botToken);
+    }
+    if (rec.parameters && typeof rec.parameters === "object") {
+      const params = rec.parameters as Record<string, unknown>;
+      if (typeof params.retry_after === "number" && Number.isFinite(params.retry_after)) {
+        out.parameters = { retry_after: params.retry_after };
+      }
+    }
+  }
+
+  return sanitized;
 }
 
 function extractTelegramRetryAfterMs(err: unknown, attempt: number): number | null {
@@ -464,7 +534,7 @@ export function createGrammyTransport(
           await sleepImpl(delayMs);
           continue;
         }
-        throw err;
+        throw sanitizeTelegramError(err, botToken);
       }
     }
   };
@@ -591,19 +661,28 @@ export function createGrammyTransport(
         restartTimer = null;
       }
       if (started) {
-        await bot.stop();
-        started = false;
+        try {
+          await bot.stop();
+        } catch (err) {
+          throw sanitizeTelegramError(err, botToken);
+        } finally {
+          started = false;
+        }
       }
     },
 
     async sendMessage({ chatId, threadId, text, buttons }) {
-      const res = await withRateLimitRetry(() =>
-        bot.api.sendMessage(Number(chatId), text, {
-          message_thread_id: threadId ? Number(threadId) : undefined,
-          reply_markup: buildInlineKeyboard(buttons),
-        }),
-      );
-      return { messageId: `${chatId}:${res.message_id}` };
+      try {
+        const res = await withRateLimitRetry(() =>
+          bot.api.sendMessage(Number(chatId), text, {
+            message_thread_id: threadId ? Number(threadId) : undefined,
+            reply_markup: buildInlineKeyboard(buttons),
+          }),
+        );
+        return { messageId: `${chatId}:${res.message_id}` };
+      } catch (err) {
+        throw sanitizeTelegramError(err, botToken);
+      }
     },
 
     async editMessage({ chatId, messageId, text, buttons }) {
@@ -618,33 +697,45 @@ export function createGrammyTransport(
         if (isTelegramMessageNotModifiedError(err)) {
           return;
         }
-        throw err;
+        throw sanitizeTelegramError(err, botToken);
       }
     },
 
     async deleteMessage({ chatId, messageId }) {
       const numericMsgId = Number(messageId.includes(":") ? messageId.split(":")[1] : messageId);
-      await withRateLimitRetry(() => bot.api.deleteMessage(Number(chatId), numericMsgId));
+      try {
+        await withRateLimitRetry(() => bot.api.deleteMessage(Number(chatId), numericMsgId));
+      } catch (err) {
+        throw sanitizeTelegramError(err, botToken);
+      }
     },
 
     async sendPhoto({ chatId, threadId, data, filename, caption }) {
-      const res = await withRateLimitRetry(() =>
-        bot.api.sendPhoto(Number(chatId), new InputFile(data, filename ?? "image.png"), {
-          message_thread_id: threadId ? Number(threadId) : undefined,
-          ...(caption ? { caption } : {}),
-        }),
-      );
-      return { messageId: `${chatId}:${res.message_id}` };
+      try {
+        const res = await withRateLimitRetry(() =>
+          bot.api.sendPhoto(Number(chatId), new InputFile(data, filename ?? "image.png"), {
+            message_thread_id: threadId ? Number(threadId) : undefined,
+            ...(caption ? { caption } : {}),
+          }),
+        );
+        return { messageId: `${chatId}:${res.message_id}` };
+      } catch (err) {
+        throw sanitizeTelegramError(err, botToken);
+      }
     },
 
     async sendDocument({ chatId, threadId, data, filename, caption }) {
-      const res = await withRateLimitRetry(() =>
-        bot.api.sendDocument(Number(chatId), new InputFile(data, filename ?? "file.bin"), {
-          message_thread_id: threadId ? Number(threadId) : undefined,
-          ...(caption ? { caption } : {}),
-        }),
-      );
-      return { messageId: `${chatId}:${res.message_id}` };
+      try {
+        const res = await withRateLimitRetry(() =>
+          bot.api.sendDocument(Number(chatId), new InputFile(data, filename ?? "file.bin"), {
+            message_thread_id: threadId ? Number(threadId) : undefined,
+            ...(caption ? { caption } : {}),
+          }),
+        );
+        return { messageId: `${chatId}:${res.message_id}` };
+      } catch (err) {
+        throw sanitizeTelegramError(err, botToken);
+      }
     },
 
     async downloadFile(fileId) {
@@ -901,6 +992,8 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   public readonly capabilities: ChannelCapabilities = TELEGRAM_CAPABILITIES;
 
   private readonly ownerSet: Set<string>;
+  private readonly botToken: string;
+  private readonly configuredAuth: boolean;
   private readonly transport: TelegramTransport;
   private readonly artifactBridge?: ArtifactBridge;
   private readonly callbackPayloads = new Map<string, StoredCallbackEntry>();
@@ -915,11 +1008,17 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     chatId: string;
   }) => boolean;
   private readonly streamingEdits = new Map<string, StreamingEditState>();
+  private connected = false;
+  private lastInboundAt: number | null = null;
+  private lastOutboundAt: number | null = null;
+  private lastError: string | null = null;
   private onInbound?: (env: InboundEnvelope) => Promise<void>;
 
   constructor(opts: TelegramChannelOptions & { callbackTtlMs?: number }) {
     this.id = opts.id ?? "telegram";
     this.ownerSet = new Set(opts.ownerUserIds);
+    this.botToken = opts.botToken ?? "";
+    this.configuredAuth = Boolean(opts.transport || opts.botToken);
     this.artifactBridge = opts.artifactBridge;
     this.callbackTtlMs = opts.callbackTtlMs ?? DEFAULT_FALLBACK_CALLBACK_TTL_MS;
     this.editThrottleMs = opts.editThrottleMs ?? 1_000;
@@ -936,7 +1035,16 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       if (!opts.botToken) {
         throw new Error("TelegramChannelAdapter requires either `transport` or `botToken`");
       }
-      this.transport = createGrammyTransport(opts.botToken);
+      this.transport = createGrammyTransport(opts.botToken, {
+        onPollingError: (err, attempt, backoffMs) => {
+          const safeErr = sanitizeTelegramError(err, this.botToken);
+          this.lastError = safeErr.message;
+          console.error(
+            `[telegram] polling crashed (attempt ${attempt}); restarting in ${backoffMs}ms:`,
+            safeErr.message,
+          );
+        },
+      });
     }
   }
 
@@ -944,12 +1052,32 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     return this.streamingEdits.size;
   }
 
+  public getHealthSnapshot(): ChannelAdapterHealthSnapshot {
+    return {
+      platform: "telegram",
+      connected: this.connected,
+      lastInboundAt: this.lastInboundAt,
+      lastOutboundAt: this.lastOutboundAt,
+      lastError: this.lastError,
+      configuredAuth: this.configuredAuth,
+    };
+  }
+
   public async start(onInbound: (env: InboundEnvelope) => Promise<void>): Promise<void> {
     this.onInbound = onInbound;
-    await this.transport.start({
-      onMessage: (evt) => this.handleMessage(evt),
-      onCallback: (evt) => this.handleCallback(evt),
-    });
+    try {
+      await this.transport.start({
+        onMessage: (evt) => this.handleMessage(evt),
+        onCallback: (evt) => this.handleCallback(evt),
+      });
+      this.connected = true;
+      this.lastError = null;
+    } catch (err) {
+      const safeErr = sanitizeTelegramError(err, this.botToken);
+      this.connected = false;
+      this.lastError = safeErr.message;
+      throw safeErr;
+    }
   }
 
   public async stop(): Promise<void> {
@@ -960,7 +1088,14 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       this.streamingEdits.delete(key);
     }
     this.onInbound = undefined;
-    await this.transport.stop();
+    this.connected = false;
+    try {
+      await this.transport.stop();
+    } catch (err) {
+      const safeErr = sanitizeTelegramError(err, this.botToken);
+      this.lastError = safeErr.message;
+      throw safeErr;
+    }
   }
 
   public async flushStreamingEdits(messageId?: string): Promise<void> {
@@ -1068,7 +1203,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
           state.lastSignature = signature;
           return;
         }
-        throw err;
+        const safeErr = sanitizeTelegramError(err, this.botToken);
+        this.lastError = safeErr.message;
+        throw safeErr;
       });
     state.inFlight = p;
     try {
@@ -1161,10 +1298,11 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     }
   }
 
-  private async deliverOutboundArtifacts(res: OutboundResponse): Promise<void> {
+  private async deliverOutboundArtifacts(res: OutboundResponse): Promise<boolean> {
     if (!res.artifactIds || res.artifactIds.length === 0 || !this.artifactBridge) {
-      return;
+      return false;
     }
+    let hadError = false;
     for (const artId of res.artifactIds) {
       try {
         const fetched = (await this.artifactBridge.download(artId)) as {
@@ -1190,10 +1328,13 @@ export class TelegramChannelAdapter implements ChannelAdapter {
             filename: fetched.filename,
           });
         }
-      } catch {
+      } catch (err) {
         // Per-artifact isolation: failure on one artifact never blocks remaining artifacts or text
+        hadError = true;
+        this.lastError = sanitizeTelegramError(err, this.botToken).message;
       }
     }
+    return hadError;
   }
 
   public async send(res: OutboundResponse): Promise<{ externalMessageId: string }> {
@@ -1212,53 +1353,70 @@ export class TelegramChannelAdapter implements ChannelAdapter {
         : res.markdown;
     const chunks = splitTelegramText(text, MAX_TELEGRAM_TEXT_LENGTH);
 
-    if (res.editMessageId) {
-      const isTerminal = Boolean(res.isFinal || (res.actions && res.actions.length > 0));
-      const hasOverflow = chunks.length > 1;
-      await this.sendThrottledEdit(
-        res.conversationKey,
-        res.editMessageId,
-        chunks[0]!,
-        hasOverflow ? undefined : buttons,
-        isTerminal,
-      );
-      if (isTerminal && hasOverflow) {
-        for (let i = 1; i < chunks.length; i += 1) {
-          const isLast = i === chunks.length - 1;
-          await this.transport.sendMessage({
-            chatId: res.conversationKey,
-            threadId: res.threadKey,
-            text: chunks[i]!,
-            buttons: isLast ? buttons : undefined,
-          });
+    try {
+      if (res.editMessageId) {
+        const isTerminal = Boolean(res.isFinal || (res.actions && res.actions.length > 0));
+        const hasOverflow = chunks.length > 1;
+        await this.sendThrottledEdit(
+          res.conversationKey,
+          res.editMessageId,
+          chunks[0]!,
+          hasOverflow ? undefined : buttons,
+          isTerminal,
+        );
+        if (isTerminal && hasOverflow) {
+          for (let i = 1; i < chunks.length; i += 1) {
+            const isLast = i === chunks.length - 1;
+            await this.transport.sendMessage({
+              chatId: res.conversationKey,
+              threadId: res.threadKey,
+              text: chunks[i]!,
+              buttons: isLast ? buttons : undefined,
+            });
+          }
         }
+        let hadArtifactError = false;
+        if (isTerminal && res.artifactIds && res.artifactIds.length > 0) {
+          hadArtifactError = await this.deliverOutboundArtifacts(res);
+        }
+        this.lastOutboundAt = Date.now();
+        if (!hadArtifactError) this.lastError = null;
+        return { externalMessageId: res.editMessageId };
       }
-      if (isTerminal && res.artifactIds && res.artifactIds.length > 0) {
-        await this.deliverOutboundArtifacts(res);
-      }
-      return { externalMessageId: res.editMessageId };
-    }
 
-    await this.deliverOutboundArtifacts(res);
-    let lastSentId = "";
-    for (let i = 0; i < chunks.length; i += 1) {
-      const isLast = i === chunks.length - 1;
-      const sent = await this.transport.sendMessage({
-        chatId: res.conversationKey,
-        threadId: res.threadKey,
-        text: chunks[i]!,
-        buttons: isLast ? buttons : undefined,
-      });
-      lastSentId = sent.messageId;
+      const hadArtifactError = await this.deliverOutboundArtifacts(res);
+      let lastSentId = "";
+      for (let i = 0; i < chunks.length; i += 1) {
+        const isLast = i === chunks.length - 1;
+        const sent = await this.transport.sendMessage({
+          chatId: res.conversationKey,
+          threadId: res.threadKey,
+          text: chunks[i]!,
+          buttons: isLast ? buttons : undefined,
+        });
+        lastSentId = sent.messageId;
+      }
+      this.lastOutboundAt = Date.now();
+      if (!hadArtifactError) this.lastError = null;
+      return { externalMessageId: lastSentId };
+    } catch (err) {
+      const safeErr = sanitizeTelegramError(err, this.botToken);
+      this.lastError = safeErr.message;
+      throw safeErr;
     }
-    return { externalMessageId: lastSentId };
   }
 
   public async recall(externalMessageId: string): Promise<void> {
     const [chatId, messageId] = externalMessageId.includes(":")
       ? externalMessageId.split(":", 2)
       : ["0", externalMessageId];
-    await this.transport.deleteMessage({ chatId: chatId!, messageId: messageId! });
+    try {
+      await this.transport.deleteMessage({ chatId: chatId!, messageId: messageId! });
+    } catch (err) {
+      const safeErr = sanitizeTelegramError(err, this.botToken);
+      this.lastError = safeErr.message;
+      throw safeErr;
+    }
   }
 
   private pruneExpiredCallbacks(now: number): void {
@@ -1325,6 +1483,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
 
   private async handleMessage(evt: TelegramRawMessage): Promise<void> {
     if (!this.onInbound) return;
+    this.lastInboundAt = Date.now();
 
     const isOwner = this.ownerSet.has(evt.fromUserId);
     const allowMediaDownload = this.shouldDownloadAttachment
@@ -1339,18 +1498,24 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       this.transport.downloadFile &&
       this.artifactBridge
     ) {
-      const file = await this.transport.downloadFile(evt.fileId);
-      const uploaded = await this.artifactBridge.upload({
-        data: file.data,
-        mimeType: evt.mimeType ?? file.mimeType,
-        filename: evt.filename,
-      });
-      attachments.push({
-        kind: evt.fileKind,
-        artifactId: uploaded.artifactId,
-        mime: uploaded.mimeType,
-        filename: evt.filename,
-      });
+      try {
+        const file = await this.transport.downloadFile(evt.fileId);
+        const uploaded = await this.artifactBridge.upload({
+          data: file.data,
+          mimeType: evt.mimeType ?? file.mimeType,
+          filename: evt.filename,
+        });
+        attachments.push({
+          kind: evt.fileKind,
+          artifactId: uploaded.artifactId,
+          mime: uploaded.mimeType,
+          filename: evt.filename,
+        });
+      } catch (err) {
+        // Non-fatal attachment isolation: failed/oversized download or upload must never drop the text message
+        const safeErr = sanitizeTelegramError(err, this.botToken);
+        this.lastError = safeErr.message;
+      }
     }
 
     await this.onInbound({
@@ -1372,6 +1537,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
 
   private async handleCallback(evt: TelegramRawCallback): Promise<void> {
     if (!this.onInbound) return;
+    this.lastInboundAt = Date.now();
     const now = Date.now();
     let resolved = decodeCompactTelegramCallback(evt.data);
     if (!resolved) {

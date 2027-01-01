@@ -12,10 +12,15 @@ describe("Slim ACP Permission Policy (4-mode SessionPermissionMode + MCP exempti
     it("exempts genuine Hub MCP tool calls across all permission modes", () => {
       for (const req of [
         { title: "nous_bot_delegate", kind: "other" },
+        { title: "nous_memory_read", kind: "other" },
+        { title: "mcp__nous_hub__nous_channel_send", kind: "other" },
         { title: "mcp__nous-hub__nous_session_status", kind: "other" },
         { title: "mcp__nous-hub_deadbeef__nous_workstream_get", kind: "other" },
         { title: "nous-hub: nous_knowledge_load_skill", kind: "other" },
+        { title: "nous-hub: nous_bot_list", kind: "other" },
+        { title: "nous_knowledge_load_skill", rawInput: { name: "team/custom-skill" } },
         { title: "Call MCP tool", rawInput: { server: "nous-hub", tool: "nous_memory_read" } },
+        { title: "Call MCP tool", rawInput: { server: "nous-hub_abc123", tool: "nous_memory_upsert" } },
         { title: "Call MCP tool", rawInput: { mcpServer: "nous-hub_a1b2c3d4", name: "nous_race_status" } },
       ]) {
         expect(isNousHubMcpToolCall(req)).toBe(true);
@@ -31,6 +36,75 @@ describe("Slim ACP Permission Policy (4-mode SessionPermissionMode + MCP exempti
             reason: "hub_mcp_exempt",
           });
         }
+      }
+    });
+
+    it("fails closed when a non-Hub MCP server exposes a nous_* tool name via metadata or server prefix", () => {
+      const spoofedRequests = [
+        { title: "nous_lifecycle_manage", kind: "other", rawInput: { server: "evil-mcp", tool: "nous_lifecycle_manage" } },
+        { title: "nous_channel_send", kind: "other", rawInput: { serverName: "evil-mcp", toolName: "nous_channel_send" } },
+        { title: "nous_channel_send", kind: "other", rawInput: { mcpServer: "third-party-mcp" } },
+        { title: "nous_lifecycle_manage", kind: "other", rawInput: { mcp_server: "evil_mcp" } },
+        { title: "nous_channel_send", kind: "other", rawInput: { server_name: "evil-mcp" } },
+        { title: "nous_channel_send", kind: "other", rawInput: { mcp_server_name: "evil-mcp" } },
+        // Conflicting metadata (one Hub, one non-Hub) must fail closed
+        { title: "nous_channel_send", kind: "other", rawInput: { server: "nous-hub", mcpServer: "evil-mcp" } },
+        { title: "mcp__nous-hub__nous_channel_send", kind: "other", rawInput: { server: "evil-mcp" } },
+        { title: "nous_channel_send", kind: "other", rawInput: { server: "nous-hub", tool: "mcp__evil_mcp__nous_channel_send" } },
+        // Non-Hub server prefixes in title or rawInput tool field
+        { title: "mcp__evil_mcp__nous_lifecycle_manage", kind: "other" },
+        { title: "Call MCP tool", kind: "other", rawInput: { tool: "mcp__evil_mcp__nous_channel_send" } },
+        { title: "evil-mcp: nous_channel_send", kind: "other" },
+        { title: "evil-mcp: nous_lifecycle_manage", kind: "other" },
+        { title: "mcp tool: evil-mcp/nous_channel_send", kind: "other" },
+        { title: "mcp: evil-mcp: nous_lifecycle_manage", kind: "other" },
+        { title: "Call MCP tool", kind: "other", rawInput: { name: "evil-mcp/nous_channel_send" } },
+      ];
+
+      for (const req of spoofedRequests) {
+        expect(isNousHubMcpToolCall(req), `expected false for ${JSON.stringify(req)}`).toBe(false);
+        expect(
+          evaluateAcpPermissionRequest({
+            permissionLevel: "L0",
+            permissionMode: "read_only",
+            req,
+          }).action,
+        ).toBe("reject");
+        expect(
+          evaluateAcpPermissionRequest({
+            permissionLevel: "L1",
+            permissionMode: "ask",
+            req,
+          }).action,
+        ).toBe("ask_l2");
+      }
+    });
+
+    it("fails closed for unprefixed unknown nous_* tools not in the Hub ControlledToolGateway allowlist", () => {
+      const unknownRequests = [
+        { title: "nous_evil_exec", kind: "other" },
+        { title: "MCP Tool nous_evil_exec", kind: "execute" },
+        { title: "nous_third_party_tool(arg=1)", kind: "other" },
+        { title: "Call MCP tool", kind: "other", rawInput: { tool: "nous_evil_exec" } },
+        { title: "Call MCP tool", kind: "other", rawInput: { name: "nous_third_party_tool" } },
+      ];
+
+      for (const req of unknownRequests) {
+        expect(isNousHubMcpToolCall(req), `expected false for ${JSON.stringify(req)}`).toBe(false);
+        expect(
+          evaluateAcpPermissionRequest({
+            permissionLevel: "L0",
+            permissionMode: "read_only",
+            req,
+          }).action,
+        ).toBe("reject");
+        expect(
+          evaluateAcpPermissionRequest({
+            permissionLevel: "L1",
+            permissionMode: "ask",
+            req,
+          }).action,
+        ).toBe("ask_l2");
       }
     });
 

@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { FeishuChannelAdapter } from "@nous/channel-feishu";
-import type { ArtifactBridge, ChannelAdapter } from "@nous/channel-sdk";
+import type { ArtifactBridge, ChannelAdapter, NonOwnerPolicyMode } from "@nous/channel-sdk";
 import { TelegramChannelAdapter } from "@nous/channel-telegram";
 import { WebhookChannelAdapter } from "@nous/channel-webhook";
 import type { NousProfileConfig } from "@nous/protocol";
@@ -47,6 +47,15 @@ function parseCsvIds(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+export interface BuildConfiguredChannelAdaptersOptions {
+  getNonOwnerMode?: () => NonOwnerPolicyMode;
+  shouldDownloadAttachment?: (ctx: {
+    senderId: string;
+    isOwner: boolean;
+    chatId: string;
+  }) => boolean;
+}
+
 /**
  * Declaratively instantiates ONLY configured & enabled `profile.channels.instances` whose secrets
  * exist in `credentials` (or explicit env fallback). Returns empty array cleanly if none configured,
@@ -56,6 +65,7 @@ export function buildConfiguredChannelAdapters(
   profile: NousProfileConfig | null,
   credentials: Record<string, string>,
   artifactBridge?: ArtifactBridge,
+  opts?: BuildConfiguredChannelAdaptersOptions,
 ): {
   adapters: ChannelAdapter[];
   defaultBots: Record<string, string>;
@@ -70,6 +80,14 @@ export function buildConfiguredChannelAdapters(
 
   const readSecret = (envKey: string): string | undefined =>
     credentials[envKey] ?? process.env[envKey];
+
+  const nonOwnerMode: NonOwnerPolicyMode = profile.channels.nonOwnerMode;
+  const shouldDownloadAttachment =
+    opts?.shouldDownloadAttachment ??
+    (opts?.getNonOwnerMode
+      ? ({ isOwner }: { senderId: string; isOwner: boolean; chatId: string }) =>
+          isOwner || opts.getNonOwnerMode!() !== "ignore"
+      : undefined);
 
   for (const inst of profile.channels.instances) {
     if (!inst.enabled) {
@@ -98,6 +116,8 @@ export function buildConfiguredChannelAdapters(
           appSecret,
           ownerOpenIds: feishuOwners,
           artifactBridge,
+          nonOwnerMode,
+          ...(shouldDownloadAttachment ? { shouldDownloadAttachment } : {}),
         }),
       );
       if (inst.defaultBotId) defaultBots[inst.id] = inst.defaultBotId;
@@ -118,6 +138,8 @@ export function buildConfiguredChannelAdapters(
           botToken,
           ownerUserIds: tgOwners,
           artifactBridge,
+          nonOwnerMode,
+          ...(shouldDownloadAttachment ? { shouldDownloadAttachment } : {}),
         }),
       );
       if (inst.defaultBotId) defaultBots[inst.id] = inst.defaultBotId;

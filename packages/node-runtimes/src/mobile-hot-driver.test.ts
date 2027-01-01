@@ -1,5 +1,7 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AndroidHotHttpClient,
@@ -11,11 +13,13 @@ import {
   inspectMobileImageDimensions,
   IosCliAdapter,
   MOBILE_CUA_INLINE_IMAGE_MAX_BYTES,
+  runSafeMobileSubprocess,
   WDA_WEBDRIVER_KEYCODES,
   WdaHttpClient,
   type MobileImageTranscodeFn,
   type SafeSubprocessResult,
 } from "./mobile-hot-driver.js";
+import { isProcessAlive } from "./platform/process-tree.js";
 import {
   DefaultMobileCuaDriverBackend,
   evaluateMobileCuaPolicy,
@@ -1520,5 +1524,43 @@ describe("Mobile Loopback Hot Drivers (SSRF Guard + WDA HTTP + Android Hot HTTP)
       { interactiveOnly: true },
     );
     expect(parsedAx.tree[0]?.bounds).toEqual({ x: 10, y: 20, width: 120, height: 44 });
+  });
+
+  it("runSafeMobileSubprocess isolates POSIX child process groups (detached: true) so timeouts kill grandchildren", async () => {
+    if (process.platform === "win32") return;
+
+    const dir = mkdtempSync(join(tmpdir(), "nous-mobile-pgid-"));
+    const grandPidFile = join(dir, "grandchild.pid");
+    try {
+      // Spawn a child that creates a long-lived grandchild, records grandchild PID, and sleeps
+      await expect(
+        runSafeMobileSubprocess(
+          process.execPath,
+          [
+            "-e",
+            `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+writeFileSync(${JSON.stringify(grandPidFile)}, String(gc.pid));
+setInterval(() => {}, 10000);
+`,
+          ],
+          { timeoutMs: 600 },
+        ),
+      ).rejects.toThrow(/timed out/i);
+
+      expect(existsSync(grandPidFile)).toBe(true);
+      const grandPid = Number(readFileSync(grandPidFile, "utf-8").trim());
+      expect(Number.isInteger(grandPid) && grandPid > 0).toBe(true);
+      // Wait briefly for OS reaping after SIGTERM/SIGKILL to the detached PGID
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline && isProcessAlive(grandPid)) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(isProcessAlive(grandPid)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -777,6 +777,7 @@ async function defaultExecCli(
   opts: { timeoutMs: number; env: NodeJS.ProcessEnv },
 ): Promise<CliExecResult> {
   const resolved = unwrapWindowsCommandShim(binary, { rejectUnwrappedBatch: true });
+  const env = resolved.extraEnv ? sanitizeSubprocessEnv(resolved.extraEnv, opts.env) : opts.env;
   try {
     const { stdout, stderr } = await execFileAsync(
       resolved.command,
@@ -784,7 +785,8 @@ async function defaultExecCli(
       {
         timeout: opts.timeoutMs,
         shell: false,
-        env: opts.env,
+        windowsHide: true,
+        env,
         maxBuffer: 2 * 1024 * 1024,
       },
     );
