@@ -321,6 +321,11 @@ export type DeviceMeResponse = z.infer<typeof DeviceMeResponseSchema>;
 
 // ---------- E2EE Business Tunnel Multiplexer Contracts ----------
 
+export const RELAY_TUNNEL_ACCEPT_ENCODING_HEADER = "x-nous-tunnel-accept-encoding";
+
+export const RelayTunnelBodyEncodingSchema = z.enum(["gzip"]);
+export type RelayTunnelBodyEncoding = z.infer<typeof RelayTunnelBodyEncodingSchema>;
+
 export const RelayTunnelHttpReqPayloadSchema = z.object({
   method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
   path: z.string().min(1),
@@ -333,6 +338,7 @@ export const RelayTunnelHttpResPayloadSchema = z.object({
   status: z.number().int().min(100).max(599),
   headers: z.record(z.string(), z.string()),
   bodyB64: z.string().optional(),
+  bodyEncoding: RelayTunnelBodyEncodingSchema.optional(),
   chunked: z.boolean().default(false),
   totalBytes: z.number().int().nonnegative().optional(),
   totalChunks: z.number().int().nonnegative().optional(),

@@ -61,6 +61,7 @@ public enum HubTransportError: Error, Sendable, Equatable, LocalizedError {
     case timeout(String)
     case disconnected(String)
     case uploadFailed(String)
+    case decompressionFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -74,6 +75,7 @@ public enum HubTransportError: Error, Sendable, Equatable, LocalizedError {
         case .timeout(let msg): return "Transport timeout: \(msg)"
         case .disconnected(let msg): return "Transport disconnected: \(msg)"
         case .uploadFailed(let msg): return "Blob upload failed: \(msg)"
+        case .decompressionFailed(let msg): return "Response decompression failed: \(msg)"
         }
     }
 

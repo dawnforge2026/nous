@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import type { Hono } from "hono";
 import {
+  RELAY_TUNNEL_ACCEPT_ENCODING_HEADER,
   RelayTunnelBlobChunkPayloadSchema,
   RelayTunnelBlobDonePayloadSchema,
   RelayTunnelBlobInitPayloadSchema,
@@ -9,12 +11,67 @@ import {
   RelayTunnelWsFramePayloadSchema,
   RelayTunnelWsOpenPayloadSchema,
   type CloudPortEnvelope,
+  type RelayTunnelBodyEncoding,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 
 export const RELAY_TUNNEL_HTTP_CHUNK_BYTES = 256 * 1024; // 256 KiB
 export const RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES = 1 * 1024 * 1024; // 1 MiB
 export const RELAY_TUNNEL_HTTP_MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const RELAY_TUNNEL_HTTP_GZIP_MIN_BYTES = 1024; // 1 KiB
+export const RELAY_TUNNEL_HTTP_GZIP_LEVEL = 6;
+
+/**
+ * Checks whether the remote tunnel peer advertised gzip decoding via
+ * `x-nous-tunnel-accept-encoding` (case-insensitive header name & token match).
+ */
+export function acceptsRelayTunnelGzip(rawHeaders?: Record<string, string>): boolean {
+  if (!rawHeaders) return false;
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (key.toLowerCase() !== RELAY_TUNNEL_ACCEPT_ENCODING_HEADER) continue;
+    for (const rawToken of value.split(",")) {
+      const parts = rawToken.split(";");
+      const encoding = parts[0]?.trim().toLowerCase();
+      if (encoding !== "gzip") continue;
+      let rejectedByQuality = false;
+      for (let i = 1; i < parts.length; i += 1) {
+        const param = parts[i]?.trim().toLowerCase() ?? "";
+        if (param.startsWith("q=")) {
+          const q = Number(param.slice(2).trim());
+          if (Number.isFinite(q) && q <= 0) {
+            rejectedByQuality = true;
+          }
+        }
+      }
+      if (!rejectedByQuality) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Allowlist of text/JSON/script/SVG content types eligible for inner tunnel gzip compression.
+ * Already-compressed media/archives (PNG, JPEG, WebP, GIF, video, audio, gzip, zip, PDF, octet-stream)
+ * and missing content-types are strictly excluded.
+ */
+export function isCompressibleRelayTunnelContentType(
+  contentType: string | null | undefined,
+): boolean {
+  if (!contentType) return false;
+  const mime = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!mime) return false;
+  if (mime.startsWith("text/")) return true;
+  if (
+    mime === "application/json" ||
+    mime === "application/javascript" ||
+    mime === "application/xml" ||
+    mime === "image/svg+xml" ||
+    mime === "application/x-ndjson"
+  ) {
+    return true;
+  }
+  return mime.endsWith("+json") || mime.endsWith("+xml");
+}
 export const MAX_VIRTUAL_WS_PER_PEER = 4;
 export const MAX_PENDING_BLOBS_PER_PEER = 4;
 export const MAX_PENDING_BLOBS_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB
@@ -281,13 +338,16 @@ export class RelayTunnelService {
       return;
     }
 
+    const clientAcceptsGzip = acceptsRelayTunnelGzip(rawHeaders);
     const reqHeaders = new Headers();
     if (rawHeaders) {
       for (const [k, v] of Object.entries(rawHeaders)) {
         const lower = k.toLowerCase();
-        // Never allow remote peer to forge internal headers or hop-by-hop headers
+        // Never allow remote peer to forge internal headers or hop-by-hop headers;
+        // also strip inner tunnel compression negotiation header before inner Hono dispatch.
         if (
           lower.startsWith("x-nous-internal-") ||
+          lower === RELAY_TUNNEL_ACCEPT_ENCODING_HEADER ||
           lower === "host" ||
           lower === "connection" ||
           lower === "content-length"
@@ -324,31 +384,49 @@ export class RelayTunnelService {
       resHeaders[k] = v;
     });
 
-    if (resBuf.byteLength <= RELAY_TUNNEL_HTTP_CHUNK_BYTES) {
+    let wireBuf = resBuf;
+    let bodyEncoding: RelayTunnelBodyEncoding | undefined;
+    const existingContentEncoding = response.headers.get("content-encoding")?.trim();
+    if (
+      clientAcceptsGzip &&
+      resBuf.byteLength > RELAY_TUNNEL_HTTP_GZIP_MIN_BYTES &&
+      !existingContentEncoding &&
+      isCompressibleRelayTunnelContentType(response.headers.get("content-type"))
+    ) {
+      const compressed = gzipSync(resBuf, { level: RELAY_TUNNEL_HTTP_GZIP_LEVEL });
+      if (compressed.byteLength < Math.floor(resBuf.byteLength * 0.9)) {
+        wireBuf = compressed;
+        bodyEncoding = "gzip";
+      }
+    }
+
+    if (wireBuf.byteLength <= RELAY_TUNNEL_HTTP_CHUNK_BYTES) {
       await this.ctx.cloudPort.sendToPeer(identity.peerId, {
         type: "http_res",
         id: reqId,
         payload: {
           status: response.status,
           headers: resHeaders,
-          bodyB64: resBuf.toString("base64"),
+          bodyB64: wireBuf.toString("base64"),
+          ...(bodyEncoding ? { bodyEncoding } : {}),
           chunked: false,
-          totalBytes: resBuf.byteLength,
+          totalBytes: wireBuf.byteLength,
         },
         timestamp: Date.now(),
       });
       return;
     }
 
-    const totalChunks = Math.ceil(resBuf.byteLength / RELAY_TUNNEL_HTTP_CHUNK_BYTES);
+    const totalChunks = Math.ceil(wireBuf.byteLength / RELAY_TUNNEL_HTTP_CHUNK_BYTES);
     await this.ctx.cloudPort.sendToPeer(identity.peerId, {
       type: "http_res",
       id: reqId,
       payload: {
         status: response.status,
         headers: resHeaders,
+        ...(bodyEncoding ? { bodyEncoding } : {}),
         chunked: true,
-        totalBytes: resBuf.byteLength,
+        totalBytes: wireBuf.byteLength,
         totalChunks,
       },
       timestamp: Date.now(),
@@ -360,7 +438,10 @@ export class RelayTunnelService {
         if (!drained) break;
       }
       const start = seq * RELAY_TUNNEL_HTTP_CHUNK_BYTES;
-      const slice = resBuf.subarray(start, Math.min(resBuf.byteLength, start + RELAY_TUNNEL_HTTP_CHUNK_BYTES));
+      const slice = wireBuf.subarray(
+        start,
+        Math.min(wireBuf.byteLength, start + RELAY_TUNNEL_HTTP_CHUNK_BYTES),
+      );
       const sent = await this.ctx.cloudPort.sendToPeer(identity.peerId, {
         type: "http_res_chunk",
         id: reqId,

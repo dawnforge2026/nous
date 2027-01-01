@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { WebSocket, type ClientOptions } from "ws";
 import {
   isLoopbackHostname,
+  RELAY_TUNNEL_ACCEPT_ENCODING_HEADER,
   type CloudPort,
   type CloudPortConnectionState,
   type CloudPortEnvelope,
@@ -142,7 +144,7 @@ export interface E2eeRelayCloudPortOptions {
   /** Optional TLS verification toggle (defaults to `true`; override only in self-signed local TLS tests). */
   rejectUnauthorized?: boolean;
   reconnectIntervalMs?: number;
-  /** Periodic relay `{ type: "ping" }` keepalive interval in ms (default 60_000; 0 disables). */
+  /** Periodic relay `{ type: "ping" }` keepalive interval in ms (default 20_000; 0 disables). */
   keepaliveIntervalMs?: number;
   /** Registration handshake timeout in ms (default 15_000). */
   handshakeTimeoutMs?: number;
@@ -162,7 +164,8 @@ interface ActivePeerTunnel {
   pendingCipher?: E2eeSessionCipher;
 }
 
-const DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS = 60_000;
+export const DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS = 20_000;
+export const DEFAULT_RELAY_MAX_DECOMPRESSED_HTTP_BYTES = 16 * 1024 * 1024; // 16 MiB
 const DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_MISSED_PONGS = 2;
 const MAX_SEEN_HANDSHAKE_NONCES = 2048;
@@ -770,8 +773,10 @@ export interface E2eeRelayPeerClientOptions {
   /** Optional TLS verification toggle (defaults to `true`; override only in self-signed local TLS tests). */
   rejectUnauthorized?: boolean;
   handshakeTimeoutMs?: number;
-  /** Periodic relay `{ type: "ping" }` keepalive interval in ms (default 60_000; 0 disables). */
+  /** Periodic relay `{ type: "ping" }` keepalive interval in ms (default 20_000; 0 disables). */
   keepaliveIntervalMs?: number;
+  /** Maximum allowed decompressed HTTP tunnel response body in bytes (default 16 MiB). */
+  maxDecompressedHttpBytes?: number;
 }
 
 export interface RelayTunnelHttpResponse {
@@ -808,6 +813,7 @@ export interface RelayBlobUploadResult {
 interface PendingHttpRequest {
   status: number;
   headers: Record<string, string>;
+  bodyEncoding?: string;
   chunked: boolean;
   expectedTotalBytes?: number;
   expectedTotalChunks?: number;
@@ -862,6 +868,7 @@ export class E2eeRelayPeerClient {
   private readonly roomId: string;
   private readonly handshakeTimeoutMs: number;
   private readonly keepaliveIntervalMs: number;
+  private readonly maxDecompressedHttpBytes: number;
   private readonly maxMissedPongs = DEFAULT_MAX_MISSED_PONGS;
 
   private ws: WebSocket | null = null;
@@ -895,6 +902,10 @@ export class E2eeRelayPeerClient {
       opts.keepaliveIntervalMs !== undefined
         ? Math.max(0, Math.trunc(opts.keepaliveIntervalMs))
         : DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS;
+    this.maxDecompressedHttpBytes = Math.max(
+      1,
+      Math.trunc(opts.maxDecompressedHttpBytes ?? DEFAULT_RELAY_MAX_DECOMPRESSED_HTTP_BYTES),
+    );
   }
 
   private startKeepalive(ws: WebSocket): void {
@@ -1219,13 +1230,20 @@ export class E2eeRelayPeerClient {
       });
 
       try {
+        const outboundHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+        const hasAcceptEncoding = Object.keys(outboundHeaders).some(
+          (k) => k.toLowerCase() === RELAY_TUNNEL_ACCEPT_ENCODING_HEADER,
+        );
+        if (!hasAcceptEncoding) {
+          outboundHeaders[RELAY_TUNNEL_ACCEPT_ENCODING_HEADER] = "gzip";
+        }
         this.sendEnvelope({
           type: "http_req",
           id,
           payload: {
             method: method.toUpperCase(),
             path,
-            ...(opts.headers ? { headers: opts.headers } : {}),
+            headers: outboundHeaders,
             ...(bodyBuf ? { bodyB64: bodyBuf.toString("base64") } : {}),
           },
           timestamp: Date.now(),
@@ -1485,6 +1503,28 @@ export class E2eeRelayPeerClient {
     }
   }
 
+  private decodeHttpResponseBody(raw: Buffer, bodyEncoding?: string): Buffer {
+    if (bodyEncoding === undefined) {
+      return raw;
+    }
+    if (bodyEncoding !== "gzip") {
+      throw new Error(`RELAY_UNSUPPORTED_BODY_ENCODING: ${bodyEncoding}`);
+    }
+    try {
+      return gunzipSync(raw, { maxOutputLength: this.maxDecompressedHttpBytes });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ERR_BUFFER_TOO_LARGE") {
+        throw new Error(
+          `RELAY_DECOMPRESS_LIMIT_EXCEEDED: decompressed response exceeds ${this.maxDecompressedHttpBytes} bytes`,
+        );
+      }
+      throw new Error(
+        `RELAY_DECOMPRESS_ERROR: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   private makeHttpResponse(
     status: number,
     headers: Record<string, string>,
@@ -1525,29 +1565,43 @@ export class E2eeRelayPeerClient {
           ? (payload.headers as Record<string, string>)
           : {};
       const chunked = Boolean(payload.chunked);
+      const rawBodyEncoding = payload.bodyEncoding;
+      if (rawBodyEncoding !== undefined && typeof rawBodyEncoding !== "string") {
+        clearTimeout(pending.timer);
+        this.pendingHttp.delete(id);
+        pending.reject(new Error("RELAY_UNSUPPORTED_BODY_ENCODING: non-string bodyEncoding"));
+        return;
+      }
+      const bodyEncoding = rawBodyEncoding;
       if (!chunked) {
         clearTimeout(pending.timer);
         this.pendingHttp.delete(id);
-        const body =
+        const rawBody =
           typeof payload.bodyB64 === "string"
             ? Buffer.from(payload.bodyB64, "base64")
             : Buffer.alloc(0);
         if (
           typeof payload.totalBytes === "number" &&
           Number.isFinite(payload.totalBytes) &&
-          body.byteLength !== Math.trunc(payload.totalBytes)
+          rawBody.byteLength !== Math.trunc(payload.totalBytes)
         ) {
           pending.reject(
             new Error(
-              `RELAY_INCOMPLETE_RESPONSE: expected ${Math.trunc(payload.totalBytes)} bytes, received ${body.byteLength}`,
+              `RELAY_INCOMPLETE_RESPONSE: expected ${Math.trunc(payload.totalBytes)} bytes, received ${rawBody.byteLength}`,
             ),
           );
           return;
         }
-        pending.resolve(this.makeHttpResponse(status, headers, body));
+        try {
+          const decodedBody = this.decodeHttpResponseBody(rawBody, bodyEncoding);
+          pending.resolve(this.makeHttpResponse(status, headers, decodedBody));
+        } catch (err) {
+          pending.reject(err instanceof Error ? err : new Error(String(err)));
+        }
       } else {
         pending.status = status;
         pending.headers = headers;
+        pending.bodyEncoding = bodyEncoding;
         pending.chunked = true;
         pending.expectedTotalBytes =
           typeof payload.totalBytes === "number" && Number.isFinite(payload.totalBytes)
@@ -1597,19 +1651,24 @@ export class E2eeRelayPeerClient {
           }
           ordered.push(part);
         }
-        const body = Buffer.concat(ordered);
+        const rawBody = Buffer.concat(ordered);
         if (
           pending.expectedTotalBytes !== undefined &&
-          body.byteLength !== pending.expectedTotalBytes
+          rawBody.byteLength !== pending.expectedTotalBytes
         ) {
           pending.reject(
             new Error(
-              `RELAY_INCOMPLETE_RESPONSE: expected ${pending.expectedTotalBytes} bytes, received ${body.byteLength}`,
+              `RELAY_INCOMPLETE_RESPONSE: expected ${pending.expectedTotalBytes} bytes, received ${rawBody.byteLength}`,
             ),
           );
           return;
         }
-        pending.resolve(this.makeHttpResponse(pending.status, pending.headers, body));
+        try {
+          const decodedBody = this.decodeHttpResponseBody(rawBody, pending.bodyEncoding);
+          pending.resolve(this.makeHttpResponse(pending.status, pending.headers, decodedBody));
+        } catch (err) {
+          pending.reject(err instanceof Error ? err : new Error(String(err)));
+        }
       }
       return;
     }
