@@ -58,6 +58,13 @@ describe("@nous/cli Wave 3B: `nous hooks` and `nous relay` commands", () => {
       "proxy",
       "server",
     ]);
+
+    const proxyCmd = relayCmd?.commands.find((c) => c.name() === "proxy");
+    const proxyFlags = proxyCmd?.options.map((o) => o.long) ?? [];
+    expect(proxyFlags).toContain("--allowed-origin");
+    expect(proxyFlags).toContain("--local-token");
+    expect(proxyFlags).toContain("--generate-local-token");
+    expect(proxyFlags).toContain("--allow-non-loopback");
   });
 
   it("queries Hub hooks and home-domain relay endpoints cleanly and respects work-domain 403 boundary", async () => {

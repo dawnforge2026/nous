@@ -284,7 +284,7 @@ nous relay identity [--profile home] [--key-path ~/.nous-profiles/home/keys/hub-
 nous relay peers [--status all|active|revoked] --json
 nous relay pair-peer --label remote-hub --pubkey-file ./remote-hub-pub.pem --json
 nous relay revoke <peerId> --json
-nous relay proxy --relay-url wss://relay.example.com/ws --hub-pubkey-file ./remote-hub-pub.pem --profile home --port 18787
+nous relay proxy --relay-url wss://relay.example.com/ws --hub-pubkey-file ./remote-hub-pub.pem --profile home --port 18787 [--generate-local-token] [--allowed-origin http://localhost:5173]
 nous relay server --port 9090 --host 127.0.0.1
 
 # Executable Polymorphic Workflow Recipes v2 (Knowledge Git `recipes/<slug>.json`, bot|shell|cua_flow|federation|race stages, typed JSON outputs, shared worktree, bounded loopBack, MCP tools `nous_recipe_{list,run,status,cancel}`)
