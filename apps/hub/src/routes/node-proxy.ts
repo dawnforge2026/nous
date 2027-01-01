@@ -13,6 +13,61 @@ export const DEFAULT_PROXY_TICKET_TTL_SECONDS = 30 * 60; // 30 minutes
 export const MIN_PROXY_TICKET_TTL_SECONDS = 60;
 export const MAX_PROXY_TICKET_TTL_SECONDS = 60 * 60;
 export const MAX_HUB_PROXY_REQUEST_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const NODE_PROXY_DOCUMENT_CSP_SANDBOX =
+  "sandbox allow-scripts allow-forms allow-popups";
+
+const PROXIED_DOCUMENT_MIME_TYPES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "text/xml",
+  "application/xml",
+]);
+
+/**
+ * Returns true when an upstream response Content-Type represents an HTML, XHTML,
+ * SVG, or XML document that a browser could render in an active document context.
+ */
+export function isProxiedDocumentContentType(
+  contentType: string | null | undefined,
+): boolean {
+  if (!contentType) return false;
+  const mime = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (!mime) return false;
+  return PROXIED_DOCUMENT_MIME_TYPES.has(mime) || mime.endsWith("+xml");
+}
+
+/**
+ * Enforces `sandbox allow-scripts allow-forms allow-popups` (explicitly WITHOUT
+ * `allow-same-origin`) on proxied document responses so upstream pages cannot access
+ * `window.parent`, `localStorage`, Hub cookies, or Hub APIs on the Hub origin.
+ * Any upstream `sandbox` directive is stripped and replaced while preserving other
+ * upstream CSP directives.
+ */
+export function enforceProxyDocumentCsp(
+  existingCsp: string | null | undefined,
+): string {
+  if (!existingCsp || !existingCsp.trim()) {
+    return NODE_PROXY_DOCUMENT_CSP_SANDBOX;
+  }
+  const sanitizedPolicies = existingCsp
+    .split(",")
+    .map((policy) =>
+      policy
+        .split(";")
+        .map((dir) => dir.trim())
+        .filter((dir) => dir.length > 0 && !/^sandbox(?:\s|$)/i.test(dir))
+        .join("; "),
+    )
+    .filter((policy) => policy.length > 0);
+  if (sanitizedPolicies.length === 0) {
+    return NODE_PROXY_DOCUMENT_CSP_SANDBOX;
+  }
+  if (sanitizedPolicies.length === 1) {
+    return `${sanitizedPolicies[0]}; ${NODE_PROXY_DOCUMENT_CSP_SANDBOX}`;
+  }
+  return `${sanitizedPolicies.join(", ")}, ${NODE_PROXY_DOCUMENT_CSP_SANDBOX}`;
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -387,6 +442,12 @@ export function registerNodeProxyDataRoutes(app: Hono, ctx: HubContext): void {
       outHeaders.set("Content-Length", String(bodyBytes.byteLength));
       outHeaders.set("Referrer-Policy", "no-referrer");
       outHeaders.set("X-Nous-Proxied-Node", nodeId);
+      if (isProxiedDocumentContentType(outHeaders.get("content-type"))) {
+        outHeaders.set(
+          "Content-Security-Policy",
+          enforceProxyDocumentCsp(outHeaders.get("content-security-policy")),
+        );
+      }
       applyAllowedCorsHeaders(c, ctx, outHeaders);
 
       if (ticketGrant) {

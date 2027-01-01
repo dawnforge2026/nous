@@ -508,13 +508,19 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
           reqPath.startsWith("/api/v1/lifecycle/") ||
           reqPath === "/api/v1/nodes/enroll-token" ||
           /^\/api\/v1\/nodes\/[^/]+\/cli-versions\/update$/.test(reqPath) ||
+          /^\/api\/v1\/nodes\/[^/]+\/handover-drain$/.test(reqPath) ||
+          /^\/api\/v1\/nodes\/[^/]+\/exec$/.test(reqPath) ||
+          /^\/api\/v1\/nodes\/[^/]+\/doctor(?:\/sync)?$/.test(reqPath) ||
+          reqPath === "/api/v1/channels/config" ||
           reqPath === "/api/v1/settings/provider-quota" ||
           reqPath === "/api/v1/cli-quota/custom-providers" ||
           reqPath.startsWith("/api/v1/cli-quota/custom-providers/") ||
           reqPath === "/api/v1/observatory/compact" ||
           reqPath === "/api/v1/devices/pairing-tickets" ||
           /^\/api\/v1\/devices\/[^/]+\/revoke$/.test(reqPath))) ||
-      (method === "DELETE" && /^\/api\/v1\/bots\/[^/]+$/.test(reqPath));
+      (method === "DELETE" && /^\/api\/v1\/nodes\/[^/]+$/.test(reqPath)) ||
+      (method === "POST" && reqPath === "/api/v1/bots") ||
+      ((method === "PATCH" || method === "DELETE") && /^\/api\/v1\/bots\/[^/]+$/.test(reqPath));
 
     if (requiresAdminScope && !isAdmin) {
       return c.json(

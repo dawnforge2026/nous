@@ -7,6 +7,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
 import {
+  enforceProxyDocumentCsp,
+  isProxiedDocumentContentType,
+  NODE_PROXY_DOCUMENT_CSP_SANDBOX,
   NODE_PROXY_TICKET_QUERY_PARAM,
   rewriteProxyLocationHeader,
   signNodeProxyTicket,
@@ -182,6 +185,33 @@ describe("@nous/hub remote-node localhost reverse proxy", () => {
     expect(rewriteProxyLocationHeader("https://sso.example.com/auth", "node-a", 5173)).toBe(
       "https://sso.example.com/auth",
     );
+
+    // Document Content-Type classification & CSP sandbox enforcement
+    expect(isProxiedDocumentContentType("text/html")).toBe(true);
+    expect(isProxiedDocumentContentType("text/html; charset=utf-8")).toBe(true);
+    expect(isProxiedDocumentContentType("application/xhtml+xml")).toBe(true);
+    expect(isProxiedDocumentContentType("image/svg+xml")).toBe(true);
+    expect(isProxiedDocumentContentType("application/xml")).toBe(true);
+    expect(isProxiedDocumentContentType("text/css")).toBe(false);
+    expect(isProxiedDocumentContentType("application/javascript")).toBe(false);
+    expect(isProxiedDocumentContentType("text/javascript; charset=utf-8")).toBe(false);
+    expect(isProxiedDocumentContentType("application/json")).toBe(false);
+    expect(isProxiedDocumentContentType("image/png")).toBe(false);
+    expect(isProxiedDocumentContentType("font/woff2")).toBe(false);
+    expect(isProxiedDocumentContentType("application/wasm")).toBe(false);
+    expect(isProxiedDocumentContentType(null)).toBe(false);
+
+    expect(enforceProxyDocumentCsp(null)).toBe(NODE_PROXY_DOCUMENT_CSP_SANDBOX);
+    expect(enforceProxyDocumentCsp("sandbox allow-same-origin allow-scripts")).toBe(
+      NODE_PROXY_DOCUMENT_CSP_SANDBOX,
+    );
+    const mergedCsp = enforceProxyDocumentCsp(
+      "default-src 'self'; sandbox allow-same-origin allow-scripts; style-src 'unsafe-inline'",
+    );
+    expect(mergedCsp).toContain("default-src 'self'");
+    expect(mergedCsp).toContain("style-src 'unsafe-inline'");
+    expect(mergedCsp).toContain(NODE_PROXY_DOCUMENT_CSP_SANDBOX);
+    expect(mergedCsp).not.toContain("allow-same-origin");
   });
 
   it("enforces Hub auth/ticket scoping, rejects privileged ports, and proxies HTML, assets, and redirects", async () => {
@@ -197,6 +227,30 @@ describe("@nous/hub remote-node localhost reverse proxy", () => {
       if (req.url === "/style.css") {
         res.writeHead(200, { "Content-Type": "text/css" });
         res.end("body { color: #111; }");
+        return;
+      }
+      if (req.url === "/app.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript" });
+        res.end("console.log('ok');");
+        return;
+      }
+      if (req.url === "/data.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"ok":true}');
+        return;
+      }
+      if (req.url === "/icon.svg") {
+        res.writeHead(200, { "Content-Type": "image/svg+xml" });
+        res.end("<svg xmlns='http://www.w3.org/2000/svg'></svg>");
+        return;
+      }
+      if (req.url === "/upstream-csp") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'self'; sandbox allow-same-origin allow-scripts; img-src data:",
+        });
+        res.end("<html><body>Upstream CSP</body></html>");
         return;
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -273,21 +327,56 @@ describe("@nous/hub remote-node localhost reverse proxy", () => {
       proxyBaseUrl: string;
     };
 
-    // First hit with ticket sets scoped HttpOnly cookie and serves HTML
+    // First hit with ticket sets scoped HttpOnly cookie, serves HTML, and enforces CSP sandbox
     const htmlRes = await fetch(
       `${proxyBaseUrl}/?${NODE_PROXY_TICKET_QUERY_PARAM}=${encodeURIComponent(ticket)}`,
     );
     expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("content-security-policy")).toBe(NODE_PROXY_DOCUMENT_CSP_SANDBOX);
+    expect(htmlRes.headers.get("content-security-policy")).not.toContain("allow-same-origin");
     expect(await htmlRes.text()).toContain("Hello Proxy");
     const cookieHeader = (htmlRes.headers.get("set-cookie") ?? "").split(";")[0]!;
     expect(cookieHeader).toMatch(/^nous_node_proxy=/);
 
-    // Sub-resource succeeds using scoped cookie alone
+    // SVG documents also receive the strict CSP sandbox header
+    const svgRes = await fetch(`${proxyBaseUrl}/icon.svg`, {
+      headers: { cookie: cookieHeader },
+    });
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers.get("content-security-policy")).toBe(NODE_PROXY_DOCUMENT_CSP_SANDBOX);
+
+    // Upstream HTML with existing CSP (even with sandbox allow-same-origin) is hardened without allow-same-origin
+    const upstreamCspRes = await fetch(`${proxyBaseUrl}/upstream-csp`, {
+      headers: { cookie: cookieHeader },
+    });
+    expect(upstreamCspRes.status).toBe(200);
+    const hardenedCsp = upstreamCspRes.headers.get("content-security-policy") ?? "";
+    expect(hardenedCsp).toContain("default-src 'self'");
+    expect(hardenedCsp).toContain("img-src data:");
+    expect(hardenedCsp).toContain(NODE_PROXY_DOCUMENT_CSP_SANDBOX);
+    expect(hardenedCsp).not.toContain("allow-same-origin");
+
+    // Static assets (CSS, JS, JSON) succeed using scoped cookie alone and do NOT receive document sandbox CSP
     const cssRes = await fetch(`${proxyBaseUrl}/style.css`, {
       headers: { cookie: cookieHeader },
     });
     expect(cssRes.status).toBe(200);
+    expect(cssRes.headers.get("content-security-policy")).toBeNull();
     expect(await cssRes.text()).toBe("body { color: #111; }");
+
+    const jsRes = await fetch(`${proxyBaseUrl}/app.js`, {
+      headers: { cookie: cookieHeader },
+    });
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("content-security-policy")).toBeNull();
+    expect(await jsRes.text()).toBe("console.log('ok');");
+
+    const jsonRes = await fetch(`${proxyBaseUrl}/data.json`, {
+      headers: { cookie: cookieHeader },
+    });
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get("content-security-policy")).toBeNull();
+    expect(await jsonRes.json()).toEqual({ ok: true });
 
     // Redirect rewritten into proxy prefix
     const redirRes = await fetch(`${proxyBaseUrl}/redirect-local`, {

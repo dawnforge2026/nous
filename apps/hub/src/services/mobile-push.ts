@@ -18,7 +18,12 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import { buildInboxPayload } from "../routes/health-bootstrap.js";
-import { assertSafeOutboundUrl } from "../utils/outbound-url.js";
+import {
+  assertSafeOutboundUrl,
+  defaultOutboundDnsLookup,
+  safeOutboundFetch,
+  type OutboundDnsLookup,
+} from "../utils/outbound-url.js";
 
 export interface MobilePushPayload {
   kind: MobilePushEventKind;
@@ -85,6 +90,8 @@ export interface MobilePushServiceOptions {
   fetchImpl?: typeof fetch;
   /** Optional direct `fetch` fallback used when `proxyUrl` fails with a transient proxy/TLS transport error. */
   directFetchImpl?: typeof fetch;
+  /** Optional injectable DNS lookup for SSRF & networkBoundary IP validation. */
+  dnsLookup?: OutboundDnsLookup;
   apnsProvider?: ApnsPushProvider;
   /** Optional outbound HTTP/HTTPS proxy URL (e.g. `hub.relay.proxyUrl`) for Bark & Webhook push delivery. */
   proxyUrl?: string;
@@ -292,16 +299,32 @@ const TRANSIENT_PUSH_MESSAGE_PATTERNS: readonly RegExp[] = [
   /\b(aborted|timed out|timeout)\b/i,
 ];
 
+const NON_TRANSIENT_PUSH_MESSAGE_PATTERNS: readonly RegExp[] = [
+  /\bunexpected redirect\b/i,
+  /\bredirect\b.*(?:error|blocked|disallowed)/i,
+];
+
 /**
  * Classifies whether a thrown push transport error represents a transient network/proxy/TLS
  * failure eligible for bounded retry and (when using a proxy) direct-connection fallback.
- * Never classifies SSRF/guardrail rejections or non-transient application errors as retryable.
+ * Never classifies SSRF/guardrail rejections, blocked redirects, or non-transient application errors as retryable.
  */
 export function isTransientPushTransportError(err: unknown): boolean {
   if (!err || err instanceof GuardrailError) return false;
+  // First pass: check entire cause chain for non-retryable guardrail/redirect errors
+  let inspect: unknown = err;
+  for (let depth = 0; depth < 6 && inspect && typeof inspect === "object"; depth += 1) {
+    if (inspect instanceof GuardrailError) return false;
+    const rec = inspect as { message?: unknown; cause?: unknown };
+    if (typeof rec.message === "string") {
+      for (const pattern of NON_TRANSIENT_PUSH_MESSAGE_PATTERNS) {
+        if (pattern.test(rec.message)) return false;
+      }
+    }
+    inspect = rec.cause;
+  }
   let current: unknown = err;
   for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
-    if (current instanceof GuardrailError) return false;
     const rec = current as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
     if (typeof rec.code === "string" && TRANSIENT_PUSH_ERROR_CODES.has(rec.code.toUpperCase())) {
       return true;
@@ -317,6 +340,7 @@ export function isTransientPushTransportError(err: unknown): boolean {
     current = rec.cause;
   }
   if (typeof err === "string") {
+    if (NON_TRANSIENT_PUSH_MESSAGE_PATTERNS.some((pattern) => pattern.test(err))) return false;
     return TRANSIENT_PUSH_MESSAGE_PATTERNS.some((pattern) => pattern.test(err));
   }
   return false;
@@ -562,9 +586,14 @@ export function createProxyAwarePushFetch(
                 }
               }
               req.socket?.destroy();
+              const statusCode = res.statusCode ?? 502;
+              if (init?.redirect === "error" && statusCode >= 300 && statusCode < 400) {
+                reject(new TypeError(`Redirect blocked (HTTP ${statusCode})`));
+                return;
+              }
               resolve(
                 new Response(bodyBuffer, {
-                  status: res.statusCode ?? 502,
+                  status: statusCode,
                   statusText: res.statusMessage ?? "",
                   headers: outHeaders,
                 }),
@@ -714,9 +743,14 @@ export function createProxyAwarePushFetch(
                 }
                 tlsSocket?.destroy();
                 tunnelSocket.destroy();
+                const statusCode = res.statusCode ?? 502;
+                if (init?.redirect === "error" && statusCode >= 300 && statusCode < 400) {
+                  reject(new TypeError(`Redirect blocked (HTTP ${statusCode})`));
+                  return;
+                }
                 resolve(
                   new Response(bodyBuffer, {
-                    status: res.statusCode ?? 502,
+                    status: statusCode,
                     statusText: res.statusMessage ?? "",
                     headers: outHeaders,
                   }),
@@ -767,6 +801,8 @@ export class MobilePushService {
   private readonly fetchImpl: typeof fetch;
   private readonly directFetchImpl?: typeof fetch;
   private readonly hasProxy: boolean;
+  private readonly primaryDnsLookup: OutboundDnsLookup | null;
+  private readonly directDnsLookup: OutboundDnsLookup | null;
   private readonly apnsProvider?: ApnsPushProvider;
   private readonly timeoutMs: number;
   private readonly retryDelaysMs: readonly number[];
@@ -787,9 +823,15 @@ export class MobilePushService {
   ) {
     const trimmedProxy = opts.proxyUrl?.trim();
     this.hasProxy = Boolean(trimmedProxy);
+    const hasCustomFetch = Boolean(opts.fetchImpl);
+    const hasCustomDirectFetch = Boolean(opts.directFetchImpl);
     this.fetchImpl =
       opts.fetchImpl ?? (trimmedProxy ? createProxyAwarePushFetch(trimmedProxy) : fetch);
     this.directFetchImpl = opts.directFetchImpl ?? (this.hasProxy ? fetch : undefined);
+    this.primaryDnsLookup =
+      opts.dnsLookup ?? (hasCustomFetch || this.hasProxy ? null : defaultOutboundDnsLookup);
+    this.directDnsLookup =
+      opts.dnsLookup ?? (hasCustomDirectFetch ? null : defaultOutboundDnsLookup);
     this.apnsProvider = opts.apnsProvider;
     this.timeoutMs = Math.max(500, opts.timeoutMs ?? 8_000);
     this.retryDelaysMs = opts.retryDelaysMs
@@ -1298,17 +1340,30 @@ export class MobilePushService {
     headers: Record<string, string>,
     body: string,
   ): Promise<Response> {
-    const runSingleAttempt = async (transport: typeof fetch, targetUrl: string): Promise<Response> => {
+    const runSingleAttempt = async (
+      transport: typeof fetch,
+      targetUrl: string,
+      dnsLookup: OutboundDnsLookup | null,
+    ): Promise<Response> => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
       timer.unref?.();
       try {
-        return await transport(targetUrl, {
-          method: "POST",
-          headers,
-          body,
-          signal: controller.signal,
-        });
+        return await safeOutboundFetch(
+          targetUrl,
+          {
+            method: "POST",
+            headers,
+            body,
+            signal: controller.signal,
+          },
+          {
+            networkBoundary: this.ctx.networkBoundary,
+            label: "Push endpointUrl",
+            fetchImpl: transport,
+            dnsLookup,
+          },
+        );
       } finally {
         clearTimeout(timer);
       }
@@ -1317,7 +1372,7 @@ export class MobilePushService {
     let lastError: unknown = null;
     for (let attempt = 0; attempt <= this.retryDelaysMs.length; attempt += 1) {
       try {
-        return await runSingleAttempt(this.fetchImpl, safeUrl);
+        return await runSingleAttempt(this.fetchImpl, safeUrl, this.primaryDnsLookup);
       } catch (err) {
         lastError = err;
         if (!isTransientPushTransportError(err)) {
@@ -1330,11 +1385,7 @@ export class MobilePushService {
     }
 
     if (this.hasProxy && this.directFetchImpl) {
-      const verifiedDirectUrl = assertSafeOutboundUrl(safeUrl, {
-        networkBoundary: this.ctx.networkBoundary,
-        label: "Push endpointUrl",
-      });
-      return await runSingleAttempt(this.directFetchImpl, verifiedDirectUrl);
+      return await runSingleAttempt(this.directFetchImpl, safeUrl, this.directDnsLookup);
     }
 
     throw lastError;
@@ -1505,7 +1556,12 @@ export class MobilePushService {
           provider: "bark",
           encrypted,
           deepLinkUrl,
-          error: err instanceof Error ? err.message : String(err),
+          error:
+            err instanceof GuardrailError
+              ? err.code
+              : err instanceof Error
+                ? err.message
+                : String(err),
         };
       }
     }
@@ -1574,7 +1630,12 @@ export class MobilePushService {
         ok: false,
         provider: "webhook",
         deepLinkUrl,
-        error: err instanceof Error ? err.message : String(err),
+        error:
+          err instanceof GuardrailError
+            ? err.code
+            : err instanceof Error
+              ? err.message
+              : String(err),
       };
     }
   }
