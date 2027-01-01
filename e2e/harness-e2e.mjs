@@ -70,30 +70,75 @@ async function verifyWorkflowsYamlAndStructure() {
 
   assert(ciRaw.includes("run-cross-os-ci"), "ci.yml must support PR label opt-in 'run-cross-os-ci'");
   assert(
-    ciRaw.includes("Non-PR event (${EVENT_NAME}): running fast Linux-only CI gate by default."),
-    "ci.yml push to main must default to fast Linux-only gate",
+    ciRaw.includes("Non-PR event (${EVENT_NAME}): enforcing full 3-shard Ubuntu CI safety net."),
+    "ci.yml non-PR events must enforce full 3-shard Ubuntu CI safety net",
+  );
+  assert(
+    ciRaw.includes("node scripts/verify-affected.mjs"),
+    "ci.yml changes job must compute affected shards via scripts/verify-affected.mjs",
   );
 
-  // Bounded concurrency across Ubuntu shards and cross-OS verify jobs, with pnpm typecheck once on Linux
-  for (const jobId of ["verify-ubuntu-packages", "verify-ubuntu-apps"]) {
-    const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
+  // Build shard job (`build-ubuntu`)
+  const buildJob = ciDoc.jobs?.["build-ubuntu"];
+  assert(buildJob, "ci.yml must define build-ubuntu job");
+  assert(typeof buildJob["timeout-minutes"] === "number" && buildJob["timeout-minutes"] > 0, "build-ubuntu must set timeout-minutes");
+  const buildSteps = buildJob.steps ?? [];
+  assert(
+    buildSteps.some((s) => typeof s.run === "string" && s.run.includes("ubuntu-dist.tar.gz")),
+    "build-ubuntu must archive ubuntu-dist.tar.gz",
+  );
+
+  // 3 Ubuntu verification shards with bounded concurrency & per-shard typecheck
+  for (const jobId of ["verify-ubuntu-packages", "verify-ubuntu-apps", "verify-ubuntu-node-agent"]) {
+    const job = ciDoc.jobs?.[jobId];
+    assert(job, `ci.yml must define '${jobId}' job`);
+    assert(typeof job["timeout-minutes"] === "number" && job["timeout-minutes"] > 0, `ci.yml '${jobId}' must set timeout-minutes`);
+    const steps = job.steps ?? [];
     const testStep = steps.find(
       (s) =>
         typeof s.run === "string" &&
         s.run.includes("pnpm -r ") &&
-        s.run.includes("--workspace-concurrency=2 --if-present test --maxWorkers=2"),
+        s.run.includes("--if-present test --maxWorkers=2"),
     );
-    assert(testStep, `ci.yml job '${jobId}' must have a bounded 2-way shard test step`);
-    const hasTypecheck = steps.some((s) => typeof s.run === "string" && s.run.includes("pnpm typecheck"));
-    if (jobId === "verify-ubuntu-packages") {
-      assert(hasTypecheck, "ci.yml verify-ubuntu-packages must run pnpm typecheck");
-    } else {
-      assert(!hasTypecheck, `ci.yml ${jobId} must not run redundant pnpm typecheck`);
-    }
+    assert(testStep, `ci.yml job '${jobId}' must have a bounded shard test step (--maxWorkers=2)`);
+    const typecheckStep = steps.find(
+      (s) =>
+        typeof s.run === "string" &&
+        s.run.includes("pnpm -r ") &&
+        s.run.includes("--if-present typecheck"),
+    );
+    assert(typecheckStep, `ci.yml job '${jobId}' must run per-shard typecheck`);
   }
+  assert(
+    (ciDoc.jobs?.["verify-ubuntu-apps"]?.steps ?? []).some(
+      (s) => typeof s.run === "string" && s.run.includes("node scripts/check-web-bundle-budget.mjs"),
+    ),
+    "ci.yml verify-ubuntu-apps must run scripts/check-web-bundle-budget.mjs",
+  );
+
+  // Fast dedicated macOS Swift lane (`verify-macos-swift`)
+  const macosSwiftJob = ciDoc.jobs?.["verify-macos-swift"];
+  assert(macosSwiftJob, "ci.yml must define verify-macos-swift job");
+  assertEqual(macosSwiftJob["runs-on"], "macos-15", "verify-macos-swift must run on macos-15");
+  assert(
+    typeof macosSwiftJob["timeout-minutes"] === "number" && macosSwiftJob["timeout-minutes"] > 0,
+    "verify-macos-swift must set timeout-minutes",
+  );
+  const macosSwiftSteps = macosSwiftJob.steps ?? [];
+  assert(
+    macosSwiftSteps.some((s) => typeof s.run === "string" && s.run.includes("swift test --package-path native/nous-cua-macos")),
+    "verify-macos-swift must run swift test for native/nous-cua-macos",
+  );
+  assert(
+    macosSwiftSteps.some((s) => typeof s.run === "string" && s.run.includes("swift test --package-path apps/ios/Packages/NousCore")),
+    "verify-macos-swift must run swift test for apps/ios/Packages/NousCore",
+  );
 
   for (const jobId of ["verify-macos", "verify-windows"]) {
-    const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
+    const job = ciDoc.jobs?.[jobId];
+    assert(job, `ci.yml must define '${jobId}' job`);
+    assert(typeof job["timeout-minutes"] === "number" && job["timeout-minutes"] > 0, `ci.yml '${jobId}' must set timeout-minutes`);
+    const steps = job.steps ?? [];
     const testStep = steps.find((s) => typeof s.run === "string" && s.run.includes("test"));
     assert(testStep, `ci.yml job '${jobId}' must have a test step`);
     assert(
@@ -109,16 +154,44 @@ async function verifyWorkflowsYamlAndStructure() {
   assert(ciGateJob, "ci.yml must define ci-gate job");
   assertEqual(ciGateJob.if, "always()", "ci-gate must run with if: always()");
   assert(
-    Array.isArray(ciGateJob.needs) &&
-      ciGateJob.needs.includes("verify-ubuntu-packages") &&
-      ciGateJob.needs.includes("verify-ubuntu-apps"),
-    "ci-gate must depend on both verify-ubuntu-packages and verify-ubuntu-apps",
+    typeof ciGateJob["timeout-minutes"] === "number" && ciGateJob["timeout-minutes"] > 0,
+    "ci-gate must set timeout-minutes",
   );
+  for (const neededJob of [
+    "changes",
+    "build-ubuntu",
+    "verify-ubuntu-packages",
+    "verify-ubuntu-apps",
+    "verify-ubuntu-node-agent",
+    "verify-macos",
+    "verify-macos-swift",
+    "verify-windows",
+  ]) {
+    assert(
+      Array.isArray(ciGateJob.needs) && ciGateJob.needs.includes(neededJob),
+      `ci-gate must depend on '${neededJob}'`,
+    );
+  }
   const ciGateRun = ciGateJob.steps?.[0]?.run ?? "";
-  assert(ciGateRun.includes('MACOS_RESULT}" != "skipped"'), "ci-gate must allow skipped verify-macos when not requested");
-  assert(ciGateRun.includes('WINDOWS_RESULT}" != "skipped"'), "ci-gate must allow skipped verify-windows when not requested");
-  assert(ciGateRun.includes('RUN_MACOS}" = "true"'), "ci-gate must require verify-macos success when requested");
-  assert(ciGateRun.includes('RUN_WINDOWS}" = "true"'), "ci-gate must require verify-windows success when requested");
+  assert(ciGateRun.includes("check_job()"), "ci-gate must define check_job helper");
+  for (const checkedJob of [
+    "build-ubuntu",
+    "verify-ubuntu-packages",
+    "verify-ubuntu-apps",
+    "verify-ubuntu-node-agent",
+    "verify-macos",
+    "verify-macos-swift",
+    "verify-windows",
+  ]) {
+    assert(
+      ciGateRun.includes(`check_job "${checkedJob}"`),
+      `ci-gate must validate '${checkedJob}' via check_job`,
+    );
+  }
+  assert(
+    ciGateRun.includes("Non-PR event (${EVENT_NAME}) must enforce full 3-shard Ubuntu CI."),
+    "ci-gate must enforce full 3-shard Ubuntu CI on non-PR events",
+  );
 
   // --- release.yml structural checks ---
   assert(!releaseRaw.includes("macos-15-intel"), "release.yml must NOT reference retired/slow macos-15-intel runner");
@@ -136,7 +209,8 @@ async function verifyWorkflowsYamlAndStructure() {
   // Plan job & single macOS arm64+x64 cross-compile entry
   const planJob = releaseDoc.jobs?.plan;
   assert(planJob, "release.yml must define a 'plan' job for target resolution");
-  const planRun = planJob.steps?.[0]?.run ?? "";
+  const planStep = (planJob.steps ?? []).find((s) => s.id === "plan" || typeof s.run === "string");
+  const planRun = planStep?.run ?? "";
   assert(
     planRun.includes('aarch64-apple-darwin x86_64-apple-darwin') && planRun.includes('"os":"macos-15"'),
     "release.yml must cross-compile both arm64 and x64 macOS targets on a single macos-15 runner",
@@ -158,9 +232,24 @@ async function verifyWorkflowsYamlAndStructure() {
   assert(winBuildStep?.run?.includes("RUNNER_TEMP"), "Windows Tauri build must write config to RUNNER_TEMP");
   assertEqual(winBuildStep?.env?.CARGO_INCREMENTAL, "0", "Windows Tauri build must set CARGO_INCREMENTAL=0");
 
-  // Publish gating
+  // Runtime bundle & publish gating + timeouts
+  const runtimeBundleJob = releaseDoc.jobs?.["build-runtime-bundle"];
+  assert(runtimeBundleJob, "release.yml must define build-runtime-bundle job");
+  assert(
+    typeof runtimeBundleJob["timeout-minutes"] === "number" && runtimeBundleJob["timeout-minutes"] > 0,
+    "build-runtime-bundle must set timeout-minutes",
+  );
+  assert(
+    releaseRaw.includes("apps/desktop-tauri/package.json") && releaseRaw.includes("spikes/package.json"),
+    "release.yml runtime tarball must include all workspace manifests (apps/desktop-tauri/package.json, spikes/package.json)",
+  );
+
   const publishJob = releaseDoc.jobs?.["publish-release"];
   assert(publishJob, "release.yml must define publish-release job");
+  assert(
+    typeof publishJob["timeout-minutes"] === "number" && publishJob["timeout-minutes"] > 0,
+    "publish-release must set timeout-minutes",
+  );
   assertEqual(
     publishJob.if,
     "needs.plan.outputs.run_publish == 'true'",
@@ -209,7 +298,8 @@ async function verifyWorkflowsYamlAndStructure() {
 
 async function verifyHarnessFullLifecycle() {
   log("Running reusable E2E test harness full lifecycle...");
-  const beforeTempEntries = snapshotNousTempEntries();
+  const tempPrefixes = ["nous-e2e-harness-", "nous-e2e-updater-"];
+  const beforeTempEntries = snapshotNousTempEntries(tempPrefixes);
   const screenshotDir = mkdtempSync(join(tmpdir(), "nous-e2e-harness-shots-"));
 
   let hub = null;
@@ -342,7 +432,7 @@ async function verifyHarnessFullLifecycle() {
       await hub.stop();
     }
     rmDirWithRetry(screenshotDir);
-    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE);
+    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE, tempPrefixes);
   }
 }
 

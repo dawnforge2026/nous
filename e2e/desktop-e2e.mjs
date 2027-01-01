@@ -247,7 +247,8 @@ async function verifyDesktopBinaryTestInstance(desktopBin) {
 }
 
 async function run() {
-  const beforeTempEntries = snapshotNousTempEntries();
+  const tempPrefix = "nous-e2e-desktop-";
+  const beforeTempEntries = snapshotNousTempEntries(tempPrefix);
   try {
     await runCargoTests();
     verifyDesktopCspInvariants();
@@ -261,7 +262,7 @@ async function run() {
 
     log("PASS: Desktop shell E2E suite succeeded.");
   } finally {
-    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE);
+    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE, tempPrefix);
   }
 }
 

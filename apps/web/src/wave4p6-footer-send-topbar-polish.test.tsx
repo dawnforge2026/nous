@@ -577,13 +577,14 @@ function findChromiumExecutable(): string | undefined {
 }
 
 describe("Wave 4.6 — Real Chromium Playwright Layout & Motion Stability Verification", () => {
-  it("verifies flush-left assistant telemetry, compact short user bubble, 24px composer, and quiet-ghost topbar in Light & Dark modes", async () => {
+  it("verifies flush-left assistant telemetry, compact short user bubble, 24px composer, and quiet-ghost topbar in Light & Dark modes", async (ctx) => {
     const webDistDir = resolve(SRC_ROOT, "..", "dist");
     const hubDistEntry = resolve(SRC_ROOT, "..", "..", "hub", "dist", "hub-server.js");
     const hubAuthEntry = resolve(SRC_ROOT, "..", "..", "hub", "dist", "auth.js");
 
     if (!existsSync(join(webDistDir, "index.html")) || !existsSync(hubDistEntry) || !existsSync(hubAuthEntry)) {
       console.warn("[wave4p6 playwright] Built web/hub dist missing; skipping browser geometry test");
+      ctx.skip();
       return;
     }
 
@@ -598,6 +599,9 @@ describe("Wave 4.6 — Real Chromium Playwright Layout & Motion Stability Verifi
       });
     } catch (err) {
       console.warn("[wave4p6 playwright] Chromium unavailable, skipping:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanupCallbacks.push(() => browser.close());

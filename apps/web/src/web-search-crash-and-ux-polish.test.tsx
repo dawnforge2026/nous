@@ -243,13 +243,15 @@ describe("P0 · CommandPalette cmdk Crash Fix & IME Composition Guard", () => {
   it(
     "survives real cmdk@1.1.1 FTS query shortening ('5h' -> '5' / '5 ' / 'a' / '5hzzzz') and IME cancel in headless Chromium with 0 errors",
     { timeout: 45_000 },
-    async () => {
+    async (ctx) => {
       if (!existsSync(join(WEB_DIST_DIR, "index.html"))) {
+        ctx.skip();
         return;
       }
       const { chromium } = await import("playwright-core");
       const executablePath = resolveChromiumExecutable(chromium.executablePath());
       if (!executablePath) {
+        ctx.skip();
         return;
       }
 

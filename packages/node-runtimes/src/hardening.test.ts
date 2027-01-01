@@ -436,8 +436,11 @@ rl.on("line", (line) => {
     ).toBe(true);
   });
 
-  it("InteractivePtyManager signals foreground process group with SIGWINCH on resize (Unix)", async () => {
-    if (process.platform === "win32") return;
+  it("InteractivePtyManager signals foreground process group with SIGWINCH on resize (Unix)", async (ctx) => {
+    if (process.platform === "win32") {
+      ctx.skip();
+      return;
+    }
     const ptyMgr = new InteractivePtyManager();
     const dir = join(tmpdir(), `nous-pty-winch-${Date.now()}`);
     mkdirSync(dir, { recursive: true });
@@ -467,7 +470,10 @@ while time.monotonic() < deadline and not received:
         rows: 24,
       });
 
-      if (!info.isRealPty) return;
+      if (!info.isRealPty) {
+        ctx.skip();
+        return;
+      }
 
       // Wait for READY
       const deadline = Date.now() + 4000;

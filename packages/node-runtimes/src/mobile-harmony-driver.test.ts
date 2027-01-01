@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOBILE_CUA_PASSWORD_REDACTED, type MobileCuaFlow } from "@nous/protocol";
 import { AdbWireClient } from "./mobile-adb-wire.js";
 import { MobileCuaBridge } from "./mobile-cua.js";
@@ -122,13 +122,36 @@ function makeSampleHarmonyLayout(opts: {
   };
 }
 
+const AMBIENT_MOBILE_DRIVER_ENV_KEYS = [
+  "NOUS_HARMONY_AGENT_SO_PATH",
+  "NOUS_HARMONY_AGENT_SO_SHA256",
+  "NOUS_SCRCPY_SERVER_PATH",
+  "NOUS_SCRCPY_SERVER_SHA256",
+  "NOUS_SCRCPY_SERVER_VERSION",
+] as const;
+
 describe("HarmonyOS / OpenHarmony HDC Driver & MobileCuaBridge Integration", () => {
   const tempDirs: string[] = [];
+  const savedEnv = new Map<string, string | undefined>();
+
+  beforeEach(() => {
+    savedEnv.clear();
+    for (const key of AMBIENT_MOBILE_DRIVER_ENV_KEYS) {
+      savedEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+  });
 
   afterEach(() => {
     for (const d of tempDirs.splice(0)) {
       rmSync(d, { recursive: true, force: true });
     }
+    for (const key of AMBIENT_MOBILE_DRIVER_ENV_KEYS) {
+      const prev = savedEnv.get(key);
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+    savedEnv.clear();
   });
 
   it("discovers hdc binary from PATH, $DEVECO_SDK_HOME, and $HOME/.harmonyos with Windows .exe support", () => {
@@ -290,7 +313,7 @@ describe("HarmonyOS / OpenHarmony HDC Driver & MobileCuaBridge Integration", () 
       return { exitCode: 0, stdout: "", stderr: "" };
     };
 
-    const adapter = new HarmonyHdcAdapter({ hdcBin: "/opt/hdc/hdc", runSubprocess: fakeRun });
+    const adapter = new HarmonyHdcAdapter({ hdcBin: "/opt/hdc/hdc", env: {}, runSubprocess: fakeRun });
     expect(await adapter.probeAvailability()).toBe(true);
 
     const devices = await adapter.listDevices();
@@ -492,7 +515,7 @@ describe("HarmonyOS / OpenHarmony HDC Driver & MobileCuaBridge Integration", () 
       return { exitCode: 0, stdout: "", stderr: "" };
     };
 
-    const harmonyHdc = new HarmonyHdcAdapter({ hdcBin: "/opt/hdc/hdc", runSubprocess: fakeRun });
+    const harmonyHdc = new HarmonyHdcAdapter({ hdcBin: "/opt/hdc/hdc", env: {}, runSubprocess: fakeRun });
     const adbWire = {
       ping: vi.fn(async () => false),
       listDevices: vi.fn(async () => []),
@@ -717,6 +740,7 @@ Focus window: 42
     let failUitestScreenCapWithExit0 = false;
     const adapter = new HarmonyHdcAdapter({
       hdcBin: "/opt/hdc/hdc",
+      env: {},
       runSubprocess: async (_cmd, args): Promise<SafeSubprocessResult> => {
         shotCmds.push([...args]);
         if (args[2] === "shell" && args[3] === "snapshot_display") {
@@ -829,6 +853,7 @@ Focus window: 42
 
     const bridgeAdapter = new HarmonyHdcAdapter({
       hdcBin: "/opt/hdc/hdc",
+      env: {},
       runSubprocess: async (_cmd, args): Promise<SafeSubprocessResult> => {
         if (args[0] === "list" && args[1] === "targets") {
           return { exitCode: 0, stdout: "10.0.1.8:39001\n", stderr: "" };

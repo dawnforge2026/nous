@@ -23,11 +23,27 @@ const SCRIPT_TEST_TRIGGERS = [
     includeOnFull: true,
   },
   {
-    pattern: /^scripts\/cli-conformance(?:-[^/]+)?(?:\.test)?\.mjs$/,
+    pattern:
+      /^(?:scripts\/cli-conformance(?:-[^/]+)?(?:\.test)?\.mjs|apps\/node-agent\/src\/acp-permission-policy\.ts|packages\/provider-acp\/src\/(?:acp-adapter|launchers)\.ts|apps\/hub\/src\/routes\/sessions\.ts)$/,
     testFile: "scripts/cli-conformance.test.mjs",
     includeOnFull: false,
   },
 ];
+
+/**
+ * Workspace dist artifacts dynamically imported by standalone script tests.
+ * Expanded into `buildClosure` only (never into `affected` / `testOrder`) so
+ * triggered script tests always have fresh compiled dist outputs available.
+ */
+const SCRIPT_TEST_BUILD_DEPS = {
+  "scripts/cli-conformance.test.mjs": [
+    "@nous/hub",
+    "@nous/node-agent",
+    "@nous/provider-acp",
+    "@nous/node-runtimes",
+    "@nous/protocol",
+  ],
+};
 
 const EXTRA_PACKAGE_TRIGGERS = [
   {
@@ -37,6 +53,10 @@ const EXTRA_PACKAGE_TRIGGERS = [
   {
     pattern: /^scripts\/cli-conformance(?:-[^/]+)?(?:\.test)?\.mjs$/,
     packages: ["@nous/cli"],
+  },
+  {
+    pattern: /^spikes(?:\/|$)/,
+    packages: ["@nous/provider-acp", "@nous/node-agent", "@nous/node-runtimes"],
   },
 ];
 
@@ -48,7 +68,10 @@ const EXTRA_PACKAGE_TRIGGERS = [
 const IMPLICIT_TEST_BUILD_DEPS = {
   "@nous/web": ["@nous/hub"],
   "@nous/hub": ["@nous/web"],
-  "@nous/node-agent": ["@nous/web"],
+  "@nous/provider-acp": ["@nous/provider-pi-acp"],
+  "@nous/node-runtimes": ["@nous/provider-pi-acp"],
+  "@nous/node-agent": ["@nous/web", "@nous/provider-pi-acp"],
+  "@nous/cli": ["@nous/provider-pi-acp"],
 };
 
 /**
@@ -253,6 +276,8 @@ export function formatPnpmFilterString(packages) {
  *   affected: string[];
  *   scriptTests: string[];
  *   fullFallback: boolean;
+ *   touchedIos?: boolean;
+ *   touchedMacosCua?: boolean;
  * }} params
  */
 export function buildCiShards({
@@ -264,6 +289,8 @@ export function buildCiShards({
   affected,
   scriptTests,
   fullFallback,
+  touchedIos = false,
+  touchedMacosCua = false,
 }) {
   const inShard = (name, shard) => {
     const ws = graph.byName.get(name);
@@ -287,11 +314,15 @@ export function buildCiShards({
     return name === "@nous/web" || ws?.dir === "apps/web";
   });
   const runWebBundleBudget = hasWebWorkspace && (fullFallback || webAffected);
+  const runMacosSwift = Boolean(touchedIos || touchedMacosCua);
 
   return {
     runBuild: buildOrder.length > 0,
     buildOrder,
     buildFilters: formatPnpmFilterString(buildOrder),
+    runMacosSwift,
+    touchedIos: Boolean(touchedIos),
+    touchedMacosCua: Boolean(touchedMacosCua),
     packages: {
       run:
         packagesTypecheckOrder.length > 0 ||
@@ -340,6 +371,13 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
     Array.from(names).sort((a, b) => (graph.topoIndex.get(a) ?? 0) - (graph.topoIndex.get(b) ?? 0));
 
   const fullFallbackReasons = normalizedFiles.filter(isFullFallbackPath);
+  const touchedIos = normalizedFiles.some(
+    (file) => file === "apps/ios" || file.startsWith("apps/ios/"),
+  );
+  const touchedMacosCua = normalizedFiles.some(
+    (file) => file === "native/nous-cua-macos" || file.startsWith("native/nous-cua-macos/"),
+  );
+  const runMacosSwift = touchedIos || touchedMacosCua;
   const directlyAffectedSet = new Set();
 
   // Sort by longest dir first to prevent prefix ambiguity
@@ -400,9 +438,17 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
       }
     }
 
-    // 2. Expand upstream build closure (all affected packages + implicit test build fixtures + upstream deps)
+    // 2. Expand upstream build closure (all affected packages + triggered script-test build deps + implicit test build fixtures + upstream deps)
     const upQueue = [...affectedSet];
     for (const name of affectedSet) buildClosureSet.add(name);
+    for (const testFile of scriptTestsSet) {
+      for (const reqPkg of SCRIPT_TEST_BUILD_DEPS[testFile] ?? []) {
+        if (graph.byName.has(reqPkg) && !buildClosureSet.has(reqPkg)) {
+          buildClosureSet.add(reqPkg);
+          upQueue.push(reqPkg);
+        }
+      }
+    }
     while (upQueue.length > 0) {
       const current = upQueue.shift();
       for (const upstreamDep of graph.deps.get(current) ?? []) {
@@ -437,6 +483,8 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
     affected,
     scriptTests,
     fullFallback,
+    touchedIos,
+    touchedMacosCua,
   });
 
   return {
@@ -444,6 +492,9 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
     forceFull,
     fullFallback,
     fullFallbackReasons,
+    touchedIos,
+    touchedMacosCua,
+    runMacosSwift,
     changedFiles: normalizedFiles,
     directlyAffected,
     affected,

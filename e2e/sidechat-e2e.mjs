@@ -237,8 +237,9 @@ async function run() {
   const chromeInfo = discoverChromiumExecutable();
   assert(chromeInfo?.executablePath, "Unable to locate a Chromium/Chrome executable for Playwright.");
 
-  const beforeTempEntries = snapshotNousTempEntries();
-  const workDir = mkdtempSync(join(tmpdir(), "nous-e2e-sidechat-"));
+  const tempPrefix = "nous-e2e-sidechat-";
+  const beforeTempEntries = snapshotNousTempEntries(tempPrefix);
+  const workDir = mkdtempSync(join(tmpdir(), tempPrefix));
   const repoDir = join(workDir, "workspace");
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(
@@ -617,21 +618,21 @@ async function run() {
     assertEqual(sidechatsAfterFirst.length, 1, "Expected exactly 1 sidechat created after /side submit");
     const firstSidechat = sidechatsAfterFirst[0];
 
-    // Verify ephemeralContext was sent to node-agent with live L0 policy AND never persisted in SQLite events!
+    // Verify ephemeralContext was sent to node-agent inheriting parent's L1 (can_run_l1) policy AND never persisted in SQLite events!
     assert(dispatchedRuns.length >= 1, "Expected mock node to receive sidechat turn");
     assert(
       String(dispatchedRuns[0].ephemeralContext || "").includes("<parent_session"),
       "Sidechat turn MUST receive live <parent_session> ephemeralContext",
     );
     assert(
-      String(dispatchedRuns[0].ephemeralContext || "").includes('sidechat_mode="read_only_l0"') &&
-        String(dispatchedRuns[0].ephemeralContext || "").includes('<sidechat_runtime_policy mode="read_only_l0">'),
-      "Default L0 sidechat turn MUST embed read_only_l0 runtime policy directive in ephemeralContext",
+      String(dispatchedRuns[0].ephemeralContext || "").includes('sidechat_mode="can_run_l1"') &&
+        String(dispatchedRuns[0].ephemeralContext || "").includes('<sidechat_runtime_policy mode="can_run_l1"'),
+      "Sidechat on L1 parent MUST inherit can_run_l1 runtime policy directive in ephemeralContext",
     );
     assertEqual(
       dispatchedRuns[0].permissionLevel,
-      "L0",
-      "Default sidechat turn MUST execute at L0 read-only",
+      "L1",
+      "Sidechat on L1 parent MUST inherit L1 permissionLevel by default",
     );
     const sideEvents = hub.orchestrator.listSessionEvents(firstSidechat.id);
     assert(
@@ -774,20 +775,28 @@ async function run() {
     const secondSidechat = sidechatsAfterSecond.find((s) => s.id !== firstSidechat.id);
     assert(secondSidechat, "Expected distinct second sidechat record");
 
-    // Switch SideChat permission pill from L0 -> L1 and switch model independently to `claude-sonnet-4-6`
+    // Verify SideChat inherits parent L1 (`full_access`), can toggle L1 -> L0 (read_only) -> L1 (inherit), and switch model independently to `claude-sonnet-4-6`
     const permTrigger = page.locator('[data-testid="sidechat-permission-trigger"]');
     assertEqual(
       await permTrigger.getAttribute("data-permission-level"),
-      "L0",
-      "Default sidechat permission must be L0",
+      "L1",
+      "SideChat on L1 parent must inherit L1 by default",
     );
     await permTrigger.click();
-    await page.locator('[data-testid="sidechat-permission-option-L1"]').click();
+    await page.locator('[data-testid="sidechat-permission-option-read_only"]').click();
+    await page.waitForTimeout(200);
+    assertEqual(
+      await permTrigger.getAttribute("data-permission-level"),
+      "L0",
+      "SideChat permission should switch to L0 (read_only)",
+    );
+    await permTrigger.click();
+    await page.locator('[data-testid="sidechat-permission-option-inherit"]').click();
     await page.waitForTimeout(200);
     assertEqual(
       await permTrigger.getAttribute("data-permission-level"),
       "L1",
-      "SideChat permission should switch to L1",
+      "SideChat permission should restore to inherited L1",
     );
 
     await page.locator('[data-testid="sidechat-model-picker"]').click();
@@ -883,6 +892,15 @@ async function run() {
     // 6. L0 Policy-Rejected Empty Turn Diagnostic Card + Error Tool Pill + One-Click Unblock & Retry
     await page.locator('[data-testid="sidechat-new-tab-btn"]').click();
     await page.locator('[data-testid="sidechat-empty-state"]').waitFor({ state: "visible", timeout: 5_000 });
+    // Explicitly switch draft tab from inherited L1 to read_only (L0) to exercise L0 policy denial & one-click L1 retry
+    await page.locator('[data-testid="sidechat-permission-trigger"]').click();
+    await page.locator('[data-testid="sidechat-permission-option-read_only"]').click();
+    await page.waitForTimeout(150);
+    assertEqual(
+      await page.locator('[data-testid="sidechat-permission-trigger"]').getAttribute("data-permission-level"),
+      "L0",
+      "Draft sidechat permission should switch to L0 before TRIGGER_L0_POLICY_DENY",
+    );
     await page.locator('[data-testid="sidechat-composer-input"]').fill("TRIGGER_L0_POLICY_DENY 核查目录文件列表");
     await page.locator('[data-testid="sidechat-send-btn"]').click();
 
@@ -946,7 +964,7 @@ async function run() {
     assertEqual(retryDispatch.permissionLevel, "L1", "Retry turn after enabling canRun MUST execute at L1");
     assert(
       String(retryDispatch.ephemeralContext || "").includes('sidechat_mode="can_run_l1"') &&
-        String(retryDispatch.ephemeralContext || "").includes('<sidechat_runtime_policy mode="can_run_l1">'),
+        String(retryDispatch.ephemeralContext || "").includes('<sidechat_runtime_policy mode="can_run_l1"'),
       "Warm Turn 2 after enabling canRun MUST embed live can_run_l1 directive in ephemeralContext",
     );
 
@@ -1051,12 +1069,12 @@ async function run() {
       "L0 parent session MUST mark sidechat-permission-trigger as parent-readonly",
     );
     await l0PermTrigger.click();
-    const l1Option = page.locator('[data-testid="sidechat-permission-option-L1"]');
+    const l1Option = page.locator('[data-testid="sidechat-permission-option-full_access"]');
     await l1Option.waitFor({ state: "visible", timeout: 5_000 });
     assertEqual(
       await l1Option.getAttribute("aria-disabled"),
       "true",
-      "L0 parent session MUST disable L1 option in sidechat-permission-menu",
+      "L0 parent session MUST disable full_access option in sidechat-permission-menu",
     );
     await page.keyboard.press("Escape");
     log("L0 parent permission ceiling verified in live browser.");
@@ -1084,6 +1102,7 @@ async function run() {
     await hub.stop().catch(() => undefined);
     rmDirWithRetry(workDir);
     assert(!existsSync(workDir), `Expected sidechat E2E workDir to be cleaned up: ${workDir}`);
+    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE, tempPrefix);
   }
 }
 

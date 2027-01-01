@@ -64,7 +64,7 @@ interface HubAuthLike {
 }
 
 describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy Button & Narrow Layout Hardening", () => {
-  it("prevents toolbar overlap across 1280/860/560px during running turns, unifies `/` menu with /plan, moves voice right, and switches Queue/Steer via split button", async () => {
+  it("prevents toolbar overlap across 1280/860/560px during running turns, unifies `/` menu with /plan, moves voice right, and switches Queue/Steer via split button", async (ctx) => {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDistDir = resolve(here, "..", "dist");
     const hubDistEntry = resolve(here, "..", "..", "hub", "dist", "hub-server.js");
@@ -88,6 +88,9 @@ describe("@nous/web real-browser Playwright E2E: Composer Declutter, Split Busy 
       });
     } catch (err) {
       console.warn("[playwright test] Chromium unavailable, skipping browser E2E:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanupCallbacks.push(() => browser.close());

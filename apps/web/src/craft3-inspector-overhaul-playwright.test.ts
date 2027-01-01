@@ -62,7 +62,7 @@ function findChromiumExecutable(): string | undefined {
 describe("@nous/web real-browser Playwright E2E: Craft 3.0 Design System & Right Inspector Overhaul", () => {
   it(
     "verifies 5 non-clipping tabs, <=100px Files/Web chrome, floating image toolbar, <=140px Diff chrome with collapsed Ship dock & hidden 0-comment Review bar across Light/Dark & 1440x900/1280x760",
-    async () => {
+    async (ctx) => {
       const here = dirname(fileURLToPath(import.meta.url));
       const webDistDir = resolve(here, "..", "dist");
       if (!existsSync(join(webDistDir, "index.html"))) {
@@ -80,6 +80,9 @@ describe("@nous/web real-browser Playwright E2E: Craft 3.0 Design System & Right
         });
       } catch (err) {
         console.warn("[playwright test] Chromium unavailable, skipping browser E2E:", err);
+      }
+      if (!browser) {
+        ctx.skip();
         return;
       }
       cleanupCallbacks.push(() => browser.close());

@@ -64,7 +64,7 @@ interface HubAuthLike {
 }
 
 describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure Plan Toggle, Fallback->Live & /compact", () => {
-  it("exercises cold fallback catalogs (Codex & Claude), live WS upgrade, pure Plan toggle + Shift+Tab (zero permission-mode clutter), `[ ⚡ /goal ]` chip, Extra ConfigOptions, and `/compact` water-level update against live Hub", async () => {
+  it("exercises cold fallback catalogs (Codex & Claude), live WS upgrade, pure Plan toggle + Shift+Tab (zero permission-mode clutter), `[ ⚡ /goal ]` chip, Extra ConfigOptions, and `/compact` water-level update against live Hub", async (ctx) => {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDistDir = resolve(here, "..", "dist");
     const hubDistEntry = resolve(here, "..", "..", "hub", "dist", "hub-server.js");
@@ -88,6 +88,9 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure P
       });
     } catch (err) {
       console.warn("[playwright test] Chromium unavailable, skipping browser E2E:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanupCallbacks.push(() => browser.close());

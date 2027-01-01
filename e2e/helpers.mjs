@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,13 +57,27 @@ export function buildIsolatedEnv(overrides = {}) {
   return env;
 }
 
+function normalizeTempPrefixes(prefix = "nous-") {
+  if (Array.isArray(prefix)) {
+    const cleaned = prefix.map((p) => String(p ?? "")).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : ["nous-"];
+  }
+  const single = String(prefix ?? "");
+  return [single || "nous-"];
+}
+
 /**
- * Snapshots all `nous-*` entries currently in `os.tmpdir()` before a test runs.
+ * Snapshots temp entries matching `prefix` (string or string[]) in `baseDir` (default `os.tmpdir()`).
+ * Pass a suite-specific prefix (e.g. `"nous-e2e-cli-"`) to avoid false failures when unrelated
+ * sibling processes create `/tmp/nous-*` entries concurrently.
  */
-export function snapshotNousTempEntries() {
+export function snapshotNousTempEntries(prefix = "nous-", baseDir = tmpdir()) {
+  const prefixes = normalizeTempPrefixes(prefix);
   try {
     return new Set(
-      readdirSync(tmpdir()).filter((entry) => entry.startsWith("nous-")),
+      readdirSync(baseDir).filter((entry) =>
+        prefixes.some((p) => entry.startsWith(p)),
+      ),
     );
   } catch {
     return new Set();
@@ -71,16 +85,53 @@ export function snapshotNousTempEntries() {
 }
 
 /**
- * Asserts that zero new `nous-*` entries were leaked in `os.tmpdir()` compared to `beforeSet`.
+ * Asserts that zero new entries matching `prefix` were leaked in `baseDir` compared to `beforeSet`.
+ * Backwards-compatible with 1-arg / 2-arg calls `(beforeSet, suiteLabel)`.
  */
-export function assertNoLeakedNousTempEntries(beforeSet, suiteLabel = "e2e") {
-  const after = snapshotNousTempEntries();
+export function assertNoLeakedNousTempEntries(
+  beforeSet,
+  suiteLabel = "e2e",
+  prefix = "nous-",
+  baseDir = tmpdir(),
+) {
+  const after = snapshotNousTempEntries(prefix, baseDir);
   const leaked = [...after].filter((entry) => !beforeSet.has(entry));
   if (leaked.length > 0) {
+    const prefixLabel = normalizeTempPrefixes(prefix).join("|");
     throw new Error(
-      `[${suiteLabel}] Leaked temporary nous-* entries in ${tmpdir()}: ${leaked.join(", ")}`,
+      `[${suiteLabel}] Leaked temporary (${prefixLabel}*) entries in ${baseDir}: ${leaked.join(", ")}`,
     );
   }
+}
+
+/**
+ * Creates a per-run private temp directory (`TMPDIR` / `TMP` / `TEMP`) for isolated E2E child
+ * processes so concurrent runs never interfere with one another's `/tmp/nous-*` leak assertions.
+ */
+export function createRunTempScope(suiteLabel = "e2e") {
+  const slug = String(suiteLabel)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "e2e";
+  const prefix = `nous-${slug}-`;
+  const beforeEntries = snapshotNousTempEntries(prefix);
+  const rootDir = mkdtempSync(join(tmpdir(), prefix));
+  const childTmpDir = join(rootDir, "tmp");
+  mkdirSync(childTmpDir, { recursive: true });
+  return {
+    prefix,
+    rootDir,
+    childTmpDir,
+    envOverrides: {
+      TMPDIR: childTmpDir,
+      TMP: childTmpDir,
+      TEMP: childTmpDir,
+    },
+    assertCleanAndRemove() {
+      rmDirWithRetry(rootDir);
+      assertNoLeakedNousTempEntries(beforeEntries, suiteLabel, prefix);
+    },
+  };
 }
 
 /**

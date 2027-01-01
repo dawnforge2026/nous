@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,6 +44,14 @@ describe("@nous/node-runtimes", () => {
         // ignore
       }
     }
+    const spikeTmp = join(REPO_ROOT, ".spike-tmp");
+    try {
+      if (existsSync(spikeTmp) && readdirSync(spikeTmp).length === 0) {
+        rmSync(spikeTmp, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore
+    }
   });
 
   it("streams hostExec stdout/stderr and terminates timed-out commands cleanly", async () => {
@@ -71,9 +79,12 @@ describe("@nous/node-runtimes", () => {
     expect(timedOut.exitCode).not.toBe(0);
   }, 15_000);
 
-  it("enforces OS sandbox write confinement via srt when bwrap/seatbelt is available", async () => {
+  it("enforces OS sandbox write confinement via srt when bwrap/seatbelt is available", async (ctx) => {
     const kind = detectOsSandboxKind();
-    if (kind === "none") return;
+    if (kind === "none") {
+      ctx.skip();
+      return;
+    }
 
     const base = join(REPO_ROOT, ".spike-tmp", `nr-srt-${Date.now()}`);
     const worktree = join(base, "wt");
@@ -106,9 +117,12 @@ describe("@nous/node-runtimes", () => {
     expect(existsSync(join(outside, "bad.txt"))).toBe(false);
   }, 25_000);
 
-  it("runs HerdrPtyRuntime isolated background session when hc is installed", async () => {
+  it("runs HerdrPtyRuntime isolated background session when hc is installed", async (ctx) => {
     const hcBin = findExecutableOnPath("hc");
-    if (!hcBin) return;
+    if (!hcBin) {
+      ctx.skip();
+      return;
+    }
 
     const scratch = join(tmpdir(), `nous-hc-test-${Date.now()}`);
     mkdirSync(join(scratch, "run"), { mode: 0o700, recursive: true });

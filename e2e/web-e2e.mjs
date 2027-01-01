@@ -507,8 +507,9 @@ async function run() {
     import(pathToFileURL(HUB_AUTH_DIST_ENTRY).href),
   ]);
 
-  const beforeTempEntries = snapshotNousTempEntries();
-  const workDir = mkdtempSync(join(tmpdir(), "nous-e2e-web-"));
+  const tempPrefix = "nous-e2e-web-";
+  const beforeTempEntries = snapshotNousTempEntries(tempPrefix);
+  const workDir = mkdtempSync(join(tmpdir(), tempPrefix));
   const repoFixtureDir = join(workDir, "repo-fixture");
   mkdirSync(repoFixtureDir, { recursive: true });
   const sampleFilePath = join(repoFixtureDir, "README.md");
@@ -1107,7 +1108,7 @@ async function run() {
     }
     await hub.stop().catch(() => undefined);
     rmDirWithRetry(workDir);
-    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE);
+    assertNoLeakedNousTempEntries(beforeTempEntries, SUITE, tempPrefix);
   }
 }
 

@@ -32,7 +32,7 @@ afterEach(async () => {
 });
 
 function readSrc(relPath: string): string {
-  return readFileSync(join(SRC_ROOT, relPath), "utf8");
+  return readFileSync(join(SRC_ROOT, relPath), "utf8").replace(/\r\n/g, "\n");
 }
 
 function findChromiumExecutable(): string | undefined {
@@ -231,7 +231,7 @@ describe("Wave 0B · Cold-Boot Bundle Splitting, Route ErrorBoundary & 60fps Per
     expect(streamSrc).toContain("scheduleDebouncedScrollPersist()");
   });
 
-  it("verifies runtime behavior in Chromium: keystroke stability, draft isolation, hidden SideChat silence, 1x LiveTurn renders + zero white flash, and rAF scroll throttling", async () => {
+  it("verifies runtime behavior in Chromium: keystroke stability, draft isolation, hidden SideChat silence, 1x LiveTurn renders + zero white flash, and rAF scroll throttling", async (ctx) => {
     const { chromium } = await import("playwright-core");
     const executablePath = findChromiumExecutable();
     let browser;
@@ -243,6 +243,9 @@ describe("Wave 0B · Cold-Boot Bundle Splitting, Route ErrorBoundary & 60fps Per
       });
     } catch (err) {
       console.warn("[wave0b runtime test] Chromium unavailable, skipping browser checks:", err);
+    }
+    if (!browser) {
+      ctx.skip();
       return;
     }
     cleanups.push(() => browser.close());

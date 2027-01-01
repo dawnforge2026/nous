@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   AdbWireClient,
   ANDROID_KEYEVENT_ACTION_DOWN,
@@ -55,10 +55,27 @@ function createMockChild(pid: number): { child: ChildProcess; markClosed: () => 
   return { child: emitter as unknown as ChildProcess, markClosed };
 }
 
+const AMBIENT_MOBILE_DRIVER_ENV_KEYS = [
+  "NOUS_HARMONY_AGENT_SO_PATH",
+  "NOUS_HARMONY_AGENT_SO_SHA256",
+  "NOUS_SCRCPY_SERVER_PATH",
+  "NOUS_SCRCPY_SERVER_SHA256",
+  "NOUS_SCRCPY_SERVER_VERSION",
+] as const;
+
 describe("AndroidScrcpyHotDriver & adb_wire Wave 3 Enhancements", () => {
   const servers: Server[] = [];
   const drivers: AndroidScrcpyHotDriver[] = [];
   const tempDirs: string[] = [];
+  const savedEnv = new Map<string, string | undefined>();
+
+  beforeEach(() => {
+    savedEnv.clear();
+    for (const key of AMBIENT_MOBILE_DRIVER_ENV_KEYS) {
+      savedEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+  });
 
   afterEach(async () => {
     for (const d of drivers.splice(0)) {
@@ -70,6 +87,12 @@ describe("AndroidScrcpyHotDriver & adb_wire Wave 3 Enhancements", () => {
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
     }
+    for (const key of AMBIENT_MOBILE_DRIVER_ENV_KEYS) {
+      const prev = savedEnv.get(key);
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+    savedEnv.clear();
   });
 
   async function startScrcpyMockServer(
