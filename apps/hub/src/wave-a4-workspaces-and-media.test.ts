@@ -5,6 +5,7 @@ import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
+import { parseUnifiedDiffFiles } from "./services/race-service.js";
 
 const HOST_PLATFORM =
   process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
@@ -682,5 +683,146 @@ describe("@nous/hub Wave A4: Dynamic Workspaces/Worktree Binding, Diff BaseRef, 
     expect(sentArt?.downloadUrl).toBeDefined();
     expect(sentArt?.downloadUrl).not.toBe(expiredUrl);
     expect((await fetch(sentArt!.downloadUrl!)).status).toBe(200);
+  });
+
+  it("propagates preferRemoteBase for default vs_base baseline, preserves explicit manual baseRef, forwards checkpoint diff stats, and counts +++/--- lines in parseUnifiedDiffFiles", async () => {
+    const { hub, info, headers } = await startHub();
+    const rootDir = HOST_PLATFORM === "win32" ? "C:\\workspaces" : "/workspaces";
+    const repoPath = HOST_PLATFORM === "win32" ? "C:\\workspaces\\demo" : "/workspaces/demo";
+    const wtPath = HOST_PLATFORM === "win32" ? "C:\\workspaces\\wt\\demo-feat" : "/workspaces/wt/demo-feat";
+
+    const rpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
+    await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-base-pref",
+      allowedRoots: [rootDir],
+      onRpc: (method, params) => {
+        rpcLog.push({ method, params });
+        if (method === "worktree.status") {
+          const preferRemote = Boolean(params.preferRemoteBase);
+          return {
+            worktreePath: String(params.worktreePath),
+            repoPath,
+            branch: "feat/demo",
+            headOid: "1111111",
+            ahead: 0,
+            behind: 0,
+            aheadOfBase: 1,
+            behindOfBase: 0,
+            defaultBaseRef: "origin/dev",
+            baseRefValid: String(params.baseRef ?? "") !== "origin/deleted-branch",
+            stagedCount: 0,
+            unstagedCount: 0,
+            untrackedCount: 0,
+            clean: true,
+            files: [],
+            availableBaseRefs: preferRemote
+              ? ["origin/dev", "dev", "HEAD"]
+              : ["dev", "origin/dev", "HEAD"],
+          };
+        }
+        if (method === "worktree.live_diff") {
+          const resolvedBase = params.preferRemoteBase ? "origin/dev" : String(params.baseRef ?? "dev");
+          return {
+            diff: `diff --git a/f.ts b/f.ts\n--- a/f.ts\n+++ b/f.ts\n@@ -1 +1,2 @@\n const a = 1;\n+const base = "${resolvedBase}";\n`,
+            mode: String(params.mode ?? "vs_base"),
+            baseRef: resolvedBase,
+            mergeBaseOid: "abcdef1234567890",
+            truncated: false,
+          };
+        }
+        if (method === "worktree.diff") {
+          return {
+            diff: "diff --git a/c.ts b/c.ts\n--- a/c.ts\n+++ b/c.ts\n@@ -1,2 +1,2 @@\n---old\n+++new\n",
+            truncated: true,
+            stats: { filesChanged: 12, additions: 63444, deletions: 18 },
+          };
+        }
+        return { ok: true };
+      },
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "BaseBot",
+      defaultNodeId: "node-base-pref",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: rootDir,
+    });
+    const project = hub.orchestrator.createProject({
+      name: "demo",
+      nodeId: "node-base-pref",
+      repoPath,
+      defaultBranch: "dev",
+    });
+    const session = hub.orchestrator.createSession({
+      botId: bot.id,
+      projectId: project.id,
+      worktreePath: wtPath,
+      branchName: "feat/demo",
+      title: "Base Ref Resolution",
+    });
+
+    // 1. GET /workspaces passes preferRemoteBase: true and adopts node's defaultBaseRef (`origin/dev`)
+    const wsRes = await fetch(`${info.baseUrl}/api/v1/sessions/${session.id}/workspaces`, { headers });
+    expect(wsRes.status).toBe(200);
+    const wsJson = (await wsRes.json()) as {
+      workspaces: Array<{ baseRef: string; defaultBaseRef?: string; availableBaseRefs: string[] }>;
+    };
+    expect(wsJson.workspaces[0]?.baseRef).toBe("origin/dev");
+    expect(wsJson.workspaces[0]?.defaultBaseRef).toBe("origin/dev");
+    const statusRpc = rpcLog.find((c) => c.method === "worktree.status");
+    expect(statusRpc?.params.preferRemoteBase).toBe(true);
+
+    // 2. Default vs_base diff (no explicit baseRef) forwards preferRemoteBase: true -> resolves origin/dev
+    const autoDiffRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${session.id}/diff?mode=vs_base`,
+      { headers },
+    );
+    expect(autoDiffRes.status).toBe(200);
+    const autoDiff = (await autoDiffRes.json()) as { baseRef: string; diff: string };
+    expect(autoDiff.baseRef).toBe("origin/dev");
+    expect(autoDiff.diff).toContain("origin/dev");
+
+    // 3. Explicit manual ?baseRef=dev does NOT force preferRemoteBase -> stays on local `dev`
+    const manualDiffRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${session.id}/diff?mode=vs_base&baseRef=dev`,
+      { headers },
+    );
+    expect(manualDiffRes.status).toBe(200);
+    const manualDiff = (await manualDiffRes.json()) as { baseRef: string; diff: string };
+    expect(manualDiff.baseRef).toBe("dev");
+    expect(manualDiff.diff).toContain('"dev"');
+
+    // 4. Checkpoint diff forwards authoritative stats & truncated flag
+    const cpDiffRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${session.id}/diff?from=HEAD&to=refs/agentos/checkpoints/${session.id}/turn/1`,
+      { headers },
+    );
+    expect(cpDiffRes.status).toBe(200);
+    const cpDiff = (await cpDiffRes.json()) as {
+      diff: string;
+      truncated?: boolean;
+      stats?: { filesChanged: number; additions: number; deletions: number };
+    };
+    expect(cpDiff.truncated).toBe(true);
+    expect(cpDiff.stats).toEqual({ filesChanged: 12, additions: 63444, deletions: 18 });
+
+    // 5. Hub race-service parseUnifiedDiffFiles counts +++ / --- content lines inside hunks
+    const parsedRaceDiff = parseUnifiedDiffFiles(
+      [
+        "diff --git a/demo.ts b/demo.ts",
+        "--- a/demo.ts",
+        "+++ b/demo.ts",
+        "@@ -1,3 +1,3 @@",
+        " keep",
+        "---old",
+        "----",
+        "+++new",
+        "++++",
+      ].join("\n"),
+    );
+    expect(parsedRaceDiff.additions).toBe(2);
+    expect(parsedRaceDiff.deletions).toBe(2);
   });
 });

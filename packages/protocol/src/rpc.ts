@@ -425,6 +425,7 @@ export const WorktreeStatusParamsSchema = z.object({
   repoPath: z.string().min(1).optional(),
   baseRef: z.string().min(1).optional(),
   includeRefs: z.boolean().optional(),
+  preferRemoteBase: z.boolean().optional(),
 });
 export type WorktreeStatusParams = z.infer<typeof WorktreeStatusParamsSchema>;
 
@@ -432,6 +433,7 @@ export const WorktreeLiveDiffParamsSchema = z.object({
   worktreePath: z.string().min(1),
   mode: WorktreeLiveDiffModeSchema.default("working_tree"),
   baseRef: z.string().min(1).optional(),
+  preferRemoteBase: z.boolean().optional(),
 });
 export type WorktreeLiveDiffParams = z.infer<typeof WorktreeLiveDiffParamsSchema>;
 

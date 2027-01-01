@@ -592,6 +592,14 @@ export interface DiffViewerPanelProps {
   mergeBaseOid?: string | null;
   /** Optional active base ref label shown alongside `mergeBaseOid` (e.g. `origin/release/v22.3.0`). */
   baseRefLabel?: string | null;
+  /** Optional authoritative Git numstat totals (guarantees exact parity with Turn checkpoint cards even if diff bytes are truncated). */
+  authoritativeStats?: {
+    filesChanged: number;
+    additions: number;
+    deletions: number;
+  } | null;
+  /** True when backend truncated the diff body at its byte limit. */
+  truncated?: boolean;
   targetTurnIndex?: number | null;
   targetRefName?: string | null;
   onRollback?: () => Promise<void>;
@@ -638,6 +646,8 @@ export function DiffViewerPanel({
   emptyMessage,
   mergeBaseOid = null,
   baseRefLabel = null,
+  authoritativeStats = null,
+  truncated = false,
   targetTurnIndex = null,
   targetRefName = null,
   onRollback,
@@ -705,6 +715,9 @@ export function DiffViewerPanel({
       ),
     [files],
   );
+  const displayFilesCount = authoritativeStats?.filesChanged ?? files.length;
+  const displayAdditions = authoritativeStats?.additions ?? totals.additions;
+  const displayDeletions = authoritativeStats?.deletions ?? totals.deletions;
 
   const largeDiffMode = useMemo(() => isLargeDiff(files), [files]);
   const defaultExpandedKeys = useMemo(() => computeDefaultExpandedFileKeys(files), [files]);
@@ -785,7 +798,7 @@ export function DiffViewerPanel({
     if (expand && files.length > EXPAND_ALL_CONFIRM_FILE_THRESHOLD) {
       const ok = await confirm({
         title: `确认全部展开 ${files.length} 个文件？`,
-        description: `当前 Diff 包含 ${files.length} 个变更文件（+${totals.additions} / -${totals.deletions} 行）。一次性渲染全部文件可能显著增加内存占用并造成页面短暂卡顿，建议按需点击单个文件展开查看。`,
+        description: `当前 Diff 包含 ${displayFilesCount} 个变更文件（+${displayAdditions} / -${displayDeletions} 行）。一次性渲染全部文件可能显著增加内存占用并造成页面短暂卡顿，建议按需点击单个文件展开查看。`,
         confirmLabel: "仍要全部展开",
         cancelLabel: "保持折叠",
       });
@@ -1001,7 +1014,7 @@ export function DiffViewerPanel({
     const targetLabel = targetTurnIndex === 0 ? "初始 HEAD 基线" : `第 ${targetTurnIndex} 轮快照`;
     const ok = await confirm({
       title: `回滚工作区到${targetLabel}？`,
-      description: `该操作将原子恢复工作区文件（当前 Diff 涉及 ${files.length} 个文件，+${totals.additions} / -${totals.deletions}），并移除该轮之后新增的未跟踪文件。`,
+      description: `该操作将原子恢复工作区文件（当前 Diff 涉及 ${displayFilesCount} 个文件，+${displayAdditions} / -${displayDeletions}），并移除该轮之后新增的未跟踪文件。`,
       detail: `${targetLabel} · ${targetRefName}`,
       confirmLabel: "确认回滚",
       variant: "danger",
@@ -1346,20 +1359,36 @@ export function DiffViewerPanel({
             whiteSpace: "nowrap",
           }}
         >
-          <span style={{ fontWeight: 600, flexShrink: 0 }}>{files.length} 文件</span>
-          <span className="mono" style={{ color: "var(--status-ok)", fontWeight: 600, flexShrink: 0 }}>
-            +{totals.additions}
+          <span data-testid="diff-summary-files" style={{ fontWeight: 600, flexShrink: 0 }}>
+            {displayFilesCount} 文件
           </span>
-          <span className="mono" style={{ color: "var(--status-danger)", fontWeight: 600, flexShrink: 0 }}>
-            -{totals.deletions}
+          <span
+            data-testid="diff-summary-additions"
+            className="mono"
+            style={{ color: "var(--status-ok)", fontWeight: 600, flexShrink: 0 }}
+          >
+            +{displayAdditions}
           </span>
-          {shortMergeBase && (
+          <span
+            data-testid="diff-summary-deletions"
+            className="mono"
+            style={{ color: "var(--status-danger)", fontWeight: 600, flexShrink: 0 }}
+          >
+            -{displayDeletions}
+          </span>
+          {(shortMergeBase || baseRefLabel) && (
             <span
+              data-testid="diff-active-base-ref-badge"
+              data-base-ref={baseRefLabel ?? ""}
               className="ui-badge mono"
-              title={`三点对比基准${baseRefLabel ? ` (${baseRefLabel})` : ""} merge-base: ${mergeBaseOid}`}
+              title={
+                shortMergeBase
+                  ? `三点对比基准${baseRefLabel ? ` (${baseRefLabel})` : ""} merge-base: ${mergeBaseOid}`
+                  : `对比基准: ${baseRefLabel}`
+              }
               style={{
                 fontSize: 10.5,
-                maxWidth: 130,
+                maxWidth: 150,
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 flexShrink: 1,
@@ -1367,7 +1396,11 @@ export function DiffViewerPanel({
             >
               <GitCommitHorizontal size={10.5} style={{ flexShrink: 0 }} />
               <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                {baseRefLabel ? `${baseRefLabel} · ${shortMergeBase}` : `base ${shortMergeBase}`}
+                {baseRefLabel && shortMergeBase
+                  ? `${baseRefLabel} · ${shortMergeBase}`
+                  : baseRefLabel
+                    ? baseRefLabel
+                    : `base ${shortMergeBase}`}
               </span>
             </span>
           )}
@@ -1679,6 +1712,21 @@ export function DiffViewerPanel({
 
         {/* RIGHT: 100% Full Vertical Height Code Diff Canvas */}
         <div className="nous-diff-canvas" data-testid="diff-canvas">
+          {/* Compact subtle inline strip for backend byte-cap truncation */}
+          {truncated && (
+            <div
+              role="status"
+              data-testid="diff-truncated-banner"
+              className="nous-diff-large-strip"
+              title={`补丁内容超过传输上限已截断（已展示前 ${files.length}/${displayFilesCount} 个文件，上方汇总为完整 Git 精确统计）。`}
+            >
+              <AlertTriangle size={11.5} style={{ flexShrink: 0, color: "var(--status-warn)" }} />
+              <span className="nous-diff-large-strip-text">
+                {`补丁超过大小上限已截断（已加载 ${files.length}/${displayFilesCount} 个文件，上方汇总为完整 Git 精确统计）。`}
+              </span>
+            </div>
+          )}
+
           {/* Compact subtle inline strip for large-diff OOM protection */}
           {largeDiffMode && (
             <div

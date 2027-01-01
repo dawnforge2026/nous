@@ -311,6 +311,7 @@ export const SessionWorkspaceLiveGitSchema = z.object({
   behindOfBase: z.number().int().nonnegative().nullable().optional(),
   mergedIntoBase: z.boolean().nullable().optional(),
   baseRef: z.string().nullable(),
+  defaultBaseRef: z.string().nullable().optional(),
   dirtyCount: z.number().int().nonnegative(),
   stagedCount: z.number().int().nonnegative(),
   unstagedCount: z.number().int().nonnegative(),
@@ -337,6 +338,7 @@ export const SessionWorkspaceEntrySchema = z.object({
   worktreeId: z.string().nullable(),
   branchName: z.string().nullable(),
   baseRef: z.string().nullable(),
+  defaultBaseRef: z.string().nullable().optional(),
   isPrimary: z.boolean(),
   source: z.string().min(1),
   firstSeenAt: z.number().int().positive(),
@@ -380,6 +382,8 @@ export const WorktreeStatusSchema = z.object({
   aheadOfBase: z.number().int().nonnegative().optional(),
   behindOfBase: z.number().int().nonnegative().optional(),
   mergedIntoBase: z.boolean().optional(),
+  defaultBaseRef: z.string().min(1).optional(),
+  baseRefValid: z.boolean().optional(),
   stagedCount: z.number().int().nonnegative(),
   unstagedCount: z.number().int().nonnegative(),
   untrackedCount: z.number().int().nonnegative(),
@@ -389,6 +393,20 @@ export const WorktreeStatusSchema = z.object({
   repoPath: z.string().min(1).optional(),
 });
 export type WorktreeStatus = z.infer<typeof WorktreeStatusSchema>;
+
+export const WorktreeDiffStatsSchema = z.object({
+  filesChanged: z.number().int().nonnegative(),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+});
+export type WorktreeDiffStats = z.infer<typeof WorktreeDiffStatsSchema>;
+
+export const WorktreeDiffResultSchema = z.object({
+  diff: z.string(),
+  truncated: z.boolean().optional(),
+  stats: WorktreeDiffStatsSchema.optional(),
+});
+export type WorktreeDiffResult = z.infer<typeof WorktreeDiffResultSchema>;
 
 export const WorktreeLiveDiffModeSchema = z.enum(["working_tree", "staged", "vs_base"]);
 export type WorktreeLiveDiffMode = z.infer<typeof WorktreeLiveDiffModeSchema>;

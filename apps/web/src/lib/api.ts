@@ -111,8 +111,10 @@ import type {
   SessionRaceLaneStatus,
   SessionRaceStatus,
   SessionStatus,
+  SessionWorkspaceEntry,
   SessionWorkspaceLiveGit,
   SessionWorkspaceOrigin,
+  SessionWorkspacesResponse,
   SkillDraftMode,
   SkillDraftSourceKind,
   SteerStrategy,
@@ -151,8 +153,11 @@ import type {
   WorkstreamPhase,
   WorkstreamSearchMatchSource,
   WorkstreamStatus,
+  WorktreeDiffResult,
+  WorktreeDiffStats,
   WorktreeRecordStatus,
   WorktreeStageAction,
+  WorktreeStatus,
   WorktreeStatusFile,
 } from "@nous/protocol";
 
@@ -269,8 +274,10 @@ export type {
   SessionRaceLaneStatus,
   SessionRaceStatus,
   SessionStatus,
+  SessionWorkspaceEntry,
   SessionWorkspaceLiveGit,
   SessionWorkspaceOrigin,
+  SessionWorkspacesResponse,
   SkillDraftMode,
   SkillDraftSourceKind,
   SteerStrategy,
@@ -309,8 +316,11 @@ export type {
   WorkstreamPhase,
   WorkstreamSearchMatchSource,
   WorkstreamStatus,
+  WorktreeDiffResult,
+  WorktreeDiffStats,
   WorktreeRecordStatus,
   WorktreeStageAction,
+  WorktreeStatus,
   WorktreeStatusFile,
 };
 
@@ -785,27 +795,6 @@ export interface ProjectSummary {
 }
 
 
-export interface WorktreeStatus {
-  worktreePath: string;
-  branch: string;
-  headOid?: string;
-  upstream?: string;
-  detached?: boolean;
-  exists?: boolean;
-  ahead: number;
-  behind: number;
-  aheadOfBase?: number;
-  mergedIntoBase?: boolean;
-  stagedCount: number;
-  unstagedCount: number;
-  untrackedCount: number;
-  clean: boolean;
-  files: WorktreeStatusFile[];
-  availableBaseRefs?: string[];
-  repoPath?: string;
-}
-
-
 export const WORKSTREAM_PHASE_LABELS: Record<WorkstreamPhase, string> = {
   planning: "规划中",
   in_progress: "进行中",
@@ -964,6 +953,8 @@ export interface BindSessionToWorkstreamResponse {
   updatedSessionIds: string[];
 }
 
+export type WorktreeCheckpointDiffResponse = WorktreeDiffResult;
+
 export interface WorktreeLiveDiffResponse {
   diff: string;
   mode: "working_tree" | "staged" | "vs_base";
@@ -1003,44 +994,7 @@ export interface WorktreeCommitDiffResponse {
   byteSize: number;
 }
 
-
-export interface SessionWorkspaceSummary {
-  sessionId: string;
-  sessionTitle?: string | null;
-  botId?: string | null;
-  botName?: string | null;
-  origin: SessionWorkspaceOrigin;
-  nodeId: string;
-  nodeName?: string | null;
-  nodeOnline?: boolean;
-  repoPath: string;
-  repoName: string;
-  worktreePath: string;
-  projectId: string | null;
-  projectName?: string | null;
-  worktreeId: string | null;
-  branchName: string | null;
-  baseRef: string | null;
-  isPrimary: boolean;
-  source: string;
-  firstSeenAt: number;
-  lastSeenAt: number;
-  currentBranch: string | null;
-  ahead: number;
-  behind: number;
-  aheadOfBase?: number | null;
-  behindOfBase?: number | null;
-  dirtyCount: number;
-  availableBaseRefs: string[];
-  liveGit?: SessionWorkspaceLiveGit | null;
-}
-
-export interface SessionWorkspacesResponse {
-  sessionId: string;
-  primaryWorktreePath: string | null;
-  workspaces: SessionWorkspaceSummary[];
-  generatedAt: number;
-}
+export type SessionWorkspaceSummary = SessionWorkspaceEntry;
 
 
 export interface RepoDirListing {
@@ -2830,24 +2784,34 @@ export function parseUnifiedDiff(rawDiff: string): DiffLine[] {
   const lines = rawDiff.split(/\r?\n/);
   const result: DiffLine[] = [];
   let lineNum = 0;
+  let inHunk = false;
 
   for (const line of lines) {
-    if (line.startsWith("@@")) {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      result.push({ kind: "meta", lineNo: "", text: line });
+    } else if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line) || line.startsWith("@@ ")) {
+      inHunk = true;
       const m = /\+(\d+)/.exec(line);
       lineNum = m ? Number(m[1]) - 1 : 0;
       result.push({ kind: "hunk", lineNo: "@@", text: line });
     } else if (
-      line.startsWith("+++") ||
-      line.startsWith("---") ||
-      line.startsWith("diff --git") ||
-      line.startsWith("index ")
+      !inHunk &&
+      (line.startsWith("+++") ||
+        line.startsWith("---") ||
+        line.startsWith("diff --git") ||
+        line.startsWith("index "))
     ) {
       result.push({ kind: "meta", lineNo: "", text: line });
-    } else if (line.startsWith("+")) {
+    } else if (inHunk && line.startsWith("+")) {
       lineNum += 1;
       result.push({ kind: "add", lineNo: String(lineNum), text: line });
-    } else if (line.startsWith("-")) {
+    } else if (inHunk && line.startsWith("-")) {
       result.push({ kind: "del", lineNo: "-", text: line });
+    } else if (inHunk && line.startsWith("\\")) {
+      result.push({ kind: "meta", lineNo: "", text: line });
+    } else if (!inHunk) {
+      result.push({ kind: "meta", lineNo: "", text: line });
     } else {
       lineNum += 1;
       result.push({ kind: "context", lineNo: String(lineNum), text: line });

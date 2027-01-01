@@ -980,8 +980,137 @@ function splitLeadingSpaces(line: string, count: number): string[] {
 export interface GetWorktreeStatusOptions {
   repoPath?: string;
   baseRef?: string;
-  /** When true, also returns `availableBaseRefs` (local + origin branches) and resolved `repoPath`. */
+  /** When true, also returns `availableBaseRefs` (local + origin branches), `defaultBaseRef`, and resolved `repoPath`. */
   includeRefs?: boolean;
+  /**
+   * When true, upgrades default local branch `baseRef` (e.g. `dev` / `main`) to `origin/<baseRef>`
+   * whenever `origin/<baseRef>` exists and is not behind the local branch (or falls back to repo default).
+   */
+  preferRemoteBase?: boolean;
+}
+
+const DEFAULT_BRANCH_PROBE_ORDER = ["main", "master", "dev", "develop"] as const;
+
+async function resolveCommitOid(cwd: string, ref: string): Promise<string | null> {
+  try {
+    const { stdout } = await runGit(cwd, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `${ref}^{commit}`,
+    ]);
+    const oid = stdout.trim();
+    return oid.length > 0 ? oid : null;
+  } catch {
+    return null;
+  }
+}
+
+async function isCommitAncestor(
+  cwd: string,
+  ancestorOid: string,
+  descendantOid: string,
+): Promise<boolean> {
+  if (ancestorOid === descendantOid) return true;
+  try {
+    await runGit(cwd, ["merge-base", "--is-ancestor", ancestorOid, descendantOid]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function pickPreferredLocalOrOriginBranch(
+  cwd: string,
+  branchName: string,
+): Promise<string | null> {
+  const remoteRef = `origin/${branchName}`;
+  const [remoteOid, localOid] = await Promise.all([
+    resolveCommitOid(cwd, `refs/remotes/origin/${branchName}`),
+    resolveCommitOid(cwd, `refs/heads/${branchName}`),
+  ]);
+  if (remoteOid && !localOid) {
+    return remoteRef;
+  }
+  if (remoteOid && localOid) {
+    const remoteNotBehindLocal = await isCommitAncestor(cwd, localOid, remoteOid);
+    return remoteNotBehindLocal ? remoteRef : branchName;
+  }
+  if (localOid) {
+    return branchName;
+  }
+  return null;
+}
+
+/**
+ * Resolves the preferred default Compare baseline ref for a worktree:
+ * - If `origin/<branch>` exists and is NOT behind local `<branch>` (equal or ahead, or local absent),
+ *   prefers `origin/<branch>` so worktree diffs never include stale upstream history from an unpulled
+ *   local default branch.
+ * - Falls back to local `<branch>` when no remote exists or local `<branch>` is ahead/diverged.
+ * - Preserves explicit remote-tracking refs (e.g. `origin/release/v22.3.0`), tags, and commit SHAs.
+ */
+export async function resolvePreferredDefaultBaseRef(
+  worktreePath: string,
+  candidateBaseRef?: string | null,
+): Promise<string> {
+  const cwd = resolve(worktreePath);
+  const clean = candidateBaseRef?.trim() || undefined;
+  const safeCandidate =
+    clean && clean !== "HEAD" ? assertSafeGitRef(clean, "baseRef") : undefined;
+
+  if (safeCandidate) {
+    if (safeCandidate.startsWith("refs/") || /^[0-9a-f]{7,64}$/i.test(safeCandidate)) {
+      return safeCandidate;
+    }
+
+    // Already an explicit remote-tracking ref (e.g. `origin/release/v22.3.0` or `upstream/main`)
+    if (
+      safeCandidate.startsWith("origin/") ||
+      (await resolveCommitOid(cwd, `refs/remotes/${safeCandidate}`)) !== null
+    ) {
+      if ((await resolveCommitOid(cwd, safeCandidate)) !== null) {
+        return safeCandidate;
+      }
+    } else {
+      const preferred = await pickPreferredLocalOrOriginBranch(cwd, safeCandidate);
+      if (preferred) {
+        return preferred;
+      }
+      if ((await resolveCommitOid(cwd, safeCandidate)) !== null) {
+        return safeCandidate;
+      }
+    }
+  }
+
+  // Auto-detect repository default branch from `refs/remotes/origin/HEAD`, then common branch names
+  try {
+    const { stdout } = await runGit(cwd, [
+      "symbolic-ref",
+      "--short",
+      "refs/remotes/origin/HEAD",
+    ]);
+    const remoteHead = stdout.trim();
+    if (remoteHead) {
+      const shortBranch = remoteHead.replace(/^origin\//, "");
+      if (shortBranch && shortBranch !== remoteHead) {
+        const preferred = await pickPreferredLocalOrOriginBranch(cwd, shortBranch);
+        if (preferred) return preferred;
+      }
+      if ((await resolveCommitOid(cwd, remoteHead)) !== null) {
+        return remoteHead;
+      }
+    }
+  } catch {
+    // ignore if origin/HEAD is unset
+  }
+
+  for (const branchName of DEFAULT_BRANCH_PROBE_ORDER) {
+    const preferred = await pickPreferredLocalOrOriginBranch(cwd, branchName);
+    if (preferred) return preferred;
+  }
+
+  return "HEAD";
 }
 
 /**
@@ -1139,53 +1268,56 @@ export async function getWorktreeStatus(
     }
   }
 
+  const requestedRepo = opts?.repoPath?.trim() ? resolve(opts.repoPath) : undefined;
+  const baseCheckCwd = requestedRepo && existsSync(requestedRepo) ? requestedRepo : cwd;
+
+  let defaultBaseRef: string | undefined;
+  if (opts?.includeRefs || opts?.preferRemoteBase) {
+    defaultBaseRef = await resolvePreferredDefaultBaseRef(baseCheckCwd, safeBaseRef);
+  }
+
+  const effectiveBaseForComparison =
+    opts?.preferRemoteBase && defaultBaseRef && defaultBaseRef !== "HEAD"
+      ? defaultBaseRef
+      : safeBaseRef;
+
   let aheadOfBase: number | undefined;
   let behindOfBase: number | undefined;
   let mergedIntoBase: boolean | undefined;
-  if (safeBaseRef && headOid) {
-    const requestedRepo = opts?.repoPath?.trim() ? resolve(opts.repoPath) : undefined;
-    const baseCheckCwd = requestedRepo && existsSync(requestedRepo) ? requestedRepo : cwd;
-    try {
-      const { stdout: baseOidRaw } = await runGit(baseCheckCwd, [
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        `${safeBaseRef}^{commit}`,
-      ]);
-      const baseOid = baseOidRaw.trim();
-      if (baseOid) {
-        try {
-          const { stdout: countRaw } = await runGit(baseCheckCwd, [
-            "rev-list",
-            "--left-right",
-            "--count",
-            `${baseOid}...${headOid}`,
-          ]);
-          const parts = countRaw.trim().split(/\s+/);
-          const parsedBehind = Number.parseInt(parts[0] ?? "", 10);
-          const parsedAhead = Number.parseInt(parts[1] ?? "", 10);
-          if (Number.isFinite(parsedBehind) && parsedBehind >= 0) {
-            behindOfBase = parsedBehind;
-          }
-          if (Number.isFinite(parsedAhead) && parsedAhead >= 0) {
-            aheadOfBase = parsedAhead;
-          }
-        } catch {
-          // ignore if commit range cannot be computed
+  let baseRefValid: boolean | undefined;
+  if (effectiveBaseForComparison) {
+    const baseOid = await resolveCommitOid(baseCheckCwd, effectiveBaseForComparison);
+    baseRefValid = baseOid !== null;
+    if (baseOid && headOid) {
+      try {
+        const { stdout: countRaw } = await runGit(baseCheckCwd, [
+          "rev-list",
+          "--left-right",
+          "--count",
+          `${baseOid}...${headOid}`,
+        ]);
+        const parts = countRaw.trim().split(/\s+/);
+        const parsedBehind = Number.parseInt(parts[0] ?? "", 10);
+        const parsedAhead = Number.parseInt(parts[1] ?? "", 10);
+        if (Number.isFinite(parsedBehind) && parsedBehind >= 0) {
+          behindOfBase = parsedBehind;
         }
+        if (Number.isFinite(parsedAhead) && parsedAhead >= 0) {
+          aheadOfBase = parsedAhead;
+        }
+      } catch {
+        // ignore if commit range cannot be computed
+      }
 
-        try {
-          await runGit(baseCheckCwd, ["merge-base", "--is-ancestor", headOid, baseOid]);
-          mergedIntoBase = true;
-        } catch (err) {
-          const exitCode = (err as { code?: number | string })?.code;
-          if (exitCode === 1) {
-            mergedIntoBase = false;
-          }
+      try {
+        await runGit(baseCheckCwd, ["merge-base", "--is-ancestor", headOid, baseOid]);
+        mergedIntoBase = true;
+      } catch (err) {
+        const exitCode = (err as { code?: number | string })?.code;
+        if (exitCode === 1) {
+          mergedIntoBase = false;
         }
       }
-    } catch {
-      // baseRef does not exist or cannot be resolved — leave aheadOfBase & mergedIntoBase undefined (fail-closed)
     }
   }
 
@@ -1193,6 +1325,7 @@ export async function getWorktreeStatus(
   let resolvedRepoPath: string | undefined;
   if (opts?.includeRefs) {
     const refSet = new Set<string>();
+    if (defaultBaseRef) refSet.add(defaultBaseRef);
     if (safeBaseRef) refSet.add(safeBaseRef);
     refSet.add("HEAD");
     if (upstream) refSet.add(upstream);
@@ -1232,6 +1365,8 @@ export async function getWorktreeStatus(
     ...(aheadOfBase !== undefined ? { aheadOfBase } : {}),
     ...(behindOfBase !== undefined ? { behindOfBase } : {}),
     ...(mergedIntoBase !== undefined ? { mergedIntoBase } : {}),
+    ...(defaultBaseRef ? { defaultBaseRef } : {}),
+    ...(baseRefValid !== undefined ? { baseRefValid } : {}),
     stagedCount,
     unstagedCount,
     untrackedCount,
@@ -1374,6 +1509,7 @@ export async function getWorktreeLiveDiff(
   opts: {
     mode?: WorktreeLiveDiffMode;
     baseRef?: string;
+    preferRemoteBase?: boolean;
     maxDiffBytes?: number;
     paths?: string[];
     statOnly?: boolean;
@@ -1405,10 +1541,8 @@ export async function getWorktreeLiveDiff(
     truncated = res.truncated;
   } else if (mode === "vs_base") {
     const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
-    if (!resolvedBaseRef) {
-      if (await resolveOptionalGitRef(cwd, "main")) resolvedBaseRef = "main";
-      else if (await resolveOptionalGitRef(cwd, "master")) resolvedBaseRef = "master";
-      else resolvedBaseRef = "HEAD";
+    if (!resolvedBaseRef || opts.preferRemoteBase) {
+      resolvedBaseRef = await resolvePreferredDefaultBaseRef(cwd, resolvedBaseRef);
     }
     if (!hasHead && !(await resolveOptionalGitRef(cwd, resolvedBaseRef))) {
       // Brand-new repo with unborn HEAD (0 commits) — return empty diff gracefully

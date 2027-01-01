@@ -40,6 +40,114 @@ export interface CaptureCheckpointResult {
   skippedOversizedFiles: Array<{ path: string; bytes: number }>;
 }
 
+export interface GitDiffNumstatFile {
+  path: string;
+  oldPath?: string;
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+}
+
+export interface GitDiffNumstatSummary {
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+  files: GitDiffNumstatFile[];
+}
+
+export interface DiffCheckpointsDetailedResult {
+  diff: string;
+  truncated: boolean;
+  stats: {
+    filesChanged: number;
+    additions: number;
+    deletions: number;
+  };
+}
+
+/**
+ * Parses NUL-delimited `git diff --numstat -z` output (handles normal files, renames/copies,
+ * binary files, empty files, spaces, tabs, and CJK paths identically across platforms).
+ */
+export function parseGitDiffNumstatZ(numstatRaw: string): GitDiffNumstatSummary {
+  if (!numstatRaw) {
+    return { filesChanged: 0, additions: 0, deletions: 0, files: [] };
+  }
+  const tokens = numstatRaw.split("\0");
+  let filesChanged = 0;
+  let additions = 0;
+  let deletions = 0;
+  const files: GitDiffNumstatFile[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) continue;
+    const tab1 = token.indexOf("\t");
+    if (tab1 < 0) continue;
+    const tab2 = token.indexOf("\t", tab1 + 1);
+    if (tab2 < 0) continue;
+
+    const addStr = token.slice(0, tab1);
+    const delStr = token.slice(tab1 + 1, tab2);
+    let path = token.slice(tab2 + 1);
+    let oldPath: string | undefined;
+    if (path === "") {
+      // Rename / copy record in `git diff --numstat -z`: "<add>\t<del>\t\0<oldPath>\0<newPath>\0"
+      oldPath = tokens[i + 1] ?? "";
+      path = tokens[i + 2] ?? "";
+      i += 2;
+    }
+    const isBinary = addStr === "-" || delStr === "-";
+    const addNum = isBinary ? 0 : Number.parseInt(addStr, 10);
+    const delNum = isBinary ? 0 : Number.parseInt(delStr, 10);
+    const safeAdd = Number.isFinite(addNum) && addNum > 0 ? addNum : 0;
+    const safeDel = Number.isFinite(delNum) && delNum > 0 ? delNum : 0;
+
+    filesChanged += 1;
+    additions += safeAdd;
+    deletions += safeDel;
+    files.push({
+      path,
+      ...(oldPath ? { oldPath } : {}),
+      additions: safeAdd,
+      deletions: safeDel,
+      isBinary,
+    });
+  }
+
+  return { filesChanged, additions, deletions, files };
+}
+
+/**
+ * Single source of truth for Git diff line/file counts (`git diff --numstat -z`) shared
+ * between Turn checkpoint capture cards and Snapshot Diff panel headers.
+ */
+export async function getGitDiffNumstat(
+  worktreePath: string,
+  fromRef: string,
+  toRef: string,
+  opts?: Pick<DiffCheckpointsOptions, "paths" | "excludePatterns">,
+): Promise<GitDiffNumstatSummary> {
+  const safeFrom = assertSafeGitRef(fromRef, "fromRef");
+  const safeTo = assertSafeGitRef(toRef, "toRef");
+  const pathspecs = buildGitPathspecs({
+    paths: opts?.paths,
+    excludePatterns: opts?.excludePatterns,
+  });
+  const { stdout } = await runGit(resolve(worktreePath), [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--numstat",
+    "-z",
+    safeFrom,
+    safeTo,
+    "--",
+    ...pathspecs,
+  ]);
+  return parseGitDiffNumstatZ(stdout);
+}
+
 export interface CheckpointEntry {
   turnIndex: number;
   refName: string;
@@ -240,18 +348,15 @@ export async function captureCheckpoint(
     let additions = 0;
     let deletions = 0;
     if (parentOid) {
-      const { stdout: numstatRaw } = await runGit(cwd, ["diff", "--numstat", parentOid, commitOid, "--"]).catch(() => ({
-        stdout: "",
+      const summary = await getGitDiffNumstat(cwd, parentOid, commitOid).catch(() => ({
+        filesChanged: 0,
+        additions: 0,
+        deletions: 0,
+        files: [],
       }));
-      for (const line of numstatRaw.split(/\r?\n/).filter(Boolean)) {
-        const parts = line.split("\t");
-        if (parts.length < 3) continue;
-        filesChanged += 1;
-        const add = Number(parts[0]);
-        const del = Number(parts[1]);
-        if (Number.isFinite(add)) additions += add;
-        if (Number.isFinite(del)) deletions += del;
-      }
+      filesChanged = summary.filesChanged;
+      additions = summary.additions;
+      deletions = summary.deletions;
     }
 
     return {
@@ -300,6 +405,44 @@ export interface DiffCheckpointsOptions {
   statOnly?: boolean;
   excludePatterns?: string[];
   maxDiffBytes?: number;
+}
+
+export async function diffCheckpointsDetailed(
+  worktreePath: string,
+  fromRef: string,
+  toRef: string,
+  opts?: DiffCheckpointsOptions,
+): Promise<DiffCheckpointsDetailedResult> {
+  const safeFrom = assertSafeGitRef(fromRef, "fromRef");
+  const safeTo = assertSafeGitRef(toRef, "toRef");
+  const cwd = resolve(worktreePath);
+  const pathspecs = buildGitPathspecs({
+    paths: opts?.paths,
+    excludePatterns: opts?.excludePatterns,
+  });
+  const args = ["-c", "core.quotePath=false", "diff"];
+  if (opts?.statOnly) args.push("--stat");
+  args.push(safeFrom, safeTo, "--", ...pathspecs);
+
+  const [bounded, numstat] = await Promise.all([
+    runGitBounded(cwd, args, {
+      maxOutputBytes: opts?.maxDiffBytes ?? 8 * 1024 * 1024,
+    }),
+    getGitDiffNumstat(cwd, safeFrom, safeTo, {
+      paths: opts?.paths,
+      excludePatterns: opts?.excludePatterns,
+    }),
+  ]);
+
+  return {
+    diff: bounded.stdout,
+    truncated: bounded.truncated,
+    stats: {
+      filesChanged: numstat.filesChanged,
+      additions: numstat.additions,
+      deletions: numstat.deletions,
+    },
+  };
 }
 
 export async function diffCheckpoints(
