@@ -984,6 +984,16 @@ public enum SubagentTimelineParser: Sendable {
         var order: [String] = []
         var byKey: [String: SubagentTraceStep] = [:]
 
+        func firstStringValue(_ val: JSONValue?, keys: [String]) -> String? {
+            guard let val else { return nil }
+            for key in keys {
+                if let str = val[key]?.stringValue {
+                    return str
+                }
+            }
+            return nil
+        }
+
         for ev in events {
             guard ev.kind == "tool_call" || ev.kind == "tool_result" || ev.kind == "tool_start" || ev.kind == "tool_end" else {
                 continue
@@ -995,12 +1005,10 @@ public enum SubagentTimelineParser: Sendable {
 
             if ev.kind == "tool_call" || ev.kind == "tool_start" {
                 let inputVal = p["input"] ?? p["arguments"] ?? p["args"]
-                let detail = inputVal?["path"]?.stringValue
-                    ?? inputVal?["file_path"]?.stringValue
-                    ?? inputVal?["command"]?.stringValue
-                    ?? inputVal?["CommandLine"]?.stringValue
-                    ?? inputVal?["query"]?.stringValue
-                    ?? p["summary"]?.stringValue
+                let detail = firstStringValue(
+                    inputVal,
+                    keys: ["path", "file_path", "command", "CommandLine", "query"]
+                ) ?? p["summary"]?.stringValue
                 let step = SubagentTraceStep(
                     id: key,
                     callId: callId,
@@ -1026,13 +1034,10 @@ public enum SubagentTimelineParser: Sendable {
                 }
                 let existing = byKey[targetKey]
                 let fallbackInputVal = p["input"] ?? p["arguments"] ?? p["args"]
-                let fallbackDetail = fallbackInputVal?["path"]?.stringValue
-                    ?? fallbackInputVal?["Path"]?.stringValue
-                    ?? fallbackInputVal?["file_path"]?.stringValue
-                    ?? fallbackInputVal?["command"]?.stringValue
-                    ?? fallbackInputVal?["CommandLine"]?.stringValue
-                    ?? fallbackInputVal?["query"]?.stringValue
-                    ?? p["summary"]?.stringValue
+                let fallbackDetail = firstStringValue(
+                    fallbackInputVal,
+                    keys: ["path", "Path", "file_path", "command", "CommandLine", "query"]
+                ) ?? p["summary"]?.stringValue
                 let outVal = p["output"] ?? p["result"] ?? p["error"]
                 let isErr = (p["isError"]?.boolValue == true)
                     || (p["ok"]?.boolValue == false)

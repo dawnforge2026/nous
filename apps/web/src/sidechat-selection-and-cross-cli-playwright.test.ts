@@ -824,6 +824,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     const scPermMenu = page.getByTestId("sidechat-permission-menu");
     await scPermMenu.waitFor({ state: "visible" });
     await page.getByTestId("sidechat-permission-option-read_only").click();
+    await scPermMenu.waitFor({ state: "hidden", timeout: 5_000 });
     await page.waitForFunction(
       () =>
         document
@@ -834,7 +835,9 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     );
     expect((await scPermTriggerInteractive.textContent()) ?? "").toContain("Read Only");
     await scPermTriggerInteractive.click();
+    await scPermMenu.waitFor({ state: "visible", timeout: 5_000 });
     await page.getByTestId("sidechat-permission-option-inherit").click();
+    await scPermMenu.waitFor({ state: "hidden", timeout: 5_000 });
     await page.waitForFunction(
       () =>
         document

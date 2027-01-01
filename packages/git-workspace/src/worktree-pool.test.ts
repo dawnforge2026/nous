@@ -42,6 +42,7 @@ describe("@nous/git-workspace pre-warmed worktree pool", () => {
     dirs.push(root);
 
     await runGit(repoPath, ["init", "-b", "main"]);
+    await runGit(repoPath, ["config", "core.autocrlf", "false"]);
     await runGit(repoPath, ["config", "user.name", "Nous Test"]);
     await runGit(repoPath, ["config", "user.email", "test@nous.local"]);
 
@@ -365,6 +366,7 @@ describe("@nous/git-workspace pre-warmed worktree pool", () => {
     dirs.push(root);
 
     await runGit(repoPath, ["init", "-b", "main"]);
+    await runGit(repoPath, ["config", "core.autocrlf", "false"]);
     await runGit(repoPath, ["config", "user.name", "Nous Test"]);
     await runGit(repoPath, ["config", "user.email", "test@nous.local"]);
 
@@ -484,6 +486,7 @@ describe("@nous/git-workspace pre-warmed worktree pool", () => {
     dirs.push(root);
 
     await runGit(repoPath, ["init", "-b", "main"]);
+    await runGit(repoPath, ["config", "core.autocrlf", "false"]);
     await runGit(repoPath, ["config", "user.name", "Nous Test"]);
     await runGit(repoPath, ["config", "user.email", "test@nous.local"]);
     writeFileSync(join(repoPath, "package.json"), '{"name":"no-nm-repo"}\n', "utf-8");

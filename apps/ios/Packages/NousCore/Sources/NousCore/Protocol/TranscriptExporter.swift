@@ -517,12 +517,16 @@ public enum TranscriptExporter {
                 let callId = ev.payload["toolCallId"]?.stringValue ?? ev.payload["callId"]?.stringValue
                 let name = ev.payload["name"]?.stringValue ?? ev.payload["toolName"]?.stringValue ?? "tool"
                 let key = callId ?? "\(name)-\(ev.seq)"
-                let summary = ev.payload["summary"]?.stringValue
-                    ?? ev.payload["command"]?.stringValue
-                    ?? ev.payload["input"]?["toolSummary"]?.stringValue
-                    ?? ev.payload["input"]?["command"]?.stringValue
-                    ?? ev.payload["input"]?["CommandLine"]?.stringValue
-                    ?? ev.payload["input"]?["path"]?.stringValue
+                let inputVal = ev.payload["input"]
+                var summary: String? = ev.payload["summary"]?.stringValue ?? ev.payload["command"]?.stringValue
+                if summary == nil, let inputVal {
+                    for inputKey in ["toolSummary", "command", "CommandLine", "path"] {
+                        if let str = inputVal[inputKey]?.stringValue {
+                            summary = str
+                            break
+                        }
+                    }
+                }
                 if toolMap[key] == nil { toolOrder.append(key) }
                 toolMap[key] = ExportedToolCall(name: name, summary: summary, durationMs: nil, isError: false)
 
