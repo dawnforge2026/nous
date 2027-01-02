@@ -959,6 +959,17 @@ export function CenterStage({
               onOpenSession={(sid) =>
                 void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
               }
+              onOpenWorkstream={(wid) =>
+                onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })
+              }
+              onOpenPluginSurface={(pid, sid, slot) =>
+                onNavigateAndCloseDrawer({
+                  kind: "plugin",
+                  pluginId: pid,
+                  surfaceId: sid,
+                  ...(slot ? { slot } : {}),
+                })
+              }
               onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
               onOpenNodes={() => void onNavigateGuarded({ kind: "nodes" })}
               onOpenObservatory={() => void onNavigateGuarded({ kind: "observatory" })}
@@ -1545,6 +1556,7 @@ export function CenterStage({
               onOpenSession={(sid) =>
                 void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
               }
+              onNavigateNeedsYou={() => onNavigateAndCloseDrawer({ kind: "inbox" })}
               onNavigateWorkstreamsNative={() => onNavigateAndCloseDrawer({ kind: "workstreams" })}
               onNavigateWorkstreamsRecipes={() => {
                 dispatchOpenWorkstreamsRecipes();

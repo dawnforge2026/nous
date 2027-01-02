@@ -1,5 +1,7 @@
 import { resolve } from "node:path";
 import type {
+  PluginActionInvokeRequest,
+  PluginActionInvokeResponse,
   PluginApproveResponse,
   PluginListResponse,
   PluginReloadResponse,
@@ -9,6 +11,72 @@ import type {
   PluginSummaryItem,
 } from "@nous/protocol";
 import { CliError, printOut, type CliContext } from "../cli-helpers.js";
+
+function collectRepeatableOption(value: string, prev: string[] = []): string[] {
+  return [...prev, value];
+}
+
+export function parsePluginActionArgs(
+  rawPairs: readonly string[],
+  rawArgsJson?: string,
+): Record<string, string> | undefined {
+  const args: Record<string, string> = {};
+
+  if (rawArgsJson !== undefined) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawArgsJson);
+    } catch (err) {
+      throw new CliError(
+        `Invalid --args-json: ${err instanceof Error ? err.message : String(err)}`,
+        { code: "CLI_USAGE_ERROR", exitCode: 2 },
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new CliError("Invalid --args-json: expected a JSON object of string values.", {
+        code: "CLI_USAGE_ERROR",
+        exitCode: 2,
+      });
+    }
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const trimmedKey = k.trim();
+      if (!trimmedKey) {
+        throw new CliError("Invalid --args-json: argument keys cannot be empty.", {
+          code: "CLI_USAGE_ERROR",
+          exitCode: 2,
+        });
+      }
+      if (typeof v !== "string") {
+        throw new CliError(
+          `Invalid --args-json value for "${k}": expected a string value.`,
+          { code: "CLI_USAGE_ERROR", exitCode: 2 },
+        );
+      }
+      args[trimmedKey] = v;
+    }
+  }
+
+  for (const pair of rawPairs) {
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx <= 0) {
+      throw new CliError(`Invalid --arg "${pair}": expected key=value format.`, {
+        code: "CLI_USAGE_ERROR",
+        exitCode: 2,
+      });
+    }
+    const key = pair.slice(0, eqIdx).trim();
+    const val = pair.slice(eqIdx + 1);
+    if (!key) {
+      throw new CliError(`Invalid --arg "${pair}": key cannot be empty.`, {
+        code: "CLI_USAGE_ERROR",
+        exitCode: 2,
+      });
+    }
+    args[key] = val;
+  }
+
+  return Object.keys(args).length > 0 ? args : undefined;
+}
 
 function formatPluginLine(p: PluginSummaryItem): string {
   const ver = p.version ? `v${p.version}` : "invalid";
@@ -219,6 +287,59 @@ export function registerPluginCommands(ctx: CliContext): void {
       }
       printOut(
         `Snapshot ${res.pluginId}/${res.sourceId} [${res.status}, stale=${res.stale}${res.staleReason ? `:${res.staleReason}` : ""}]\n${JSON.stringify(res.payload, null, 2)}`,
+        false,
+      );
+    });
+
+  pluginsCmd
+    .command("run-action <id> <actionId>")
+    .description("Invoke a declared plugin action (L1 direct execution or L2 owner-approved execution)")
+    .option("--arg <key=value>", "Repeatable action argument (key=value; overrides --args-json)", collectRepeatableOption, [])
+    .option("--args-json <json>", "Optional JSON object string of string action arguments")
+    .option("--approval-id <approvalId>", "Optional approved single-use L2 approvalId")
+    .action(async (id: string, actionId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const args = parsePluginActionArgs(
+        Array.isArray(opts.arg) ? opts.arg : [],
+        opts.argsJson !== undefined ? String(opts.argsJson) : undefined,
+      );
+      const approvalId = opts.approvalId ? String(opts.approvalId).trim() : undefined;
+      const body: PluginActionInvokeRequest = {
+        ...(args ? { args } : {}),
+        ...(approvalId ? { approvalId } : {}),
+      };
+      const res = (await hubApi(
+        `/api/v1/plugins/${encodeURIComponent(id)}/actions/${encodeURIComponent(actionId)}`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+        },
+      )) as PluginActionInvokeResponse;
+      if (g.json) {
+        printOut(res, true);
+        return;
+      }
+      if (res.status === "pending_approval") {
+        const apprId = res.approvalId ?? "<approvalId>";
+        const lines = [
+          `Action ${res.pluginId}/${res.actionId} [${res.level}] requires owner approval (approvalId: ${apprId}).`,
+          ...(res.confirmPrompt ? [`Prompt: ${res.confirmPrompt}`] : []),
+          `Approve in Needs You (or POST /api/v1/approvals/${apprId}/resolve) and re-run with --approval-id ${apprId}.`,
+        ];
+        printOut(lines.join("\n"), false);
+        return;
+      }
+      if (!res.ok) {
+        const dur = typeof res.durationMs === "number" ? ` (${res.durationMs}ms)` : "";
+        printOut(
+          `Action ${res.pluginId}/${res.actionId} [${res.level}] failed${dur}: ${res.error ?? "unknown error"}`,
+          false,
+        );
+        return;
+      }
+      const dur = typeof res.durationMs === "number" ? ` (${res.durationMs}ms)` : "";
+      printOut(
+        `Action ${res.pluginId}/${res.actionId} [${res.level}] succeeded${dur}:\n${JSON.stringify(res.payload ?? null, null, 2)}`,
         false,
       );
     });

@@ -1,5 +1,6 @@
 import type {
   PluginAction,
+  PluginActionInvokeResponse,
   PluginDataSource,
   PluginPermissions,
   PluginSnapshotResponse,
@@ -11,6 +12,7 @@ import type {
 import {
   createSessionAndSendTurnApi,
   createWorkstreamApi,
+  invokePluginAction,
   upsertLiveStateBoardApi,
 } from "./api.js";
 import { copyTextToClipboard } from "./platform.js";
@@ -419,6 +421,7 @@ function buildWindowNousBootstrapScript(
     return new Promise(function(resolve, reject) {
       reqSeq += 1;
       var reqId = "rpc_" + reqSeq + "_" + Date.now();
+      var timeoutMs = (method === "action" && params && params.name === "plugin.invoke") ? 310000 : 30000;
       var timer = setTimeout(function() {
         if (pending[reqId]) {
           delete pending[reqId];
@@ -426,7 +429,7 @@ function buildWindowNousBootstrapScript(
           err.code = "RPC_TIMEOUT";
           reject(err);
         }
-      }, 30000);
+      }, timeoutMs);
       pending[reqId] = { resolve: resolve, reject: reject, timer: timer };
       window.parent.postMessage({
         protocol: PROTOCOL,
@@ -683,6 +686,22 @@ export function isHostActionAllowed(
   return allowedHostActions.includes(clean);
 }
 
+/**
+ * Strict allowlist check for `window.nous.action("plugin.invoke", { actionId, ... })`.
+ * Permitted iff `permissions.hostActions` includes `"plugin.invoke"` OR `"plugin.action:<actionId>"`.
+ */
+export function isPluginInvokeAllowed(
+  actionId: string,
+  allowedHostActions: readonly string[],
+): boolean {
+  const clean = actionId.trim();
+  if (!clean) return false;
+  return (
+    allowedHostActions.includes("plugin.invoke") ||
+    allowedHostActions.includes(`plugin.action:${clean}`)
+  );
+}
+
 export interface ExecutePluginHostActionDeps {
   hubUrl: string;
   plugin: Pick<PluginSummaryItem, "id" | "permissions" | "dataSources">;
@@ -695,6 +714,11 @@ export interface ExecutePluginHostActionDeps {
   onCreateWorkstream?: typeof createWorkstreamApi;
   onCreateSessionAndSend?: typeof createSessionAndSendTurnApi;
   onUpsertStateBoard?: typeof upsertLiveStateBoardApi;
+  onInvokePluginAction?: (req: {
+    actionId: string;
+    args?: Record<string, string>;
+    approvalId?: string;
+  }) => Promise<PluginActionInvokeResponse>;
   onRefreshWorkstreams?: () => void | Promise<unknown>;
   onRefreshSessions?: () => void | Promise<unknown>;
 }
@@ -736,14 +760,68 @@ export async function executePluginHostAction(
   }
 
   const allowedActions = deps.plugin.permissions?.hostActions ?? [];
+  const obj = asObjectPayload(payload);
+
+  if (actionName === "plugin.invoke") {
+    const actionId = requireNonEmptyString(obj, "actionId", actionName);
+    if (!isPluginInvokeAllowed(actionId, allowedActions)) {
+      throw new PluginHostError(
+        "PERMISSION_DENIED",
+        `Plugin action "${actionId}" is not declared in plugin "${deps.plugin.id}" permissions.hostActions`,
+      );
+    }
+
+    let args: Record<string, string> | undefined;
+    if (obj.args !== undefined) {
+      if (!obj.args || typeof obj.args !== "object" || Array.isArray(obj.args)) {
+        throw new PluginHostError(
+          "INVALID_PARAMS",
+          'Action "plugin.invoke" field "args" must be a plain object with string values',
+        );
+      }
+      const validatedArgs: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj.args as Record<string, unknown>)) {
+        if (typeof v !== "string") {
+          throw new PluginHostError(
+            "INVALID_PARAMS",
+            `Action "plugin.invoke" args.${k} must be a string`,
+          );
+        }
+        validatedArgs[k] = v;
+      }
+      args = validatedArgs;
+    }
+
+    let approvalId: string | undefined;
+    if (obj.approvalId !== undefined) {
+      if (typeof obj.approvalId !== "string" || !obj.approvalId.trim()) {
+        throw new PluginHostError(
+          "INVALID_PARAMS",
+          'Action "plugin.invoke" field "approvalId" must be a non-empty string',
+        );
+      }
+      approvalId = obj.approvalId.trim();
+    }
+
+    if (deps.onInvokePluginAction) {
+      return await deps.onInvokePluginAction({
+        actionId,
+        ...(args !== undefined ? { args } : {}),
+        ...(approvalId !== undefined ? { approvalId } : {}),
+      });
+    }
+    return await invokePluginAction(deps.hubUrl, deps.plugin.id, actionId, {
+      ...(args !== undefined ? { args } : {}),
+      ...(approvalId !== undefined ? { approvalId } : {}),
+    });
+  }
+
   if (!isHostActionAllowed(actionName, allowedActions)) {
     throw new PluginHostError(
       "PERMISSION_DENIED",
       `Host action "${actionName}" is not declared in plugin "${deps.plugin.id}" permissions.hostActions`,
     );
   }
-
-  const obj = asObjectPayload(payload);
 
   switch (actionName) {
     // ---------- L0 Host Actions ----------

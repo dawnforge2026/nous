@@ -10,8 +10,8 @@ import {
   type FSWatcher,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { GuardrailError } from "@nous/core-engine";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { GuardrailError, type PendingApprovalSummary } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import { hostExec } from "@nous/node-runtimes";
 import {
@@ -24,11 +24,19 @@ import {
   PluginManifestSchema,
   PluginSummaryBadgeSchema,
   validatePluginRelativePath,
+  type ApprovalDecision,
+  type PluginAction,
+  type PluginActionInvokeRequest,
+  type PluginActionInvokeResponse,
   type PluginApproveRequest,
+  type PluginCollectorAction,
   type PluginCollectorDataSource,
+  type PluginCommandAction,
   type PluginCommandDataSource,
   type PluginDataSource,
+  type PluginExecTarget,
   type PluginHttpAuth,
+  type PluginHttpJsonAction,
   type PluginHttpJsonDataSource,
   type PluginKvResponse,
   type PluginListResponse,
@@ -207,6 +215,317 @@ export function resolvePluginFileSafely(
   return { ok: true, realPath: realFilePath, normalizedRelPath: check.normalized };
 }
 
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function parseHtmlTagAttributes(rawAttrs: string): Map<string, string> {
+  const attrs = new Map<string, string>();
+  const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(rawAttrs)) !== null) {
+    const name = (match[1] ?? "").toLowerCase();
+    if (!name) continue;
+    const val = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs.set(name, val);
+  }
+  return attrs;
+}
+
+/**
+ * Normalizes a local relative asset reference (`href`/`src`) authored inside a plugin HTML entry
+ * (e.g. `./styles.css`, `assets/app.js`) relative to the entry file's directory inside the plugin.
+ * Strictly rejects external URLs (`http:`, `https:`, `//`, any scheme), absolute paths (`/`/`~`),
+ * backslashes, and `..` traversal segments BEFORE resolution.
+ */
+export function resolveLocalSurfaceAssetRelPath(
+  rawRef: string,
+  entryRelPath: string,
+  label: string,
+): { ok: true; combinedRelPath: string } | { ok: false; error: string } {
+  const trimmed = rawRef.trim();
+  if (!trimmed) {
+    return { ok: false, error: `Invalid ${label}: asset reference must not be empty` };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: `Invalid ${label} "${trimmed}": contains control characters` };
+  }
+  if (trimmed.includes("\\")) {
+    return { ok: false, error: `Invalid ${label} "${trimmed}": backslashes are not allowed` };
+  }
+  if (trimmed.startsWith("//") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return {
+      ok: false,
+      error: `Disallowed external or scheme URL in ${label} "${trimmed}"; plugins must be zero-network and use local relative files only`,
+    };
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("~")) {
+    return {
+      ok: false,
+      error: `Invalid ${label} "${trimmed}": absolute paths are not allowed`,
+    };
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return {
+      ok: false,
+      error: `Invalid ${label} "${trimmed}": query strings and fragments are not supported on local assets`,
+    };
+  }
+
+  const rawSegments = trimmed.split("/");
+  if (rawSegments.some((seg) => seg === "..")) {
+    return {
+      ok: false,
+      error: `Invalid ${label} "${trimmed}": path traversal segment ".." is not allowed`,
+    };
+  }
+
+  // Strip leading "./" prefixes (e.g. "./styles.css" -> "styles.css")
+  let stripped = trimmed;
+  while (stripped.startsWith("./")) {
+    stripped = stripped.slice(2);
+  }
+  const relCheck = validatePluginRelativePath(stripped);
+  if (!relCheck.ok) {
+    return { ok: false, error: `Invalid ${label} "${trimmed}": ${relCheck.error}` };
+  }
+
+  const entryDir = posix.dirname(entryRelPath);
+  const combinedRelPath =
+    entryDir && entryDir !== "." ? `${entryDir}/${relCheck.normalized}` : relCheck.normalized;
+  return { ok: true, combinedRelPath };
+}
+
+export type AssemblePluginSurfaceHtmlResult =
+  | {
+      ok: true;
+      assembledHtml: string;
+      normalizedEntryRelPath: string;
+      assetRealPaths: string[];
+      assetRelPaths: string[];
+    }
+  | {
+      ok: false;
+      code: "PLUGIN_INVALID_SURFACE" | "PLUGIN_SURFACE_TOO_LARGE";
+      error: string;
+    };
+
+/**
+ * Loads a plugin surface entry HTML and optionally inlines validated local relative
+ * `<link rel="stylesheet" href="...">` CSS files and `<script src="..."></script>` JS files.
+ * - Rejects external URLs (`http:`/`https:`/`//`), absolute paths, `..`, and symlinks escaping `realPluginDir`.
+ * - Escapes `</style` and `</script` safely inside inlined blocks.
+ * - Enforces `PLUGIN_MAX_SURFACE_HTML_BYTES` across the full assembled output BEFORE sanitization.
+ */
+export function assemblePluginSurfaceHtml(
+  realPluginDir: string,
+  entryRelPath: string,
+  label: string,
+  maxBytes: number = PLUGIN_MAX_SURFACE_HTML_BYTES,
+): AssemblePluginSurfaceHtmlResult {
+  const resolvedEntry = resolvePluginFileSafely(realPluginDir, entryRelPath, label);
+  if (!resolvedEntry.ok) {
+    return { ok: false, code: "PLUGIN_INVALID_SURFACE", error: resolvedEntry.error };
+  }
+
+  let entryStat;
+  try {
+    entryStat = statSync(resolvedEntry.realPath);
+  } catch (err) {
+    return {
+      ok: false,
+      code: "PLUGIN_INVALID_SURFACE",
+      error: `Unable to stat ${label}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (entryStat.size > maxBytes) {
+    return {
+      ok: false,
+      code: "PLUGIN_SURFACE_TOO_LARGE",
+      error: `Surface HTML "${entryRelPath}" exceeds ${maxBytes} bytes`,
+    };
+  }
+
+  let rawHtml: string;
+  try {
+    rawHtml = readFileSync(resolvedEntry.realPath, "utf-8");
+  } catch (err) {
+    return {
+      ok: false,
+      code: "PLUGIN_INVALID_SURFACE",
+      error: `Unable to read ${label}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const assetRealPaths: string[] = [];
+  const assetRelPaths: string[] = [];
+  const seenAssets = new Set<string>();
+  let totalAssetBytesRead = Buffer.byteLength(rawHtml, "utf-8");
+  if (totalAssetBytesRead > maxBytes) {
+    return {
+      ok: false,
+      code: "PLUGIN_SURFACE_TOO_LARGE",
+      error: `Surface HTML "${entryRelPath}" exceeds ${maxBytes} bytes`,
+    };
+  }
+
+  // Single-pass tokenizer: preserves HTML comments and inline <script> bodies verbatim
+  // so string literals inside inline JS never trigger false asset rewrites.
+  const tokenRe =
+    /(<!--[\s\S]*?-->)|(<script\b([^>]*)>([\s\S]*?)<\/script\s*>)|(<link\b([^>]*?)\/?>)/gi;
+
+  let out = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRe.exec(rawHtml)) !== null) {
+    out += rawHtml.slice(lastIndex, match.index);
+    lastIndex = tokenRe.lastIndex;
+
+    const commentMatch = match[1];
+    const scriptFull = match[2];
+    const scriptAttrsRaw = match[3];
+    const linkFull = match[5];
+    const linkAttrsRaw = match[6];
+
+    if (commentMatch !== undefined) {
+      out += commentMatch;
+      continue;
+    }
+
+    if (scriptFull !== undefined) {
+      const attrs = parseHtmlTagAttributes(scriptAttrsRaw ?? "");
+      if (!attrs.has("src")) {
+        out += scriptFull;
+        continue;
+      }
+      const rawSrc = attrs.get("src") ?? "";
+      const refCheck = resolveLocalSurfaceAssetRelPath(
+        rawSrc,
+        resolvedEntry.normalizedRelPath,
+        `${label} <script src>`,
+      );
+      if (!refCheck.ok) {
+        return { ok: false, code: "PLUGIN_INVALID_SURFACE", error: refCheck.error };
+      }
+      const resolvedAsset = resolvePluginFileSafely(
+        realPluginDir,
+        refCheck.combinedRelPath,
+        `${label} script asset`,
+      );
+      if (!resolvedAsset.ok) {
+        return { ok: false, code: "PLUGIN_INVALID_SURFACE", error: resolvedAsset.error };
+      }
+      const assetStat = statSync(resolvedAsset.realPath);
+      if (assetStat.size > maxBytes || totalAssetBytesRead + assetStat.size > maxBytes) {
+        return {
+          ok: false,
+          code: "PLUGIN_SURFACE_TOO_LARGE",
+          error: `Assembled surface "${entryRelPath}" exceeds ${maxBytes} bytes after inlining "${resolvedAsset.normalizedRelPath}"`,
+        };
+      }
+      const rawJs = readFileSync(resolvedAsset.realPath, "utf-8");
+      totalAssetBytesRead += Buffer.byteLength(rawJs, "utf-8");
+      if (totalAssetBytesRead > maxBytes) {
+        return {
+          ok: false,
+          code: "PLUGIN_SURFACE_TOO_LARGE",
+          error: `Assembled surface "${entryRelPath}" exceeds ${maxBytes} bytes after inlining "${resolvedAsset.normalizedRelPath}"`,
+        };
+      }
+      if (!seenAssets.has(resolvedAsset.realPath)) {
+        seenAssets.add(resolvedAsset.realPath);
+        assetRealPaths.push(resolvedAsset.realPath);
+        assetRelPaths.push(resolvedAsset.normalizedRelPath);
+      }
+      const safeJs = rawJs.replace(/<\/script/gi, "<\\/script");
+      const rawType = (attrs.get("type") ?? "").trim();
+      const typeAttr =
+        rawType && /^[a-zA-Z0-9/+._-]+$/.test(rawType)
+          ? ` type="${escapeHtmlAttr(rawType)}"`
+          : "";
+      out += `<script${typeAttr} data-plugin-asset="${escapeHtmlAttr(resolvedAsset.normalizedRelPath)}">\n${safeJs}\n</script>`;
+      continue;
+    }
+
+    if (linkFull !== undefined) {
+      const attrs = parseHtmlTagAttributes(linkAttrsRaw ?? "");
+      const relTokens = (attrs.get("rel") ?? "")
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean);
+      if (!relTokens.includes("stylesheet") || !attrs.has("href")) {
+        out += linkFull;
+        continue;
+      }
+      const rawHref = attrs.get("href") ?? "";
+      const refCheck = resolveLocalSurfaceAssetRelPath(
+        rawHref,
+        resolvedEntry.normalizedRelPath,
+        `${label} <link rel="stylesheet" href>`,
+      );
+      if (!refCheck.ok) {
+        return { ok: false, code: "PLUGIN_INVALID_SURFACE", error: refCheck.error };
+      }
+      const resolvedAsset = resolvePluginFileSafely(
+        realPluginDir,
+        refCheck.combinedRelPath,
+        `${label} stylesheet asset`,
+      );
+      if (!resolvedAsset.ok) {
+        return { ok: false, code: "PLUGIN_INVALID_SURFACE", error: resolvedAsset.error };
+      }
+      const assetStat = statSync(resolvedAsset.realPath);
+      if (assetStat.size > maxBytes || totalAssetBytesRead + assetStat.size > maxBytes) {
+        return {
+          ok: false,
+          code: "PLUGIN_SURFACE_TOO_LARGE",
+          error: `Assembled surface "${entryRelPath}" exceeds ${maxBytes} bytes after inlining "${resolvedAsset.normalizedRelPath}"`,
+        };
+      }
+      const rawCss = readFileSync(resolvedAsset.realPath, "utf-8");
+      totalAssetBytesRead += Buffer.byteLength(rawCss, "utf-8");
+      if (totalAssetBytesRead > maxBytes) {
+        return {
+          ok: false,
+          code: "PLUGIN_SURFACE_TOO_LARGE",
+          error: `Assembled surface "${entryRelPath}" exceeds ${maxBytes} bytes after inlining "${resolvedAsset.normalizedRelPath}"`,
+        };
+      }
+      if (!seenAssets.has(resolvedAsset.realPath)) {
+        seenAssets.add(resolvedAsset.realPath);
+        assetRealPaths.push(resolvedAsset.realPath);
+        assetRelPaths.push(resolvedAsset.normalizedRelPath);
+      }
+      const safeCss = rawCss.replace(/<\/style/gi, "<\\/style");
+      out += `<style data-plugin-asset="${escapeHtmlAttr(resolvedAsset.normalizedRelPath)}">\n${safeCss}\n</style>`;
+      continue;
+    }
+  }
+
+  out += rawHtml.slice(lastIndex);
+
+  if (Buffer.byteLength(out, "utf-8") > maxBytes) {
+    return {
+      ok: false,
+      code: "PLUGIN_SURFACE_TOO_LARGE",
+      error: `Assembled surface "${entryRelPath}" exceeds ${maxBytes} bytes`,
+    };
+  }
+
+  return {
+    ok: true,
+    assembledHtml: out,
+    normalizedEntryRelPath: resolvedEntry.normalizedRelPath,
+    assetRealPaths,
+    assetRelPaths,
+  };
+}
+
 /**
  * Validates a single plugin directory containing `nous-plugin.json` and all referenced
  * surface entry HTML and collector script paths. Never throws.
@@ -301,17 +620,17 @@ export function validatePluginDirectory(
     }
 
     for (const surface of manifest.surfaces) {
-      const resolved = resolvePluginFileSafely(
+      const assembled = assemblePluginSurfaceHtml(
         realPluginDir,
         surface.entry,
         `surface "${surface.id}" entry`,
       );
-      if (!resolved.ok) {
+      if (!assembled.ok) {
         return {
           valid: false,
           id: manifest.id,
           pluginDir,
-          error: resolved.error,
+          error: assembled.error,
         };
       }
     }
@@ -537,6 +856,100 @@ interface FailureBackoffState {
   nextAllowedAttemptAt: number;
 }
 
+type PluginActionApprovalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "consumed"
+  | "expired";
+
+interface PluginActionApprovalRecord {
+  approvalId: string;
+  pluginId: string;
+  pluginName: string;
+  actionId: string;
+  label: string;
+  confirmPrompt: string | null;
+  permissionsHash: string;
+  argsDigest: string;
+  targetScope: "hub" | "node";
+  nodeId: string;
+  summary: string;
+  commandPreview: string;
+  status: PluginActionApprovalStatus;
+  createdAt: number;
+  expiresAt: number;
+  resolvedAt: number | null;
+  resolvedBy: string | null;
+  reason: string | null;
+  consumedAt: number | null;
+}
+
+function interpolatePluginActionTemplate(
+  raw: string,
+  args: Record<string, string>,
+): string {
+  return raw.replace(/\{\{([a-zA-Z0-9_.-]+)\}\}/g, (_match, key: string) =>
+    Object.prototype.hasOwnProperty.call(args, key) ? (args[key] ?? "") : "",
+  );
+}
+
+function computePluginActionArgsDigest(
+  pluginId: string,
+  actionId: string,
+  permissionsHash: string,
+  args: Record<string, string>,
+): string {
+  const sortedArgs: Record<string, string> = {};
+  for (const k of Object.keys(args).sort()) {
+    sortedArgs[k] = args[k] ?? "";
+  }
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        pluginId,
+        actionId,
+        permissionsHash,
+        args: sortedArgs,
+      }),
+      "utf-8",
+    )
+    .digest("hex");
+}
+
+function resolveActionTarget(action: PluginAction): PluginExecTarget {
+  return action.target ?? { scope: "hub" };
+}
+
+function buildRedactedActionPreview(
+  action: PluginAction,
+  args: Record<string, string>,
+): string {
+  if (action.kind === "command") {
+    const resolvedArgs = (action.args ?? []).map((a) =>
+      interpolatePluginActionTemplate(a, args),
+    );
+    const preview =
+      resolvedArgs.length > 0
+        ? `${action.command} ${resolvedArgs.join(" ")}`
+        : action.command;
+    return redactSecrets(preview).slice(0, 500);
+  }
+  if (action.kind === "collector") {
+    const resolvedArgs = (action.args ?? []).map((a) =>
+      interpolatePluginActionTemplate(a, args),
+    );
+    const preview =
+      resolvedArgs.length > 0
+        ? `${action.runtime} ${action.script} ${resolvedArgs.join(" ")}`
+        : `${action.runtime} ${action.script}`;
+    return redactSecrets(preview).slice(0, 500);
+  }
+  const resolvedUrl = interpolatePluginActionTemplate(action.url, args);
+  const method = action.method ?? "GET";
+  return redactSecrets(`${method} ${resolvedUrl}`).slice(0, 500);
+}
+
 type PluginWatchTargetMeta =
   | { kind: "root" }
   | { kind: "plugin_root" | "plugin_asset"; pluginId: string };
@@ -566,6 +979,7 @@ export class PluginService {
   private readonly discovered = new Map<string, DiscoveredPlugin>();
   private readonly inFlightRefreshes = new Map<string, Promise<PluginSnapshotResponse>>();
   private readonly failureBackoff = new Map<string, FailureBackoffState>();
+  private readonly actionApprovals = new Map<string, PluginActionApprovalRecord>();
   private readonly watchers = new Map<string, FSWatcher>();
   private readonly watcherMeta = new Map<string, PluginWatchTargetMeta>();
   private knownPluginDirNames = new Set<string>();
@@ -632,6 +1046,7 @@ export class PluginService {
     this.pendingRootCheck = false;
     this.pendingUiPluginIds.clear();
     this.pendingManifestCheckPluginIds.clear();
+    this.actionApprovals.clear();
     this.closeAllWatchers();
   }
 
@@ -724,6 +1139,16 @@ export class PluginService {
           if (resolved.ok) {
             addNestedDirs(resolved.realPath, entry.realPluginDir, entry.id);
           }
+          const assembled = assemblePluginSurfaceHtml(
+            entry.realPluginDir,
+            surface.entry,
+            `surface "${surface.id}" entry`,
+          );
+          if (assembled.ok) {
+            for (const assetRealPath of assembled.assetRealPaths) {
+              addNestedDirs(assetRealPath, entry.realPluginDir, entry.id);
+            }
+          }
         }
         for (const ds of entry.manifest.dataSources) {
           if (ds.kind === "collector") {
@@ -731,6 +1156,18 @@ export class PluginService {
               entry.realPluginDir,
               ds.script,
               `collector "${ds.id}" script`,
+            );
+            if (resolved.ok) {
+              addNestedDirs(resolved.realPath, entry.realPluginDir, entry.id);
+            }
+          }
+        }
+        for (const act of entry.manifest.actions ?? []) {
+          if (act.kind === "collector") {
+            const resolved = resolvePluginFileSafely(
+              entry.realPluginDir,
+              act.script,
+              `collector action "${act.id}" script`,
             );
             if (resolved.ok) {
               addNestedDirs(resolved.realPath, entry.realPluginDir, entry.id);
@@ -878,12 +1315,12 @@ export class PluginService {
 
   private arePluginSurfaceFilesIntact(entry: DiscoveredValidPlugin): boolean {
     for (const surface of entry.manifest.surfaces) {
-      const resolved = resolvePluginFileSafely(
+      const assembled = assemblePluginSurfaceHtml(
         entry.realPluginDir,
         surface.entry,
         `surface "${surface.id}" entry`,
       );
-      if (!resolved.ok) return false;
+      if (!assembled.ok) return false;
     }
     return true;
   }
@@ -945,7 +1382,11 @@ export class PluginService {
     }
 
     // Pure UI/asset change inside already-valid plugin(s):
-    // Broadcast plugins_updated (action: "updated") WITHOUT touching approvedPermissionsHash
+    // Keep nested asset watchers synced (e.g. newly added local CSS/JS subdirs) and
+    // broadcast plugins_updated (action: "updated") WITHOUT touching approvedPermissionsHash
+    if (uiUpdateIds.size > 0 && this.started && !this.disposed) {
+      this.syncWatchers();
+    }
     const now = this.nowFn();
     for (const pluginId of [...uiUpdateIds].sort()) {
       const entry = this.discovered.get(pluginId);
@@ -1194,26 +1635,18 @@ export class PluginService {
       );
     }
 
-    // Re-validate path on every read (anti-TOCTOU symlink defense)
-    const resolved = resolvePluginFileSafely(
+    // Re-validate entry and local relative CSS/JS assets on every read (anti-TOCTOU symlink defense),
+    // enforcing PLUGIN_MAX_SURFACE_HTML_BYTES across assembled output BEFORE sanitization.
+    const assembled = assemblePluginSurfaceHtml(
       entry.realPluginDir,
       surface.entry,
       `surface "${surface.id}" entry`,
     );
-    if (!resolved.ok) {
-      throw new GuardrailError("PLUGIN_INVALID_SURFACE", resolved.error);
+    if (!assembled.ok) {
+      throw new GuardrailError(assembled.code, assembled.error);
     }
 
-    const st = statSync(resolved.realPath);
-    if (st.size > PLUGIN_MAX_SURFACE_HTML_BYTES) {
-      throw new GuardrailError(
-        "PLUGIN_SURFACE_TOO_LARGE",
-        `Surface HTML "${surface.entry}" exceeds ${PLUGIN_MAX_SURFACE_HTML_BYTES} bytes`,
-      );
-    }
-
-    const rawHtml = readFileSync(resolved.realPath, "utf-8");
-    const html = sanitizePluginSurfaceHtml(rawHtml);
+    const html = sanitizePluginSurfaceHtml(assembled.assembledHtml);
     const sha256 = createHash("sha256").update(html, "utf-8").digest("hex");
 
     return {
@@ -1221,7 +1654,7 @@ export class PluginService {
       surfaceId: surface.id,
       slot: surface.slot,
       title: surface.title,
-      entry: resolved.normalizedRelPath,
+      entry: assembled.normalizedEntryRelPath,
       version: entry.manifest.version,
       permissionsHash: entry.permissionsHash,
       externalLinkDomains: [...entry.manifest.permissions.externalLinkDomains],
@@ -1229,6 +1662,654 @@ export class PluginService {
       sha256,
       fetchedAt: this.nowFn(),
     };
+  }
+
+  // ---------- Declarative L1 / L2 Actions & Approval Governance ----------
+
+  private pruneExpiredActionApprovals(now: number): void {
+    const retainAfterMs = 15 * 60_000;
+    for (const [id, rec] of this.actionApprovals.entries()) {
+      if (rec.status === "pending" && now > rec.expiresAt) {
+        rec.status = "expired";
+      } else if (rec.status === "approved" && now > rec.expiresAt) {
+        rec.status = "expired";
+      }
+      if (
+        rec.status !== "pending" &&
+        now > rec.expiresAt + retainAfterMs &&
+        this.actionApprovals.size > 128
+      ) {
+        this.actionApprovals.delete(id);
+      }
+    }
+  }
+
+  public isPluginActionApproval(approvalId: string): boolean {
+    return this.actionApprovals.has(approvalId);
+  }
+
+  public listPendingActionApprovals(): PendingApprovalSummary[] {
+    const now = this.nowFn();
+    this.pruneExpiredActionApprovals(now);
+    const out: PendingApprovalSummary[] = [];
+    for (const rec of this.actionApprovals.values()) {
+      if (rec.status !== "pending") continue;
+      out.push({
+        approvalId: rec.approvalId,
+        sessionId: `plugin:${rec.pluginId}`,
+        botId: `plugin:${rec.pluginId}`,
+        nodeId: rec.nodeId,
+        sessionTitle: `Plugin: ${rec.pluginName}`,
+        toolName: `plugin:${rec.pluginId}/${rec.actionId}`,
+        summary: rec.summary,
+        commandPreview: rec.commandPreview,
+        denyAllowSession: true,
+        riskTier: "hard_l2",
+        level: "L2",
+        source: "plugin",
+        rawInput: {
+          pluginId: rec.pluginId,
+          actionId: rec.actionId,
+          label: rec.label,
+          ...(rec.confirmPrompt ? { confirmPrompt: rec.confirmPrompt } : {}),
+          target: rec.targetScope === "node" ? { scope: "node", nodeId: rec.nodeId } : { scope: "hub" },
+          preview: rec.commandPreview,
+        },
+        createdAt: rec.createdAt,
+        expiresAt: rec.expiresAt,
+      });
+    }
+    out.sort((a, b) => b.createdAt - a.createdAt);
+    return out;
+  }
+
+  public resolveActionApproval(params: {
+    approvalId: string;
+    decision: ApprovalDecision;
+    resolvedBy: string;
+    reason?: string;
+  }): {
+    approvalId: string;
+    pluginId: string;
+    actionId: string;
+    decision: ApprovalDecision;
+    status: PluginActionApprovalStatus;
+    resolvedAt: number;
+  } {
+    const now = this.nowFn();
+    this.pruneExpiredActionApprovals(now);
+    const rec = this.actionApprovals.get(params.approvalId);
+    if (!rec) {
+      throw new GuardrailError(
+        "APPROVAL_NOT_FOUND",
+        `Unknown plugin action approval request: ${params.approvalId}`,
+      );
+    }
+    if (rec.status === "expired" || now > rec.expiresAt) {
+      rec.status = "expired";
+      throw new GuardrailError(
+        "APPROVAL_ALREADY_RESOLVED",
+        `Plugin action approval ${params.approvalId} has expired`,
+      );
+    }
+    if (rec.status !== "pending") {
+      throw new GuardrailError(
+        "APPROVAL_ALREADY_RESOLVED",
+        `Plugin action approval ${params.approvalId} is not pending (status: ${rec.status})`,
+      );
+    }
+
+    const approved =
+      params.decision === "allow_once" ||
+      params.decision === "allow_session" ||
+      params.decision === "allow_tree";
+    rec.status = approved ? "approved" : "rejected";
+    rec.resolvedAt = now;
+    rec.resolvedBy = params.resolvedBy;
+    rec.reason = params.reason ?? null;
+
+    this.ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "approval_res",
+        sessionId: `plugin:${rec.pluginId}`,
+        payload: {
+          approvalId: rec.approvalId,
+          sessionId: `plugin:${rec.pluginId}`,
+          pluginId: rec.pluginId,
+          actionId: rec.actionId,
+          decision: params.decision,
+          resolvedBy: params.resolvedBy,
+          ...(params.reason ? { reason: params.reason } : {}),
+          resolvedAt: now,
+          source: "plugin",
+        },
+        createdAt: now,
+      },
+    });
+
+    return {
+      approvalId: rec.approvalId,
+      pluginId: rec.pluginId,
+      actionId: rec.actionId,
+      decision: params.decision,
+      status: rec.status,
+      resolvedAt: now,
+    };
+  }
+
+  public async invokeAction(
+    pluginId: string,
+    actionId: string,
+    req: PluginActionInvokeRequest = {},
+  ): Promise<PluginActionInvokeResponse> {
+    const entry = this.requireValidPlugin(pluginId);
+    const state = this.ctx.orchestrator.getPluginState(entry.id);
+    if (!state || state.approvedPermissionsHash !== entry.permissionsHash) {
+      throw new GuardrailError(
+        "PLUGIN_NOT_APPROVED",
+        `Plugin "${entry.id}" requires owner approval before invoking actions (status: pending_approval)`,
+      );
+    }
+    if (!state.enabled) {
+      throw new GuardrailError(
+        "PLUGIN_DISABLED",
+        `Plugin "${entry.id}" must be enabled before invoking actions`,
+      );
+    }
+
+    const action = (entry.manifest.actions ?? []).find((a) => a.id === actionId);
+    if (!action) {
+      throw new GuardrailError(
+        "PLUGIN_ACTION_NOT_FOUND",
+        `Unknown action "${actionId}" on plugin "${entry.id}"`,
+      );
+    }
+
+    const args = req.args ?? {};
+    await this.precheckActionGuardrails(entry, action, args);
+
+    if (action.level === "L1") {
+      const exec = await this.executeAction(entry, action, args);
+      return {
+        ok: exec.status === "ok",
+        status: exec.status,
+        pluginId: entry.id,
+        actionId: action.id,
+        level: "L1",
+        payload: exec.payload,
+        durationMs: exec.durationMs,
+        ...(exec.error ? { error: exec.error } : {}),
+      };
+    }
+
+    // L2 governance: NEVER execute without an explicit, single-use owner approval matching
+    // pluginId + actionId + permissionsHash + argsDigest.
+    const now = this.nowFn();
+    this.pruneExpiredActionApprovals(now);
+    const argsDigest = computePluginActionArgsDigest(
+      entry.id,
+      action.id,
+      entry.permissionsHash,
+      args,
+    );
+
+    if (!req.approvalId) {
+      const approvalId = `plg_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const target = resolveActionTarget(action);
+      const commandPreview = buildRedactedActionPreview(action, args);
+      const confirmPrompt = action.confirmPrompt
+        ? redactSecrets(action.confirmPrompt)
+        : `Confirm L2 action "${action.label}" (${action.id}) on plugin "${entry.manifest.name}"?`;
+      const summary = redactSecrets(
+        `Plugin "${entry.manifest.name}" (${entry.id}) action "${action.label}" (${action.id}) — ${confirmPrompt}`,
+      );
+      const expiresAt = now + this.ctx.approvalTimeoutMs;
+      const rec: PluginActionApprovalRecord = {
+        approvalId,
+        pluginId: entry.id,
+        pluginName: entry.manifest.name,
+        actionId: action.id,
+        label: action.label,
+        confirmPrompt,
+        permissionsHash: entry.permissionsHash,
+        argsDigest,
+        targetScope: target.scope,
+        nodeId: target.scope === "node" ? (target.nodeId ?? "unknown") : "hub",
+        summary,
+        commandPreview,
+        status: "pending",
+        createdAt: now,
+        expiresAt,
+        resolvedAt: null,
+        resolvedBy: null,
+        reason: null,
+        consumedAt: null,
+      };
+      this.actionApprovals.set(approvalId, rec);
+
+      this.ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "approval_req",
+          sessionId: `plugin:${entry.id}`,
+          payload: {
+            approvalId,
+            sessionId: `plugin:${entry.id}`,
+            pluginId: entry.id,
+            actionId: action.id,
+            label: action.label,
+            toolName: `plugin:${entry.id}/${action.id}`,
+            summary,
+            commandPreview,
+            confirmPrompt,
+            level: "L2",
+            denyAllowSession: true,
+            riskTier: "hard_l2",
+            source: "plugin",
+            createdAt: now,
+            expiresAt,
+          },
+          createdAt: now,
+        },
+      });
+
+      return {
+        ok: false,
+        status: "pending_approval",
+        pluginId: entry.id,
+        actionId: action.id,
+        level: "L2",
+        approvalId,
+        confirmPrompt,
+      };
+    }
+
+    const rec = this.actionApprovals.get(req.approvalId);
+    if (!rec) {
+      throw new GuardrailError(
+        "PLUGIN_APPROVAL_NOT_FOUND",
+        `Unknown or expired approvalId "${req.approvalId}" for plugin action "${entry.id}/${action.id}"`,
+      );
+    }
+    if (
+      rec.pluginId !== entry.id ||
+      rec.actionId !== action.id ||
+      rec.permissionsHash !== entry.permissionsHash ||
+      rec.argsDigest !== argsDigest
+    ) {
+      throw new GuardrailError(
+        "PLUGIN_APPROVAL_MISMATCH",
+        `Approval "${req.approvalId}" does not match plugin "${entry.id}", action "${action.id}", current permissions, or arguments`,
+      );
+    }
+    if (rec.status === "consumed") {
+      throw new GuardrailError(
+        "PLUGIN_APPROVAL_ALREADY_USED",
+        `Approval "${req.approvalId}" has already been consumed and cannot be replayed`,
+      );
+    }
+    if (rec.status === "rejected") {
+      throw new GuardrailError(
+        "PLUGIN_APPROVAL_REJECTED",
+        `Approval "${req.approvalId}" was rejected by the owner`,
+      );
+    }
+    if (rec.status === "expired" || now > rec.expiresAt) {
+      rec.status = "expired";
+      throw new GuardrailError(
+        "PLUGIN_APPROVAL_EXPIRED",
+        `Approval "${req.approvalId}" has expired; please request a new approval`,
+      );
+    }
+    if (rec.status === "pending") {
+      return {
+        ok: false,
+        status: "pending_approval",
+        pluginId: entry.id,
+        actionId: action.id,
+        level: "L2",
+        approvalId: rec.approvalId,
+        confirmPrompt: rec.confirmPrompt,
+      };
+    }
+
+    // Consume single-use approval atomically BEFORE executing so concurrent replays cannot pass
+    rec.status = "consumed";
+    rec.consumedAt = now;
+
+    const exec = await this.executeAction(entry, action, args);
+    return {
+      ok: exec.status === "ok",
+      status: exec.status,
+      pluginId: entry.id,
+      actionId: action.id,
+      level: "L2",
+      payload: exec.payload,
+      durationMs: exec.durationMs,
+      approvalId: rec.approvalId,
+      ...(exec.error ? { error: exec.error } : {}),
+    };
+  }
+
+  private async precheckActionGuardrails(
+    entry: DiscoveredValidPlugin,
+    action: PluginAction,
+    args: Record<string, string>,
+  ): Promise<void> {
+    const target = resolveActionTarget(action);
+    if (target.scope === "node") {
+      const nodeId = target.nodeId ?? "";
+      if (!nodeId || !isNodeAllowedByPluginPermissions(nodeId, entry.manifest.permissions.execNodes)) {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          `Node "${nodeId || "unknown"}" is not declared in plugin "${entry.id}" permissions.execNodes`,
+        );
+      }
+    }
+
+    if (action.kind === "command") {
+      if (
+        !isCommandAllowedByPluginPermissions(action.command, entry.manifest.permissions.execCommands)
+      ) {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          `Command "${action.command}" is not declared in plugin "${entry.id}" permissions.execCommands`,
+        );
+      }
+      return;
+    }
+
+    if (action.kind === "collector") {
+      if (
+        !isCommandAllowedByPluginPermissions(action.runtime, entry.manifest.permissions.execCommands)
+      ) {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          `Collector runtime "${action.runtime}" is not declared in plugin "${entry.id}" permissions.execCommands`,
+        );
+      }
+      const resolved = resolvePluginFileSafely(
+        entry.realPluginDir,
+        action.script,
+        `collector action "${action.id}" script`,
+      );
+      if (!resolved.ok) {
+        throw new GuardrailError("PLUGIN_PERMISSION_DENIED", resolved.error);
+      }
+      return;
+    }
+
+    // http_json action guardrails (SSRF + httpDomains + remote-secret-block + auth path/key checks)
+    const resolvedUrl = interpolatePluginActionTemplate(action.url, args);
+    const safeUrl = await assertSafeOutboundUrlWithDns(resolvedUrl, {
+      networkBoundary: this.ctx.networkBoundary,
+      label: `Plugin "${entry.id}" action "${action.id}" URL`,
+      errorCode: "SSRF_URL_BLOCKED",
+      dnsLookup: this.dnsLookup,
+    });
+    const parsedUrl = new URL(safeUrl);
+    if (
+      !isDomainAllowedByPluginPermissions(parsedUrl.hostname, entry.manifest.permissions.httpDomains)
+    ) {
+      throw new GuardrailError(
+        "PLUGIN_PERMISSION_DENIED",
+        `HTTP domain "${parsedUrl.hostname}" is not declared in plugin "${entry.id}" permissions.httpDomains`,
+      );
+    }
+    if (target.scope === "node" && action.auth && action.auth.type !== "none") {
+      throw new GuardrailError(
+        "PLUGIN_PERMISSION_DENIED",
+        'Remote node http_json actions cannot inject Hub-side secrets; use target.scope="hub" or auth.type="none"',
+      );
+    }
+    if (action.auth && (action.auth.type === "bearer_env" || action.auth.type === "header_env")) {
+      const envKey = action.auth.envKey?.trim() ?? "";
+      if (!envKey || isForbiddenPluginEnvKey(envKey)) {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          `Access to protected Hub secret env key "${envKey}" is forbidden for plugins`,
+        );
+      }
+    } else if (
+      action.auth &&
+      (action.auth.type === "bearer_file" || action.auth.type === "header_file")
+    ) {
+      this.resolveSafePluginTokenFilePath(action.auth.tokenFilePath ?? "");
+    }
+  }
+
+  private async executeAction(
+    entry: DiscoveredValidPlugin,
+    action: PluginAction,
+    args: Record<string, string>,
+  ): Promise<{
+    status: "ok" | "error";
+    payload: unknown | null;
+    error: string | null;
+    durationMs: number;
+  }> {
+    const startedAt = this.nowFn();
+    const literalSecrets: string[] = [];
+
+    try {
+      let rawPayload: unknown;
+      if (action.kind === "command") {
+        rawPayload = await this.executeCommandAction(entry, action, args);
+      } else if (action.kind === "collector") {
+        rawPayload = await this.executeCollectorAction(entry, action, args);
+      } else {
+        rawPayload = await this.executeHttpJsonAction(entry, action, args, literalSecrets);
+      }
+
+      const redactedPayload = redactJsonValue(rawPayload, literalSecrets);
+      const finishedAt = this.nowFn();
+      return {
+        status: "ok",
+        payload: redactedPayload,
+        error: null,
+        durationMs: Math.max(0, finishedAt - startedAt),
+      };
+    } catch (err) {
+      const finishedAt = this.nowFn();
+      if (
+        err instanceof GuardrailError &&
+        (err.code === "PLUGIN_PERMISSION_DENIED" ||
+          err.code === "SSRF_URL_BLOCKED" ||
+          err.code === "INVALID_TOKEN_FILE_PATH")
+      ) {
+        throw err;
+      }
+      if (err instanceof NodeNotConnectedError) {
+        throw new GuardrailError("NODE_OFFLINE", err.message);
+      }
+      return {
+        status: "error",
+        payload: null,
+        error: redactLiteralSecrets(
+          err instanceof Error ? err.message : String(err),
+          literalSecrets,
+        ),
+        durationMs: Math.max(0, finishedAt - startedAt),
+      };
+    }
+  }
+
+  private buildPluginActionSubprocessEnv(
+    entry: DiscoveredValidPlugin,
+    actionId: string,
+    args: Record<string, string>,
+  ): Record<string, string | undefined> {
+    const env = this.buildPluginSubprocessEnv(entry, "", "");
+    env.NOUS_PLUGIN_ACTION_ID = actionId;
+    env.NOUS_PLUGIN_ACTION_ARGS_JSON = JSON.stringify(args);
+    return env;
+  }
+
+  private async executeCommandAction(
+    entry: DiscoveredValidPlugin,
+    action: PluginCommandAction,
+    args: Record<string, string>,
+  ): Promise<unknown> {
+    const target = resolveActionTarget(action);
+    const resolvedArgs = (action.args ?? []).map((a) =>
+      interpolatePluginActionTemplate(a, args),
+    );
+    const timeoutMs = action.timeoutMs ?? 15_000;
+    const maxPayloadBytes = action.maxPayloadBytes ?? PLUGIN_DEFAULT_MAX_PAYLOAD_BYTES;
+
+    if (target.scope === "node") {
+      const nodeId = target.nodeId!;
+      if (!this.ctx.nodeBridge.isNodeConnected(nodeId)) {
+        throw new NodeNotConnectedError(nodeId);
+      }
+      const rpcParams = HostExecParamsSchema.parse({
+        execId: `plg_act_${randomUUID().slice(0, 10)}`,
+        command: action.command,
+        args: resolvedArgs,
+        cwd: this.resolveRemoteExecCwd(nodeId, action.cwd),
+        timeoutMs,
+        useSandbox: false,
+      });
+      const res = await this.ctx.nodeBridge.callNodeRpc<{
+        exitCode: number | null;
+        stdout: string;
+        stderr: string;
+        timedOut?: boolean;
+      }>(nodeId, "host.exec", rpcParams, {
+        priority: "normal",
+        timeoutMs: timeoutMs + 5_000,
+      });
+      return this.parseCommandStdout(
+        typeof res?.stdout === "string" ? res.stdout : "",
+        typeof res?.stderr === "string" ? res.stderr : "",
+        res?.exitCode ?? null,
+        Boolean(res?.timedOut),
+        maxPayloadBytes,
+      );
+    }
+
+    const res = await hostExec({
+      command: action.command,
+      args: resolvedArgs,
+      cwd: action.cwd ?? entry.realPluginDir,
+      timeoutMs,
+      maxOutputBytes: maxPayloadBytes,
+      env: this.buildPluginActionSubprocessEnv(entry, action.id, args),
+    });
+    return this.parseCommandStdout(
+      res.stdout,
+      res.stderr,
+      res.exitCode,
+      res.timedOut,
+      maxPayloadBytes,
+    );
+  }
+
+  private async executeCollectorAction(
+    entry: DiscoveredValidPlugin,
+    action: PluginCollectorAction,
+    args: Record<string, string>,
+  ): Promise<unknown> {
+    const resolved = resolvePluginFileSafely(
+      entry.realPluginDir,
+      action.script,
+      `collector action "${action.id}" script`,
+    );
+    if (!resolved.ok) {
+      throw new GuardrailError("PLUGIN_PERMISSION_DENIED", resolved.error);
+    }
+
+    const target = resolveActionTarget(action);
+    const resolvedArgs = (action.args ?? []).map((a) =>
+      interpolatePluginActionTemplate(a, args),
+    );
+    const timeoutMs = action.timeoutMs ?? 15_000;
+    const maxPayloadBytes = action.maxPayloadBytes ?? PLUGIN_DEFAULT_MAX_PAYLOAD_BYTES;
+
+    if (target.scope === "node") {
+      const nodeId = target.nodeId!;
+      if (!this.ctx.nodeBridge.isNodeConnected(nodeId)) {
+        throw new NodeNotConnectedError(nodeId);
+      }
+      const st = statSync(resolved.realPath);
+      if (st.size > PLUGIN_MAX_COLLECTOR_SCRIPT_BYTES) {
+        throw new Error(
+          `Collector script "${action.script}" exceeds remote execution limit (${PLUGIN_MAX_COLLECTOR_SCRIPT_BYTES} bytes)`,
+        );
+      }
+      const scriptBody = readFileSync(resolved.realPath, "utf-8");
+      const flag = action.runtime === "node" ? "-e" : "-c";
+      const rpcParams = HostExecParamsSchema.parse({
+        execId: `plg_act_${randomUUID().slice(0, 10)}`,
+        command: action.runtime,
+        args: [flag, scriptBody, ...resolvedArgs],
+        cwd: this.resolveRemoteExecCwd(nodeId),
+        timeoutMs,
+        useSandbox: false,
+      });
+      const res = await this.ctx.nodeBridge.callNodeRpc<{
+        exitCode: number | null;
+        stdout: string;
+        stderr: string;
+        timedOut?: boolean;
+      }>(nodeId, "host.exec", rpcParams, {
+        priority: "normal",
+        timeoutMs: timeoutMs + 5_000,
+      });
+      return this.parseCommandStdout(
+        typeof res?.stdout === "string" ? res.stdout : "",
+        typeof res?.stderr === "string" ? res.stderr : "",
+        res?.exitCode ?? null,
+        Boolean(res?.timedOut),
+        maxPayloadBytes,
+      );
+    }
+
+    const executable = action.runtime === "node" ? process.execPath : "python3";
+    const res = await hostExec({
+      command: executable,
+      args: [resolved.realPath, ...resolvedArgs],
+      cwd: entry.realPluginDir,
+      timeoutMs,
+      maxOutputBytes: maxPayloadBytes,
+      env: this.buildPluginActionSubprocessEnv(entry, action.id, args),
+    });
+    return this.parseCommandStdout(
+      res.stdout,
+      res.stderr,
+      res.exitCode,
+      res.timedOut,
+      maxPayloadBytes,
+    );
+  }
+
+  private async executeHttpJsonAction(
+    entry: DiscoveredValidPlugin,
+    action: PluginHttpJsonAction,
+    args: Record<string, string>,
+    literalSecrets: string[],
+  ): Promise<unknown> {
+    const resolvedUrl = interpolatePluginActionTemplate(action.url, args);
+    const resolvedBody =
+      action.body !== undefined
+        ? interpolatePluginActionTemplate(action.body, args)
+        : undefined;
+    const syntheticSource: PluginHttpJsonDataSource = {
+      id: action.id,
+      kind: "http_json",
+      target: resolveActionTarget(action),
+      url: resolvedUrl,
+      ...(action.method !== undefined ? { method: action.method } : {}),
+      ...(action.headers !== undefined ? { headers: action.headers } : {}),
+      ...(resolvedBody !== undefined ? { body: resolvedBody } : {}),
+      ...(action.auth !== undefined ? { auth: action.auth } : {}),
+      ...(action.timeoutMs !== undefined ? { timeoutMs: action.timeoutMs } : {}),
+      ...(action.maxPayloadBytes !== undefined
+        ? { maxPayloadBytes: action.maxPayloadBytes }
+        : {}),
+    };
+    return await this.executeHttpJsonSource(entry, syntheticSource, literalSecrets);
   }
 
   // ---------- Plugin Private KV ----------

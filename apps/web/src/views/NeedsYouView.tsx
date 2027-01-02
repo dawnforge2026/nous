@@ -9,8 +9,10 @@ import {
   type BotSummary,
   type InboxPayload,
   type NodeSummary,
+  type PluginSummaryItem,
   type SessionSummary,
 } from "../lib/api.js";
+import { PluginHomeWidgetsSection } from "../components/PluginHomeWidgetsSection.js";
 import type { BrowserTakeoverRouteParams } from "../lib/browser-takeover-ux.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import {
@@ -63,6 +65,10 @@ export interface NeedsYouViewProps {
   /** Optional inbox-specific refresh callback (falls back to `onRefresh`). */
   onRefreshInbox?: () => void;
   onRefresh: () => void;
+  /** Optional deterministic plugins list override (for tests). */
+  pluginsOverride?: readonly PluginSummaryItem[];
+  onOpenWorkstream?: (workstreamId: string) => void;
+  onOpenPluginSurface?: (pluginId: string, surfaceId: string, slot?: string) => void;
 }
 
 /**
@@ -87,6 +93,9 @@ export function NeedsYouView({
   onCreateBot,
   onRefreshInbox,
   onRefresh,
+  pluginsOverride,
+  onOpenWorkstream,
+  onOpenPluginSurface,
 }: NeedsYouViewProps) {
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
   const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
@@ -238,6 +247,16 @@ export function NeedsYouView({
         onQuickCapture={setCapturePrefill}
         emptyStateSlot={emptyStateSlot}
         topBannerSlot={zeroBotBanner}
+        widgetsSlot={
+          <PluginHomeWidgetsSection
+            hubUrl={hubUrl}
+            pluginsOverride={pluginsOverride}
+            onOpenWorkstream={onOpenWorkstream}
+            onOpenSession={onOpenSession}
+            onOpenPluginSurface={onOpenPluginSurface}
+            onRefreshSessions={triggerInboxRefresh}
+          />
+        }
       />
 
       <QuickKnowledgeCaptureModal

@@ -3099,10 +3099,14 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const limit =
       Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(200, Math.trunc(parsedLimit)) : 50;
     const sessionId = c.req.query("sessionId")?.trim() || undefined;
-    const all = ctx.orchestrator.listPendingApprovals(limit).map((a) => ({
+    const sessionApprovals = ctx.orchestrator.listPendingApprovals(limit).map((a) => ({
       ...a,
       expiresAt: a.expiresAt ?? a.createdAt + ctx.approvalTimeoutMs,
     }));
+    const pluginApprovals = ctx.services.plugins.listPendingActionApprovals();
+    const all = [...sessionApprovals, ...pluginApprovals]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit);
     const approvals = sessionId ? all.filter((a) => a.sessionId === sessionId) : all;
     return c.json({ approvals });
   });
@@ -3110,6 +3114,22 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
   app.post("/api/v1/approvals/:approvalId/resolve", async (c) => {
     const approvalId = c.req.param("approvalId");
     const raw = (await c.req.json()) as Record<string, unknown>;
+
+    if (ctx.services.plugins.isPluginActionApproval(approvalId)) {
+      const parsed = ApprovalResolutionSchema.pick({
+        decision: true,
+        resolvedBy: true,
+        reason: true,
+      }).parse(raw);
+      const res = ctx.services.plugins.resolveActionApproval({
+        approvalId,
+        decision: parsed.decision,
+        resolvedBy: parsed.resolvedBy,
+        reason: parsed.reason,
+      });
+      return c.json({ ok: true, ...res });
+    }
+
     const parsed = ApprovalResolutionSchema.pick({
       sessionId: true,
       decision: true,

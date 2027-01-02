@@ -5,6 +5,7 @@ import {
   executePluginHostAction,
   generatePluginChannelToken,
   isHostActionAllowed,
+  isPluginInvokeAllowed,
   isValidPluginRpcRequest,
   matchesExternalLinkDomain,
   PLUGIN_IFRAME_SANDBOX,
@@ -146,6 +147,7 @@ describe("plugin-bridge security & sanitization", () => {
     expect(doc).toContain("--bg-canvas:");
     expect(doc).toContain("--status-danger:");
     expect(doc).toContain('Object.defineProperty(window, "nous"');
+    expect(doc).toContain("310000");
     // Escaped script break-out inside config JSON
     expect(doc).not.toContain("</script><script>alert(1)");
     expect(doc).toContain("\\u003c/script\\u003e");
@@ -376,6 +378,113 @@ describe("plugin-bridge externalLinkDomains & hostActions enforcement", () => {
       content: "All checks green",
       ttlDays: 14,
     });
+  });
+
+  it("enforces plugin.invoke allowlisting (plugin.invoke & plugin.action:<id>) and validates args/approvalId", async () => {
+    expect(isPluginInvokeAllowed("deploy", ["plugin.invoke"])).toBe(true);
+    expect(isPluginInvokeAllowed("deploy", ["plugin.action:deploy"])).toBe(true);
+    expect(isPluginInvokeAllowed("destroy", ["plugin.action:deploy"])).toBe(false);
+    expect(isPluginInvokeAllowed("", ["plugin.invoke"])).toBe(false);
+
+    const specificOnlyPlugin = makePlugin({
+      permissions: {
+        hostActions: ["plugin.action:sync_issue"],
+        execNodes: [],
+        execCommands: [],
+        httpDomains: [],
+        externalLinkDomains: [],
+      },
+    });
+    const invokeSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      status: "ok",
+      pluginId: specificOnlyPlugin.id,
+      actionId: "sync_issue",
+      level: "L1",
+      payload: { synced: 3 },
+      durationMs: 12,
+    });
+
+    // Allowed via granular plugin.action:<actionId> even without wildcard plugin.invoke
+    const res = await executePluginHostAction(
+      "plugin.invoke",
+      { actionId: "sync_issue", args: { ticket: "ISS-42" } },
+      {
+        hubUrl: "http://127.0.0.1:8787",
+        plugin: specificOnlyPlugin,
+        onInvokePluginAction: invokeSpy,
+      },
+    );
+    expect(res).toMatchObject({ ok: true, status: "ok", actionId: "sync_issue" });
+    expect(invokeSpy).toHaveBeenCalledWith({
+      actionId: "sync_issue",
+      args: { ticket: "ISS-42" },
+    });
+
+    // Unlisted actionId is denied
+    await expect(
+      executePluginHostAction(
+        "plugin.invoke",
+        { actionId: "delete_all" },
+        {
+          hubUrl: "http://127.0.0.1:8787",
+          plugin: specificOnlyPlugin,
+          onInvokePluginAction: invokeSpy,
+        },
+      ),
+    ).rejects.toMatchObject({ name: "PluginHostError", code: "PERMISSION_DENIED" });
+
+    // Wildcard plugin.invoke allows any declared actionId and validates args & approvalId
+    const wildcardPlugin = makePlugin({
+      permissions: {
+        hostActions: ["plugin.invoke"],
+        execNodes: [],
+        execCommands: [],
+        httpDomains: [],
+        externalLinkDomains: [],
+      },
+    });
+    await executePluginHostAction(
+      "plugin.invoke",
+      { actionId: "run_deploy", args: { env: "staging" }, approvalId: "appr_123" },
+      {
+        hubUrl: "http://127.0.0.1:8787",
+        plugin: wildcardPlugin,
+        onInvokePluginAction: invokeSpy,
+      },
+    );
+    expect(invokeSpy).toHaveBeenLastCalledWith({
+      actionId: "run_deploy",
+      args: { env: "staging" },
+      approvalId: "appr_123",
+    });
+
+    // Non-object args rejected
+    await expect(
+      executePluginHostAction(
+        "plugin.invoke",
+        { actionId: "run_deploy", args: ["bad"] },
+        { hubUrl: "http://127.0.0.1:8787", plugin: wildcardPlugin, onInvokePluginAction: invokeSpy },
+      ),
+    ).rejects.toMatchObject({ name: "PluginHostError", code: "INVALID_PARAMS" });
+
+    // Non-string arg value rejected
+    await expect(
+      executePluginHostAction(
+        "plugin.invoke",
+        { actionId: "run_deploy", args: { count: 42 } },
+        { hubUrl: "http://127.0.0.1:8787", plugin: wildcardPlugin, onInvokePluginAction: invokeSpy },
+      ),
+    ).rejects.toMatchObject({ name: "PluginHostError", code: "INVALID_PARAMS" });
+
+    // Empty approvalId rejected
+    await expect(
+      executePluginHostAction(
+        "plugin.invoke",
+        { actionId: "run_deploy", approvalId: "   " },
+        { hubUrl: "http://127.0.0.1:8787", plugin: wildcardPlugin, onInvokePluginAction: invokeSpy },
+      ),
+    ).rejects.toMatchObject({ name: "PluginHostError", code: "INVALID_PARAMS" });
   });
 });
 

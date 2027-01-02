@@ -11,11 +11,13 @@ import {
   Minimize2,
   MoreHorizontal,
   Package,
+  Puzzle,
   Sparkles,
   X,
 } from "lucide-react";
+import type { PluginSlotSurfaceEntry } from "../../lib/plugin-store.js";
 import { Tooltip } from "../ui/Tooltip.js";
-import type { InspectorTab } from "./helpers.js";
+import { makeInspectorPluginTabId, type InspectorTab } from "./helpers.js";
 
 type PrimaryInspectorTab = "files" | "web" | "diff" | "sidechat" | "deliverables";
 
@@ -32,6 +34,7 @@ export interface RightInspectorHeaderProps {
   deliverablesCount: number;
   compactCollabCount: number;
   pendingWakeupsCount: number;
+  pluginTabs?: readonly PluginSlotSurfaceEntry[];
 }
 
 export function RightInspectorHeader({
@@ -47,6 +50,7 @@ export function RightInspectorHeader({
   deliverablesCount,
   compactCollabCount,
   pendingWakeupsCount,
+  pluginTabs = [],
 }: RightInspectorHeaderProps) {
   const isSecondaryTabActive =
     effectiveActiveTab === "child" ||
@@ -181,6 +185,29 @@ export function RightInspectorHeader({
               ) : item.hasDot ? (
                 <span className="v2-inspector-tab-dot" aria-hidden="true" />
               ) : null}
+            </button>
+          );
+        })}
+        {pluginTabs.map((entry) => {
+          const tabId = makeInspectorPluginTabId(entry.plugin.id, entry.surface.id);
+          const active = effectiveActiveTab === tabId;
+          return (
+            <button
+              key={tabId}
+              type="button"
+              role="tab"
+              data-testid={`inspector-tab-plugin-${entry.plugin.id}-${entry.surface.id}`}
+              aria-selected={active}
+              data-active={active ? "true" : "false"}
+              className="v2-inspector-tab v2-inspector-tab-fit"
+              title={`${entry.plugin.name} · ${entry.surface.title}`}
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onSelectTab(tabId);
+              }}
+            >
+              <Puzzle size={12} className="v2-inspector-tab-icon" style={{ flexShrink: 0 }} />
+              <span className="v2-inspector-tab-label">{entry.surface.title}</span>
             </button>
           );
         })}

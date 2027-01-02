@@ -51,6 +51,7 @@ import {
 import { dispatchExternalDelegationUpdatedEvent } from "../components/conversation/federation-events.js";
 import { dispatchSessionQueueUpdatedEvent } from "../components/conversation/useSessionQueue.js";
 import {
+  dispatchPluginApprovalResolvedWsEvent,
   dispatchPluginSnapshotUpdatedWsEvent,
   dispatchPluginsUpdatedWsEvent,
   refreshHubPlugins,
@@ -1507,16 +1508,22 @@ export function useHubWebSocket({
               return;
             }
 
+            if (kind === "approval_res") {
+              dispatchPluginApprovalResolvedWsEvent(rawPayloadObj);
+            }
+
             if (kind === "approval_req") {
               const summary = parsed.event?.payload?.summary || parsed.event?.payload?.toolName || "高危操作";
+              const isPluginApproval = Boolean(
+                sid?.startsWith("plugin:") || rawPayloadObj?.source === "plugin",
+              );
+              const approvalTargetRoute: MainRoute =
+                sid && !isPluginApproval ? { kind: "session", sessionId: sid } : { kind: "inbox" };
               toast.warning("有新的 L2 操作等待你的审批", {
                 description: String(summary).slice(0, 90),
                 action: {
                   label: "立即查看",
-                  onClick: () =>
-                    void navigateGuardedRef.current(
-                      sid ? { kind: "session", sessionId: sid } : { kind: "inbox" },
-                    ),
+                  onClick: () => void navigateGuardedRef.current(approvalTargetRoute),
                 },
               });
               if (isTauriDesktop() || document.hidden) {
@@ -1524,7 +1531,9 @@ export function useHubWebSocket({
                   isSecondaryWindowRef.current,
                   "Nous · 待你审批 (L2)",
                   String(summary).slice(0, 120),
-                  sid ? routeToHash({ kind: "session", sessionId: sid }) : "#/inbox",
+                  sid && !isPluginApproval
+                    ? routeToHash({ kind: "session", sessionId: sid })
+                    : "#/inbox",
                 );
               }
             } else if (kind === "decision_requested") {

@@ -9,10 +9,13 @@ For a complete authoring guide (manifest v1 schema, zero-network Craft 3.0 HTML 
 - **Permissions Fingerprint Gate (Anti-TOCTOU)**: Hub computes a deterministic SHA-256 `permissionsHash` over `permissions` + executable `dataSources`/`actions`.
   - Newly discovered plugins start in `pending_approval` and cannot execute data sources until approved by an owner/admin.
   - Expanding `permissions` or changing executable commands/scripts/domains changes `permissionsHash` and automatically downgrades the plugin back to `pending_approval`.
-  - Editing pure UI HTML/CSS files under the plugin directory does **not** change `permissionsHash` and hot-reloads with zero re-approval.
+  - Editing pure UI HTML, CSS, or JS asset files under the plugin directory does **not** change `permissionsHash` and hot-reloads with zero re-approval.
+- **Multi-File Local Asset Inline Assembler**:
+  - Surface entry HTML files may reference local relative `<link rel="stylesheet" href="./styles.css">` and `<script src="./app.js"></script>` assets.
+  - Both `validatePluginDirectory` and `GET /api/v1/plugins/:id/surfaces/:surfaceId/bundle` inline local relative CSS/JS into `<style data-plugin-asset="...">` / `<script data-plugin-asset="...">`, strictly rejecting `..` traversal, absolute paths, symlinks escaping the plugin root, and external `http:`/`https:`/`//` URLs, while enforcing the `2 MiB` (`PLUGIN_MAX_SURFACE_HTML_BYTES`) byte ceiling across the assembled output before sanitization.
 - **Debounced Cross-Platform `fs.watch` Hot-Reload**:
-  - Hub watches `pluginsDir`, discovered plugin directories, and surface asset directories (debounced ~300ms, synchronously closed in `dispose()` for Windows `EBUSY` safety).
-  - Pure UI file edits (`ui/index.html`) broadcast `plugins_updated` (`action: "updated"`) over `/ws/ui` WITHOUT resetting `approvedPermissionsHash`, so open `PluginCanvasHost` iframes hot-reload seamlessly in `<500ms`.
+  - Hub watches `pluginsDir`, discovered plugin directories, and surface HTML + referenced local CSS/JS asset directories (debounced ~300ms, synchronously closed in `dispose()` for Windows `EBUSY` safety).
+  - Pure UI/asset file edits (`ui/index.html`, `./styles.css`, `./app.js`) broadcast `plugins_updated` (`action: "updated"`) over `/ws/ui` WITHOUT resetting `approvedPermissionsHash`, so open `PluginCanvasHost` iframes hot-reload seamlessly in `<500ms`.
   - Edits to `nous-plugin.json` or added/removed plugin directories trigger `reload({ broadcast: true })` (automatically downgrading to `pending_approval` if and only if `permissionsHash` changed).
 - **Secret & SSRF Hardening**:
   - `http_json` enforces `permissions.httpDomains`, Hub `networkBoundary` + DNS SSRF checks, and sensitive token-file denylists.
@@ -23,6 +26,8 @@ For a complete authoring guide (manifest v1 schema, zero-network Craft 3.0 HTML 
 - `workstreams.tab`: Custom canvas views alongside the native Workstreams board (`#/workstreams/canvas/:pluginId/:surfaceId`), supporting `allowSetAsSlotDefault`.
 - `workstream.subtab`: Enabled plugin surfaces rendered as native sub-tabs inside each Workstream workspace, passing `workstreamId` into `window.nous.getContext()` with compact sub-tab chrome.
 - `sidebar.nav`: Dedicated compact sidebar navigation section showing surface icon/title + `summaryBadges` count pills (or pending approval badge for `pending_approval`), routing to `#/plugins/:pluginId/:surfaceId`.
+- `home.widget`: Collapsible widget cards rendered inside the Needs You / Inbox home view.
+- `inspector.pane`: Tabs rendered inside the RightInspector panel, receiving the active `workstreamId` in `window.nous.getContext()`.
 
 ## Hub MCP Tools (`toolGroup: "plugins"`)
 - `nous_plugin_list` (`[L0]`): List discovered plugins with status (`enabled` / `pending_approval` / `disabled` / `invalid`), surfaces, dataSources, `summaryBadges`, and `pluginsDir`.
@@ -54,6 +59,9 @@ nous plugins test-source <pluginId> <sourceId> [--scope-key <key>] --json
 
 # Read an SWR-cached snapshot (pass --refresh to bypass stale cache)
 nous plugins snapshot <pluginId> <sourceId> [--refresh] [--scope-key <key>] --json
+
+# Invoke a declared plugin action (L1 direct execution; L2 returns 202 pending_approval until approved)
+nous plugins run-action <pluginId> <actionId> [--arg key=val]... [--args-json '<json>'] [--approval-id <approvalId>] --json
 ```
 
 ## REST API Reference
@@ -63,5 +71,6 @@ nous plugins snapshot <pluginId> <sourceId> [--refresh] [--scope-key <key>] --js
 - `PATCH /api/v1/plugins/:id/state` — Toggle `enabled`, update non-secret `config`, or set `slotDefaults`.
 - `GET /api/v1/plugins/:id/sources/:sourceId[?refresh=1&scopeKey=...]` — SWR snapshot read with single-flight background refresh and graceful `staleReason: "node_offline"` degradation.
 - `POST /api/v1/plugins/:id/sources/:sourceId/test` — Test-run data source (requires approval or admin control-plane auth).
-- `GET /api/v1/plugins/:id/surfaces/:surfaceId/bundle` — Fetch sanitized surface HTML bundle (`<meta http-equiv="content-security-policy">` and `<base>` stripped).
+- `POST /api/v1/plugins/:id/actions/:actionId` — Invoke a declared plugin action (`{ args?, approvalId? }`): `L1` executes immediately (HTTP 200); `L2` without an approved matching `approvalId` returns HTTP 202 `pending_approval` with `approvalId` & `confirmPrompt` (approve via Needs You or `POST /api/v1/approvals/:approvalId/resolve`, then re-invoke single-use; replaying returns HTTP 409 `PLUGIN_APPROVAL_ALREADY_USED`).
+- `GET /api/v1/plugins/:id/surfaces/:surfaceId/bundle` — Fetch assembled & sanitized surface HTML bundle (local relative CSS/JS assets inlined under the `2 MiB` ceiling; `<meta http-equiv="content-security-policy">` and `<base>` stripped).
 - `GET|PUT|DELETE /api/v1/plugins/:id/kv/:key` — Plugin-private SQLite key-value store.

@@ -20,8 +20,11 @@ import {
   fetchPluginSourceSnapshot,
   fetchPluginSurfaceBundle,
   HubApiError,
+  hubFetch,
+  invokePluginAction,
   patchPluginState,
   putPluginKv,
+  type PluginActionInvokeResponse,
   type PluginSnapshotResponse,
   type PluginSummaryItem,
   type PluginSurfaceBundleResponse,
@@ -42,6 +45,7 @@ import {
 import {
   getWorkstreamsTabSurfaces,
   reloadHubPlugins,
+  subscribePluginApprovalResolvedEvents,
   subscribePluginSnapshotUpdates,
   subscribePluginsUpdatedEvents,
   upsertPluginInStore,
@@ -63,8 +67,10 @@ export interface PluginCanvasHostProps {
   pluginId: string;
   surfaceId: string;
   slot?: string;
-  /** Compact embedded chrome (e.g. inside `workstream.subtab`) without topbar drag region or Workstreams switcher. */
+  /** Compact embedded chrome (e.g. inside `workstream.subtab`, `home.widget`, `inspector.pane`) without topbar drag region or Workstreams switcher. */
   compactChrome?: boolean;
+  /** Omit the host header bar completely (e.g. inside collapsible `home.widget` cards where the card owns the header). */
+  hideHeader?: boolean;
   /** Optional deterministic plugins list override (useful for component/SSR tests). */
   pluginsOverride?: readonly PluginSummaryItem[];
   workstreamId?: string | null;
@@ -73,11 +79,32 @@ export interface PluginCanvasHostProps {
   topBarLeftInset?: number;
   onOpenWorkstream?: (workstreamId: string) => void;
   onOpenSession?: (sessionId: string) => void;
+  onNavigateNeedsYou?: () => void;
   onNavigateWorkstreamsNative?: () => void;
   onNavigateWorkstreamsRecipes?: () => void;
   onNavigatePluginSurface?: (pluginId: string, surfaceId: string, slot?: string) => void;
   onRefreshWorkstreams?: () => void | Promise<unknown>;
   onRefreshSessions?: () => void | Promise<unknown>;
+}
+
+interface PendingPluginL2Approval {
+  approvalId: string;
+  pluginId: string;
+  actionId: string;
+  actionLabel: string;
+  args?: Record<string, string>;
+  confirmPrompt: string | null;
+  busy: boolean;
+}
+
+interface PendingPluginL2Waiter {
+  pluginId: string;
+  actionId: string;
+  args?: Record<string, string>;
+  settled: boolean;
+  inFlight: boolean;
+  resolve: (res: PluginActionInvokeResponse) => void;
+  reject: (err: unknown) => void;
 }
 
 /**
@@ -92,6 +119,7 @@ export function PluginCanvasHost({
   surfaceId,
   slot,
   compactChrome = false,
+  hideHeader = false,
   pluginsOverride,
   workstreamId = null,
   isMobileViewport = false,
@@ -99,6 +127,7 @@ export function PluginCanvasHost({
   topBarLeftInset = 0,
   onOpenWorkstream,
   onOpenSession,
+  onNavigateNeedsYou,
   onNavigateWorkstreamsNative,
   onNavigateWorkstreamsRecipes,
   onNavigatePluginSurface,
@@ -135,6 +164,107 @@ export function PluginCanvasHost({
     stale: boolean;
     staleReason: string | null;
   }>({ fetchedAt: null, stale: false, staleReason: null });
+
+  const [pendingL2Approvals, setPendingL2Approvals] = useState<PendingPluginL2Approval[]>([]);
+  const pendingL2WaitersRef = useRef<Map<string, PendingPluginL2Waiter>>(new Map());
+
+  const settlePendingL2Approval = useCallback(
+    async (
+      approvalId: string,
+      decision: "allow_once" | "reject",
+      opts: { resolveViaHub: boolean },
+    ) => {
+      const waiter = pendingL2WaitersRef.current.get(approvalId);
+      if (!waiter || waiter.settled || waiter.inFlight) return;
+      waiter.inFlight = true;
+      setPendingL2Approvals((prev) =>
+        prev.map((item) => (item.approvalId === approvalId ? { ...item, busy: true } : item)),
+      );
+
+      if (opts.resolveViaHub) {
+        try {
+          await hubFetch(hubUrl, `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+            method: "POST",
+            body: JSON.stringify({
+              decision,
+              resolvedBy: "owner-plugin-host",
+            }),
+          });
+        } catch (err) {
+          waiter.inFlight = false;
+          setPendingL2Approvals((prev) =>
+            prev.map((item) => (item.approvalId === approvalId ? { ...item, busy: false } : item)),
+          );
+          toast.error(err instanceof Error ? err.message : "提交审批决议失败");
+          return;
+        }
+      }
+
+      if (decision === "reject") {
+        waiter.settled = true;
+        pendingL2WaitersRef.current.delete(approvalId);
+        setPendingL2Approvals((prev) => prev.filter((item) => item.approvalId !== approvalId));
+        waiter.resolve({
+          ok: false,
+          status: "error",
+          pluginId: waiter.pluginId,
+          actionId: waiter.actionId,
+          level: "L2",
+          approvalId,
+          error: "Action rejected by owner",
+        });
+        return;
+      }
+
+      try {
+        const result = await invokePluginAction(hubUrl, waiter.pluginId, waiter.actionId, {
+          ...(waiter.args !== undefined ? { args: waiter.args } : {}),
+          approvalId,
+        });
+        waiter.settled = true;
+        pendingL2WaitersRef.current.delete(approvalId);
+        setPendingL2Approvals((prev) => prev.filter((item) => item.approvalId !== approvalId));
+        waiter.resolve(result);
+      } catch (err) {
+        waiter.settled = true;
+        pendingL2WaitersRef.current.delete(approvalId);
+        setPendingL2Approvals((prev) => prev.filter((item) => item.approvalId !== approvalId));
+        waiter.reject(err);
+      }
+    },
+    [hubUrl],
+  );
+
+  // Sync external Needs You / cross-tab `approval_res` WS broadcasts with any pending L2 RPC waiters
+  useEffect(() => {
+    return subscribePluginApprovalResolvedEvents((detail) => {
+      const waiter = pendingL2WaitersRef.current.get(detail.approvalId);
+      if (!waiter || waiter.settled || waiter.inFlight) return;
+      const approved =
+        detail.decision === "allow_once" ||
+        detail.decision === "allow_session" ||
+        detail.decision === "approved";
+      void settlePendingL2Approval(detail.approvalId, approved ? "allow_once" : "reject", {
+        resolveViaHub: false,
+      });
+    });
+  }, [settlePendingL2Approval]);
+
+  // Clean up any pending L2 RPC waiters on unmount
+  useEffect(() => {
+    const waiters = pendingL2WaitersRef.current;
+    return () => {
+      for (const [, waiter] of waiters) {
+        if (!waiter.settled) {
+          waiter.settled = true;
+          waiter.reject(
+            new PluginHostError("HOST_UNMOUNTED", "Plugin host unmounted before L2 approval settled"),
+          );
+        }
+      }
+      waiters.clear();
+    };
+  }, []);
 
   const [initialThemeSnapshot] = useState<Craft3ThemeSnapshot>(() =>
     captureDocumentCraft3ThemeSnapshot(),
@@ -509,6 +639,55 @@ export function PluginCanvasHost({
                 else toast.info(message);
               },
               onRefreshData: (sourceId, opts) => refreshSources(sourceId, opts),
+              onInvokePluginAction: async (req) => {
+                const res = await invokePluginAction(hubUrl, activePlugin.id, req.actionId, {
+                  ...(req.args !== undefined ? { args: req.args } : {}),
+                  ...(req.approvalId !== undefined ? { approvalId: req.approvalId } : {}),
+                });
+                if (res.status !== "pending_approval" || !res.approvalId) {
+                  return res;
+                }
+                const approvalId = res.approvalId;
+                const actionMeta = activePlugin.actions?.find((a) => a.id === req.actionId);
+                const actionLabel = actionMeta?.label || req.actionId;
+                const confirmPrompt = res.confirmPrompt ?? actionMeta?.confirmPrompt ?? null;
+
+                toast.warning(`插件动作「${actionLabel}」需要审批确认`, {
+                  description: confirmPrompt || `${activePlugin.name} · ${req.actionId}`,
+                  ...(onNavigateNeedsYou
+                    ? {
+                        action: {
+                          label: "前往 Needs You",
+                          onClick: () => onNavigateNeedsYou(),
+                        },
+                      }
+                    : {}),
+                });
+
+                return await new Promise<PluginActionInvokeResponse>((resolve, reject) => {
+                  pendingL2WaitersRef.current.set(approvalId, {
+                    pluginId: activePlugin.id,
+                    actionId: req.actionId,
+                    ...(req.args !== undefined ? { args: req.args } : {}),
+                    settled: false,
+                    inFlight: false,
+                    resolve,
+                    reject,
+                  });
+                  setPendingL2Approvals((prev) => [
+                    ...prev.filter((item) => item.approvalId !== approvalId),
+                    {
+                      approvalId,
+                      pluginId: activePlugin.id,
+                      actionId: req.actionId,
+                      actionLabel,
+                      ...(req.args !== undefined ? { args: req.args } : {}),
+                      confirmPrompt,
+                      busy: false,
+                    },
+                  ]);
+                });
+              },
               onRefreshWorkstreams,
               onRefreshSessions,
             });
@@ -551,6 +730,7 @@ export function PluginCanvasHost({
   }, [
     docHtml,
     hubUrl,
+    onNavigateNeedsYou,
     onOpenSession,
     onOpenWorkstream,
     onRefreshSessions,
@@ -665,7 +845,12 @@ export function PluginCanvasHost({
     }
   }, [plugin?.permissionsHash]);
 
-  const isCompactChrome = Boolean(compactChrome || effectiveSlot === "workstream.subtab");
+  const isCompactChrome = Boolean(
+    compactChrome ||
+      effectiveSlot === "workstream.subtab" ||
+      effectiveSlot === "home.widget" ||
+      effectiveSlot === "inspector.pane",
+  );
   const dragProps = isCompactChrome ? {} : macDragRegionProps(Boolean(isMacOverlay));
   const showWorkstreamsSwitcher = effectiveSlot === "workstreams.tab" && !isCompactChrome;
 
@@ -677,7 +862,8 @@ export function PluginCanvasHost({
       data-slot={effectiveSlot || undefined}
       data-compact-chrome={isCompactChrome ? "true" : "false"}
     >
-      {/* Compact Craft 3.0 Top Header Bar */}
+      {/* Compact Craft 3.0 Top Header Bar (omitted when hideHeader is true) */}
+      {!hideHeader && (
       <header
         className={`nous-plugin-host-header${isCompactChrome ? " nous-plugin-host-header--compact" : ""}`}
         {...dragProps}
@@ -806,6 +992,7 @@ export function PluginCanvasHost({
           )}
         </div>
       </header>
+      )}
 
       {/* Workstreams Slot Switcher (always 1-click return to Native Board / Recipes) */}
       {showWorkstreamsSwitcher && onNavigateWorkstreamsNative && (
@@ -819,6 +1006,66 @@ export function PluginCanvasHost({
           }
         />
       )}
+
+      {/* In-Host L2 Plugin Action Approval Banner (always visible even when hideHeader is true) */}
+      {pendingL2Approvals.map((item) => (
+        <div
+          key={item.approvalId}
+          className="nous-plugin-l2-banner"
+          data-testid="plugin-l2-approval-banner"
+          data-approval-id={item.approvalId}
+          role="alert"
+        >
+          <div className="nous-plugin-l2-banner-main">
+            <ShieldAlert size={15} color="var(--status-warn)" style={{ flexShrink: 0, marginTop: 1 }} />
+            <div className="nous-plugin-l2-banner-copy">
+              <div className="nous-plugin-l2-banner-title">
+                <span>L2 动作待确认：{item.actionLabel}</span>
+                <code className="mono">{item.actionId}</code>
+              </div>
+              {item.confirmPrompt && (
+                <div className="nous-plugin-l2-banner-prompt">{item.confirmPrompt}</div>
+              )}
+            </div>
+          </div>
+          <div className="nous-plugin-l2-banner-actions">
+            <button
+              type="button"
+              className="ui-btn ui-btn-primary ui-btn-xs"
+              data-testid="plugin-l2-approve-btn"
+              disabled={item.busy}
+              onClick={() =>
+                void settlePendingL2Approval(item.approvalId, "allow_once", { resolveViaHub: true })
+              }
+            >
+              <ShieldCheck size={12.5} />
+              <span>{item.busy ? "执行中…" : "Approve & Run"}</span>
+            </button>
+            <button
+              type="button"
+              className="ui-btn ui-btn-danger ui-btn-xs"
+              data-testid="plugin-l2-deny-btn"
+              disabled={item.busy}
+              onClick={() =>
+                void settlePendingL2Approval(item.approvalId, "reject", { resolveViaHub: true })
+              }
+            >
+              <span>Deny</span>
+            </button>
+            {onNavigateNeedsYou && (
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                data-testid="plugin-l2-open-needs-you-btn"
+                disabled={item.busy}
+                onClick={onNavigateNeedsYou}
+              >
+                <span>Needs You</span>
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
 
       {/* Body: Lifecycle States or Sandboxed Iframe */}
       {!plugin ? (
@@ -956,6 +1203,12 @@ export function PluginCanvasHost({
                   return `${ds.id} · collector:${ds.runtime} ${ds.script}`;
                 })}
               />
+              {plugin.actions.length > 0 && (
+                <PermissionAuditBox
+                  title="Actions (声明动作)"
+                  items={plugin.actions.map((a) => `${a.id} · ${a.level} ${a.kind}`)}
+                />
+              )}
             </div>
 
             <div className="nous-plugin-audit-footer">

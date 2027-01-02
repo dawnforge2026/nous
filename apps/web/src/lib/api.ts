@@ -89,6 +89,8 @@ import type {
   ProviderFailoverMode,
   ProviderHealthEntry,
   PluginAction,
+  PluginActionInvokeRequest,
+  PluginActionInvokeResponse,
   PluginApproveRequest,
   PluginApproveResponse,
   PluginDataSource,
@@ -281,6 +283,8 @@ export type {
   ProviderFailoverMode,
   ProviderHealthEntry,
   PluginAction,
+  PluginActionInvokeRequest,
+  PluginActionInvokeResponse,
   PluginApproveRequest,
   PluginApproveResponse,
   PluginDataSource,
@@ -8027,6 +8031,22 @@ export async function deletePluginKv(
     `/api/v1/plugins/${encodeURIComponent(pluginId)}/kv/${encodeURIComponent(key)}`,
     {
       method: "DELETE",
+    },
+  );
+}
+
+export async function invokePluginAction(
+  hubUrl: string,
+  pluginId: string,
+  actionId: string,
+  body: PluginActionInvokeRequest = {},
+): Promise<PluginActionInvokeResponse> {
+  return await hubFetch<PluginActionInvokeResponse>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/actions/${encodeURIComponent(actionId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
     },
   );
 }

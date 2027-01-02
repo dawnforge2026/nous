@@ -74,10 +74,14 @@ export function trimWorkstreamForMobile<T extends { briefMd: string; closureSumm
 // Unified "Needs You" Inbox (L2 approvals + pending decisions + knowledge drafts + browser takeovers + terminal attention + offline nodes + non-dismissed failed jobs)
 export function buildInboxPayload(ctx: HubContext) {
   const nodesById = new Map(ctx.orchestrator.listNodes().map((n) => [n.id, n]));
-  const pendingApprovals = ctx.orchestrator.listPendingApprovals(100).map((a) => ({
+  const sessionPendingApprovals = ctx.orchestrator.listPendingApprovals(100).map((a) => ({
     ...a,
     expiresAt: a.expiresAt ?? a.createdAt + ctx.approvalTimeoutMs,
   }));
+  const pluginPendingApprovals = ctx.services.plugins.listPendingActionApprovals();
+  const pendingApprovals = [...sessionPendingApprovals, ...pluginPendingApprovals].sort(
+    (a, b) => b.createdAt - a.createdAt,
+  );
   const pendingDecisions = ctx.orchestrator
     .listPendingDecisions({ limit: 100 })
     .map((d) => ctx.services.decisions.enrichDecisionRequest(d));

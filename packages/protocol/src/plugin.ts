@@ -498,6 +498,33 @@ export const PluginSourceTestResponseSchema = z.object({
 });
 export type PluginSourceTestResponse = z.infer<typeof PluginSourceTestResponseSchema>;
 
+export const PluginActionInvokeRequestSchema = z.object({
+  args: z.record(z.string(), z.string()).optional(),
+  approvalId: z.string().trim().min(1).max(128).optional(),
+});
+export type PluginActionInvokeRequest = z.infer<typeof PluginActionInvokeRequestSchema>;
+
+export const PluginActionInvokeStatusSchema = z.enum([
+  "ok",
+  "error",
+  "pending_approval",
+]);
+export type PluginActionInvokeStatus = z.infer<typeof PluginActionInvokeStatusSchema>;
+
+export const PluginActionInvokeResponseSchema = z.object({
+  ok: z.boolean(),
+  status: PluginActionInvokeStatusSchema,
+  pluginId: PluginIdSchema,
+  actionId: PluginIdSchema,
+  level: z.enum(["L1", "L2"]),
+  payload: z.unknown().nullable().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  error: z.string().nullable().optional(),
+  approvalId: z.string().min(1).optional(),
+  confirmPrompt: z.string().nullable().optional(),
+});
+export type PluginActionInvokeResponse = z.infer<typeof PluginActionInvokeResponseSchema>;
+
 export const PluginSurfaceBundleResponseSchema = z.object({
   pluginId: PluginIdSchema,
   surfaceId: PluginIdSchema,

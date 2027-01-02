@@ -1,15 +1,19 @@
-import { memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import "../styles/views-v2.css";
 import "../styles/split-view-v2.css";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { macDragRegionProps } from "../lib/platform.js";
+import { getInspectorPaneSurfaces, useHubPlugins } from "../lib/plugin-store.js";
 import { ErrorBoundary } from "./ErrorBoundary.js";
 import { decodeWebPreviewDispatch } from "./MarkdownRenderer.js";
+import { PluginCanvasHost } from "./PluginCanvasHost.js";
 import { RightInspectorHeader } from "./inspector/RightInspectorHeader.js";
 import {
   extractDelegatedChildIdsFromEvents,
+  makeInspectorPluginTabId,
   normalizeRepoRelPath,
+  parseInspectorPluginTabId,
   resolveTraceAbortRecovery,
   type InspectorDiffMode,
   type InspectorTab,
@@ -36,7 +40,9 @@ import { useRightInspectorPanePrefs } from "./inspector/useRightInspectorPanePre
 
 export {
   extractDelegatedChildIdsFromEvents,
+  makeInspectorPluginTabId,
   normalizeRepoRelPath,
+  parseInspectorPluginTabId,
   resolveTraceAbortRecovery,
   type InspectorDiffMode,
   type InspectorTab,
@@ -96,6 +102,9 @@ function RightInspectorInner({
   onSendReviewComments,
   onEditBotKnowledge,
   onRefresh,
+  pluginsOverride,
+  onNavigateNeedsYou,
+  onRefreshWorkstreams,
 }: RightInspectorProps) {
   const normalizedPropTab = normalizeInspectorTab(tab);
   const [tabSync, setTabSync] = useState<{
@@ -128,6 +137,22 @@ function RightInspectorInner({
   } = useRightInspectorPanePrefs(currentSessionId, normalizedPropTab, effectiveActiveTab);
   const sidechatMeta = useSidechatTabSummary(currentSessionId);
   const deliverablesCount = useSessionDeliverables(currentSessionId, hubUrl).length;
+  const pluginStore = useHubPlugins(hubUrl, pluginsOverride);
+  const inspectorPluginSurfaces = useMemo(
+    () => getInspectorPaneSurfaces(pluginStore.plugins),
+    [pluginStore.plugins],
+  );
+  const parsedPluginTab = parseInspectorPluginTabId(effectiveActiveTab);
+  const activePluginEntry = useMemo(() => {
+    if (!parsedPluginTab) return null;
+    return (
+      inspectorPluginSurfaces.find(
+        (entry) =>
+          entry.plugin.id === parsedPluginTab.pluginId &&
+          entry.surface.id === parsedPluginTab.surfaceId,
+      ) ?? null
+    );
+  }, [inspectorPluginSurfaces, parsedPluginTab]);
 
   const handleSelectTab = useCallback(
     (nextTab: InspectorTab) => {
@@ -243,6 +268,7 @@ function RightInspectorInner({
         deliverablesCount={deliverablesCount}
         compactCollabCount={compactCollabCount}
         pendingWakeupsCount={pendingWakeupsCount}
+        pluginTabs={inspectorPluginSurfaces}
       />
 
       {splitPaneIndicator && <InspectorSplitPanePill {...splitPaneIndicator} />}
@@ -364,6 +390,29 @@ function RightInspectorInner({
           onOpenWorkstream={onOpenWorkstream} onPromoteToWorkstream={onPromoteToWorkstream} onRefresh={onRefresh}
           onOpenFile={handleOpenFileFromMarkdown} onOpenWebPreview={handleOpenWebPreview} onEditBotKnowledge={onEditBotKnowledge}
         />
+
+        {activePluginEntry && (
+          <div
+            data-testid="inspector-plugin-pane-stage"
+            style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
+          >
+            <PluginCanvasHost
+              key={`${activePluginEntry.plugin.id}:${activePluginEntry.surface.id}`}
+              hubUrl={hubUrl}
+              pluginId={activePluginEntry.plugin.id}
+              surfaceId={activePluginEntry.surface.id}
+              slot="inspector.pane"
+              compactChrome
+              workstreamId={session?.workstreamId ?? null}
+              pluginsOverride={pluginsOverride}
+              onOpenWorkstream={onOpenWorkstream}
+              onOpenSession={onPromoteChildToMain}
+              onNavigateNeedsYou={onNavigateNeedsYou}
+              onRefreshWorkstreams={onRefreshWorkstreams}
+              onRefreshSessions={onRefresh}
+            />
+          </div>
+        )}
         </ErrorBoundary>
       </div>
     </aside>

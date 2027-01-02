@@ -27,6 +27,17 @@ export interface PluginsUpdatedWsDetail {
   updatedAt?: number;
 }
 
+export interface PluginApprovalResolvedWsDetail {
+  approvalId: string;
+  sessionId?: string;
+  pluginId?: string;
+  actionId?: string;
+  decision: string;
+  resolvedBy?: string;
+  resolvedAt?: number;
+  source?: string;
+}
+
 export interface PluginStoreSnapshot {
   hubUrl: string;
   plugins: PluginSummaryItem[];
@@ -65,6 +76,7 @@ let storeState: PluginStoreSnapshot = {
 const storeListeners = new Set<() => void>();
 const snapshotEventListeners = new Set<(detail: PluginSnapshotWsDetail) => void>();
 const pluginsUpdatedEventListeners = new Set<(detail: PluginsUpdatedWsDetail) => void>();
+const approvalResolvedEventListeners = new Set<(detail: PluginApprovalResolvedWsDetail) => void>();
 
 let inFlightFetch: { hubUrl: string; promise: Promise<PluginSummaryItem[]> } | null = null;
 let debouncedBadgeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -101,6 +113,15 @@ export function subscribePluginsUpdatedEvents(
   pluginsUpdatedEventListeners.add(listener);
   return () => {
     pluginsUpdatedEventListeners.delete(listener);
+  };
+}
+
+export function subscribePluginApprovalResolvedEvents(
+  listener: (detail: PluginApprovalResolvedWsDetail) => void,
+): () => void {
+  approvalResolvedEventListeners.add(listener);
+  return () => {
+    approvalResolvedEventListeners.delete(listener);
   };
 }
 
@@ -293,6 +314,41 @@ export function dispatchPluginSnapshotUpdatedWsEvent(
 }
 
 /**
+ * Called by `useHubWebSocket` when `/ws/ui` emits durable `kind: "approval_res"`.
+ * Notifies mounted `PluginCanvasHost` instances immediately when an L2 plugin action
+ * approval is resolved via Needs You or another tab.
+ */
+export function dispatchPluginApprovalResolvedWsEvent(
+  rawPayload: Record<string, unknown> | null | undefined,
+): void {
+  if (!rawPayload) return;
+  const approvalId =
+    typeof rawPayload.approvalId === "string" ? rawPayload.approvalId.trim() : "";
+  const decision =
+    typeof rawPayload.decision === "string" ? rawPayload.decision.trim() : "";
+  if (!approvalId || !decision) return;
+
+  const detail: PluginApprovalResolvedWsDetail = {
+    approvalId,
+    decision,
+    ...(typeof rawPayload.sessionId === "string" ? { sessionId: rawPayload.sessionId } : {}),
+    ...(typeof rawPayload.pluginId === "string" ? { pluginId: rawPayload.pluginId } : {}),
+    ...(typeof rawPayload.actionId === "string" ? { actionId: rawPayload.actionId } : {}),
+    ...(typeof rawPayload.resolvedBy === "string" ? { resolvedBy: rawPayload.resolvedBy } : {}),
+    ...(typeof rawPayload.resolvedAt === "number" ? { resolvedAt: rawPayload.resolvedAt } : {}),
+    ...(typeof rawPayload.source === "string" ? { source: rawPayload.source } : {}),
+  };
+
+  for (const listener of approvalResolvedEventListeners) {
+    try {
+      listener(detail);
+    } catch {
+      // Isolate listener errors
+    }
+  }
+}
+
+/**
  * React hook subscribing to the live Hub plugin catalog. Automatically fetches when `hubUrl`
  * changes and stays synced with `/ws/ui` `plugins_updated` / `plugin_snapshot_updated` events.
  */
@@ -412,6 +468,56 @@ export function getSidebarNavSurfaces(
         isDefault: isEnabled && plugin.slotDefaults?.["sidebar.nav"] === surface.id,
         isEnabled,
         isPendingApproval: plugin.status === "pending_approval",
+        isDisabled: false,
+      });
+    }
+  }
+  return sortSlotSurfaceEntries(entries);
+}
+
+/**
+ * Discovers enabled plugins declaring surfaces with `slot: "home.widget"`
+ * ordered by `defaultOrder` ascending, then `plugin.id`, then `surface.id`.
+ */
+export function getHomeWidgetSurfaces(
+  plugins: readonly PluginSummaryItem[],
+): PluginSlotSurfaceEntry[] {
+  const entries: PluginSlotSurfaceEntry[] = [];
+  for (const plugin of plugins) {
+    if (plugin.status !== "enabled") continue;
+    for (const surface of plugin.surfaces) {
+      if (surface.slot !== "home.widget") continue;
+      entries.push({
+        plugin,
+        surface,
+        isDefault: plugin.slotDefaults?.["home.widget"] === surface.id,
+        isEnabled: true,
+        isPendingApproval: false,
+        isDisabled: false,
+      });
+    }
+  }
+  return sortSlotSurfaceEntries(entries);
+}
+
+/**
+ * Discovers enabled plugins declaring surfaces with `slot: "inspector.pane"`
+ * ordered by `defaultOrder` ascending, then `plugin.id`, then `surface.id`.
+ */
+export function getInspectorPaneSurfaces(
+  plugins: readonly PluginSummaryItem[],
+): PluginSlotSurfaceEntry[] {
+  const entries: PluginSlotSurfaceEntry[] = [];
+  for (const plugin of plugins) {
+    if (plugin.status !== "enabled") continue;
+    for (const surface of plugin.surfaces) {
+      if (surface.slot !== "inspector.pane") continue;
+      entries.push({
+        plugin,
+        surface,
+        isDefault: plugin.slotDefaults?.["inspector.pane"] === surface.id,
+        isEnabled: true,
+        isPendingApproval: false,
         isDisabled: false,
       });
     }
