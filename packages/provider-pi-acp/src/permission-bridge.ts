@@ -105,6 +105,29 @@ export function isInternalDiscoveryTool(toolName: string): boolean {
   return toolName === "tool_search" || toolName === "codemode";
 }
 
+const SUBAGENT_OR_WORKFLOW_TOOLS: ReadonlySet<string> = new Set([
+  "subagent_run",
+  "subagent_send",
+  "subagent_manage",
+  "workflow_run",
+  "workflow_scope",
+]);
+
+/**
+ * In-process subagent and QuickJS workflow orchestration tools whose child sessions
+ * strictly inherit the parent's permission ceiling and route every real child tool
+ * call back through `permission-bridge.ts`.
+ */
+export function isSubagentOrWorkflowTool(toolName: string): boolean {
+  return SUBAGENT_OR_WORKFLOW_TOOLS.has(toolName.toLowerCase());
+}
+
+export function isReadOnlySubagentManageAction(input: unknown): boolean {
+  const rec = asRecord(input);
+  const action = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
+  return action === "list" || action === "status" || action === "wait";
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -688,6 +711,49 @@ export function buildStructuredToolMeta(
     return {
       kind: "search",
       title: toolName,
+      rawInput: input,
+    };
+  }
+
+  if (lower === "subagent_run") {
+    const tasks = Array.isArray(input.tasks) ? input.tasks : null;
+    const role = typeof input.role === "string" ? input.role.trim() : "";
+    const title = tasks
+      ? `subagent_run (${tasks.length} task${tasks.length === 1 ? "" : "s"})`
+      : role
+        ? `subagent_run: ${role.slice(0, 64)}`
+        : "subagent_run";
+    return {
+      kind: "other",
+      title,
+      rawInput: input,
+    };
+  }
+
+  if (lower === "subagent_send") {
+    const subId = typeof input.subagentId === "string" ? input.subagentId.trim() : "";
+    return {
+      kind: "other",
+      title: subId ? `subagent_send: ${subId}` : "subagent_send",
+      rawInput: input,
+    };
+  }
+
+  if (lower === "subagent_manage") {
+    const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+    const subId = typeof input.subagentId === "string" ? input.subagentId.trim() : "";
+    const suffix = [action, subId].filter(Boolean).join(" ");
+    return {
+      kind: isReadOnlySubagentManageAction(input) ? "read" : "other",
+      title: suffix ? `subagent_manage: ${suffix}` : "subagent_manage",
+      rawInput: input,
+    };
+  }
+
+  if (lower === "workflow_run") {
+    return {
+      kind: "execute",
+      title: "workflow_run",
       rawInput: input,
     };
   }

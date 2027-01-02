@@ -5,7 +5,6 @@ import {
   type AgentSession,
   type AgentSessionEvent,
   createAgentSession,
-  createCodemodeExtension,
   createMcpExtension,
   createToolSearchExtension,
   DefaultResourceLoader,
@@ -21,10 +20,18 @@ import type { PiMcpExposure, PiRoleProfiles, SessionPermissionMode } from "@nous
 import { discoverPiModelsFromDir } from "@nous/provider-acp";
 import { BackgroundTaskRegistry, createBackgroundTasksExtension } from "./extensions/background-tasks.js";
 import {
+  createCodemodeWorkflowExtension,
+  WorkflowBudgetManager,
+} from "./extensions/codemode-workflow.js";
+import {
   createCoreErgonomicsExtension,
   PI_ACP_HARNESS_PROMPT,
   type PiCompactionTelemetryPayload,
 } from "./extensions/core-ergonomics.js";
+import {
+  createSubagentsExtension,
+  SubagentManager,
+} from "./extensions/subagents.js";
 import { createWebAndDocsExtension } from "./extensions/web-and-docs.js";
 import { convertAcpMcpServerToPiConfig, wrapMcpExtensionFactory } from "./mcp-bridge.js";
 import {
@@ -35,6 +42,7 @@ import {
   isPiFileToolName,
   isReadOnlyPlanShellCommand,
   isReadOnlyTaskManageAction,
+  isSubagentOrWorkflowTool,
   isVerifiedHubMcpServer,
   normalizeMcpServerNamespace,
   PI_EDIT_TOOLS,
@@ -154,6 +162,10 @@ export const CANONICAL_PI_TOOL_ORDER: readonly string[] = [
   "web_fetch",
   "web_search",
   "read_document",
+  "subagent_run",
+  "subagent_send",
+  "subagent_manage",
+  "workflow_run",
   "tool_search",
   "codemode",
 ];
@@ -299,6 +311,16 @@ export interface PiAcpServerOptions {
   enableHarnessPrompt?: boolean;
   /** Optional declarative heterogeneous model role profiles overriding `<agentDir>/settings.json`. */
   roleProfiles?: PiRoleProfiles;
+  /** Optional subagent recursion depth cap (default 2). */
+  subagentMaxDepth?: number;
+  /** Optional subagent concurrency semaphore cap (default 6). */
+  subagentMaxConcurrent?: number;
+  /** Optional subagent spawn cap per parent turn (default 16). */
+  subagentMaxTotalSpawnsPerTurn?: number;
+  /** Optional per-turn cumulative subagent token cap. */
+  subagentTurnMaxTokens?: number;
+  /** Optional per-turn subagent wall-clock cap in ms. */
+  subagentTurnMaxWallClockMs?: number;
 }
 
 interface ManagedPiSession {
@@ -312,6 +334,8 @@ interface ManagedPiSession {
   sessionManager: SessionManager;
   modelRuntime: ModelRuntime;
   backgroundTasks: BackgroundTaskRegistry;
+  subagents: SubagentManager;
+  workflowBudgets: WorkflowBudgetManager;
   mcpExtensionApi: ExtensionAPI | null;
   registeredMcpSignature: string;
   verifiedHubMcpServerNames: Set<string>;
@@ -975,6 +999,39 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     let managedRef: ManagedPiSession | null = null;
     let capturedMcpApi: ExtensionAPI | null = null;
     const backgroundTasks = new BackgroundTaskRegistry();
+    const workflowBudgets = new WorkflowBudgetManager();
+    const subagents = new SubagentManager({
+      agentDir,
+      roleProfiles: options.roleProfiles,
+      maxDepth: options.subagentMaxDepth,
+      maxConcurrent: options.subagentMaxConcurrent,
+      maxTotalSpawnsPerTurn: options.subagentMaxTotalSpawnsPerTurn,
+      turnMaxTokens: options.subagentTurnMaxTokens,
+      turnMaxWallClockMs: options.subagentTurnMaxWallClockMs,
+      resolveModelById: resolvePiModelById,
+      orderToolNames: computeDeterministicToolOrder,
+      formatToolResultText,
+      getParentContext: () => {
+        const m = managedRef;
+        return {
+          sessionId: m?.sessionId ?? params.sessionManager.getSessionId(),
+          cwd: m?.cwd ?? cwd,
+          readOnly,
+          planMode: m?.planMode ?? false,
+          currentModeId: m?.currentModeId ?? (readOnly ? "read_only" : "default"),
+          permissionMode: m?.permissionMode ?? (readOnly ? "read_only" : "ask"),
+          permissionModeExplicit: m?.permissionModeExplicit ?? (readOnly || bypassPermissions),
+          bypassPermissions,
+          verifiedHubMcpServerNames: m?.verifiedHubMcpServerNames ?? new Set<string>(),
+          activeClient: m?.activeClient ?? null,
+          lastClient: m?.lastClient ?? null,
+          model: m?.session.model,
+          thinkingLevel: m?.session.thinkingLevel,
+          modelRuntime,
+          settingsManager,
+        };
+      },
+    });
 
     const notifySessionPlanUpdate = async (entries: acp.PlanEntry[]): Promise<void> => {
       const managed = managedRef;
@@ -1055,7 +1112,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           if (
             !PI_READ_ONLY_TOOLS.has(lowerTool) &&
             !isHubControlledMcpTool(event.toolName, managed.verifiedHubMcpServerNames) &&
-            !isInternalDiscoveryTool(event.toolName)
+            !isInternalDiscoveryTool(event.toolName) &&
+            !isSubagentOrWorkflowTool(event.toolName)
           ) {
             return {
               block: true,
@@ -1122,9 +1180,10 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           // Provenance-verified Hub ControlledToolGateway already enforces L0/L1/L2 & owner approval cards.
           return undefined;
         }
-        if (isInternalDiscoveryTool(event.toolName)) {
-          // `tool_search` and `codemode` itself are sandboxed; every real tool invoked inside
-          // `codemode` re-enters this `tool_call` hook with `parentToolCallId` set.
+        if (isInternalDiscoveryTool(event.toolName) || isSubagentOrWorkflowTool(event.toolName)) {
+          // `tool_search`, `codemode`, `workflow_run`, `workflow_scope`, and `subagent_*` are
+          // sandboxed/orchestration wrappers; every real child tool call re-enters `permission-bridge.ts`
+          // with the parent's monotonic permission ceiling enforced in code.
           return undefined;
         }
 
@@ -1312,15 +1371,30 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         }),
         hidden: true,
       },
+      {
+        name: "nous-subagents",
+        factory: createSubagentsExtension({
+          manager: subagents,
+          depth: 1,
+          cwd,
+        }),
+        hidden: true,
+      },
+      {
+        name: "nous-codemode-workflow",
+        factory: createCodemodeWorkflowExtension({
+          subagentManager: subagents,
+          budgetManager: workflowBudgets,
+          exposeCodemodeTool: mcpExposure === "codemode",
+          enableWorkflowTool: true,
+          depth: 1,
+          cwd,
+        }),
+        hidden: true,
+      },
       { name: "mcp", factory: mcpExtension, hidden: true },
     ];
-    if (mcpExposure === "codemode") {
-      extensionFactories.push({
-        name: "codemode",
-        factory: createCodemodeExtension({ mode: "on", models: false }),
-        hidden: true,
-      });
-    } else if (mcpExposure === "deferred") {
+    if (mcpExposure === "deferred") {
       extensionFactories.push({
         name: "tool-search",
         factory: createToolSearchExtension(),
@@ -1433,6 +1507,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       sessionManager: params.sessionManager,
       modelRuntime,
       backgroundTasks,
+      subagents,
+      workflowBudgets,
       mcpExtensionApi: capturedMcpApi,
       registeredMcpSignature: "",
       verifiedHubMcpServerNames: new Set(),
@@ -1543,6 +1619,16 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
   async function disposeManagedSession(managed: ManagedPiSession): Promise<void> {
     sessions.delete(managed.sessionId);
     managed.codemodePendingImages.clear();
+    try {
+      managed.workflowBudgets.disposeAll();
+    } catch {
+      // ignore workflow budget cleanup errors
+    }
+    try {
+      await managed.subagents.dispose();
+    } catch {
+      // ignore subagent teardown errors
+    }
     try {
       await managed.backgroundTasks.dispose();
     } catch {
@@ -1868,6 +1954,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       managed.cancelRequested = false;
       managed.activeClient = ctx.client;
       managed.lastClient = ctx.client;
+      managed.subagents.beginTurn();
 
       const nativeSlash = parseLeadingNativeSlashCommand(ctx.params.prompt);
       if (nativeSlash) {
@@ -2133,6 +2220,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         }
 
         if (event.type === "tool_execution_start") {
+          if (event.toolName === "workflow_scope") {
+            return;
+          }
           const argsObj =
             event.args && typeof event.args === "object" && !Array.isArray(event.args)
               ? (event.args as Record<string, unknown>)
@@ -2156,6 +2246,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         }
 
         if (event.type === "tool_execution_end") {
+          if (event.toolName === "workflow_scope") {
+            return;
+          }
           const tracked = managed.toolArgsByCallId.get(event.toolCallId);
           managed.toolArgsByCallId.delete(event.toolCallId);
           const preWrite = managed.preWriteSnapshots.get(event.toolCallId);
@@ -2240,6 +2333,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       const onSignalAbort = () => {
         if (managed.activeTurnToken !== myTurnToken) return;
         managed.cancelRequested = true;
+        managed.workflowBudgets.disposeAll();
+        void managed.subagents.cancelAllRunning();
         void managed.session.abort();
       };
       ctx.signal.addEventListener("abort", onSignalAbort, { once: true });
@@ -2346,7 +2441,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       const managed = sessions.get(ctx.params.sessionId);
       if (!managed) return;
       managed.cancelRequested = true;
+      managed.workflowBudgets.disposeAll();
       await Promise.allSettled([
+        managed.subagents.cancelAllRunning(),
         managed.backgroundTasks.killAll(),
         managed.session.abort(),
       ]);
