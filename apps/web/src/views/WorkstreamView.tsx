@@ -28,6 +28,7 @@ import { WorkstreamSessionsTab } from "./workstream/WorkstreamSessionsTab.js";
 import { WorkstreamTraceTab } from "./workstream/WorkstreamTraceTab.js";
 import { WorkstreamWorktreesTab } from "./workstream/WorkstreamWorktreesTab.js";
 import { WorkstreamArchiveTab } from "./workstream/WorkstreamArchiveTab.js";
+import { WorkstreamAnchorStrip } from "./workstream/WorkstreamAnchorStrip.js";
 import { WorkflowRecipesPanel } from "../components/WorkflowRecipesPanel.js";
 
 export type { WorkstreamSubTab } from "./workstream/helpers.js";
@@ -302,6 +303,9 @@ export function WorkstreamView({
 
       {/* Mobile-only compact meta strip (<= 640px) */}
       <div className="nous-mobile-meta-strip">{renderMetaBadges("")}</div>
+
+      {/* Persistent compact Anchor Strip beneath topbar (above 6 Radix sub-tabs) */}
+      <WorkstreamAnchorStrip workstream={ws} sessionCount={logicalSessionCount} docCount={docs.length} worktreeCount={worktrees.length} />
 
       {/* Sub-tabs bar: manual activation prevents Radix triple-popup; scrollable on mobile (PR-A-P0-2 / PR-C-2) */}
       <div className="nous-scroll-tabs-wrap" style={{ padding: "0 16px", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-canvas)", flexShrink: 0 }}>
