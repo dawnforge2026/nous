@@ -2173,6 +2173,7 @@ export class FederationService implements FederationServiceFacade {
           let completedLanes = 0;
           let cancelledLanes = 0;
           let failedLanes = 0;
+          let summedLaneStepCount = 0;
           for (const lr of laneResults) {
             if (lr.notFound) {
               failedLanes += 1;
@@ -2183,6 +2184,9 @@ export class FederationService implements FederationServiceFacade {
               body.session && typeof body.session === "object" && !Array.isArray(body.session)
                 ? (body.session as Record<string, unknown>)
                 : body;
+            if (typeof remoteSess.stepCount === "number" && Number.isFinite(remoteSess.stepCount)) {
+              summedLaneStepCount += Math.max(0, Math.trunc(remoteSess.stepCount));
+            }
             const pendingAsyncObj =
               body.pendingAsyncContinuation &&
               typeof body.pendingAsyncContinuation === "object" &&
@@ -2208,7 +2212,7 @@ export class FederationService implements FederationServiceFacade {
               !TERMINAL_REMOTE_SESSION_STATUSES.has(rawStatus)
             ) {
               anyActive = true;
-              break;
+              continue;
             }
             if (rawStatus === "cancelled") cancelledLanes += 1;
             else if (
@@ -2222,7 +2226,17 @@ export class FederationService implements FederationServiceFacade {
               completedLanes += 1;
             }
           }
+          const nextRaceStepCount = Math.max(delegation.stepCount, summedLaneStepCount);
           if (anyActive) {
+            if (nextRaceStepCount > delegation.stepCount) {
+              const updated = this.ctx.orchestrator.updateExternalDelegation(delegation.id, {
+                stepCount: nextRaceStepCount,
+                evaluateWakeup: false,
+              });
+              if (updated) {
+                broadcastExternalDelegationUpdated(this.ctx, updated.record, "updated");
+              }
+            }
             summary.skippedActiveIds.push(delegation.id);
             continue;
           }
@@ -2236,6 +2250,9 @@ export class FederationService implements FederationServiceFacade {
           const wasRaceTerminalBefore = isExternalDelegationTerminalStatus(beforeRace?.status);
           const updated = this.ctx.orchestrator.updateExternalDelegation(delegation.id, {
             status: raceStatus,
+            ...(nextRaceStepCount > 0 || delegation.stepCount > 0
+              ? { stepCount: nextRaceStepCount }
+              : {}),
             summary: `Reconciled federated race (${completedLanes} completed, ${failedLanes} failed, ${cancelledLanes} cancelled across ${laneResults.length} lanes)`,
             evaluateWakeup: true,
           });
@@ -2316,25 +2333,48 @@ export class FederationService implements FederationServiceFacade {
                 ? probedBody.derivedState.trim().toLowerCase()
                 : "";
 
+          const rawStepCount =
+            typeof remoteSess.stepCount === "number" && Number.isFinite(remoteSess.stepCount)
+              ? remoteSess.stepCount
+              : undefined;
+          const nextStepCount =
+            rawStepCount !== undefined
+              ? Math.max(delegation.stepCount, Math.trunc(rawStepCount))
+              : delegation.stepCount;
+          const probedBranchName =
+            typeof remoteSess.branchName === "string" && remoteSess.branchName.trim().length > 0
+              ? remoteSess.branchName.trim()
+              : undefined;
+
           if (
             hasPendingContinuation ||
             ACTIVE_REMOTE_SESSION_STATUSES.has(rawStatus) ||
-            ACTIVE_REMOTE_DERIVED_STATES.has(rawDerived)
+            ACTIVE_REMOTE_DERIVED_STATES.has(rawDerived) ||
+            !TERMINAL_REMOTE_SESSION_STATUSES.has(rawStatus)
           ) {
+            const stepChanged = nextStepCount > delegation.stepCount;
+            const branchChanged =
+              probedBranchName !== undefined &&
+              probedBranchName !== (delegation.branchName ?? null);
+            if (stepChanged || branchChanged) {
+              const updated = this.ctx.orchestrator.updateExternalDelegation(delegation.id, {
+                ...(stepChanged ? { stepCount: nextStepCount } : {}),
+                ...(branchChanged ? { branchName: probedBranchName } : {}),
+                evaluateWakeup: false,
+              });
+              if (updated) {
+                broadcastExternalDelegationUpdated(this.ctx, updated.record, "updated");
+              }
+            }
             summary.skippedActiveIds.push(delegation.id);
             continue;
           }
 
-          if (!TERMINAL_REMOTE_SESSION_STATUSES.has(rawStatus)) {
-            summary.skippedActiveIds.push(delegation.id);
-            continue;
+          if (rawStepCount !== undefined) {
+            stepCount = nextStepCount;
           }
-
-          if (typeof remoteSess.stepCount === "number" && Number.isFinite(remoteSess.stepCount)) {
-            stepCount = Math.max(delegation.stepCount, Math.trunc(remoteSess.stepCount));
-          }
-          if (typeof remoteSess.branchName === "string" && remoteSess.branchName.trim().length > 0) {
-            branchName = remoteSess.branchName.trim();
+          if (probedBranchName) {
+            branchName = probedBranchName;
           }
 
           if (rawStatus === "cancelled") {
