@@ -16,6 +16,7 @@ import type {
   OutboundResponse,
 } from "@nous/protocol";
 import { buildFeishuCard20 } from "./card-builder.js";
+import { extractInteractiveCardText } from "./interactive-parser.js";
 
 export interface FeishuRawMessageEvent {
   messageId: string;
@@ -38,6 +39,8 @@ export interface FeishuRawCardActionEvent {
   operatorOpenId: string;
   operatorName?: string;
   actionValue: Record<string, unknown>;
+  /** Optional Card 2.0 form submission fields (`action.form_value`). */
+  formValue?: Record<string, unknown>;
 }
 
 export type FeishuCardActionOutcome = "accepted" | "blocked" | "duplicate" | "failed";
@@ -258,6 +261,9 @@ function extractRawContentSummary(messageType: string, contentJson: string): str
   }
   if (messageType === "post") {
     return extractPostPlainText(parsed);
+  }
+  if (messageType === "interactive") {
+    return extractInteractiveCardText(parsed);
   }
   if (messageType === "image") {
     return "[image]";
@@ -532,6 +538,12 @@ export function createLarkSdkTransport(opts: {
           const action = (data.action ?? {}) as Record<string, unknown>;
           const context = (data.context ?? {}) as Record<string, unknown>;
           const actionValue = (action.value ?? {}) as Record<string, unknown>;
+          const rawFormValue =
+            action.form_value &&
+            typeof action.form_value === "object" &&
+            !Array.isArray(action.form_value)
+              ? (action.form_value as Record<string, unknown>)
+              : undefined;
           const embeddedThreadKey =
             typeof actionValue.threadKey === "string" && actionValue.threadKey.trim()
               ? actionValue.threadKey.trim()
@@ -545,6 +557,7 @@ export function createLarkSdkTransport(opts: {
               : embeddedThreadKey,
             operatorOpenId: String(operator.open_id ?? "unknown"),
             actionValue,
+            ...(rawFormValue ? { formValue: rawFormValue } : {}),
           };
 
           // Feishu Card 2.0 requires a valid callback payload within 3s; bound await and always return an accurate toast.
@@ -1369,6 +1382,8 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         }
       }
       text = extracted.text || (attachments.length > 0 ? "[image]" : "[post]");
+    } else if (evt.messageType === "interactive") {
+      text = extractInteractiveCardText(evt.contentJson);
     } else if (evt.messageType === "merge_forward") {
       text = allowMediaDownload
         ? await this.expandMergeForward(evt.messageId, 0, new Set())
@@ -1521,6 +1536,25 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         ? { replyMessageId: evt.messageId, replyInThread: true }
         : undefined;
 
+    const mergedActionPayload: Record<string, unknown> = {
+      ...evt.actionValue,
+      ...(evt.formValue ? { formValue: evt.formValue } : {}),
+    };
+    if (evt.formValue) {
+      if (
+        mergedActionPayload.selectedOptionIds === undefined &&
+        evt.formValue.selected_options !== undefined
+      ) {
+        mergedActionPayload.selectedOptionIds = evt.formValue.selected_options;
+      }
+      if (
+        mergedActionPayload.customText === undefined &&
+        typeof evt.formValue.custom_text === "string"
+      ) {
+        mergedActionPayload.customText = evt.formValue.custom_text;
+      }
+    }
+
     try {
       const result = await this.onInbound({
         channelId: this.id,
@@ -1536,7 +1570,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         attachments: [],
         actionCallback: {
           actionId,
-          payload: evt.actionValue,
+          payload: mergedActionPayload,
         },
         ...(cardChannelMeta ? { channelMeta: cardChannelMeta } : {}),
         timestamp: Date.now(),

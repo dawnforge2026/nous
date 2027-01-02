@@ -31,7 +31,7 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 15
 function createMockFeishuTransport() {
   let onMessage: ((evt: FeishuRawMessageEvent) => Promise<void>) | null = null;
   let onCardAction: ((evt: FeishuRawCardActionEvent) => Promise<void>) | null = null;
-  const sentCards: Array<{ chatId: string; replyToMessageId?: string; cardJson: string }> = [];
+  const sentCards: Array<{ messageId: string; chatId: string; replyToMessageId?: string; cardJson: string }> = [];
   const patchedCards: Array<{ messageId: string; cardJson: string }> = [];
 
   const transport: FeishuTransport = {
@@ -44,11 +44,16 @@ function createMockFeishuTransport() {
       onCardAction = null;
     },
     async sendInteractiveCard(params) {
-      sentCards.push(params);
-      return { messageId: `om_out_${sentCards.length}` };
+      const messageId = `om_out_${sentCards.length + 1}`;
+      sentCards.push({ ...params, messageId });
+      return { messageId };
     },
     async patchInteractiveCard(params) {
       patchedCards.push(params);
+      const existing = sentCards.find((c) => c.messageId === params.messageId);
+      if (existing) {
+        existing.cardJson = params.cardJson;
+      }
     },
     async deleteMessage() {
       // noop

@@ -313,6 +313,10 @@ export interface HubServerOptions {
   channelRoutes?: ChannelRouteRule[];
   /** Per-channel-instance default Bot mappings (`channelId` -> bot ID, name, or slug). */
   channelDefaultBots?: Record<string, string>;
+  /** Delay (ms) before creating the initial progressive channel streaming card (default 1500ms). */
+  channelStreamingInitialDelayMs?: number;
+  /** Minimum interval (ms) between non-terminal progressive channel card edits (default 800ms). */
+  channelStreamingThrottleMs?: number;
   defaultCwd?: string;
   defaultUseSandbox?: boolean;
   approvalTimeoutMs?: number;
@@ -1078,6 +1082,7 @@ export interface OutboxAndEventsServiceFacade {
   getLiveThinkingSnapshot(sessionId: string): LiveThinkingSnapshot | null;
   listLiveThinkingSnapshots(): LiveThinkingSnapshot[];
   clearLiveThinkingSnapshot(sessionId: string): void;
+  clearChannelStreamingState(sessionId: string): void;
   appendLiveTextDelta(params: {
     sessionId: string;
     runId: string;

@@ -14,6 +14,18 @@ function formatDegradedActionsText(actions: OutboundAction[]): string {
     ) {
       return `- ${a.label}: reply \`/takeover ${p.decision} ${p.takeoverId}\``;
     }
+    if (p.kind === "decision" && typeof p.decisionId === "string") {
+      if (p.action === "dismiss") {
+        return `- ${a.label}: reply \`/decision dismiss ${p.decisionId}\``;
+      }
+      const optIds = Array.isArray(p.selectedOptionIds)
+        ? p.selectedOptionIds.filter(
+            (x): x is string => typeof x === "string" && x.trim().length > 0,
+          )
+        : [];
+      const optSuffix = optIds.length > 0 ? ` ${optIds.join(",")}` : "";
+      return `- ${a.label}: reply \`/decision answer ${p.decisionId}${optSuffix}\``;
+    }
     if (typeof p.approvalId === "string" && typeof p.decision === "string") {
       const cmd = p.decision === "reject" ? `/reject ${p.approvalId}` : `/approve ${p.approvalId} ${p.decision}`;
       return `- ${a.label}: reply \`${cmd}\``;
@@ -52,12 +64,15 @@ export function adaptOutboundForCapabilities(
 
   return chunks.map((chunk, idx) => {
     const isLast = idx === chunks.length - 1;
+    const isTerminalFirstEdit = idx === 0 && Boolean(editMessageId);
     return {
       conversationKey: response.conversationKey,
       threadKey,
       markdown: chunk,
       editMessageId: idx === 0 ? editMessageId : undefined,
-      ...(isLast && response.isFinal !== undefined ? { isFinal: response.isFinal } : {}),
+      ...(response.isFinal !== undefined && (isLast || isTerminalFirstEdit)
+        ? { isFinal: response.isFinal }
+        : {}),
       artifactIds: isLast ? artifactIds : undefined,
       actions: isLast ? actions : undefined,
       ...(response.channelMeta ? { channelMeta: response.channelMeta } : {}),

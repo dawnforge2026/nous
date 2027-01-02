@@ -1,5 +1,7 @@
 import {
   buildBrowserTakeoverCard,
+  buildDecisionCard,
+  ChannelGateway,
   parseBrowserTakeoverChannelCommand,
   verifyChannelAdapterContract,
   type ArtifactBridge,
@@ -9,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildFeishuCard20,
   createLarkSdkTransport,
+  extractInteractiveCardText,
   FeishuChannelAdapter,
   type FeishuRawCardActionEvent,
   type FeishuRawMessageEvent,
@@ -726,6 +729,300 @@ describe("@nous/channel-feishu", () => {
       decision: "cancel",
     });
 
+    await adapter.stop();
+  });
+
+  it("renders Card 2.0 decision cards (single-select, multi-select, customText, dismiss) and enforces owner-only form_value callbacks with Unauthorized toast", async () => {
+    // 1. Single-select + allowCustomText: true -> direct buttons + custom input form + Dismiss button
+    const singleCard = buildFeishuCard20(
+      buildDecisionCard(
+        "oc_dec_1",
+        {
+          id: "dec_single",
+          title: "Release Gate",
+          contextMd: "All CI shards are green.",
+          question: "Ship to production?",
+          options: [
+            { id: "ship", label: "Ship Now", recommended: true },
+            { id: "hold", label: "Hold" },
+          ],
+          multiSelect: false,
+          allowCustomText: true,
+        },
+        { threadKey: "om_root_dec" },
+      ),
+    );
+    expect(singleCard.schema).toBe("2.0");
+    expect(singleCard.header?.title.content).toContain("Release Gate");
+    expect(singleCard.header?.template).toBe("blue");
+    const singleForm = singleCard.body.elements.find((e) => e.tag === "form") as
+      | { elements?: Array<Record<string, unknown>> }
+      | undefined;
+    expect(singleForm).toBeDefined();
+    expect(singleForm?.elements?.some((e) => e.tag === "input" && e.name === "custom_text")).toBe(true);
+    expect(singleForm?.elements?.some((e) => e.tag === "multi_select_static")).toBe(false);
+
+    // 2. Multi-select + allowCustomText: true -> form with multi_select_static + input + submit + Dismiss
+    const multiCard = buildFeishuCard20(
+      buildDecisionCard("oc_dec_1", {
+        id: "dec_multi",
+        title: "Target Environments",
+        contextMd: "Select environments to deploy.",
+        question: "Which clusters?",
+        options: [
+          { id: "us_east", label: "US East", recommended: true },
+          { id: "eu_west", label: "EU West" },
+          { id: "ap_sg", label: "AP Singapore" },
+        ],
+        multiSelect: true,
+        allowCustomText: true,
+      }),
+    );
+    const multiForm = multiCard.body.elements.find((e) => e.tag === "form") as
+      | { elements?: Array<Record<string, unknown>> }
+      | undefined;
+    expect(multiForm?.elements?.some((e) => e.tag === "multi_select_static" && e.name === "selected_options")).toBe(true);
+    expect(multiForm?.elements?.some((e) => e.tag === "input" && e.name === "custom_text")).toBe(true);
+    expect(multiForm?.elements?.some((e) => e.tag === "button" && e.form_action_type === "submit")).toBe(true);
+
+    // 3. Single-select + allowCustomText: false -> NO form, just direct buttons + Dismiss
+    const simpleCard = buildFeishuCard20(
+      buildDecisionCard("oc_dec_1", {
+        id: "dec_simple",
+        title: "Confirm",
+        contextMd: null,
+        question: "Continue?",
+        options: [
+          { id: "yes", label: "Yes", recommended: true },
+          { id: "no", label: "No" },
+        ],
+        multiSelect: false,
+        allowCustomText: false,
+      }),
+    );
+    expect(simpleCard.body.elements.some((e) => e.tag === "form")).toBe(false);
+
+    // 4. Live Lark SDK transport `card.action.trigger` with `form_value` + owner-only toast guard
+    let capturedDispatcher: { invoke: (data: Record<string, unknown>) => Promise<unknown> } | null =
+      null;
+    const mockSdkClient: LarkSdkClientLike = {
+      im: {
+        message: {
+          reply: async () => ({ code: 0, data: { message_id: "om_reply_dec" } }),
+          create: async () => ({ code: 0, data: { message_id: "om_create_dec" } }),
+          patch: async () => ({ code: 0 }),
+          delete: async () => ({ code: 0 }),
+          get: async () => ({ code: 0, data: { items: [] } }),
+        },
+        image: { create: async () => ({ code: 0, data: { image_key: "img_1" } }) },
+        messageResource: {
+          get: async () => ({
+            getReadableStream: () =>
+              (async function* () {
+                yield Buffer.from("ok");
+              })(),
+          }),
+        },
+      },
+    };
+    const transport = createLarkSdkTransport({
+      appId: "cli_dec_test",
+      appSecret: "sec_dec_test",
+      client: mockSdkClient,
+      wsClientFactory: () => ({
+        start: async ({ eventDispatcher }) => {
+          capturedDispatcher = eventDispatcher as unknown as {
+            invoke: (data: Record<string, unknown>) => Promise<unknown>;
+          };
+        },
+        close: () => undefined,
+      }),
+    });
+
+    const adapter = new FeishuChannelAdapter({
+      ownerOpenIds: ["ou_owner_dec"],
+      transport,
+    });
+    const resolvedDecisions: Array<{
+      decisionId: string;
+      action: string;
+      selectedOptionIds?: string[];
+      customText?: string;
+    }> = [];
+    const gateway = new ChannelGateway({
+      claimIdempotency: () => false,
+      resolveOrCreateSession: async () => ({ sessionId: "sess_dec", cwd: "/tmp" }),
+      submitTurn: async () => undefined,
+      resolveApproval: async () => undefined,
+      reviewSkillDraft: async () => ({ status: "applied" }),
+      resolveDecision: async (params) => {
+        resolvedDecisions.push({
+          decisionId: params.decisionId,
+          action: params.action,
+          selectedOptionIds: params.selectedOptionIds,
+          customText: params.customText,
+        });
+        return { status: "answered" };
+      },
+      cancelSession: async () => undefined,
+    });
+    gateway.register(adapter);
+    await gateway.startAll();
+
+    // Non-owner clicking decision form -> blocked with Unauthorized toast
+    const nonOwnerToast = await capturedDispatcher!.invoke({
+      schema: "2.0",
+      header: { event_type: "card.action.trigger" },
+      event: {
+        token: "cb_dec_guest",
+        operator: { open_id: "ou_stranger" },
+        context: { open_chat_id: "oc_dec_1", open_message_id: "om_card_1" },
+        action: {
+          value: { actionId: "decision_submit:dec_multi", kind: "decision", action: "answer", decisionId: "dec_multi" },
+          form_value: { selected_options: ["us_east"], custom_text: "hijack" },
+        },
+      },
+    });
+    expect(nonOwnerToast).toEqual({ toast: { type: "warning", content: "Unauthorized" } });
+    expect(resolvedDecisions).toHaveLength(0);
+
+    // Owner submitting multi-select + custom_text form_value -> accepted and forwarded cleanly
+    const ownerToast = await capturedDispatcher!.invoke({
+      schema: "2.0",
+      header: { event_type: "card.action.trigger" },
+      event: {
+        token: "cb_dec_owner",
+        operator: { open_id: "ou_owner_dec" },
+        context: { open_chat_id: "oc_dec_1", open_message_id: "om_card_1" },
+        action: {
+          value: { actionId: "decision_submit:dec_multi", kind: "decision", action: "answer", decisionId: "dec_multi" },
+          form_value: { selected_options: ["us_east", "ap_sg"], custom_text: "Start with canary" },
+        },
+      },
+    });
+    expect(ownerToast).toEqual({ toast: { type: "info", content: "Action received" } });
+    expect(resolvedDecisions).toEqual([
+      {
+        decisionId: "dec_multi",
+        action: "answer",
+        selectedOptionIds: ["us_east", "ap_sg"],
+        customText: "Start with canary",
+      },
+    ]);
+
+    await gateway.stopAll();
+  });
+
+  it("parses inbound interactive cards cleanly (Card 1.0, Card 2.0, flattened inbound, safe URLs, bounded size, malformed fallback)", async () => {
+    // 1. Card 1.0 JSON
+    const card10 = JSON.stringify({
+      config: { wide_screen_mode: true },
+      header: {
+        title: { tag: "plain_text", content: "CI Alert" },
+      },
+      elements: [
+        {
+          tag: "div",
+          text: { tag: "lark_md", content: "**Build failed** on `main`" },
+          fields: [
+            { is_short: true, text: { tag: "lark_md", content: "**Job**\nunit-tests" } },
+          ],
+        },
+        {
+          tag: "note",
+          elements: [{ tag: "plain_text", content: "Triggered by push" }],
+        },
+        {
+          tag: "action",
+          actions: [
+            { tag: "button", text: { tag: "plain_text", content: "View Logs" }, url: "https://ci.example.com/run/99" },
+            { tag: "button", text: { tag: "plain_text", content: "Bad Link" }, url: "javascript:alert(1)" },
+          ],
+        },
+      ],
+    });
+    const parsed10 = extractInteractiveCardText(card10);
+    expect(parsed10).toContain("[Card: CI Alert]");
+    expect(parsed10).toContain("**Build failed** on `main`");
+    expect(parsed10).toContain("unit-tests");
+    expect(parsed10).toContain("Triggered by push");
+    expect(parsed10).toContain("View Logs (https://ci.example.com/run/99)");
+    expect(parsed10).not.toContain("javascript:");
+
+    // 2. Card 2.0 JSON
+    const card20 = JSON.stringify({
+      schema: "2.0",
+      header: {
+        title: { tag: "plain_text", content: "PR Review" },
+        subtitle: { tag: "plain_text", content: "repo #128" },
+      },
+      body: {
+        direction: "vertical",
+        elements: [
+          { tag: "markdown", content: "Summary of changes in `gateway.ts`" },
+          {
+            tag: "column_set",
+            columns: [
+              {
+                tag: "column",
+                elements: [{ tag: "plain_text", content: "Checks: 12/12 passed" }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const parsed20 = extractInteractiveCardText(card20);
+    expect(parsed20).toContain("[Card: PR Review — repo #128]");
+    expect(parsed20).toContain("Summary of changes in `gateway.ts`");
+    expect(parsed20).toContain("Checks: 12/12 passed");
+
+    // 3. Flattened inbound Feishu format with `a` hrefs
+    const flattened = JSON.stringify({
+      title: "Release Summary",
+      elements: [
+        [
+          { tag: "text", text: "Published v1.4 —" },
+          { tag: "a", text: "Release Notes", href: "https://github.com/org/repo/releases/v1.4" },
+        ],
+      ],
+    });
+    const parsedFlat = extractInteractiveCardText(flattened);
+    expect(parsedFlat).toContain("[Card: Release Summary]");
+    expect(parsedFlat).toContain("Release Notes (https://github.com/org/repo/releases/v1.4)");
+
+    // 4. Malformed JSON & empty card gracefully fall back to "[interactive]"
+    expect(extractInteractiveCardText("{not valid json")).toBe("[interactive]");
+    expect(extractInteractiveCardText("{}")).toBe("[interactive]");
+
+    // 5. Bounded truncation
+    const huge = JSON.stringify({
+      header: { title: { tag: "plain_text", content: "Huge" } },
+      body: { elements: [{ tag: "markdown", content: "A".repeat(2000) }] },
+    });
+    const bounded = extractInteractiveCardText(huge, { maxChars: 120 });
+    expect(bounded.length).toBeLessThanOrEqual(120);
+    expect(bounded.endsWith("…")).toBe(true);
+
+    // 6. End-to-end FeishuChannelAdapter inbound message -> envelope.text has parsed card content
+    const mock = createMockFeishuTransport();
+    const adapter = new FeishuChannelAdapter({
+      ownerOpenIds: ["ou_owner"],
+      transport: mock.transport,
+    });
+    const received: InboundEnvelope[] = [];
+    await adapter.start(async (env) => {
+      received.push(env);
+    });
+    await mock.emitMessage({
+      messageId: "om_inter_1",
+      chatId: "oc_chat_inter",
+      senderOpenId: "ou_owner",
+      messageType: "interactive",
+      contentJson: card20,
+    });
+    expect(received[0]?.text).toContain("[Card: PR Review — repo #128]");
+    expect(received[0]?.text).toContain("Summary of changes in `gateway.ts`");
     await adapter.stop();
   });
 });

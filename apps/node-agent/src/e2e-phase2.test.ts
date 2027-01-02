@@ -43,7 +43,7 @@ async function waitFor<T>(
 function createFakeFeishu() {
   let onMessage: ((evt: FeishuRawMessageEvent) => Promise<void>) | null = null;
   let onCardAction: ((evt: FeishuRawCardActionEvent) => Promise<void>) | null = null;
-  const sentCards: Array<{ chatId: string; replyToMessageId?: string; cardJson: string }> = [];
+  const sentCards: Array<{ messageId: string; chatId: string; replyToMessageId?: string; cardJson: string }> = [];
 
   const transport: FeishuTransport = {
     async start(h) {
@@ -55,10 +55,16 @@ function createFakeFeishu() {
       onCardAction = null;
     },
     async sendInteractiveCard(params) {
-      sentCards.push(params);
-      return { messageId: `om_out_${sentCards.length}` };
+      const messageId = `om_out_${sentCards.length + 1}`;
+      sentCards.push({ ...params, messageId });
+      return { messageId };
     },
-    async patchInteractiveCard() {},
+    async patchInteractiveCard(params) {
+      const existing = sentCards.find((c) => c.messageId === params.messageId);
+      if (existing) {
+        existing.cardJson = params.cardJson;
+      }
+    },
     async deleteMessage() {},
     async downloadResource({ fileKey }) {
       return {
@@ -78,15 +84,21 @@ function createFakeFeishu() {
 }
 
 function createFakeTelegram() {
-  const sent: Array<{ chatId: string; threadId?: string; text: string }> = [];
+  const sent: Array<{ messageId: string; chatId: string; threadId?: string; text: string }> = [];
   const transport: TelegramTransport = {
     async start() {},
     async stop() {},
     async sendMessage(params) {
-      sent.push({ chatId: params.chatId, threadId: params.threadId, text: params.text });
-      return { messageId: `${params.chatId}:${sent.length}` };
+      const messageId = `${params.chatId}:${sent.length + 1}`;
+      sent.push({ messageId, chatId: params.chatId, threadId: params.threadId, text: params.text });
+      return { messageId };
     },
-    async editMessage() {},
+    async editMessage(params) {
+      const existing = sent.find((m) => m.messageId === params.messageId);
+      if (existing) {
+        existing.text = params.text;
+      }
+    },
     async deleteMessage() {},
   };
   return { transport, sent };

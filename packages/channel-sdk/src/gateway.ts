@@ -8,6 +8,8 @@ import {
   type ChannelAdapterStatusSummary,
   type ChannelConfigPatch,
   type ChannelConfigState,
+  type DecisionOption,
+  type DecisionRequestRecord,
   type InboundAttachment,
   type InboundEnvelope,
   type OutboundAction,
@@ -44,6 +46,56 @@ export interface BrowserTakeoverChannelCommand {
   takeoverId: string;
   decision: "complete" | "cancel";
   note?: string;
+}
+
+export interface DecisionCardMeta {
+  decisionId: string;
+  title: string;
+  contextMd?: string | null;
+  question: string;
+  options: DecisionOption[];
+  multiSelect: boolean;
+  allowCustomText: boolean;
+}
+
+export interface DecisionCardOptions {
+  threadKey?: string;
+  channelMeta?: Record<string, unknown>;
+}
+
+export type ResolvedApprovalOutcome = ApprovalDecision | "timeout";
+
+export interface ResolvedApprovalCardInput {
+  approvalId: string;
+  decision: ResolvedApprovalOutcome;
+  resolvedBy?: string;
+  reason?: string;
+  toolName?: string;
+  summary?: string;
+}
+
+export interface ResolvedDecisionCardInput {
+  decisionId: string;
+  status: "answered" | "dismissed" | "superseded";
+  title?: string;
+  question?: string;
+  selectedOptionIds?: string[] | null;
+  selectedLabels?: string[];
+  customText?: string | null;
+  answeredBy?: string | null;
+  reason?: string | null;
+}
+
+export interface TrackedInteractiveCard {
+  kind: "approval" | "decision";
+  entityId: string;
+  channelId: string;
+  conversationKey: string;
+  threadKey?: string;
+  externalMessageId: string;
+  channelMeta?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+  trackedAt: number;
 }
 
 export interface ChannelGatewayHandlers {
@@ -88,6 +140,15 @@ export interface ChannelGatewayHandlers {
     takeoverId: string;
     decision: "complete" | "cancel";
     note?: string;
+    resolvedBy: string;
+    envelope: InboundEnvelope;
+  }): Promise<{ status?: string; message?: string; error?: string } | void>;
+  resolveDecision?(params: {
+    decisionId: string;
+    action: "answer" | "dismiss";
+    selectedOptionIds?: string[];
+    customText?: string;
+    reason?: string;
     resolvedBy: string;
     envelope: InboundEnvelope;
   }): Promise<{ status?: string; message?: string; error?: string } | void>;
@@ -215,6 +276,256 @@ export function buildApprovalCard(
       .filter(Boolean)
       .join("\n"),
     actions,
+  };
+}
+
+export function resolveEffectiveApprovalOutcome(
+  decision: ResolvedApprovalOutcome,
+  reason?: string,
+  resolvedBy?: string,
+): ResolvedApprovalOutcome {
+  if (
+    decision === "timeout" ||
+    reason?.trim().toLowerCase() === "timeout" ||
+    resolvedBy?.trim() === "system:timeout"
+  ) {
+    return "timeout";
+  }
+  return decision;
+}
+
+/**
+ * Builds an in-place resolved approval card (no active buttons) displaying the final outcome
+ * (`allow_once`, `allow_session`, `allow_tree`, `reject`, or `timeout`).
+ */
+export function buildResolvedApprovalCard(
+  conversationKey: string,
+  input: ResolvedApprovalCardInput,
+  opts: {
+    threadKey?: string;
+    editMessageId?: string;
+    channelMeta?: Record<string, unknown>;
+  } = {},
+): OutboundResponse {
+  const outcome = resolveEffectiveApprovalOutcome(input.decision, input.reason, input.resolvedBy);
+  let headerTitle: string;
+  let headerTemplate: "green" | "red" | "grey";
+  let outcomeDisplay: string;
+
+  switch (outcome) {
+    case "allow_once":
+      headerTitle = "Approval Resolved · Allow Once";
+      headerTemplate = "green";
+      outcomeDisplay = "✅ Approved (`allow_once`)";
+      break;
+    case "allow_session":
+      headerTitle = "Approval Resolved · Allow Session";
+      headerTemplate = "green";
+      outcomeDisplay = "✅ Approved (`allow_session`)";
+      break;
+    case "allow_tree":
+      headerTitle = "Approval Resolved · Allow Tree";
+      headerTemplate = "green";
+      outcomeDisplay = "✅ Approved (`allow_tree`)";
+      break;
+    case "timeout":
+      headerTitle = "Approval Timed Out";
+      headerTemplate = "grey";
+      outcomeDisplay = "⏱️ Timed Out (`timeout`)";
+      break;
+    case "reject":
+    default:
+      headerTitle = "Approval Rejected";
+      headerTemplate = "red";
+      outcomeDisplay = "❌ Rejected (`reject`)";
+      break;
+  }
+
+  const lines: string[] = [
+    input.toolName
+      ? `### L2 Approval Resolved · \`${input.toolName}\``
+      : "### L2 Approval Resolved",
+    `- **Approval ID**: \`${input.approvalId}\``,
+    `- **Outcome**: ${outcomeDisplay}`,
+  ];
+  if (input.resolvedBy) {
+    lines.push(`- **Resolved By**: \`${input.resolvedBy}\``);
+  }
+  if (input.reason && input.reason.trim() && input.reason.trim().toLowerCase() !== "timeout") {
+    lines.push(`- **Reason**: ${input.reason.trim()}`);
+  }
+  if (input.summary && input.summary.trim()) {
+    lines.push(`- **Summary**: ${input.summary.trim()}`);
+  }
+
+  const baseMeta = opts.channelMeta ? { ...opts.channelMeta } : {};
+  delete baseMeta.approvalCard;
+  delete baseMeta.decisionCard;
+
+  return {
+    conversationKey,
+    ...(opts.threadKey ? { threadKey: opts.threadKey } : {}),
+    ...(opts.editMessageId ? { editMessageId: opts.editMessageId } : {}),
+    isFinal: true,
+    markdown: lines.join("\n"),
+    channelMeta: {
+      ...baseMeta,
+      cardHeader: {
+        title: headerTitle,
+        template: headerTemplate,
+      },
+    },
+  };
+}
+
+/**
+ * Builds an interactive decision request card (`nous_ask_decision`) with structured
+ * `channelMeta.decisionCard` metadata for rich adapters (e.g. Feishu Card 2.0 forms/inputs)
+ * plus universal Markdown & button actions for generic/degraded adapters.
+ */
+export function buildDecisionCard(
+  conversationKey: string,
+  decision: Pick<
+    DecisionRequestRecord,
+    "id" | "title" | "contextMd" | "question" | "options" | "multiSelect" | "allowCustomText"
+  >,
+  opts: DecisionCardOptions = {},
+): OutboundResponse {
+  const optionLines = decision.options.map((opt, idx) => {
+    const recTag = opt.recommended ? " *(Recommended)*" : "";
+    const desc = opt.description?.trim() ? ` — ${opt.description.trim()}` : "";
+    return `${idx + 1}. **${opt.label}** (\`${opt.id}\`)${recTag}${desc}`;
+  });
+
+  const mdParts: string[] = [`### Decision Required · ${decision.title}`];
+  if (decision.contextMd?.trim()) {
+    mdParts.push(decision.contextMd.trim().slice(0, 4_000));
+  }
+  mdParts.push(`**Question**: ${decision.question}`);
+  if (optionLines.length > 0) {
+    mdParts.push(optionLines.join("\n"));
+  }
+  const hints: string[] = [];
+  if (decision.multiSelect) hints.push("Multi-select enabled");
+  if (decision.allowCustomText) hints.push("Custom text response allowed");
+  if (hints.length > 0) {
+    mdParts.push(`*${hints.join(" · ")}*`);
+  }
+
+  const actions: OutboundAction[] = decision.options.map((opt) => ({
+    id: `decision_select:${decision.id}:${opt.id}`,
+    label: opt.recommended ? `${opt.label} (Recommended)` : opt.label,
+    style: opt.recommended ? "primary" : "default",
+    payload: {
+      kind: "decision",
+      action: "answer",
+      decisionId: decision.id,
+      selectedOptionIds: [opt.id],
+    },
+  }));
+  actions.push({
+    id: `decision_dismiss:${decision.id}`,
+    label: "Dismiss",
+    style: "danger",
+    payload: {
+      kind: "decision",
+      action: "dismiss",
+      decisionId: decision.id,
+    },
+  });
+
+  const decisionCard: DecisionCardMeta = {
+    decisionId: decision.id,
+    title: decision.title,
+    contextMd: decision.contextMd ?? null,
+    question: decision.question,
+    options: decision.options,
+    multiSelect: Boolean(decision.multiSelect),
+    allowCustomText: Boolean(decision.allowCustomText),
+  };
+
+  return {
+    conversationKey,
+    ...(opts.threadKey ? { threadKey: opts.threadKey } : {}),
+    markdown: mdParts.join("\n\n"),
+    actions,
+    channelMeta: {
+      ...(opts.channelMeta ?? {}),
+      decisionCard,
+    },
+  };
+}
+
+/**
+ * Builds an in-place resolved decision card (no active buttons/forms) showing the final answer
+ * or dismissal state, whether resolved from IM or externally from Web/Desktop/iOS.
+ */
+export function buildResolvedDecisionCard(
+  conversationKey: string,
+  input: ResolvedDecisionCardInput,
+  opts: {
+    threadKey?: string;
+    editMessageId?: string;
+    channelMeta?: Record<string, unknown>;
+  } = {},
+): OutboundResponse {
+  const isAnswered = input.status === "answered";
+  const isDismissed = input.status === "dismissed";
+  const headerTitle = isAnswered
+    ? `Decision Answered${input.title ? ` · ${input.title}` : ""}`
+    : isDismissed
+      ? `Decision Dismissed${input.title ? ` · ${input.title}` : ""}`
+      : `Decision Superseded${input.title ? ` · ${input.title}` : ""}`;
+  const headerTemplate: "green" | "grey" = isAnswered ? "green" : "grey";
+  const badge = isAnswered
+    ? "✅ Answered"
+    : isDismissed
+      ? "🚫 Dismissed"
+      : "⏭️ Superseded";
+
+  const lines: string[] = [
+    input.title ? `### ${badge} · ${input.title}` : `### ${badge}`,
+    `- **Decision ID**: \`${input.decisionId}\``,
+  ];
+  if (input.question?.trim()) {
+    lines.push(`- **Question**: ${input.question.trim()}`);
+  }
+  const labels =
+    input.selectedLabels && input.selectedLabels.length > 0
+      ? input.selectedLabels
+      : (input.selectedOptionIds ?? []);
+  if (labels.length > 0) {
+    lines.push(`- **Selection**: ${labels.map((l) => `\`${l}\``).join(", ")}`);
+  }
+  if (input.customText?.trim()) {
+    lines.push(`- **Custom Response**: ${input.customText.trim()}`);
+  }
+  if (input.answeredBy?.trim()) {
+    lines.push(
+      `- **${isDismissed ? "Dismissed By" : "Answered By"}**: \`${input.answeredBy.trim()}\``,
+    );
+  }
+  if (input.reason?.trim()) {
+    lines.push(`- **Reason**: ${input.reason.trim()}`);
+  }
+
+  const baseMeta = opts.channelMeta ? { ...opts.channelMeta } : {};
+  delete baseMeta.decisionCard;
+  delete baseMeta.approvalCard;
+
+  return {
+    conversationKey,
+    ...(opts.threadKey ? { threadKey: opts.threadKey } : {}),
+    ...(opts.editMessageId ? { editMessageId: opts.editMessageId } : {}),
+    isFinal: true,
+    markdown: lines.join("\n"),
+    channelMeta: {
+      ...baseMeta,
+      cardHeader: {
+        title: headerTitle.slice(0, 120),
+        template: headerTemplate,
+      },
+    },
   };
 }
 
@@ -490,6 +801,98 @@ export function parseBrowserTakeoverChannelCommand(
   return parseTakeoverSlashText(env.text);
 }
 
+const MAX_TRACKED_INTERACTIVE_CARDS = 2_000;
+const MAX_RECENTLY_RESOLVED_CARDS = 500;
+const RECENTLY_RESOLVED_CARD_TTL_MS = 60_000;
+
+interface PendingCardResolution {
+  resolvedAt: number;
+  buildCard: (
+    conversationKey: string,
+    opts: { threadKey?: string; editMessageId?: string; channelMeta?: Record<string, unknown> },
+    metadata?: Record<string, unknown>,
+  ) => OutboundResponse;
+}
+
+function extractTrackedCardIdentity(response: OutboundResponse): {
+  kind: "approval" | "decision";
+  entityId: string;
+  metadata?: Record<string, unknown>;
+} | null {
+  const cm = response.channelMeta;
+  if (cm && typeof cm.decisionCard === "object" && cm.decisionCard !== null) {
+    const dc = cm.decisionCard as Record<string, unknown>;
+    if (typeof dc.decisionId === "string" && dc.decisionId.trim()) {
+      return {
+        kind: "decision",
+        entityId: dc.decisionId.trim(),
+        metadata: {
+          title: typeof dc.title === "string" ? dc.title : undefined,
+          question: typeof dc.question === "string" ? dc.question : undefined,
+          options: Array.isArray(dc.options) ? dc.options : undefined,
+        },
+      };
+    }
+  }
+  if (cm && typeof cm.approvalCard === "object" && cm.approvalCard !== null) {
+    const ac = cm.approvalCard as Record<string, unknown>;
+    if (typeof ac.approvalId === "string" && ac.approvalId.trim()) {
+      return {
+        kind: "approval",
+        entityId: ac.approvalId.trim(),
+        metadata: {
+          toolName: typeof ac.toolName === "string" ? ac.toolName : undefined,
+          summary: typeof ac.summary === "string" ? ac.summary : undefined,
+        },
+      };
+    }
+  }
+  if (response.actions && response.actions.length > 0) {
+    for (const act of response.actions) {
+      const p = act.payload;
+      if (p.kind === "approval" && typeof p.approvalId === "string" && p.approvalId.trim()) {
+        return {
+          kind: "approval",
+          entityId: p.approvalId.trim(),
+        };
+      }
+      if (p.kind === "decision" && typeof p.decisionId === "string" && p.decisionId.trim()) {
+        return {
+          kind: "decision",
+          entityId: p.decisionId.trim(),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeSelectedOptionIds(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return [
+      ...new Set(
+        raw
+          .filter((x): x is string => typeof x === "string")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ];
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    return [
+      ...new Set(
+        trimmed
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ];
+  }
+  return [];
+}
+
 /**
  * Platform-agnostic Channel Gateway:
  * - Zero `if (platform === ...)` branching anywhere in core!
@@ -499,9 +902,14 @@ export function parseBrowserTakeoverChannelCommand(
  */
 export class ChannelGateway {
   public static readonly buildBrowserTakeoverCard = buildBrowserTakeoverCard;
+  public static readonly buildDecisionCard = buildDecisionCard;
+  public static readonly buildResolvedDecisionCard = buildResolvedDecisionCard;
+  public static readonly buildResolvedApprovalCard = buildResolvedApprovalCard;
 
   private readonly adapters = new Map<string, ChannelAdapter>();
   private readonly startedAdapters = new Set<string>();
+  private readonly trackedInteractiveCards = new Map<string, TrackedInteractiveCard[]>();
+  private readonly recentlyResolvedCards = new Map<string, PendingCardResolution>();
   private readonly adapterTelemetry = new Map<
     string,
     {
@@ -789,6 +1197,185 @@ export class ChannelGateway {
     }
   }
 
+  private trackedCardKey(kind: "approval" | "decision", entityId: string): string {
+    return `${kind}:${entityId}`;
+  }
+
+  private pruneExpiredResolvedCards(now = Date.now()): void {
+    for (const [key, entry] of this.recentlyResolvedCards.entries()) {
+      if (now - entry.resolvedAt > RECENTLY_RESOLVED_CARD_TTL_MS) {
+        this.recentlyResolvedCards.delete(key);
+      }
+    }
+  }
+
+  private rememberRecentCardResolution(
+    kind: "approval" | "decision",
+    entityId: string,
+    buildCard: PendingCardResolution["buildCard"],
+  ): void {
+    const now = Date.now();
+    this.pruneExpiredResolvedCards(now);
+    const key = this.trackedCardKey(kind, entityId);
+    if (this.recentlyResolvedCards.has(key)) {
+      this.recentlyResolvedCards.delete(key);
+    }
+    while (this.recentlyResolvedCards.size >= MAX_RECENTLY_RESOLVED_CARDS) {
+      const oldest = this.recentlyResolvedCards.keys().next().value;
+      if (oldest === undefined) break;
+      this.recentlyResolvedCards.delete(oldest);
+    }
+    this.recentlyResolvedCards.set(key, { resolvedAt: now, buildCard });
+  }
+
+  public trackInteractiveCard(entry: Omit<TrackedInteractiveCard, "trackedAt">): void {
+    if (!entry.entityId || !entry.externalMessageId || entry.externalMessageId === "suppressed_no_reply") {
+      return;
+    }
+    const key = this.trackedCardKey(entry.kind, entry.entityId);
+    const existing = this.trackedInteractiveCards.get(key) ?? [];
+    const deduped = existing.filter(
+      (c) =>
+        !(c.channelId === entry.channelId && c.externalMessageId === entry.externalMessageId),
+    );
+    deduped.push({ ...entry, trackedAt: Date.now() });
+    if (this.trackedInteractiveCards.has(key)) {
+      this.trackedInteractiveCards.delete(key);
+    }
+    while (this.trackedInteractiveCards.size >= MAX_TRACKED_INTERACTIVE_CARDS) {
+      const oldest = this.trackedInteractiveCards.keys().next().value;
+      if (oldest === undefined) break;
+      this.trackedInteractiveCards.delete(oldest);
+    }
+    this.trackedInteractiveCards.set(key, deduped);
+  }
+
+  public getTrackedInteractiveCards(
+    kind: "approval" | "decision",
+    entityId: string,
+  ): TrackedInteractiveCard[] {
+    const entries = this.trackedInteractiveCards.get(this.trackedCardKey(kind, entityId));
+    return entries ? entries.map((e) => ({ ...e })) : [];
+  }
+
+  /**
+   * Patches all tracked channel approval cards for `approvalId` in-place to a resolved state
+   * (without active buttons) on local or external (Web/Desktop/iOS/timeout) resolution.
+   */
+  public async patchApprovalCardResolved(input: ResolvedApprovalCardInput): Promise<number> {
+    const key = this.trackedCardKey("approval", input.approvalId);
+    const buildCard: PendingCardResolution["buildCard"] = (conversationKey, opts, metadata) =>
+      buildResolvedApprovalCard(
+        conversationKey,
+        {
+          ...input,
+          toolName:
+            input.toolName ??
+            (typeof metadata?.toolName === "string" ? metadata.toolName : undefined),
+          summary:
+            input.summary ??
+            (typeof metadata?.summary === "string" ? metadata.summary : undefined),
+        },
+        opts,
+      );
+    this.rememberRecentCardResolution("approval", input.approvalId, buildCard);
+
+    const cards = this.trackedInteractiveCards.get(key);
+    if (!cards || cards.length === 0) {
+      return 0;
+    }
+    this.trackedInteractiveCards.delete(key);
+
+    let patched = 0;
+    for (const card of cards) {
+      const adapter = this.adapters.get(card.channelId);
+      if (!adapter || !adapter.capabilities.streamingEdit) continue;
+      const resolvedCard = buildCard(
+        card.conversationKey,
+        {
+          threadKey: card.threadKey,
+          editMessageId: card.externalMessageId,
+          channelMeta: card.channelMeta,
+        },
+        card.metadata,
+      );
+      try {
+        await this.send(card.channelId, resolvedCard);
+        patched += 1;
+      } catch {
+        // Best-effort per tracked card: never fail sibling channels on a single patch error
+      }
+    }
+    return patched;
+  }
+
+  /**
+   * Patches all tracked channel decision cards for `decisionId` in-place to a resolved state
+   * (without active buttons/forms) whether answered/dismissed from IM or externally.
+   */
+  public async patchDecisionCardResolved(input: ResolvedDecisionCardInput): Promise<number> {
+    const key = this.trackedCardKey("decision", input.decisionId);
+    const buildCard: PendingCardResolution["buildCard"] = (conversationKey, opts, metadata) => {
+      let selectedLabels = input.selectedLabels;
+      if (
+        (!selectedLabels || selectedLabels.length === 0) &&
+        input.selectedOptionIds &&
+        input.selectedOptionIds.length > 0 &&
+        Array.isArray(metadata?.options)
+      ) {
+        const optionMap = new Map<string, string>();
+        for (const rawOpt of metadata.options as Array<Record<string, unknown>>) {
+          if (typeof rawOpt?.id === "string" && typeof rawOpt?.label === "string") {
+            optionMap.set(rawOpt.id, rawOpt.label);
+          }
+        }
+        selectedLabels = input.selectedOptionIds.map((id) => optionMap.get(id) ?? id);
+      }
+      return buildResolvedDecisionCard(
+        conversationKey,
+        {
+          ...input,
+          title:
+            input.title ?? (typeof metadata?.title === "string" ? metadata.title : undefined),
+          question:
+            input.question ??
+            (typeof metadata?.question === "string" ? metadata.question : undefined),
+          ...(selectedLabels && selectedLabels.length > 0 ? { selectedLabels } : {}),
+        },
+        opts,
+      );
+    };
+    this.rememberRecentCardResolution("decision", input.decisionId, buildCard);
+
+    const cards = this.trackedInteractiveCards.get(key);
+    if (!cards || cards.length === 0) {
+      return 0;
+    }
+    this.trackedInteractiveCards.delete(key);
+
+    let patched = 0;
+    for (const card of cards) {
+      const adapter = this.adapters.get(card.channelId);
+      if (!adapter || !adapter.capabilities.streamingEdit) continue;
+      const resolvedCard = buildCard(
+        card.conversationKey,
+        {
+          threadKey: card.threadKey,
+          editMessageId: card.externalMessageId,
+          channelMeta: card.channelMeta,
+        },
+        card.metadata,
+      );
+      try {
+        await this.send(card.channelId, resolvedCard);
+        patched += 1;
+      } catch {
+        // Best-effort per tracked card
+      }
+    }
+    return patched;
+  }
+
   /**
    * Sends an outbound response through the registered channel adapter with automatic
    * capability negotiation (code-block-aware lossless chunking + button degradation).
@@ -801,7 +1388,29 @@ export class ChannelGateway {
     if (!adapter) {
       throw new Error(`Channel adapter "${channelId}" is not registered`);
     }
-    const response = OutboundResponseSchema.parse(rawResponse);
+    let response = OutboundResponseSchema.parse(rawResponse);
+    const trackedIdentity = !response.editMessageId ? extractTrackedCardIdentity(response) : null;
+    let alreadyResolved = false;
+    if (trackedIdentity) {
+      this.pruneExpiredResolvedCards();
+      const recent = this.recentlyResolvedCards.get(
+        this.trackedCardKey(trackedIdentity.kind, trackedIdentity.entityId),
+      );
+      if (recent) {
+        alreadyResolved = true;
+        response = OutboundResponseSchema.parse(
+          recent.buildCard(
+            response.conversationKey,
+            {
+              threadKey: response.threadKey,
+              channelMeta: response.channelMeta,
+            },
+            trackedIdentity.metadata,
+          ),
+        );
+      }
+    }
+
     const chunks = adaptOutboundForCapabilities(response, adapter.capabilities);
     const sent: Array<{ externalMessageId: string }> = [];
     const telemetry = this.getOrInitTelemetry(channelId);
@@ -811,6 +1420,21 @@ export class ChannelGateway {
       }
       telemetry.lastOutboundAt = Date.now();
       telemetry.lastError = null;
+      if (trackedIdentity && !alreadyResolved && sent.length > 0) {
+        const lastMessageId = sent[sent.length - 1]?.externalMessageId;
+        if (lastMessageId && lastMessageId !== "suppressed_no_reply") {
+          this.trackInteractiveCard({
+            kind: trackedIdentity.kind,
+            entityId: trackedIdentity.entityId,
+            channelId,
+            conversationKey: response.conversationKey,
+            threadKey: response.threadKey,
+            externalMessageId: lastMessageId,
+            ...(response.channelMeta ? { channelMeta: response.channelMeta } : {}),
+            ...(trackedIdentity.metadata ? { metadata: trackedIdentity.metadata } : {}),
+          });
+        }
+      }
       return sent;
     } catch (err) {
       telemetry.lastError = err instanceof Error ? err.message : String(err);
@@ -878,6 +1502,38 @@ export class ChannelGateway {
         draftId: draftMatch[2],
       };
     }
+    const decisionDismissMatch =
+      /^\/decision(?:@[A-Za-z0-9_]+)?\s+dismiss\s+(\S+)(?:\s+([\s\S]+))?$/i.exec(trimmed);
+    if (decisionDismissMatch) {
+      const reason = decisionDismissMatch[2]?.trim();
+      return {
+        kind: "decision",
+        action: "dismiss",
+        decisionId: decisionDismissMatch[1],
+        ...(reason ? { reason } : {}),
+      };
+    }
+    const decisionAnswerMatch =
+      /^\/decision(?:@[A-Za-z0-9_]+)?\s+answer\s+(\S+)\s+([\s\S]+)$/i.exec(trimmed);
+    if (decisionAnswerMatch) {
+      const decisionId = decisionAnswerMatch[1]!;
+      const rest = decisionAnswerMatch[2]!.trim();
+      const textFlagMatch = /^--text\s+([\s\S]+)$/i.exec(rest);
+      if (textFlagMatch) {
+        return {
+          kind: "decision",
+          action: "answer",
+          decisionId,
+          customText: textFlagMatch[1]!.trim(),
+        };
+      }
+      return {
+        kind: "decision",
+        action: "answer",
+        decisionId,
+        selectedOptionIds: normalizeSelectedOptionIds(rest),
+      };
+    }
     const takeoverCmd = parseTakeoverSlashText(trimmed);
     if (takeoverCmd) {
       return {
@@ -937,6 +1593,67 @@ export class ChannelGateway {
           conversationKey: env.conversationKey,
           threadKey: env.threadKey,
           markdown: msg,
+          ...(env.channelMeta ? { channelMeta: env.channelMeta } : {}),
+        });
+      }
+      return;
+    }
+
+    if (payload.kind === "decision" && typeof payload.decisionId === "string" && this.handlers.resolveDecision) {
+      const decisionId = payload.decisionId.trim();
+      if (!decisionId) return;
+      const action = payload.action === "dismiss" ? "dismiss" : "answer";
+      const formValue =
+        payload.formValue && typeof payload.formValue === "object" && !Array.isArray(payload.formValue)
+          ? (payload.formValue as Record<string, unknown>)
+          : undefined;
+
+      const selectedOptionIds = normalizeSelectedOptionIds(
+        payload.selectedOptionIds ??
+          payload.selected_options ??
+          formValue?.selected_options ??
+          formValue?.selectedOptionIds,
+      );
+      const rawCustomText =
+        typeof payload.customText === "string"
+          ? payload.customText
+          : typeof payload.custom_text === "string"
+            ? payload.custom_text
+            : typeof formValue?.custom_text === "string"
+              ? formValue.custom_text
+              : typeof formValue?.customText === "string"
+                ? formValue.customText
+                : "";
+      const customText = rawCustomText.trim() || undefined;
+      const reason = typeof payload.reason === "string" && payload.reason.trim() ? payload.reason.trim() : undefined;
+
+      if (action === "answer" && selectedOptionIds.length === 0 && !customText) {
+        if (this.adapters.has(env.channelId)) {
+          await this.send(env.channelId, {
+            conversationKey: env.conversationKey,
+            threadKey: env.threadKey,
+            markdown: "Please select at least one option or enter a custom response before submitting.",
+            ...(env.channelMeta ? { channelMeta: env.channelMeta } : {}),
+          });
+        }
+        return;
+      }
+
+      const res = await this.handlers.resolveDecision({
+        decisionId,
+        action,
+        ...(selectedOptionIds.length > 0 ? { selectedOptionIds } : {}),
+        ...(customText ? { customText } : {}),
+        ...(reason ? { reason } : {}),
+        resolvedBy: `${env.channelId}:${env.sender.id}`,
+        envelope: env,
+      });
+      const feedback = res?.error ?? res?.message;
+      if (feedback && this.adapters.has(env.channelId)) {
+        await this.send(env.channelId, {
+          conversationKey: env.conversationKey,
+          threadKey: env.threadKey,
+          markdown: feedback,
           ...(env.channelMeta ? { channelMeta: env.channelMeta } : {}),
         });
       }
