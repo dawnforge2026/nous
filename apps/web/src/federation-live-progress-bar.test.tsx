@@ -112,7 +112,7 @@ describe("DOM Component Tests — FederationLiveProgressBar", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledWith(
-      "http://127.0.0.1:8788/api/v1/sessions/sess_parent_1/external-delegations?scope=root",
+      "http://127.0.0.1:8788/api/v1/sessions/sess_parent_1/external-delegations?scope=subtree",
       expect.anything(),
     );
     expect(screen.getByTestId("federation-bar-target").textContent).toBe("OSS Hub · DouNai");
@@ -326,6 +326,126 @@ describe("DOM Component Tests — FederationLiveProgressBar", () => {
       });
     });
     expect(screen.queryByTestId("federation-live-progress-bar")).toBeNull();
+  });
+
+  it("isolates live WS updates from fork and sidechat sessions sharing rootSessionId while accepting direct and delegation-ancestor events", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ externalDelegations: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const originalSessionA = makeSession({
+      id: "sess_A",
+      rootSessionId: "sess_A",
+      derivedState: "idle",
+      activeDelegationsCount: 0,
+      activeDelegationTargets: undefined,
+    });
+
+    render(
+      <FederationLiveProgressBar
+        hubUrl="http://127.0.0.1:8788"
+        session={originalSessionA}
+        nowMs={1_700_000_020_000}
+        onOpenCollaborationInspector={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:8788/api/v1/sessions/sess_A/external-delegations?scope=subtree",
+        expect.anything(),
+      );
+    });
+    expect(screen.queryByTestId("federation-live-progress-bar")).toBeNull();
+
+    // 1. Live event from Fork B sharing rootSessionId="sess_A" MUST be ignored
+    act(() => {
+      dispatchExternalDelegationUpdatedEvent({
+        action: "updated",
+        parentSessionId: "sess_fork_B",
+        activeParentSessionId: "sess_fork_B",
+        rootSessionId: "sess_A",
+        delegationAncestorSessionIds: ["sess_fork_B"],
+        delegation: makeDelegation({
+          id: "ext_fork_B",
+          parentSessionId: "sess_fork_B",
+          rootSessionId: "sess_A",
+          title: "Fork B leaked task",
+          stepCount: 250,
+          status: "running",
+        }),
+      });
+    });
+    expect(screen.queryByTestId("federation-live-progress-bar")).toBeNull();
+
+    // 2. Live event from SideChat S sharing rootSessionId="sess_A" MUST be ignored
+    act(() => {
+      dispatchExternalDelegationUpdatedEvent({
+        action: "updated",
+        parentSessionId: "side_S",
+        activeParentSessionId: "side_S",
+        rootSessionId: "sess_A",
+        delegationAncestorSessionIds: ["side_S"],
+        delegation: makeDelegation({
+          id: "ext_side_S",
+          parentSessionId: "side_S",
+          rootSessionId: "sess_A",
+          title: "SideChat S leaked task",
+          stepCount: 130,
+          status: "running",
+        }),
+      });
+    });
+    expect(screen.queryByTestId("federation-live-progress-bar")).toBeNull();
+
+    // 3. Live event from genuine delegated child C with delegationAncestorSessionIds=[C, sess_A] updates A immediately
+    act(() => {
+      dispatchExternalDelegationUpdatedEvent({
+        action: "updated",
+        parentSessionId: "sess_child_C",
+        activeParentSessionId: "sess_child_C",
+        rootSessionId: "sess_A",
+        delegationAncestorSessionIds: ["sess_child_C", "sess_A"],
+        delegation: makeDelegation({
+          id: "ext_child_C",
+          parentSessionId: "sess_child_C",
+          rootSessionId: "sess_A",
+          title: "Genuine Child C task",
+          stepCount: 6,
+          summary: "Running child C checks",
+          status: "running",
+        }),
+      });
+    });
+
+    expect(screen.getByTestId("federation-live-progress-bar")).toBeTruthy();
+    expect(screen.getByTestId("federation-bar-title").textContent).toBe("Genuine Child C task");
+    expect(screen.getByTestId("federation-bar-steps").textContent).toBe("6 steps");
+
+    // 4. Direct live event for sess_A also updates A immediately (becomes 2 running batch)
+    act(() => {
+      dispatchExternalDelegationUpdatedEvent({
+        action: "created",
+        parentSessionId: "sess_A",
+        activeParentSessionId: "sess_A",
+        rootSessionId: "sess_A",
+        delegationAncestorSessionIds: ["sess_A"],
+        delegation: makeDelegation({
+          id: "ext_direct_A",
+          parentSessionId: "sess_A",
+          rootSessionId: "sess_A",
+          title: "Direct A task",
+          stepCount: 4,
+          status: "running",
+        }),
+      });
+    });
+
+    expect(screen.getByTestId("federation-bar-count").textContent).toBe("2 running");
+    expect(screen.getByTestId("federation-bar-steps").textContent).toBe("10 steps");
   });
 
   it("formats elapsed durations across seconds, minutes, and hours", () => {

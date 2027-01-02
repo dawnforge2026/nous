@@ -30,6 +30,7 @@ import type {
   DevicePushChannelSummary,
   EffortLevel,
   ExternalDelegationRecord,
+  ExternalDelegationScope,
   FailoverErrorClass,
   FailoverPolicy,
   FallbackProviderTarget,
@@ -2506,9 +2507,13 @@ export class CoreOrchestrator {
 
   public listExternalDelegationsForSession(
     sessionId: string,
-    opts?: { scope?: "session" | "root" },
+    opts?: { scope?: ExternalDelegationScope },
   ): ExternalDelegationRecord[] {
     return this.externalDelegations.listExternalDelegationsForSession(sessionId, opts);
+  }
+
+  public getDelegationAncestorSessionIds(sessionId: string): string[] {
+    return this.externalDelegations.getDelegationAncestorSessionIds(sessionId);
   }
 
   public updateExternalDelegation(

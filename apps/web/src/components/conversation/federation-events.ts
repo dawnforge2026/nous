@@ -9,6 +9,7 @@ export interface ExternalDelegationUpdatedEventDetail {
   parentSessionId?: string;
   activeParentSessionId?: string;
   rootSessionId?: string;
+  delegationAncestorSessionIds?: string[];
   workstreamId?: string | null;
   parentDerivedState?: SessionDerivedState;
   parentActiveDelegationsCount?: number;
@@ -46,19 +47,17 @@ export function upsertExternalDelegationRecord(
 export function doesExternalDelegationEventMatchSession(
   detail: ExternalDelegationUpdatedEventDetail,
   sessionIds: ReadonlySet<string>,
-  rootSessionId?: string | null,
 ): boolean {
   const candidates = [
     detail.activeParentSessionId,
     detail.parentSessionId,
     detail.delegation?.parentSessionId,
+    ...(Array.isArray(detail.delegationAncestorSessionIds)
+      ? detail.delegationAncestorSessionIds
+      : []),
   ].filter((id): id is string => typeof id === "string" && id.trim().length > 0);
   for (const id of candidates) {
     if (sessionIds.has(id)) return true;
-  }
-  const eventRootId = detail.rootSessionId ?? detail.delegation?.rootSessionId;
-  if (rootSessionId && eventRootId && (eventRootId === rootSessionId || sessionIds.has(eventRootId))) {
-    return true;
   }
   return false;
 }

@@ -10,6 +10,7 @@ import {
   isSafeFederationHttpUrl,
   type ExternalDelegationCreateInput,
   type ExternalDelegationRecord,
+  type ExternalDelegationScope,
   type ExternalDelegationStatus,
   type ExternalDelegationUpdateInput,
   type ExternalDelegationWakePolicy,
@@ -103,6 +104,14 @@ export function verifyExternalCallbackTokenHash(
     return false;
   }
   return timingSafeEqual(providedDigest, storedDigest);
+}
+
+interface LightSessionEdgeRow {
+  id: string;
+  parentSessionId: string | null;
+  edgeKind: string;
+  logicalLaneId: string;
+  rolledOverTo: string | null;
 }
 
 export class ExternalDelegationService {
@@ -408,9 +417,167 @@ export class ExternalDelegationService {
     };
   }
 
+  private getLightSessionEdgeRow(sessionId: string): LightSessionEdgeRow | null {
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, parent_session_id, edge_kind, logical_lane_id, rolled_over_to
+         FROM sessions
+         WHERE id = ?`,
+      )
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? this.mapLightSessionEdgeRow(row) : null;
+  }
+
+  private mapLightSessionEdgeRow(row: Record<string, unknown>): LightSessionEdgeRow {
+    const id = String(row.id);
+    const parentSessionId =
+      typeof row.parent_session_id === "string" && row.parent_session_id.trim().length > 0
+        ? row.parent_session_id.trim()
+        : null;
+    const rawEdge = typeof row.edge_kind === "string" ? row.edge_kind : "root";
+    const edgeKind =
+      rawEdge === "delegation" ||
+      rawEdge === "rollover" ||
+      rawEdge === "fork" ||
+      rawEdge === "sidechat"
+        ? rawEdge
+        : "root";
+    const rawLane =
+      typeof row.logical_lane_id === "string" && row.logical_lane_id.trim().length > 0
+        ? row.logical_lane_id.trim()
+        : id;
+    const logicalLaneId =
+      (edgeKind === "fork" || edgeKind === "sidechat") &&
+      parentSessionId !== null &&
+      rawLane === parentSessionId
+        ? id
+        : rawLane;
+    const rolledOverTo =
+      typeof row.rolled_over_to === "string" && row.rolled_over_to.trim().length > 0
+        ? row.rolled_over_to.trim()
+        : null;
+    return {
+      id,
+      parentSessionId,
+      edgeKind,
+      logicalLaneId,
+      rolledOverTo,
+    };
+  }
+
+  /**
+   * Collects all session IDs belonging to `sessionId`'s own rollover lane (`logical_lane_id`
+   * + `rolled_over_to` chain) while strictly refusing to cross `fork` or `sidechat` boundaries
+   * into unrelated branches.
+   */
+  private collectRolloverLaneIds(sessionId: string): Set<string> {
+    const seed = this.getLightSessionEdgeRow(sessionId);
+    const visited = new Set<string>([sessionId]);
+    if (!seed) return visited;
+
+    const queue: LightSessionEdgeRow[] = [seed];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const curLane = cur.logicalLaneId;
+
+      const laneRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT id, parent_session_id, edge_kind, logical_lane_id, rolled_over_to
+           FROM sessions
+           WHERE logical_lane_id = ? OR id = ?`,
+        )
+        .all(curLane, curLane) as Array<Record<string, unknown>>;
+      for (const raw of laneRows) {
+        const peer = this.mapLightSessionEdgeRow(raw);
+        if (visited.has(peer.id)) continue;
+        if (peer.logicalLaneId !== curLane) continue;
+        // Include the lane head (which itself may be root, delegation, fork, or sidechat)
+        // and any rollover/non-branch segments in the exact same logical lane.
+        if (
+          peer.id !== curLane &&
+          (peer.edgeKind === "fork" || peer.edgeKind === "sidechat")
+        ) {
+          continue;
+        }
+        visited.add(peer.id);
+        queue.push(peer);
+      }
+
+      if (cur.rolledOverTo && !visited.has(cur.rolledOverTo)) {
+        const next = this.getLightSessionEdgeRow(cur.rolledOverTo);
+        if (next && next.edgeKind !== "fork" && next.edgeKind !== "sidechat") {
+          visited.add(next.id);
+          queue.push(next);
+        }
+      }
+
+      if (cur.edgeKind !== "fork" && cur.edgeKind !== "sidechat") {
+        const prevRows = this.ctx.coreDb.db
+          .prepare(
+            `SELECT id, parent_session_id, edge_kind, logical_lane_id, rolled_over_to
+             FROM sessions
+             WHERE rolled_over_to = ?`,
+          )
+          .all(cur.id) as Array<Record<string, unknown>>;
+        for (const raw of prevRows) {
+          const prev = this.mapLightSessionEdgeRow(raw);
+          if (visited.has(prev.id)) continue;
+          visited.add(prev.id);
+          queue.push(prev);
+        }
+      }
+    }
+
+    return visited;
+  }
+
+  /**
+   * Computes the ordered list of session IDs permitted to observe an external delegation owned
+   * by `sessionId`: includes `sessionId`'s own rollover lane and walks upward ONLY through
+   * genuine `edge_kind IN ('delegation', 'rollover')` edges, stopping immediately upon hitting
+   * a `root`, `fork`, or `sidechat` boundary.
+   */
+  public getDelegationAncestorSessionIds(sessionId: string): string[] {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return [];
+    const start = this.getLightSessionEdgeRow(trimmed);
+    if (!start) return [trimmed];
+
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const visitedWalk = new Set<string>();
+
+    const recordLane = (nodeId: string): void => {
+      for (const laneMemberId of this.collectRolloverLaneIds(nodeId)) {
+        if (!seen.has(laneMemberId)) {
+          seen.add(laneMemberId);
+          ordered.push(laneMemberId);
+        }
+      }
+    };
+
+    let cursor: LightSessionEdgeRow | null = start;
+    while (cursor && !visitedWalk.has(cursor.id)) {
+      visitedWalk.add(cursor.id);
+      recordLane(cursor.id);
+
+      // Strictly stop at root, fork, or sidechat boundaries — never cross upward
+      if (cursor.edgeKind !== "delegation" && cursor.edgeKind !== "rollover") {
+        break;
+      }
+      const parentId = cursor.parentSessionId;
+      if (!parentId || visitedWalk.has(parentId)) {
+        break;
+      }
+      cursor = this.getLightSessionEdgeRow(parentId);
+    }
+
+    return ordered;
+  }
+
   public listExternalDelegationsForSession(
     sessionId: string,
-    opts?: { scope?: "session" | "root" },
+    opts?: { scope?: ExternalDelegationScope },
   ): ExternalDelegationRecord[] {
     const sess = this.deps.getSession(sessionId);
     if (!sess) {
@@ -419,19 +586,42 @@ export class ExternalDelegationService {
     if (opts?.scope === "root") {
       return this.listExternalDelegations({ rootSessionId: sess.rootSessionId });
     }
-    const laneId = sess.logicalLaneId || sess.id;
-    const laneRows = this.ctx.coreDb.db
-      .prepare("SELECT id FROM sessions WHERE logical_lane_id = ? OR id = ?")
-      .all(laneId, sess.id) as Array<{ id: string }>;
-    const laneSessionIds = [...new Set([sess.id, ...laneRows.map((r) => String(r.id))])];
-    const placeholders = laneSessionIds.map(() => "?").join(", ");
+
+    const targetIds = this.collectRolloverLaneIds(sess.id);
+
+    if (opts?.scope === "subtree") {
+      const queue = [...targetIds];
+      while (queue.length > 0) {
+        const curId = queue.shift()!;
+        const childRows = this.ctx.coreDb.db
+          .prepare(
+            `SELECT id FROM sessions
+             WHERE parent_session_id = ?
+               AND edge_kind IN ('delegation', 'rollover')`,
+          )
+          .all(curId) as Array<{ id: string }>;
+        for (const child of childRows) {
+          const childId = String(child.id);
+          if (targetIds.has(childId)) continue;
+          for (const laneMemberId of this.collectRolloverLaneIds(childId)) {
+            if (!targetIds.has(laneMemberId)) {
+              targetIds.add(laneMemberId);
+              queue.push(laneMemberId);
+            }
+          }
+        }
+      }
+    }
+
+    const sessionIds = [...targetIds];
+    const placeholders = sessionIds.map(() => "?").join(", ");
     const rows = this.ctx.coreDb.db
       .prepare(
         `SELECT * FROM external_delegations
          WHERE parent_session_id IN (${placeholders})
          ORDER BY created_at ASC, rowid ASC`,
       )
-      .all(...laneSessionIds) as Array<Record<string, unknown>>;
+      .all(...sessionIds) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapRow(r));
   }
 
@@ -443,18 +633,23 @@ export class ExternalDelegationService {
     const clauses: string[] = [];
     const args: string[] = [];
 
-    const roots = [...new Set(opts.rootSessionIds.map((s) => s.trim()).filter(Boolean))];
-    if (roots.length > 0) {
-      clauses.push(`root_session_id IN (${roots.map(() => "?").join(", ")})`);
-      args.push(...roots);
-    }
     const sessions = [...new Set((opts.sessionIds ?? []).map((s) => s.trim()).filter(Boolean))];
     if (sessions.length > 0) {
       clauses.push(`parent_session_id IN (${sessions.map(() => "?").join(", ")})`);
       args.push(...sessions);
     }
+
+    const roots = [...new Set(opts.rootSessionIds.map((s) => s.trim()).filter(Boolean))];
+    if (roots.length > 0) {
+      clauses.push(
+        `(root_session_id IN (${roots.map(() => "?").join(", ")}) AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = external_delegations.parent_session_id AND s.edge_kind = 'sidechat'))`,
+      );
+      args.push(...roots);
+    }
     if (opts.workstreamId && opts.workstreamId.trim().length > 0) {
-      clauses.push("workstream_id = ?");
+      clauses.push(
+        `(workstream_id = ? AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = external_delegations.parent_session_id AND s.edge_kind = 'sidechat'))`,
+      );
       args.push(opts.workstreamId.trim());
     }
     if (clauses.length === 0) return [];

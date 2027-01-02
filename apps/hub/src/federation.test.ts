@@ -1169,4 +1169,122 @@ describe("@nous/hub Wave B4: Cross-Hub Federation REST API, Scoped Callback Wake
       url: directRace.callbackUrl,
     });
   });
+
+  it("isolates GET /api/v1/sessions/:id/external-delegations?scope=subtree and WS delegationAncestorSessionIds across fork and sidechat boundaries", async () => {
+    const { hub, baseUrl, token, bot } = await startHub();
+    const root = hub.orchestrator.createSession({ botId: bot.id, title: "Original Root" });
+    const forkB = hub.orchestrator.forkSession({
+      sourceSessionId: root.id,
+      atTurn: 0,
+      title: "Forked Branch B",
+    }).session;
+    const sidechatS = hub.orchestrator.createSidechatSession({
+      parentSessionId: root.id,
+      firstQuestion: "Check deployment logs",
+    });
+    const childC = hub.orchestrator.createSession({
+      botId: bot.id,
+      parentSessionId: forkB.id,
+      title: "Child C under Fork B",
+    });
+    const childD = hub.orchestrator.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Child D under Root",
+    });
+
+    // Attach WS listener BEFORE awaiting open to avoid immediate-frame race
+    const wsUrl = `${baseUrl.replace(/^http/, "ws")}/ws/ui?token=${encodeURIComponent(token)}`;
+    const receivedEvents: Array<{
+      scope?: string;
+      event?: { kind?: string; payload?: Record<string, unknown> };
+    }> = [];
+    const ws = new WebSocket(wsUrl);
+    ws.on("message", (raw) => {
+      try {
+        receivedEvents.push(JSON.parse(raw.toString("utf8")));
+      } catch {
+        // ignore non-json frames
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", (err) => reject(err));
+    });
+    cleanups.push(() => {
+      ws.close();
+    });
+
+    const registerExt = async (parentSessionId: string, remoteSessionId: string, title: string) => {
+      const res = await fetch(
+        `${baseUrl}/api/v1/sessions/${encodeURIComponent(parentSessionId)}/external-delegations`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            targetHubLabel: "Peer Hub",
+            targetBotName: "RemoteWorker",
+            remoteSessionId,
+            title,
+          }),
+        },
+      );
+      expect(res.status).toBe(201);
+      return (await res.json()) as { externalDelegationId: string };
+    };
+
+    const extB = await registerExt(forkB.id, "rem_b", "Fork B task");
+    const extS = await registerExt(sidechatS.id, "rem_s", "SideChat S task");
+    const extC = await registerExt(childC.id, "rem_c", "Child C task");
+    const extD = await registerExt(childD.id, "rem_d", "Child D task");
+
+    const fetchScoped = async (sessionId: string, scope?: string) => {
+      const qs = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+      const res = await fetch(
+        `${baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/external-delegations${qs}`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { externalDelegations: Array<{ id: string }> };
+      return body.externalDelegations.map((d) => d.id);
+    };
+
+    // scope=subtree strictly excludes fork & sidechat branches while including genuine delegation descendants
+    expect(await fetchScoped(root.id, "subtree")).toEqual([extD.externalDelegationId]);
+    expect(await fetchScoped(forkB.id, "subtree")).toEqual([
+      extB.externalDelegationId,
+      extC.externalDelegationId,
+    ]);
+    expect(await fetchScoped(sidechatS.id, "subtree")).toEqual([extS.externalDelegationId]);
+    expect(await fetchScoped(childC.id, "subtree")).toEqual([extC.externalDelegationId]);
+
+    // default scope=session returns only the session's own lane
+    expect(await fetchScoped(root.id)).toEqual([]);
+    expect(await fetchScoped(forkB.id)).toEqual([extB.externalDelegationId]);
+
+    // explicit scope=root remains backward-compatible
+    expect(await fetchScoped(root.id, "root")).toEqual([
+      extB.externalDelegationId,
+      extS.externalDelegationId,
+      extC.externalDelegationId,
+      extD.externalDelegationId,
+    ]);
+
+    // Verify WS broadcasts carry strictly scoped delegationAncestorSessionIds
+    await new Promise((r) => setTimeout(r, 80));
+    const extEvents = receivedEvents.filter(
+      (m) => m.scope === "durable" && m.event?.kind === "external_delegation_updated",
+    );
+    const findAncestors = (extId: string) =>
+      extEvents.find((m) => m.event?.payload?.externalDelegationId === extId)?.event?.payload
+        ?.delegationAncestorSessionIds as string[] | undefined;
+
+    expect(findAncestors(extB.externalDelegationId)).toEqual([forkB.id]);
+    expect(findAncestors(extS.externalDelegationId)).toEqual([sidechatS.id]);
+    expect(findAncestors(extC.externalDelegationId)).toEqual([childC.id, forkB.id]);
+    expect(findAncestors(extD.externalDelegationId)).toEqual([childD.id, root.id]);
+  });
 });
