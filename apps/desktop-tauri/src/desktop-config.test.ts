@@ -101,7 +101,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     // Parent window MUST keep strict script-src 'self' (never unsafe-inline)
     expect(conf.app.security.csp).toContain("script-src 'self';");
     expect(conf.app.security.csp).toContain(
-      "frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost;",
+      "frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost nous-plugin: http://nous-plugin.localhost https://nous-plugin.localhost;",
     );
     expect(conf.app.security.csp).toContain("object-src 'self' blob:;");
     expect(conf.plugins?.updater?.pubkey?.length ?? 0).toBeGreaterThan(40);

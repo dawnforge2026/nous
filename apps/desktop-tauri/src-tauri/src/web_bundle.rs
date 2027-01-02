@@ -17,7 +17,7 @@ pub const WEB_BUNDLE_BOOT_TIMEOUT_MS: u64 = 10_000;
 pub const WEB_BUNDLE_DOWNLOAD_CONCURRENCY: usize = 6;
 pub const WEB_PREFS_MAX_VALUE_BYTES: usize = 64 * 1024; // 64 KiB per key
 pub const WEB_PREFS_BRIDGE_TTL_SECS: u64 = 15;
-pub const NOUS_APP_DEFAULT_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; media-src 'self' http: https: blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost; object-src 'self' blob:;";
+pub const NOUS_APP_DEFAULT_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; media-src 'self' http: https: blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost nous-plugin: http://nous-plugin.localhost https://nous-plugin.localhost; object-src 'self' blob:;";
 
 /// Strict allowlist of non-secret frontend `localStorage` preference keys bridged across
 /// `tauri://localhost` <-> `nous-app://localhost` origin transitions.
@@ -2183,6 +2183,28 @@ mod tests {
         assert_eq!(conf_csp, NOUS_APP_DEFAULT_CSP);
         assert!(conf_csp.contains("media-src 'self' http: https: blob: data:;"));
         assert!(conf_csp.contains("object-src 'self' blob:;"));
+
+        let frame_src = conf_csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("frame-src "))
+            .expect("CSP must define a frame-src directive");
+        let frame_tokens: Vec<&str> = frame_src.split_whitespace().collect();
+        assert!(
+            frame_tokens.contains(&"nous-plugin:"),
+            "frame-src must allow nous-plugin: custom protocol: {}",
+            frame_src
+        );
+        assert!(
+            frame_tokens.contains(&"http://nous-plugin.localhost"),
+            "frame-src must allow http://nous-plugin.localhost: {}",
+            frame_src
+        );
+        assert!(
+            frame_tokens.contains(&"https://nous-plugin.localhost"),
+            "frame-src must allow https://nous-plugin.localhost: {}",
+            frame_src
+        );
     }
 
     #[test]
