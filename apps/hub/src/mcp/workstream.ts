@@ -7,6 +7,7 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import { parseWorkstreamStatusFilter } from "../utils/http-helpers.js";
+import { normalizeOptionalString, parseOptionalEnum } from "./input-normalize.js";
 
 /**
  * Registers the 8 `workstream` MCP tools:
@@ -204,11 +205,12 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
         coordinatorBotId = toolCtx.botId;
       }
 
+      const phase = parseOptionalEnum(args.phase, WorkstreamPhaseSchema);
       const parsed = WorkstreamCreateInputSchema.parse({
         title: args.title,
         ...(args.briefMd !== undefined ? { briefMd: args.briefMd } : {}),
         ...(args.tags !== undefined ? { tags: args.tags } : {}),
-        ...(args.phase !== undefined ? { phase: args.phase } : {}),
+        ...(phase !== undefined ? { phase } : {}),
         coordinatorBotId,
       });
       assertNoSecrets(parsed.title);
@@ -389,18 +391,16 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
     async (args, toolCtx) => {
       const { ws } = ctx.services.workstream.resolveWritableWorkstreamForMcp(
         toolCtx.sessionId,
-        typeof args.workstreamId === "string" ? args.workstreamId : undefined,
+        normalizeOptionalString(args.workstreamId),
       );
       if (typeof args.briefMd !== "string") {
         throw new Error("briefMd must be a string");
       }
       const briefMd = args.briefMd;
       assertNoSecrets(briefMd);
-      const title =
-        typeof args.title === "string" && args.title.trim() ? args.title.trim() : undefined;
+      const title = normalizeOptionalString(args.title);
       if (title) assertNoSecrets(title);
-      const phase =
-        args.phase !== undefined ? WorkstreamPhaseSchema.parse(args.phase) : undefined;
+      const phase = parseOptionalEnum(args.phase, WorkstreamPhaseSchema);
       const tags = Array.isArray(args.tags)
         ? args.tags.filter((t): t is string => typeof t === "string")
         : undefined;
@@ -443,7 +443,7 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
       const { ws, existingDoc } = ctx.services.workstream.resolveWorkstreamForDocWriteMcp(
         toolCtx.sessionId,
         slug,
-        typeof args.workstreamId === "string" ? args.workstreamId : undefined,
+        normalizeOptionalString(args.workstreamId),
       );
       const title = String(args.title ?? "").trim();
       if (!title) {

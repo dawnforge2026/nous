@@ -191,6 +191,12 @@ export class SessionService {
         ? SessionPermissionModeSchema.parse(params.permissionMode)
         : null;
 
+    const cleanEntityKey = params.entityKey?.trim() || null;
+    const cleanProjectId = params.projectId?.trim() || null;
+    const cleanWorktreeId = params.worktreeId?.trim() || null;
+    const cleanWorktreePath = params.worktreePath?.trim() || null;
+    const cleanBranchName = params.branchName?.trim() || null;
+
     this.ctx.coreDb.db
       .prepare(
         `INSERT INTO sessions (
@@ -210,16 +216,16 @@ export class SessionService {
         edgeKind,
         logicalLaneId,
         delegationDepth,
-        params.entityKey ?? null,
+        cleanEntityKey,
         cleanTitle,
         cleanSource,
-        params.projectId ?? null,
+        cleanProjectId,
         cleanWorkstreamId,
         cleanStageTag,
         contextMode,
-        params.worktreeId ?? null,
-        params.worktreePath ?? null,
-        params.branchName ?? null,
+        cleanWorktreeId,
+        cleanWorktreePath,
+        cleanBranchName,
         params.raceId ?? null,
         params.raceLaneId ?? null,
         resolvedProvider,
@@ -235,18 +241,17 @@ export class SessionService {
         now,
       );
 
-    const createdWorktreePath = params.worktreePath?.trim() || null;
-    if (createdWorktreePath) {
-      const wtRec = params.worktreeId ? this.deps.getWorktree(params.worktreeId) : null;
-      const projRec = params.projectId ? this.deps.getProject(params.projectId) : null;
+    if (cleanWorktreePath) {
+      const wtRec = cleanWorktreeId ? this.deps.getWorktree(cleanWorktreeId) : null;
+      const projRec = cleanProjectId ? this.deps.getProject(cleanProjectId) : null;
       this.deps.upsertSessionWorktreeInTx({
         sessionId: id,
         nodeId: params.nodeId ?? bot.defaultNodeId,
-        repoPath: wtRec?.repoPath ?? projRec?.repoPath ?? createdWorktreePath,
-        worktreePath: createdWorktreePath,
-        projectId: params.projectId ?? wtRec?.projectId ?? null,
-        worktreeId: params.worktreeId ?? wtRec?.id ?? null,
-        branchName: params.branchName ?? wtRec?.branch ?? null,
+        repoPath: wtRec?.repoPath ?? projRec?.repoPath ?? cleanWorktreePath,
+        worktreePath: cleanWorktreePath,
+        projectId: cleanProjectId ?? wtRec?.projectId ?? null,
+        worktreeId: cleanWorktreeId ?? wtRec?.id ?? null,
+        branchName: cleanBranchName ?? wtRec?.branch ?? null,
         baseRef: wtRec?.baseRef?.trim() || projRec?.defaultBranch || null,
         isPrimary: true,
         source: params.projectId ? "project_session" : "session_init",

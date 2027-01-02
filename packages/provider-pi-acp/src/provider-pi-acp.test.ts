@@ -29,6 +29,8 @@ import {
   isReadOnlyPlanShellCommand,
   requestAcpToolPermission,
   resolvePiToolPath,
+  sanitizeMcpToolParams,
+  wrapMcpToolDefinition,
 } from "./index.js";
 
 const execFileAsync = promisify(execFile);
@@ -316,7 +318,32 @@ class MockStreamableHttpMcpServer {
               description: "Delegate task to another bot",
               inputSchema: {
                 type: "object",
-                properties: { targetBot: { type: "string" }, prompt: { type: "string" } },
+                properties: {
+                  targetBot: { type: "string" },
+                  prompt: { type: "string" },
+                  cwd: { type: "string" },
+                  nodeId: { type: "string" },
+                  entityKey: { type: "string" },
+                  targetSessionId: { type: "string" },
+                  workstreamId: { type: "string" },
+                  stageTag: { type: "string" },
+                  contextMode: { type: "string", enum: ["standard", "minimal"] },
+                  projectId: { type: "string" },
+                  worktreeMode: {
+                    type: "string",
+                    enum: ["new_worktree", "existing_worktree", "main_checkout"],
+                  },
+                  branch: { type: "string" },
+                  baseRef: { type: "string" },
+                  worktreeId: { type: "string" },
+                  worktreePath: { type: "string" },
+                  provider: { type: "string" },
+                  model: { type: "string" },
+                  effort: {
+                    type: "string",
+                    enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                  },
+                },
                 required: ["targetBot", "prompt"],
               },
             },
@@ -2448,6 +2475,202 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       } finally {
         await adapter.dispose();
       }
+    }
+  }, 60_000);
+
+  it("strips optional empty-string MCP parameters while preserving required strings, non-empty optionals, and explicit minLength=0 fields (unit + live MCP round-trip)", async () => {
+    // 1. Unit tests for sanitizeMcpToolParams
+    const delegateSchema = {
+      type: "object",
+      properties: {
+        targetBot: { type: "string" },
+        prompt: { type: "string" },
+        cwd: { type: "string" },
+        worktreeId: { type: "string", minLength: 1 },
+        worktreeMode: {
+          type: "string",
+          enum: ["new_worktree", "existing_worktree", "main_checkout"],
+        },
+        effort: {
+          type: "string",
+          enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        },
+        nullableLabel: { type: ["string", "null"] },
+        explicitAllowEmpty: { type: "string", minLength: 0 },
+        enumAllowEmpty: { type: "string", enum: ["", "a", "b"] },
+        useSandbox: { type: "boolean" },
+        freeformInputs: { type: "object" },
+        tasks: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              targetBot: { type: "string" },
+              prompt: { type: "string" },
+              worktreeId: { type: "string" },
+              effort: { type: "string", enum: ["low", "high"] },
+            },
+            required: ["targetBot", "prompt"],
+          },
+        },
+      },
+      required: ["targetBot", "prompt"],
+    };
+
+    const sanitized = sanitizeMcpToolParams(
+      {
+        targetBot: "",
+        prompt: "Do work",
+        cwd: "",
+        worktreeId: "",
+        worktreeMode: "",
+        effort: "",
+        nullableLabel: "",
+        explicitAllowEmpty: "",
+        enumAllowEmpty: "",
+        useSandbox: false,
+        freeformInputs: { keepEmpty: "" },
+        tasks: [
+          { targetBot: "qa-bot", prompt: "", worktreeId: "", effort: "" },
+          { targetBot: "dev-bot", prompt: "Fix bug", worktreeId: "wt_123", effort: "high" },
+        ],
+      },
+      delegateSchema,
+    ) as Record<string, unknown>;
+
+    // Required strings (even "") are preserved
+    expect(sanitized.targetBot).toBe("");
+    expect(sanitized.prompt).toBe("Do work");
+    // Optional empty strings (plain, minLength>=1, enum without "", union ["string","null"]) are stripped
+    expect("cwd" in sanitized).toBe(false);
+    expect("worktreeId" in sanitized).toBe(false);
+    expect("worktreeMode" in sanitized).toBe(false);
+    expect("effort" in sanitized).toBe(false);
+    expect("nullableLabel" in sanitized).toBe(false);
+    // Explicit minLength: 0, enum containing "", booleans, and free-form object maps are preserved
+    expect(sanitized.explicitAllowEmpty).toBe("");
+    expect(sanitized.enumAllowEmpty).toBe("");
+    expect(sanitized.useSandbox).toBe(false);
+    expect(sanitized.freeformInputs).toEqual({ keepEmpty: "" });
+    // Nested arrays of objects strip optional "" while keeping required "" and non-empty values
+    expect(sanitized.tasks).toEqual([
+      { targetBot: "qa-bot", prompt: "" },
+      { targetBot: "dev-bot", prompt: "Fix bug", worktreeId: "wt_123", effort: "high" },
+    ]);
+
+    // Identity preservation when nothing changes
+    const cleanInput = { targetBot: "qa-bot", prompt: "Check", cwd: "/tmp/work" };
+    expect(sanitizeMcpToolParams(cleanInput, delegateSchema)).toBe(cleanInput);
+
+    // 2. Unit test for wrapMcpToolDefinition (prepareArguments + execute + idempotency)
+    let seenExecuteParams: unknown;
+    const rawTool: Parameters<typeof wrapMcpToolDefinition>[0] = {
+      name: "mcp__nous_hub__nous_bot_delegate",
+      label: "nous-hub/nous_bot_delegate",
+      description: "Delegate",
+      parameters: delegateSchema as never,
+      execute: async (_id, params) => {
+        seenExecuteParams = params;
+        return { content: [{ type: "text" as const, text: "ok" }], details: {} };
+      },
+    };
+    const wrapped = wrapMcpToolDefinition(rawTool);
+    expect(wrapMcpToolDefinition(wrapped)).toBe(wrapped);
+    expect(
+      wrapped.prepareArguments?.({
+        targetBot: "qa-bot",
+        prompt: "Check",
+        worktreeId: "",
+        effort: "",
+        cwd: "/repo",
+      }),
+    ).toEqual({ targetBot: "qa-bot", prompt: "Check", cwd: "/repo" });
+    await wrapped.execute(
+      "tc_1",
+      { targetBot: "qa-bot", prompt: "Check", worktreeId: "", worktreeMode: "" } as never,
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect(seenExecuteParams).toEqual({ targetBot: "qa-bot", prompt: "Check" });
+
+    // 3. Live end-to-end round-trip through Pi ACP server + Mock HTTP MCP server
+    mockMcp.reset();
+    const root = makeTempDir("nous-pi-mcp-empty-str-");
+    const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+    let step = 0;
+    mockLlm.reset(() => {
+      step++;
+      if (step === 1) {
+        return {
+          toolCalls: [
+            {
+              id: "tc_delegate_strict",
+              name: "mcp__nous_hub__nous_bot_delegate",
+              arguments: {
+                targetBot: "qa-bot",
+                prompt: "Verify read-only delegation",
+                cwd: "",
+                nodeId: "",
+                entityKey: "",
+                targetSessionId: "",
+                workstreamId: "",
+                stageTag: "",
+                contextMode: "",
+                projectId: "",
+                worktreeMode: "",
+                branch: "",
+                baseRef: "",
+                worktreeId: "",
+                worktreePath: "",
+                provider: "",
+                model: "",
+                effort: "",
+              },
+            },
+          ],
+        };
+      }
+      return { text: "EMPTY_STRING_MCP_STRIP_OK" };
+    });
+
+    const adapter = new AcpProviderAdapter(
+      buildPiAcpLaunchConfig({
+        executable: PI_ACP_CLI_DIST,
+        piAgentDir: piDir,
+        piMcpExposure: "direct",
+        extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome },
+      }),
+    );
+    try {
+      const res = await adapter.runTurn({
+        runId: "pi-mcp-empty-str-live",
+        cwd: workDir,
+        prompt: "Delegate with strict-schema empty optional strings",
+        mcpServers: [
+          {
+            type: "http",
+            name: "nous-hub",
+            url: mockMcp.url,
+            headers: [{ name: "Authorization", value: `Bearer ${mockMcp.expectedBearer}` }],
+          },
+        ],
+        permissionLevel: "L1",
+        onApprovalRequest: async () => "allow_once",
+        onEvent: () => undefined,
+      });
+      expect(res.finalText).toContain("EMPTY_STRING_MCP_STRIP_OK");
+      expect(mockMcp.toolCalls).toEqual([
+        {
+          name: "nous_bot_delegate",
+          arguments: {
+            targetBot: "qa-bot",
+            prompt: "Verify read-only delegation",
+          },
+        },
+      ]);
+    } finally {
+      await adapter.dispose();
     }
   }, 60_000);
 });

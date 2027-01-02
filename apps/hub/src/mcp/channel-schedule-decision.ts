@@ -8,6 +8,7 @@ import {
   type DecisionRequestRecord,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import { normalizeOptionalString } from "./input-normalize.js";
 
 const RAW_INTERNAL_ID_RE =
   /\b(?:(?:sess|dec|wkp|cron|ws|job|run|eff|evt|batch|btk|appr|wt)_[a-f0-9_-]{6,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{40})\b/gi;
@@ -129,7 +130,7 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
       const channelId = String(args.channelId ?? "");
       const response = OutboundResponseSchema.parse({
         conversationKey: String(args.conversationKey ?? ""),
-        threadKey: typeof args.threadKey === "string" ? args.threadKey : undefined,
+        threadKey: normalizeOptionalString(args.threadKey),
         markdown: String(args.markdown ?? ""),
       });
       const sent = await ctx.channels.send(channelId, response);
@@ -200,7 +201,13 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const parsed = ScheduleWakeupInputSchema.safeParse(args);
+      const normalizedArgs: Record<string, unknown> = {
+        ...args,
+        runAt: normalizeOptionalString(args.runAt),
+        title: normalizeOptionalString(args.title),
+        targetSessionId: normalizeOptionalString(args.targetSessionId),
+      };
+      const parsed = ScheduleWakeupInputSchema.safeParse(normalizedArgs);
       if (!parsed.success) {
         throw new Error(
           `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
@@ -387,7 +394,11 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const parsed = CancelWakeupInputSchema.safeParse(args);
+      const normalizedArgs: Record<string, unknown> = {
+        ...args,
+        reason: normalizeOptionalString(args.reason),
+      };
+      const parsed = CancelWakeupInputSchema.safeParse(normalizedArgs);
       if (!parsed.success) {
         throw new Error(
           `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
@@ -530,7 +541,33 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
       if (quality.hardErrors.length > 0) {
         throw new Error(`INVALID_ARGUMENT: ${quality.hardErrors.join("; ")}`);
       }
-      const parsed = AskDecisionInputSchema.safeParse(args);
+      const normalizedOptions = Array.isArray(args.options)
+        ? args.options.map((opt) => {
+            if (!opt || typeof opt !== "object" || Array.isArray(opt)) return opt;
+            const o = opt as Record<string, unknown>;
+            const cleanId = normalizeOptionalString(o.id);
+            const cleanGrantBundle = Array.isArray(o.grantBundle)
+              ? o.grantBundle.map((item) => {
+                  if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+                  const g = item as Record<string, unknown>;
+                  return {
+                    ...g,
+                    targetScope: normalizeOptionalString(g.targetScope),
+                    label: normalizeOptionalString(g.label),
+                  };
+                })
+              : o.grantBundle;
+            return {
+              ...o,
+              ...(cleanId !== undefined ? { id: cleanId } : { id: undefined }),
+              ...(o.grantBundle !== undefined ? { grantBundle: cleanGrantBundle } : {}),
+            };
+          })
+        : args.options;
+      const parsed = AskDecisionInputSchema.safeParse({
+        ...args,
+        ...(args.options !== undefined ? { options: normalizedOptions } : {}),
+      });
       if (!parsed.success) {
         const schemaMsg = parsed.error.issues
           .map((i) => `${i.path.join(".") || "args"}: ${i.message}`)

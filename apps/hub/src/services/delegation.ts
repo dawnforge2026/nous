@@ -24,6 +24,7 @@ import {
   isUnderRemoteRoot,
   normalizeRemotePath,
 } from "../utils/path-git.js";
+import { normalizeOptionalString } from "../mcp/input-normalize.js";
 
 export class DelegationService implements DelegationServiceFacade {
   constructor(private readonly ctx: HubContext) {}
@@ -52,11 +53,12 @@ export class DelegationService implements DelegationServiceFacade {
     if (task.contextMode !== undefined) {
       SessionContextModeSchema.parse(task.contextMode);
     }
+    const normalizedWorktreeMode = normalizeOptionalString(task.worktreeMode);
     if (
-      task.worktreeMode !== undefined &&
-      task.worktreeMode !== "new_worktree" &&
-      task.worktreeMode !== "existing_worktree" &&
-      task.worktreeMode !== "main_checkout"
+      normalizedWorktreeMode !== undefined &&
+      normalizedWorktreeMode !== "new_worktree" &&
+      normalizedWorktreeMode !== "existing_worktree" &&
+      normalizedWorktreeMode !== "main_checkout"
     ) {
       throw new GuardrailError(
         "INVALID_WORKTREE_MODE",
@@ -144,13 +146,14 @@ export class DelegationService implements DelegationServiceFacade {
       );
     }
 
-    if (task.entityKey) {
+    const cleanEntityKey = normalizeOptionalString(task.entityKey);
+    if (cleanEntityKey) {
       let cursor: SessionRecord | null = callerSess;
       while (cursor) {
-        if (cursor.botId === targetBot.id && cursor.entityKey === task.entityKey) {
+        if (cursor.botId === targetBot.id && cursor.entityKey === cleanEntityKey) {
           throw new GuardrailError(
             "DELEGATION_CYCLE_DETECTED",
-            `Cycle detected: bot=${targetBot.id} entity=${task.entityKey} already active in ancestor chain`,
+            `Cycle detected: bot=${targetBot.id} entity=${cleanEntityKey} already active in ancestor chain`,
           );
         }
         cursor = cursor.parentSessionId
@@ -176,10 +179,10 @@ export class DelegationService implements DelegationServiceFacade {
       assertSafeGitRef(task.baseRef.trim(), "baseRef");
     }
 
-    const explicitProjectRef = typeof task.projectId === "string" ? task.projectId.trim() : "";
+    const explicitProjectRef = normalizeOptionalString(task.projectId) ?? "";
     const effectiveProjectRef =
       explicitProjectRef ||
-      ((task.createWorktree || task.worktreeMode) && targetBot.defaultProjectId
+      ((task.createWorktree || normalizedWorktreeMode) && targetBot.defaultProjectId
         ? targetBot.defaultProjectId
         : "");
 
@@ -203,7 +206,7 @@ export class DelegationService implements DelegationServiceFacade {
         throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: ${project.nodeId}`);
       }
       const wtMode: "new_worktree" | "existing_worktree" | "main_checkout" =
-        task.worktreeMode ??
+        (normalizedWorktreeMode as "new_worktree" | "existing_worktree" | "main_checkout" | undefined) ??
         (task.createWorktree
           ? "new_worktree"
           : task.worktreePath?.trim()
@@ -359,10 +362,22 @@ export class DelegationService implements DelegationServiceFacade {
       typeof task.cwd === "string" && task.cwd.trim() ? task.cwd.trim() : undefined;
 
     if (!childSess) {
-      const explicitProjectRef = typeof task.projectId === "string" ? task.projectId.trim() : "";
+      const normalizedWorktreeMode = normalizeOptionalString(task.worktreeMode);
+      const validWorktreeMode =
+        normalizedWorktreeMode === "new_worktree" ||
+        normalizedWorktreeMode === "existing_worktree" ||
+        normalizedWorktreeMode === "main_checkout"
+          ? normalizedWorktreeMode
+          : undefined;
+      const cleanEntityKey = normalizeOptionalString(task.entityKey);
+      const cleanWorktreeId = normalizeOptionalString(task.worktreeId);
+      const cleanWorktreePath = normalizeOptionalString(task.worktreePath);
+      const cleanBranch = normalizeOptionalString(task.branch);
+      const cleanBaseRef = normalizeOptionalString(task.baseRef);
+      const explicitProjectRef = normalizeOptionalString(task.projectId) ?? "";
       const effectiveProjectRef =
         explicitProjectRef ||
-        ((task.createWorktree || task.worktreeMode) && targetBot.defaultProjectId
+        ((task.createWorktree || validWorktreeMode) && targetBot.defaultProjectId
           ? targetBot.defaultProjectId
           : "");
 
@@ -371,17 +386,17 @@ export class DelegationService implements DelegationServiceFacade {
         if (!project) {
           throw new Error(`PROJECT_NOT_FOUND: Unknown project ${effectiveProjectRef}`);
         }
-        const requestedNodeId = typeof task.nodeId === "string" ? task.nodeId.trim() : "";
+        const requestedNodeId = normalizeOptionalString(task.nodeId) ?? "";
         if (requestedNodeId && requestedNodeId !== project.nodeId) {
           throw new Error(
             `NODE_MISMATCH: Project "${project.name}" (${project.id}) lives on node "${project.nodeId}", not "${requestedNodeId}".`,
           );
         }
         const wtMode: "new_worktree" | "existing_worktree" | "main_checkout" =
-          task.worktreeMode ??
+          validWorktreeMode ??
           (task.createWorktree
             ? "new_worktree"
-            : task.worktreePath?.trim()
+            : cleanWorktreePath
               ? "existing_worktree"
               : "new_worktree");
 
@@ -389,9 +404,9 @@ export class DelegationService implements DelegationServiceFacade {
           project,
           mode: wtMode,
           workstreamId: effectiveWorkstreamId,
-          branch: task.branch,
-          baseRef: task.baseRef,
-          worktreePath: task.worktreePath,
+          branch: cleanBranch,
+          baseRef: cleanBaseRef,
+          worktreePath: cleanWorktreePath,
           titleHint: stageTag ?? targetBot.name,
         });
 
@@ -418,7 +433,7 @@ export class DelegationService implements DelegationServiceFacade {
             botId: targetBot.id,
             nodeId: project.nodeId,
             parentSessionId: callerSess.id,
-            entityKey: typeof task.entityKey === "string" ? task.entityKey : undefined,
+            entityKey: cleanEntityKey,
             projectId: project.id,
             workstreamId: effectiveWorkstreamId,
             stageTag,
@@ -458,10 +473,7 @@ export class DelegationService implements DelegationServiceFacade {
         }
         resolvedCwd = resolvedCwd ?? provisioned.worktreePath;
       } else {
-        const resolvedNodeId =
-          typeof task.nodeId === "string" && task.nodeId.trim()
-            ? task.nodeId.trim()
-            : targetBot.defaultNodeId;
+        const resolvedNodeId = normalizeOptionalString(task.nodeId) ?? targetBot.defaultNodeId;
         const targetProvider = task.provider?.trim() || targetBot.defaultProvider;
         const targetModel = task.model?.trim() || targetBot.defaultModel;
         const clampedEffort = this.ctx.services.turnLifecycle.clampEffortForModel({
@@ -474,23 +486,19 @@ export class DelegationService implements DelegationServiceFacade {
           botId: targetBot.id,
           nodeId: resolvedNodeId,
           parentSessionId: callerSess.id,
-          entityKey: typeof task.entityKey === "string" ? task.entityKey : undefined,
+          entityKey: cleanEntityKey,
           workstreamId: effectiveWorkstreamId,
           stageTag,
           contextMode,
-          worktreeId: typeof task.worktreeId === "string" ? task.worktreeId : undefined,
-          worktreePath: typeof task.worktreePath === "string" ? task.worktreePath : undefined,
-          branchName: typeof task.branch === "string" ? task.branch : undefined,
+          worktreeId: cleanWorktreeId,
+          worktreePath: cleanWorktreePath,
+          branchName: cleanBranch,
           ...(task.provider?.trim() ? { provider: task.provider.trim() } : {}),
           ...(task.model?.trim() ? { model: task.model.trim() } : {}),
           effort: clampedEffort,
         });
         createdNewSession = true;
-        resolvedCwd =
-          resolvedCwd ??
-          (typeof task.worktreePath === "string" && task.worktreePath.trim()
-            ? task.worktreePath.trim()
-            : undefined);
+        resolvedCwd = resolvedCwd ?? cleanWorktreePath;
       }
     } else if (!resolvedCwd && childSess.worktreePath?.trim()) {
       resolvedCwd = childSess.worktreePath.trim();

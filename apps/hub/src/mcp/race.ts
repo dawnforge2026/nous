@@ -1,4 +1,30 @@
 import type { HubContext } from "../context.js";
+import { normalizeOptionalString } from "./input-normalize.js";
+
+function normalizeRaceTargetEntry(entry: unknown): unknown {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  const t = entry as Record<string, unknown>;
+  const laneId = normalizeOptionalString(t.laneId);
+  const label = normalizeOptionalString(t.label);
+  const nodeId = normalizeOptionalString(t.nodeId);
+  const provider = normalizeOptionalString(t.provider);
+  const model = normalizeOptionalString(t.model);
+  const effort = normalizeOptionalString(t.effort);
+  const worktreeMode = normalizeOptionalString(t.worktreeMode);
+  const baseRef = normalizeOptionalString(t.baseRef);
+  return {
+    ...t,
+    botId: typeof t.botId === "string" ? t.botId.trim() : t.botId,
+    ...(laneId !== undefined ? { laneId } : { laneId: undefined }),
+    ...(label !== undefined ? { label } : { label: undefined }),
+    ...(nodeId !== undefined ? { nodeId } : { nodeId: undefined }),
+    ...(provider !== undefined ? { provider } : { provider: undefined }),
+    ...(model !== undefined ? { model } : { model: undefined }),
+    ...(effort !== undefined ? { effort } : { effort: undefined }),
+    ...(worktreeMode !== undefined ? { worktreeMode } : { worktreeMode: undefined }),
+    ...(baseRef !== undefined ? { baseRef } : { baseRef: undefined }),
+  };
+}
 
 /**
  * Registers the 4 native Multi-Lane Race MCP tools under the `delegation` group:
@@ -78,21 +104,26 @@ export function registerRaceMcpTools(ctx: HubContext): void {
       if (!callerSess) {
         throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
       }
+      const title = normalizeOptionalString(args.title);
+      const projectId = normalizeOptionalString(args.projectId);
+      const workstreamId = normalizeOptionalString(args.workstreamId) ?? callerSess.workstreamId;
+      const isolationMode = normalizeOptionalString(args.isolationMode);
+      const baseRef = normalizeOptionalString(args.baseRef);
+      const wakePolicy = normalizeOptionalString(args.wakePolicy);
+      const targets = Array.isArray(args.targets)
+        ? args.targets.map(normalizeRaceTargetEntry)
+        : args.targets;
       const res = await ctx.services.race.createRace(
         {
-          targets: args.targets,
+          targets,
           prompt: args.prompt,
-          ...(typeof args.title === "string" ? { title: args.title } : {}),
-          ...(typeof args.projectId === "string" ? { projectId: args.projectId } : {}),
-          ...(typeof args.workstreamId === "string"
-            ? { workstreamId: args.workstreamId }
-            : callerSess.workstreamId
-              ? { workstreamId: callerSess.workstreamId }
-              : {}),
-          ...(typeof args.isolationMode === "string" ? { isolationMode: args.isolationMode } : {}),
-          ...(typeof args.baseRef === "string" ? { baseRef: args.baseRef } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(projectId !== undefined ? { projectId } : {}),
+          ...(workstreamId ? { workstreamId } : {}),
+          ...(isolationMode !== undefined ? { isolationMode } : {}),
+          ...(baseRef !== undefined ? { baseRef } : {}),
           ...(typeof args.blindMode === "boolean" ? { blindMode: args.blindMode } : {}),
-          ...(typeof args.wakePolicy === "string" ? { wakePolicy: args.wakePolicy } : {}),
+          ...(wakePolicy !== undefined ? { wakePolicy } : {}),
           ...(typeof args.useSandbox === "boolean" ? { useSandbox: args.useSandbox } : {}),
           parentSessionId: callerSess.id,
         },
@@ -209,11 +240,16 @@ export function registerRaceMcpTools(ctx: HubContext): void {
       if (!race) {
         throw new Error(`RACE_NOT_FOUND: Unknown race ${raceId}`);
       }
+      const laneIds = Array.isArray(args.laneIds)
+        ? args.laneIds
+            .map((id) => (typeof id === "string" ? id.trim() : id))
+            .filter((id) => id !== "")
+        : undefined;
       const result = await ctx.services.race.followupRace(
         raceId,
         {
           prompt: String(args.prompt ?? ""),
-          ...(Array.isArray(args.laneIds) ? { laneIds: args.laneIds } : {}),
+          ...(laneIds && laneIds.length > 0 ? { laneIds } : {}),
           ...(typeof args.useSandbox === "boolean" ? { useSandbox: args.useSandbox } : {}),
         },
         {
