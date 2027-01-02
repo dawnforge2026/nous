@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { findBlockedSensitivePath, isSensitiveRepoFile } from "@nous/git-workspace";
@@ -8,6 +8,16 @@ export const MAX_BROWSER_UPLOAD_FILES = 10;
 export const MAX_BROWSER_UPLOAD_FILE_BYTES = 50 * 1024 * 1024; // 50 MiB
 
 const FORBIDDEN_DIR_SEGMENTS = new Set([".git", ".ssh", ".aws", ".gnupg", ".kube"]);
+
+const PROFILE_ROOT_FORBIDDEN_SUBDIRS = new Set([
+  "browser-profiles",
+  "secrets",
+  "keys",
+  "data",
+  "providers",
+  "artifacts",
+  "logs",
+]);
 
 export interface BrowserUploadGuardOptions {
   allowedRoots: string[];
@@ -38,25 +48,88 @@ function isPathInsideDir(targetPath: string, dirPath: string, platform: NodeJS.P
   );
 }
 
+function getRelativePathSegments(
+  baseDir: string,
+  targetPath: string,
+  platform: NodeJS.Platform,
+): string[] | null {
+  const useWin = isWindowsPathStyle(targetPath, platform) || isWindowsPathStyle(baseDir, platform);
+  const pathMod = useWin ? win32 : posix;
+  const cmpBase = useWin ? baseDir.toLowerCase() : baseDir;
+  const cmpTarget = useWin ? targetPath.toLowerCase() : targetPath;
+  const rel = pathMod.relative(cmpBase, cmpTarget);
+  if (
+    rel === ".." ||
+    rel.startsWith(`..${pathMod.sep}`) ||
+    rel.startsWith("../") ||
+    rel.startsWith("..\\") ||
+    pathMod.isAbsolute(rel) ||
+    /^[a-zA-Z]:/.test(rel)
+  ) {
+    return null;
+  }
+  if (rel === "" || rel === ".") {
+    return [];
+  }
+  return rel.split(/[\\/]+/).filter(Boolean);
+}
+
+/**
+ * If `realPath` lies strictly inside a recognized Nous profile `workspaces/**` tree:
+ *   1. `<profileRootDir>/workspaces/**` (when `canonicalProfileRootDir` is configured)
+ *   2. `~/.nous-profiles/<profile>/workspaces/**`
+ *   3. `~/.nous/workspaces/**`
+ * returns the relative path segments strictly below `workspaces/` (length >= 1), or `null` otherwise.
+ */
+function getAllowedProfileWorkspaceTailSegments(
+  realPath: string,
+  canonicalHomeDir: string,
+  platform: NodeJS.Platform,
+  canonicalProfileRootDir?: string,
+): string[] | null {
+  if (canonicalProfileRootDir) {
+    const useWin =
+      isWindowsPathStyle(realPath, platform) ||
+      isWindowsPathStyle(canonicalProfileRootDir, platform);
+    const pathMod = useWin ? win32 : posix;
+    const profileWorkspacesDir = pathMod.join(canonicalProfileRootDir, "workspaces");
+    const tail = getRelativePathSegments(profileWorkspacesDir, realPath, platform);
+    if (tail && tail.length >= 1) {
+      return tail;
+    }
+  }
+
+  const homeRel = getRelativePathSegments(canonicalHomeDir, realPath, platform);
+  if (homeRel) {
+    const first = homeRel[0]?.toLowerCase() ?? "";
+    if (first === ".nous" && homeRel[1]?.toLowerCase() === "workspaces" && homeRel.length >= 3) {
+      return homeRel.slice(2);
+    }
+    if (
+      first === ".nous-profiles" &&
+      homeRel.length >= 4 &&
+      homeRel[2]?.toLowerCase() === "workspaces"
+    ) {
+      const profileName = homeRel[1]!.toLowerCase();
+      if (
+        profileName.length > 0 &&
+        !profileName.startsWith(".") &&
+        !PROFILE_ROOT_FORBIDDEN_SUBDIRS.has(profileName)
+      ) {
+        return homeRel.slice(3);
+      }
+    }
+  }
+
+  return null;
+}
+
 function findForbiddenDirectorySegment(
   realPath: string,
   canonicalHomeDir: string,
   platform: NodeJS.Platform,
+  canonicalProfileRootDir?: string,
 ): string | null {
-  if (isPathInsideDir(realPath, canonicalHomeDir, platform)) {
-    const useWin =
-      isWindowsPathStyle(realPath, platform) || isWindowsPathStyle(canonicalHomeDir, platform);
-    const pathMod = useWin ? win32 : posix;
-    const rel = pathMod.relative(
-      useWin ? canonicalHomeDir.toLowerCase() : canonicalHomeDir,
-      useWin ? realPath.toLowerCase() : realPath,
-    );
-    const firstSeg = rel.split(/[\\/]+/).filter(Boolean)[0]?.toLowerCase() ?? "";
-    if (firstSeg.startsWith(".nous")) {
-      return `~/${firstSeg}`;
-    }
-  }
-
   const segments = realPath.split(/[\\/]+/).filter(Boolean);
   const fileName = (segments[segments.length - 1] ?? "").toLowerCase();
   if (fileName === ".git") {
@@ -69,6 +142,50 @@ function findForbiddenDirectorySegment(
     if (FORBIDDEN_DIR_SEGMENTS.has(lower)) {
       return lower;
     }
+  }
+
+  // Always block sensitive profileRootDir subtrees even when profileRootDir is not named `.nous*`
+  if (canonicalProfileRootDir) {
+    const profileRel = getRelativePathSegments(canonicalProfileRootDir, realPath, platform);
+    if (profileRel && profileRel.length > 0) {
+      const firstProfileSeg = profileRel[0]!.toLowerCase();
+      if (PROFILE_ROOT_FORBIDDEN_SUBDIRS.has(firstProfileSeg)) {
+        return `profileRootDir/${firstProfileSeg}`;
+      }
+      if (profileRel.length === 1 && firstProfileSeg === "profile.json") {
+        return "profileRootDir/profile.json";
+      }
+    }
+  }
+
+  // Allow regular files strictly inside recognized profile `workspaces/**` subtrees,
+  // while still blocking any nested `.nous*` directories inside `workspaces/`.
+  const workspaceTail = getAllowedProfileWorkspaceTailSegments(
+    realPath,
+    canonicalHomeDir,
+    platform,
+    canonicalProfileRootDir,
+  );
+  if (workspaceTail) {
+    for (const seg of workspaceTail.slice(0, -1)) {
+      const lower = seg.toLowerCase();
+      if (lower.startsWith(".nous")) {
+        return lower;
+      }
+    }
+    return null;
+  }
+
+  if (isPathInsideDir(realPath, canonicalHomeDir, platform)) {
+    const homeRel = getRelativePathSegments(canonicalHomeDir, realPath, platform);
+    const firstSeg = homeRel?.[0]?.toLowerCase() ?? "";
+    if (firstSeg.startsWith(".nous")) {
+      return `~/${firstSeg}`;
+    }
+  }
+
+  for (const seg of dirSegments) {
+    const lower = seg.toLowerCase();
     if (lower.startsWith(".nous")) {
       return lower;
     }
@@ -77,17 +194,48 @@ function findForbiddenDirectorySegment(
   return null;
 }
 
+function hasDanglingSymlinkOnPath(rawPath: string): boolean {
+  let cursor = resolve(rawPath);
+  while (true) {
+    try {
+      const lst = lstatSync(cursor);
+      if (lst.isSymbolicLink()) {
+        try {
+          realpathSync(cursor);
+          return false;
+        } catch {
+          return true;
+        }
+      }
+      return false;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return false;
+      }
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return false;
+    }
+    cursor = parent;
+  }
+}
+
 /**
  * Node-side security guard for `browser.action` (`action === "upload"`).
  *
  * Enforces:
  * 1. `allowedRoots: []` = unrestricted full access; when `allowedRoots` is non-empty, canonical
  *    paths must lie strictly inside `allowedRoots`.
- * 2. 1..10 file paths, each resolving via `realpathSync` (blocks missing files & symlink escapes).
+ * 2. 1..10 file paths, each resolving via `realpathSync` (blocks missing files & symlink escapes,
+ *    including dangling symlinks).
  * 3. Regular file only (`statSync().isFile()`, blocking directories/FIFOs/devices) and `<= 50 MiB`.
- * 4. Blocks `browserProfilesDir`, `profileRootDir/{secrets,keys,data,browser-profiles,profile.json}`,
- *    `/proc/`, `/sys/`, `/dev/`, `~/.nous*` / `.nous*`, `.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`,
- *    third-party credential stores (`~/.claude/`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`,
+ * 4. Blocks `browserProfilesDir`, `profileRootDir/{browser-profiles,secrets,keys,data,providers,artifacts,logs,profile.json}`,
+ *    `/proc/`, `/sys/`, `/dev/`, `~/.nous*` / `.nous*` (except regular files strictly inside
+ *    `<profileRootDir>/workspaces/**`, `~/.nous-profiles/<profile>/workspaces/**`, or
+ *    `~/.nous/workspaces/**`), `.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`, third-party
+ *    credential stores (`~/.claude/`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`,
  *    `~/.config/gh/hosts.yml`, `~/.config/gcloud/`, `~/.config/opencode/`), and Keychain/Cookie DBs.
  * 5. Blocks sensitive credential/profile/database files via `@nous/git-workspace`'s `isSensitiveRepoFile()`.
  *
@@ -113,6 +261,9 @@ export function validateBrowserUploadFiles(
   const canonicalHomeDir = resolveCanonicalPath(rawHome, { platform });
   const rawProfilesDir = opts.browserProfilesDir ?? join(rawHome, ".nous", "browser-profiles");
   const canonicalProfilesDir = resolveCanonicalPath(rawProfilesDir, { platform });
+  const canonicalProfileRootDir = opts.profileRootDir?.trim()
+    ? resolveCanonicalPath(opts.profileRootDir.trim(), { platform })
+    : undefined;
 
   const validated: string[] = [];
 
@@ -125,6 +276,9 @@ export function validateBrowserUploadFiles(
     try {
       real = realpathSync(rawPath);
     } catch {
+      if (hasDanglingSymlinkOnPath(rawPath)) {
+        throw new Error("UPLOAD_SENSITIVE_PATH: browser upload cannot follow a dangling symlink");
+      }
       throw new Error(`UPLOAD_FILE_NOT_FOUND: browser upload file cannot be resolved`);
     }
 
@@ -179,7 +333,12 @@ export function validateBrowserUploadFiles(
       );
     }
 
-    const forbiddenSeg = findForbiddenDirectorySegment(real, canonicalHomeDir, platform);
+    const forbiddenSeg = findForbiddenDirectorySegment(
+      real,
+      canonicalHomeDir,
+      platform,
+      canonicalProfileRootDir,
+    );
     if (forbiddenSeg) {
       throw new Error(
         `UPLOAD_SENSITIVE_PATH: browser upload cannot access files inside protected directory "${forbiddenSeg}"`,
@@ -200,8 +359,8 @@ export function validateBrowserUploadFiles(
 
 /**
  * Resolves a possibly-nonexistent destination path by canonicalizing its deepest existing
- * ancestor via `realpathSync` (and resolving the target itself if it is an existing symlink),
- * preventing symlink escapes out of `allowedRoots` or into protected directories.
+ * ancestor via `realpathSync` (and rejecting dangling symlinks both at the target and along
+ * any ancestor), preventing symlink escapes out of `allowedRoots` or into protected directories.
  */
 function resolveDestinationCanonicalPath(rawPath: string, platform: NodeJS.Platform): string {
   const absPath = resolve(rawPath);
@@ -213,13 +372,20 @@ function resolveDestinationCanonicalPath(rawPath: string, platform: NodeJS.Platf
       throw new Error("DOWNLOAD_INVALID_SAVE_PATH: browser download savePath must be a file path, not a directory");
     }
     if (lst.isSymbolicLink()) {
+      let resolvedLink: string;
       try {
-        return realpathSync(absPath);
+        resolvedLink = realpathSync(absPath);
       } catch {
         throw new Error(
           "DOWNLOAD_SENSITIVE_PATH: browser download savePath cannot target a dangling symlink",
         );
       }
+      if (statSync(resolvedLink).isDirectory()) {
+        throw new Error(
+          "DOWNLOAD_INVALID_SAVE_PATH: browser download savePath must be a file path, not a directory",
+        );
+      }
+      return resolvedLink;
     }
     return realpathSync(absPath);
   } catch (err) {
@@ -232,8 +398,30 @@ function resolveDestinationCanonicalPath(rawPath: string, platform: NodeJS.Platf
   const trailingSegments: string[] = [];
   let cursor = absPath;
   while (true) {
-    if (existsSync(cursor)) {
-      const realAncestor = realpathSync(cursor);
+    let lst: ReturnType<typeof lstatSync> | null = null;
+    try {
+      lst = lstatSync(cursor);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw new Error(
+          "DOWNLOAD_SENSITIVE_PATH: browser download savePath ancestor cannot be inspected",
+        );
+      }
+    }
+    if (lst) {
+      let realAncestor: string;
+      if (lst.isSymbolicLink()) {
+        try {
+          realAncestor = realpathSync(cursor);
+        } catch {
+          throw new Error(
+            "DOWNLOAD_SENSITIVE_PATH: browser download savePath cannot traverse a dangling symlink",
+          );
+        }
+      } else {
+        realAncestor = realpathSync(cursor);
+      }
       return trailingSegments.length > 0
         ? join(realAncestor, ...trailingSegments.reverse())
         : realAncestor;
@@ -255,10 +443,12 @@ function resolveDestinationCanonicalPath(rawPath: string, platform: NodeJS.Platf
  * 1. Non-empty string with no NUL bytes and not starting with `-`.
  * 2. When `allowedRoots` is non-empty, the canonical target path (after resolving existing
  *    ancestors and symlinks) must lie strictly inside `allowedRoots`.
- * 3. Blocks overwriting directories, dangling symlinks, `browserProfilesDir`, `profileRootDir`
- *    sensitive subtrees, `/proc/`, `/sys/`, `/dev/`, `~/.nous*` / `.nous*`, `.git/`, `.ssh/`,
- *    `.aws/`, `.gnupg/`, `.kube/`, third-party credential stores, and sensitive repo/credential
- *    filenames via `isSensitiveRepoFile(..., { mode: "upload" })`.
+ * 3. Blocks overwriting directories, dangling symlinks (target or ancestor), `browserProfilesDir`,
+ *    `profileRootDir/{browser-profiles,secrets,keys,data,providers,artifacts,logs,profile.json}`,
+ *    `/proc/`, `/sys/`, `/dev/`, `~/.nous*` / `.nous*` (except regular files strictly inside
+ *    `<profileRootDir>/workspaces/**`, `~/.nous-profiles/<profile>/workspaces/**`, or
+ *    `~/.nous/workspaces/**`), `.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`, third-party
+ *    credential stores, and sensitive repo/credential filenames via `isSensitiveRepoFile(..., { mode: "upload" })`.
  */
 export function validateBrowserDownloadSavePath(
   rawSavePath: string | undefined,
@@ -279,6 +469,9 @@ export function validateBrowserDownloadSavePath(
   const canonicalHomeDir = resolveCanonicalPath(rawHome, { platform });
   const rawProfilesDir = opts.browserProfilesDir ?? join(rawHome, ".nous", "browser-profiles");
   const canonicalProfilesDir = resolveCanonicalPath(rawProfilesDir, { platform });
+  const canonicalProfileRootDir = opts.profileRootDir?.trim()
+    ? resolveCanonicalPath(opts.profileRootDir.trim(), { platform })
+    : undefined;
 
   const canonicalTarget = resolveDestinationCanonicalPath(trimmed, platform);
   if (canonicalTarget.trimStart().startsWith("-")) {
@@ -315,7 +508,12 @@ export function validateBrowserDownloadSavePath(
     );
   }
 
-  const forbiddenSeg = findForbiddenDirectorySegment(canonicalTarget, canonicalHomeDir, platform);
+  const forbiddenSeg = findForbiddenDirectorySegment(
+    canonicalTarget,
+    canonicalHomeDir,
+    platform,
+    canonicalProfileRootDir,
+  );
   if (forbiddenSeg) {
     throw new Error(
       `DOWNLOAD_SENSITIVE_PATH: browser download cannot write inside protected directory "${forbiddenSeg}"`,
