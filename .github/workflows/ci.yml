@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
+  schedule:
+    - cron: "0 20 * * *"
   workflow_dispatch:
     inputs:
       run_macos:
@@ -27,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -94,7 +96,7 @@ jobs:
             local packages_ts_run packages_typecheck_filters packages_test_filters script_tests run_script_tests
             local run_ubuntu_packages_node run_ubuntu_packages
             local run_ubuntu_apps apps_typecheck_filters apps_test_filters run_web_budget
-            local run_ubuntu_node_agent plan_run_macos_swift
+            local run_ubuntu_node_agent
 
             ci_mode="$(printf '%s' "${plan_json}" | jq -r '.mode')"
             run_build="$(printf '%s' "${plan_json}" | jq -r '.ciShards.runBuild')"
@@ -109,11 +111,6 @@ jobs:
             apps_test_filters="$(printf '%s' "${plan_json}" | jq -r '.ciShards.apps.testFilters')"
             run_web_budget="$(printf '%s' "${plan_json}" | jq -r '.ciShards.apps.runWebBundleBudget')"
             run_ubuntu_node_agent="$(printf '%s' "${plan_json}" | jq -r '.ciShards.nodeAgent.run')"
-            plan_run_macos_swift="$(printf '%s' "${plan_json}" | jq -r '.ciShards.runMacosSwift // false')"
-
-            if [ "${plan_run_macos_swift}" = "true" ]; then
-              run_macos_swift="true"
-            fi
 
             run_ubuntu_packages_node="${packages_ts_run}"
             run_ubuntu_packages="false"
@@ -160,6 +157,21 @@ jobs:
           run_linux_cua_rust=false
           preview_macos_cua=false
           preview_win_cua=false
+
+          # Daily Nightly schedule: enforce full 3-OS + Rust verification safety net.
+          if [ "${EVENT_NAME}" = "schedule" ]; then
+            echo "Scheduled Nightly run: enforcing full 3-OS + Rust verification."
+            run_macos=true
+            run_macos_swift=true
+            run_windows=true
+            run_tauri_rust=true
+            run_cua_core_rust=true
+            run_win_cua_rust=true
+            run_linux_cua_rust=true
+            PLAN_JSON="$(node scripts/verify-affected.mjs --full --dry-run --json)"
+            emit_outputs "${PLAN_JSON}"
+            exit 0
+          fi
 
           # Manual workflow_dispatch: always enforce full Ubuntu 3-shard CI + honor explicit opt-in flags.
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
@@ -221,12 +233,6 @@ jobs:
               case "${file}" in
                 native/nous-cua-macos/*)
                   touched_macos_cua=true
-                  run_macos_swift=true
-                  ;;
-              esac
-              case "${file}" in
-                apps/ios/*)
-                  run_macos_swift=true
                   ;;
               esac
               case "${file}" in
@@ -740,6 +746,13 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ] || [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             if [ "${CI_MODE}" != "full" ] || [ "${RUN_BUILD}" != "true" ] || [ "${RUN_UBUNTU_PACKAGES}" != "true" ] || [ "${RUN_UBUNTU_APPS}" != "true" ] || [ "${RUN_UBUNTU_NODE_AGENT}" != "true" ]; then
               echo "::error::Non-PR event (${EVENT_NAME}) must enforce full 3-shard Ubuntu CI."
+              exit 1
+            fi
+          fi
+
+          if [ "${EVENT_NAME}" = "schedule" ]; then
+            if [ "${CI_MODE}" != "full" ] || [ "${RUN_BUILD}" != "true" ] || [ "${RUN_UBUNTU_PACKAGES}" != "true" ] || [ "${RUN_UBUNTU_APPS}" != "true" ] || [ "${RUN_UBUNTU_NODE_AGENT}" != "true" ] || [ "${RUN_MACOS}" != "true" ] || [ "${RUN_MACOS_SWIFT}" != "true" ] || [ "${RUN_WINDOWS}" != "true" ]; then
+              echo "::error::Scheduled Nightly CI must enforce full 3-OS verification (Ubuntu 3-shard + macOS + macOS Swift + Windows)."
               exit 1
             fi
           fi

@@ -325,7 +325,9 @@ export function buildCiShards({
     return name === "@nous/web" || ws?.dir === "apps/web";
   });
   const runWebBundleBudget = hasWebWorkspace && (fullFallback || webAffected);
-  const runMacosSwift = Boolean(touchedIos || touchedMacosCua);
+  // Routine PRs run incremental Linux shards only; verify-macos-swift is gated on Nightly schedule,
+  // workflow_dispatch(run_macos=true), or PRs labeled `run-cross-os-ci`.
+  const runMacosSwift = false;
   const runCuaCoreRust = Boolean(touchedCuaCore);
   const runLinuxCuaRust = Boolean(touchedLinuxCua || touchedCuaCore);
   const runWinCuaRust = Boolean(touchedWinCua || touchedCuaCore);
@@ -404,7 +406,8 @@ export function computeAffectedPlan({ workspaces, changedFiles, forceFull = fals
   const touchedWinCua = normalizedFiles.some(
     (file) => file === "native/nous-cua-win" || file.startsWith("native/nous-cua-win/"),
   );
-  const runMacosSwift = touchedIos || touchedMacosCua;
+  // Routine PRs run incremental Linux shards only; macOS Swift runs on Nightly / run-cross-os-ci / workflow_dispatch.
+  const runMacosSwift = false;
   const runCuaCoreRust = touchedCuaCore;
   const runLinuxCuaRust = touchedLinuxCua || touchedCuaCore;
   const runWinCuaRust = touchedWinCua || touchedCuaCore;
