@@ -39,6 +39,8 @@ import {
   type MainRoute,
   type SidebarSection,
 } from "../../lib/app-routing.js";
+import { resolveWorkstreamsNavRoute, useHubPlugins } from "../../lib/plugin-store.js";
+import { dispatchOpenWorkstreamsRecipes } from "../../views/workstream/helpers.js";
 import { macDragRegionProps } from "../../lib/platform.js";
 import {
   isTauriDesktop,
@@ -117,6 +119,9 @@ const WorkstreamListView = lazy(() =>
 );
 const WorkstreamView = lazy(() =>
   import("../../views/WorkstreamView.js").then((m) => ({ default: m.WorkstreamView })),
+);
+const PluginCanvasHost = lazy(() =>
+  import("../PluginCanvasHost.js").then((m) => ({ default: m.PluginCanvasHost })),
 );
 
 function RouteViewSkeleton() {
@@ -354,6 +359,13 @@ export function CenterStage({
   onCloseSplitSession,
 }: CenterStageProps) {
   const centerTopBarLeftInset = 0;
+  const pluginStore = useHubPlugins(hubUrl);
+  const activePluginSurfaceTitle = useMemo(() => {
+    if (route.kind !== "plugin") return null;
+    const p = pluginStore.plugins.find((item) => item.id === route.pluginId);
+    const s = p?.surfaces.find((item) => item.id === route.surfaceId);
+    return s?.title ?? p?.name ?? route.surfaceId;
+  }, [pluginStore.plugins, route]);
   const effectiveIsPhoneViewport =
     isPhoneViewport ??
     (isMobileViewport && (typeof window === "undefined" || window.innerWidth <= 768));
@@ -784,7 +796,9 @@ export function CenterStage({
           ? `bot:${route.botId}`
           : route.kind === "project"
             ? `project:${route.projectId}`
-            : route.kind;
+            : route.kind === "plugin"
+              ? `plugin:${route.pluginId}:${route.surfaceId}`
+              : route.kind;
 
   return (
     <main
@@ -808,6 +822,7 @@ export function CenterStage({
           activeWorkstream={activeWorkstream}
           activeBot={activeBot}
           activeProject={activeProject}
+          activePluginSurfaceTitle={activePluginSurfaceTitle}
           resolvedTheme={resolvedTheme}
           wsConnected={wsConnected}
           inspectorOpen={inspectorOpen}
@@ -977,6 +992,14 @@ export function CenterStage({
               }
               onOpenSession={(sid: string) =>
                 void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onOpenPluginSurface={(pid, sid, slot) =>
+                onNavigateAndCloseDrawer({
+                  kind: "plugin",
+                  pluginId: pid,
+                  surfaceId: sid,
+                  ...(slot ? { slot } : {}),
+                })
               }
               onCreateWorkstream={() => onOpenCreateWorkstream(null)}
               onNavigateNeedsYou={() => onNavigateAndCloseDrawer({ kind: "inbox" })}
@@ -1505,6 +1528,42 @@ export function CenterStage({
           </Suspense>
         )}
 
+        {route.kind === "plugin" && (
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <PluginCanvasHost
+              key={`${route.pluginId}:${route.surfaceId}`}
+              hubUrl={hubUrl}
+              pluginId={route.pluginId}
+              surfaceId={route.surfaceId}
+              slot={route.slot}
+              isMobileViewport={isMobileViewport}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              onOpenWorkstream={(wid) =>
+                onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })
+              }
+              onOpenSession={(sid) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onNavigateWorkstreamsNative={() => onNavigateAndCloseDrawer({ kind: "workstreams" })}
+              onNavigateWorkstreamsRecipes={() => {
+                dispatchOpenWorkstreamsRecipes();
+                onNavigateAndCloseDrawer({ kind: "workstreams" });
+              }}
+              onNavigatePluginSurface={(pid, sid, slot) =>
+                onNavigateAndCloseDrawer({
+                  kind: "plugin",
+                  pluginId: pid,
+                  surfaceId: sid,
+                  ...(slot ? { slot } : {}),
+                })
+              }
+              onRefreshWorkstreams={onRefreshWorkstreams}
+              onRefreshSessions={onRefreshSessions}
+            />
+          </Suspense>
+        )}
+
         {route.kind === "settings" && (
           <Suspense fallback={<RouteViewSkeleton />}>
             <SettingsView
@@ -1530,6 +1589,14 @@ export function CenterStage({
               onCheckUpdates={onCheckUpdates}
               onOpenSession={(sid) =>
                 void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onOpenPluginSurface={(pid, sid, slot) =>
+                onNavigateAndCloseDrawer({
+                  kind: "plugin",
+                  pluginId: pid,
+                  surfaceId: sid,
+                  ...(slot ? { slot } : {}),
+                })
               }
               onKnowledgeDirtyChange={onKnowledgeDirtyChange}
               webBundleStatus={webBundleStatus}
@@ -1571,7 +1638,7 @@ export function CenterStage({
             }}
             onSelectWorkstreams={() => {
               setMobileMoreOpen(false);
-              onNavigateAndCloseDrawer({ kind: "workstreams" });
+              onNavigateAndCloseDrawer(resolveWorkstreamsNavRoute(pluginStore.plugins));
             }}
             onToggleMore={() => setMobileMoreOpen((v) => !v)}
           />

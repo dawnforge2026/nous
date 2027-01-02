@@ -193,6 +193,7 @@ vi.mock("./lib/api.js", () => ({
   defaultHubBaseUrl: apiMocks.defaultHubBaseUrl,
   deriveHubDisplayName: apiMocks.deriveHubDisplayName,
   fetchHubBootstrap: apiMocks.fetchHubBootstrap,
+  fetchPlugins: vi.fn(async () => ({ plugins: [], pluginsDir: "", generatedAt: 0 })),
   fetchSyncDelta: apiMocks.fetchSyncDelta,
   getHubApiToken: apiMocks.getHubApiToken,
   hubFetch: apiMocks.hubFetch,

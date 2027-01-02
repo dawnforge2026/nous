@@ -20,9 +20,11 @@ import {
   PanelLeftOpen,
   PanelRight,
   Plus,
+  Puzzle,
   Search,
   Server,
   Settings,
+  ShieldAlert,
   Sun,
   Tag,
   Workflow,
@@ -35,6 +37,7 @@ import {
   updateSessionApi,
   type BotSummary,
   type NodeSummary,
+  type PluginSummaryItem,
   type ProjectSummary,
   type ResolvedTheme,
   type SavedHubBookmark,
@@ -98,6 +101,12 @@ import {
   dispatchOpenWorkstreamsRecipes,
   isAutomatedRecipeWorkstream,
 } from "../../views/workstream/helpers.js";
+import {
+  getWorkstreamsTabSurfaces,
+  resolveWorkstreamsNavRoute,
+  useHubPlugins,
+} from "../../lib/plugin-store.js";
+import "../../styles/plugins-craft3.css";
 
 export type SidebarTabId = "recent" | "workstreams" | "bots" | "projects";
 
@@ -294,6 +303,8 @@ export interface CockpitSidebarProps {
   onRefreshSessions?: () => Promise<void>;
   /** Optional override for initial segmented tab (useful for deterministic rendering & tests). */
   initialTab?: SidebarTabId;
+  /** Optional deterministic plugins list override for tests. */
+  pluginsOverride?: readonly PluginSummaryItem[];
 }
 
 function CockpitSidebarInner({
@@ -357,7 +368,17 @@ function CockpitSidebarInner({
   onDisconnect,
   onRefreshSessions,
   initialTab,
+  pluginsOverride,
 }: CockpitSidebarProps) {
+  const pluginStore = useHubPlugins(hubUrl, pluginsOverride);
+  const workstreamsTabSurfaces = useMemo(
+    () => getWorkstreamsTabSurfaces(pluginStore.plugins),
+    [pluginStore.plugins],
+  );
+  const defaultWorkstreamsRoute = useMemo(
+    () => resolveWorkstreamsNavRoute(pluginStore.plugins),
+    [pluginStore.plugins],
+  );
   const [activeTab, setActiveTab] = useState<SidebarTabId>(
     () => initialTab ?? readSavedSidebarTab(),
   );
@@ -1408,7 +1429,7 @@ function CockpitSidebarInner({
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
                       style={{ height: 20, padding: "0 5px", fontSize: 10.5 }}
-                      onClick={() => onNavigate({ kind: "workstreams" })}
+                      onClick={() => onNavigate(defaultWorkstreamsRoute)}
                       title="查看全部需求总览"
                     >
                       总览
@@ -1429,6 +1450,66 @@ function CockpitSidebarInner({
 
                 {workstreamsExpanded && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    {workstreamsTabSurfaces.map((entry) => {
+                      const isSurfActive =
+                        route.kind === "plugin" &&
+                        route.pluginId === entry.plugin.id &&
+                        route.surfaceId === entry.surface.id;
+                      const topBadge = entry.isEnabled ? entry.plugin.summaryBadges[0] : undefined;
+                      return (
+                        <button
+                          key={`recent-plugin-${entry.plugin.id}:${entry.surface.id}`}
+                          type="button"
+                          className="sidebar-nav-item"
+                          data-testid={`sidebar-recent-plugin-surface-${entry.plugin.id}-${entry.surface.id}`}
+                          data-active={isSurfActive}
+                          style={{ padding: "5px 8px", fontSize: "var(--font-size-sm)" }}
+                          onClick={() =>
+                            onNavigate({
+                              kind: "plugin",
+                              pluginId: entry.plugin.id,
+                              surfaceId: entry.surface.id,
+                              slot: "workstreams.tab",
+                            })
+                          }
+                          title={`${entry.plugin.name} · ${entry.surface.title}`}
+                        >
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              minWidth: 0,
+                              overflow: "hidden",
+                            }}
+                          >
+                            {entry.isPendingApproval ? (
+                              <ShieldAlert size={12.5} color="var(--status-warn)" style={{ flexShrink: 0 }} />
+                            ) : (
+                              <Puzzle size={12.5} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                            )}
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {entry.surface.title}
+                            </span>
+                          </span>
+                          <span className="nous-sidebar-plugin-badges">
+                            {entry.isPendingApproval && (
+                              <span className="nous-ws-slot-tab-badge" data-tone="warn">
+                                待审批
+                              </span>
+                            )}
+                            {topBadge && (
+                              <span
+                                className="nous-ws-slot-tab-badge"
+                                data-tone={topBadge.tone ?? "neutral"}
+                              >
+                                {topBadge.count !== undefined ? topBadge.count : topBadge.label}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
                     {visibleActiveWorkstreams.map(renderWorkstreamItem)}
                   </div>
                 )}
@@ -1611,9 +1692,13 @@ function CockpitSidebarInner({
               <button
                 type="button"
                 className="sidebar-nav-item"
-                data-active={route.kind === "workstreams"}
+                data-testid="sidebar-workstreams-overview-btn"
+                data-active={
+                  route.kind === "workstreams" ||
+                  (route.kind === "plugin" && route.slot === "workstreams.tab")
+                }
                 style={{ flex: 1, padding: "6px 9px", fontSize: "var(--font-size-sm)" }}
-                onClick={() => onNavigate({ kind: "workstreams" })}
+                onClick={() => onNavigate(defaultWorkstreamsRoute)}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
                   <Layers size={13} />
@@ -1634,6 +1719,81 @@ function CockpitSidebarInner({
                 <Plus size={14} />
               </button>
             </div>
+
+            {workstreamsTabSurfaces.length > 0 && (
+              <div
+                className="nous-sidebar-plugin-section"
+                data-testid="sidebar-workstreams-plugin-surfaces"
+              >
+                <div className="nous-sidebar-plugin-label">自定义视图</div>
+                {workstreamsTabSurfaces.map((entry) => {
+                  const isSurfActive =
+                    route.kind === "plugin" &&
+                    route.pluginId === entry.plugin.id &&
+                    route.surfaceId === entry.surface.id;
+                  return (
+                    <button
+                      key={`ws-plugin-${entry.plugin.id}:${entry.surface.id}`}
+                      type="button"
+                      className="sidebar-nav-item"
+                      data-testid={`sidebar-plugin-surface-${entry.plugin.id}-${entry.surface.id}`}
+                      data-active={isSurfActive}
+                      style={{ padding: "6px 9px", fontSize: "var(--font-size-sm)" }}
+                      onClick={() =>
+                        onNavigate({
+                          kind: "plugin",
+                          pluginId: entry.plugin.id,
+                          surfaceId: entry.surface.id,
+                          slot: "workstreams.tab",
+                        })
+                      }
+                      title={`${entry.plugin.name} · ${entry.surface.title}`}
+                    >
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
+                          minWidth: 0,
+                          overflow: "hidden",
+                        }}
+                      >
+                        {entry.isPendingApproval ? (
+                          <ShieldAlert size={13} color="var(--status-warn)" style={{ flexShrink: 0 }} />
+                        ) : (
+                          <Puzzle size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                        )}
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {entry.surface.title}
+                        </span>
+                      </span>
+                      <span className="nous-sidebar-plugin-badges">
+                        {entry.isPendingApproval && (
+                          <span className="nous-ws-slot-tab-badge" data-tone="warn">
+                            待审批
+                          </span>
+                        )}
+                        {entry.isDisabled && (
+                          <span className="nous-ws-slot-tab-badge" data-tone="neutral">
+                            已禁用
+                          </span>
+                        )}
+                        {entry.isEnabled &&
+                          entry.plugin.summaryBadges.slice(0, 2).map((badge, idx) => (
+                            <span
+                              key={`${badge.label}-${idx}`}
+                              className="nous-ws-slot-tab-badge"
+                              data-tone={badge.tone ?? "neutral"}
+                            >
+                              {badge.count !== undefined ? badge.count : badge.label}
+                            </span>
+                          ))}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {visibleActiveWorkstreams.map(renderWorkstreamItem)}
@@ -2732,6 +2892,11 @@ export function CollapsedSidebarRail({
   onNavigate,
   onToggleInspector,
 }: CollapsedSidebarRailProps) {
+  const railPlugins = useHubPlugins(hubUrl);
+  const railWorkstreamsRoute = useMemo(
+    () => resolveWorkstreamsNavRoute(railPlugins.plugins),
+    [railPlugins.plugins],
+  );
   return (
     <div
       className="nous-collapsed-rail"
@@ -2813,9 +2978,13 @@ export function CollapsedSidebarRail({
         <button
           type="button"
           className="nous-icon-btn"
-          data-active={route.kind === "workstreams" || route.kind === "workstream"}
+          data-active={
+            route.kind === "workstreams" ||
+            route.kind === "workstream" ||
+            (route.kind === "plugin" && route.slot === "workstreams.tab")
+          }
           style={{ width: 30, height: 30, position: "relative" }}
-          onClick={() => onNavigate({ kind: "workstreams" })}
+          onClick={() => onNavigate(railWorkstreamsRoute)}
           title="需求 / Workstreams"
           aria-label="需求"
         >

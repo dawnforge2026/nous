@@ -1,5 +1,6 @@
 import {
   Palette,
+  Puzzle,
   Radio,
   Server,
   Shield,
@@ -14,6 +15,7 @@ export type SettingsSectionId =
   | "hub"
   | "channels"
   | "nodes"
+  | "plugins"
   | "invariants"
   | "advanced";
 
@@ -125,6 +127,7 @@ export const SETTINGS_NAV_SECTIONS: ReadonlyArray<{
   { id: "hub", label: "Hub 与连接", icon: Server },
   { id: "channels", label: "通道桥接 (IM Channels)", icon: Radio },
   { id: "nodes", label: "节点与桌面权限", icon: SlidersHorizontal },
+  { id: "plugins", label: "插件与扩展 (Plugins)", icon: Puzzle },
   { id: "invariants", label: "全局硬约束 (INVARIANTS.md)", icon: Shield },
   { id: "advanced", label: "高级与开发者", icon: Wrench },
 ];

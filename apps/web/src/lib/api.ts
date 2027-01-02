@@ -88,6 +88,25 @@ import type {
   ProviderFailoverEventPayload,
   ProviderFailoverMode,
   ProviderHealthEntry,
+  PluginAction,
+  PluginApproveRequest,
+  PluginApproveResponse,
+  PluginDataSource,
+  PluginKvResponse,
+  PluginListResponse,
+  PluginPermissions,
+  PluginReloadResponse,
+  PluginSnapshotResponse,
+  PluginSourceTestRequest,
+  PluginSourceTestResponse,
+  PluginStatePatchRequest,
+  PluginStatePatchResponse,
+  PluginStatus,
+  PluginSummaryBadge,
+  PluginSummaryItem,
+  PluginSurface,
+  PluginSurfaceBundleResponse,
+  PluginSurfaceSlot,
   ProviderModeSemantic,
   ProviderNativeCapabilitiesSource,
   QueuedTurnItem,
@@ -261,6 +280,25 @@ export type {
   ProviderFailoverEventPayload,
   ProviderFailoverMode,
   ProviderHealthEntry,
+  PluginAction,
+  PluginApproveRequest,
+  PluginApproveResponse,
+  PluginDataSource,
+  PluginKvResponse,
+  PluginListResponse,
+  PluginPermissions,
+  PluginReloadResponse,
+  PluginSnapshotResponse,
+  PluginSourceTestRequest,
+  PluginSourceTestResponse,
+  PluginStatePatchRequest,
+  PluginStatePatchResponse,
+  PluginStatus,
+  PluginSummaryBadge,
+  PluginSummaryItem,
+  PluginSurface,
+  PluginSurfaceBundleResponse,
+  PluginSurfaceSlot,
   ProviderModeSemantic,
   ProviderNativeCapabilitiesSource,
   QueuedTurnItem,
@@ -7850,5 +7888,231 @@ export async function promoteQueuedTurnToSteer(
     },
   );
 }
+
+// ---------- Generic Plugin System API ----------
+
+export async function fetchPlugins(
+  hubUrl: string,
+  opts?: { signal?: AbortSignal },
+): Promise<PluginListResponse> {
+  return await hubFetch<PluginListResponse>(hubUrl, "/api/v1/plugins", {
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+}
+
+export async function reloadPlugins(hubUrl: string): Promise<PluginReloadResponse> {
+  return await hubFetch<PluginReloadResponse>(hubUrl, "/api/v1/plugins/reload", {
+    method: "POST",
+  });
+}
+
+export async function approvePlugin(
+  hubUrl: string,
+  pluginId: string,
+  body: PluginApproveRequest = {},
+): Promise<PluginApproveResponse> {
+  return await hubFetch<PluginApproveResponse>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function patchPluginState(
+  hubUrl: string,
+  pluginId: string,
+  body: PluginStatePatchRequest,
+): Promise<PluginStatePatchResponse> {
+  return await hubFetch<PluginStatePatchResponse>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/state`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function fetchPluginSourceSnapshot(
+  hubUrl: string,
+  pluginId: string,
+  sourceId: string,
+  opts?: { refresh?: boolean; scopeKey?: string; signal?: AbortSignal },
+): Promise<PluginSnapshotResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.refresh) qs.set("refresh", "1");
+  if (opts?.scopeKey && opts.scopeKey.trim()) qs.set("scopeKey", opts.scopeKey.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<PluginSnapshotResponse>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/sources/${encodeURIComponent(sourceId)}${suffix}`,
+    {
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+  );
+}
+
+export async function testPluginSource(
+  hubUrl: string,
+  pluginId: string,
+  sourceId: string,
+  body: PluginSourceTestRequest = {},
+): Promise<PluginSourceTestResponse> {
+  return await hubFetch<PluginSourceTestResponse>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/sources/${encodeURIComponent(sourceId)}/test`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function fetchPluginSurfaceBundle(
+  hubUrl: string,
+  pluginId: string,
+  surfaceId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<PluginSurfaceBundleResponse> {
+  return await hubFetch<PluginSurfaceBundleResponse>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/surfaces/${encodeURIComponent(surfaceId)}/bundle`,
+    {
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+  );
+}
+
+export async function fetchPluginKv(
+  hubUrl: string,
+  pluginId: string,
+  key: string,
+): Promise<PluginKvResponse> {
+  return await hubFetch<PluginKvResponse>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/kv/${encodeURIComponent(key)}`,
+  );
+}
+
+export async function putPluginKv(
+  hubUrl: string,
+  pluginId: string,
+  key: string,
+  value: unknown,
+): Promise<PluginKvResponse> {
+  return await hubFetch<PluginKvResponse>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/kv/${encodeURIComponent(key)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ value }),
+    },
+  );
+}
+
+export async function deletePluginKv(
+  hubUrl: string,
+  pluginId: string,
+  key: string,
+): Promise<{ ok: true; deleted: boolean }> {
+  return await hubFetch<{ ok: true; deleted: boolean }>(
+    hubUrl,
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/kv/${encodeURIComponent(key)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+// ---------- Plugin L1 Host Action Helpers ----------
+
+export async function createWorkstreamApi(
+  hubUrl: string,
+  input: {
+    title: string;
+    briefMd?: string;
+    phase?: WorkstreamPhase;
+    coordinatorBotId?: string;
+    projectId?: string;
+  },
+): Promise<{ workstream: WorkstreamSummary }> {
+  return await hubFetch<{ workstream: WorkstreamSummary }>(hubUrl, "/api/v1/workstreams", {
+    method: "POST",
+    body: JSON.stringify({
+      title: input.title,
+      ...(input.briefMd !== undefined ? { briefMd: input.briefMd } : {}),
+      ...(input.phase !== undefined ? { phase: input.phase } : {}),
+      ...(input.coordinatorBotId !== undefined ? { coordinatorBotId: input.coordinatorBotId } : {}),
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    }),
+  });
+}
+
+export async function createSessionAndSendTurnApi(
+  hubUrl: string,
+  input: {
+    botId: string;
+    prompt: string;
+    workstreamId?: string;
+    title?: string;
+    ephemeralContext?: string;
+    displayPreview?: string;
+  },
+): Promise<{ session: SessionSummary; receipt: Record<string, unknown> }> {
+  const created = await hubFetch<{ session: SessionSummary }>(hubUrl, "/api/v1/sessions", {
+    method: "POST",
+    body: JSON.stringify({
+      botId: input.botId,
+      ...(input.workstreamId ? { workstreamId: input.workstreamId } : {}),
+      ...(input.title ? { title: input.title } : {}),
+    }),
+  });
+  const receipt = await hubFetch<Record<string, unknown>>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(created.session.id)}/turns`,
+    {
+      method: "POST",
+      headers: { "x-caller-id": "nous-plugin-host" },
+      body: JSON.stringify({
+        userPrompt: input.prompt,
+        ...(input.ephemeralContext ? { ephemeralContext: input.ephemeralContext } : {}),
+        ...(input.displayPreview ? { displayPreview: input.displayPreview } : {}),
+      }),
+    },
+  );
+  return { session: created.session, receipt };
+}
+
+export async function upsertLiveStateBoardApi(
+  hubUrl: string,
+  input: {
+    scope: "global" | "project" | "pack" | "bot";
+    scopeId?: string;
+    key: string;
+    summary: string;
+    content: string;
+    ttlDays?: number;
+  },
+): Promise<{ board: LiveStateBoardRecord }> {
+  return await hubFetch<{ board: LiveStateBoardRecord }>(
+    hubUrl,
+    "/api/v1/knowledge/state-boards/board",
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        scope: input.scope,
+        ...(input.scopeId ? { scopeId: input.scopeId } : {}),
+        key: input.key,
+        summary: input.summary,
+        content: input.content,
+        ...(input.ttlDays !== undefined ? { ttlDays: input.ttlDays } : {}),
+      }),
+    },
+  );
+}
+
 
 

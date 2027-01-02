@@ -22,7 +22,8 @@ export type SwitchableRoute =
   | { kind: "browser" }
   | { kind: "observatory" }
   | { kind: "settings" }
-  | { kind: "spotlight" };
+  | { kind: "spotlight" }
+  | { kind: "plugin"; pluginId: string; surfaceId: string; slot?: string };
 
 export interface HubSnapshotCacheEntry<TRoute extends SwitchableRoute = SwitchableRoute> {
   hubUrl: string;

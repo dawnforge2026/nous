@@ -72,6 +72,8 @@ pub const MAX_REMOTE_PREVIEW_FILE_BYTES: usize = 25 * 1024 * 1024; // 25 MiB
 const MAX_TRACKED_DROPPED_PATHS: usize = 256;
 pub const INLINE_VISUAL_MAX_ENTRIES: usize = 128;
 pub const INLINE_VISUAL_MAX_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+pub const PLUGIN_SURFACE_MAX_ENTRIES: usize = 64;
+pub const PLUGIN_SURFACE_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub const WEB_PREVIEW_ALLOWLIST_MAX_ORIGINS: usize = 64;
 pub const WEB_PREVIEW_WEBVIEW_LABEL: &str = "web-preview";
 pub const WEB_PREVIEW_NAV_EVENT: &str = "nous://web-preview-nav";
@@ -79,6 +81,8 @@ pub const WEB_PREVIEW_MAX_COORD: f64 = 16_384.0;
 pub const NEW_WINDOW_OPEN_RATE_LIMIT_MAX_EVENTS: usize = 5;
 pub const NEW_WINDOW_OPEN_RATE_LIMIT_WINDOW_MS: u64 = 10_000;
 pub const INLINE_VISUAL_CSP: &str =
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;";
+pub const PLUGIN_SURFACE_CSP: &str =
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;";
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 pub const DWMWA_CAPTION_COLOR: u32 = 35;
@@ -1347,6 +1351,192 @@ pub fn build_inline_visual_http_response(
     }
 }
 
+#[derive(Default)]
+struct PluginSurfaceInner {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+/// Dedicated thread-safe bounded LRU store backing the isolated `nous-plugin` custom URI scheme
+/// protocol. Kept strictly separate from `InlineVisualStore` so plugin canvases never evict chat
+/// inline visuals while enforcing the same zero-network CSP on every served HTML response.
+pub struct PluginSurfaceStore {
+    max_entries: usize,
+    inner: Mutex<PluginSurfaceInner>,
+}
+
+impl Default for PluginSurfaceStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PluginSurfaceStore {
+    pub fn new() -> Self {
+        Self::with_capacity(PLUGIN_SURFACE_MAX_ENTRIES)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(PluginSurfaceInner::default()),
+        }
+    }
+
+    pub fn register(&self, html: String) -> Result<String, String> {
+        if html.len() > PLUGIN_SURFACE_MAX_BYTES {
+            return Err(format!(
+                "Plugin surface HTML exceeds 4 MiB limit ({} bytes)",
+                html.len()
+            ));
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "PluginSurfaceStore lock poisoned".to_string())?;
+        while guard.order.len() >= self.max_entries {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        guard.entries.insert(token.clone(), html);
+        guard.order.push_back(token.clone());
+        Ok(token)
+    }
+
+    pub fn get(&self, token: &str) -> Option<String> {
+        let mut guard = self.inner.lock().ok()?;
+        let html = guard.entries.get(token)?.clone();
+        if let Some(pos) = guard.order.iter().position(|t| t == token) {
+            if let Some(existing) = guard.order.remove(pos) {
+                guard.order.push_back(existing);
+            }
+        }
+        Some(html)
+    }
+
+    pub fn contains_token(&self, token: &str) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.entries.contains_key(token))
+            .unwrap_or(false)
+    }
+
+    pub fn unregister(&self, token_or_url: &str) -> bool {
+        let Some(token) = extract_plugin_surface_token(token_or_url) else {
+            return false;
+        };
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let removed = guard.entries.remove(&token).is_some();
+        if removed {
+            if let Some(pos) = guard.order.iter().position(|t| t == &token) {
+                guard.order.remove(pos);
+            }
+        }
+        removed
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Extracts a validated plugin-surface token from either a bare UUID token, a URI path (`/<token>`),
+/// or a full `nous-plugin://localhost/<token>` / `http(s)://nous-plugin.localhost/<token>` URL.
+pub fn extract_plugin_surface_token(token_or_url: &str) -> Option<String> {
+    let trimmed = token_or_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        let valid_origin = match parsed.scheme() {
+            "nous-plugin" => parsed.host_str() == Some("localhost"),
+            "http" | "https" => parsed.host_str() == Some("nous-plugin.localhost"),
+            _ => false,
+        };
+        if !valid_origin {
+            return None;
+        }
+        parsed.path().trim_matches('/').to_string()
+    } else {
+        let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+        let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+        no_query.trim_matches('/').to_string()
+    };
+
+    if candidate.contains('/') || !is_safe_inline_visual_token(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+pub fn format_plugin_surface_url_for_os(token: &str, is_windows: bool) -> String {
+    if is_windows {
+        format!("http://nous-plugin.localhost/{}", token)
+    } else {
+        format!("nous-plugin://localhost/{}", token)
+    }
+}
+
+pub fn format_plugin_surface_url(token: &str) -> String {
+    format_plugin_surface_url_for_os(token, cfg!(target_os = "windows"))
+}
+
+pub fn build_plugin_surface_http_response(
+    store: Option<&PluginSurfaceStore>,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let method = request.method();
+    if method != tauri::http::Method::GET && method != tauri::http::Method::HEAD {
+        return tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::METHOD_NOT_ALLOWED)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store")
+            .body(b"Method Not Allowed".to_vec())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
+
+    let is_head = method == tauri::http::Method::HEAD;
+    let html_opt = extract_plugin_surface_token(request.uri().path())
+        .and_then(|token| store.and_then(|s| s.get(&token)));
+
+    if let Some(html) = html_opt {
+        let body = if is_head { Vec::new() } else { html.into_bytes() };
+        tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::OK)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Content-Security-Policy", PLUGIN_SURFACE_CSP)
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store")
+            .body(body)
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+    } else {
+        let body = if is_head {
+            Vec::new()
+        } else {
+            b"Not Found".to_vec()
+        };
+        tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::NOT_FOUND)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store")
+            .body(body)
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+    }
+}
+
 /// Converts an RGB triple into a Win32 `COLORREF` (`0x00BBGGRR`).
 pub const fn rgb_to_win32_colorref(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
@@ -2184,6 +2374,7 @@ pub struct DesktopState {
     hub_url: Mutex<String>,
     dropped_files: DroppedFileAllowlist,
     inline_visuals: InlineVisualStore,
+    plugin_surfaces: PluginSurfaceStore,
     web_preview_allowlist: WebPreviewAllowlist,
     new_window_rate_limiter: NewWindowRateLimiter,
     drag_hover_by_window: PerWindowDragHoverState,
@@ -2373,9 +2564,11 @@ fn is_internal_pseudo_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     lower == "tauri.localhost"
         || lower == "nous-visual.localhost"
+        || lower == "nous-plugin.localhost"
         || lower == "nous-app.localhost"
         || lower.ends_with(".tauri.localhost")
         || lower.ends_with(".nous-visual.localhost")
+        || lower.ends_with(".nous-plugin.localhost")
         || lower.ends_with(".nous-app.localhost")
 }
 
@@ -4077,6 +4270,18 @@ fn handle_cockpit_navigation(app: &AppHandle, url: &Url) -> bool {
         return false;
     }
     #[cfg(not(target_os = "windows"))]
+    if url.scheme() == "nous-plugin" && url.host_str() == Some("localhost") {
+        if let Some(token) = extract_plugin_surface_token(url.path()) {
+            let registered = app
+                .try_state::<DesktopState>()
+                .is_some_and(|s| s.plugin_surfaces.contains_token(&token));
+            if registered {
+                return true;
+            }
+        }
+        return false;
+    }
+    #[cfg(not(target_os = "windows"))]
     {
         let has_live_native_child = app
             .webviews()
@@ -4958,6 +5163,28 @@ fn unregister_inline_visual(
 ) -> Result<(), String> {
     ensure_trusted_cockpit_caller(caller.label(), "unregister_inline_visual")?;
     let _ = state.inline_visuals.unregister(&token_or_url);
+    Ok(())
+}
+
+#[tauri::command]
+fn register_plugin_surface(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    html: String,
+) -> Result<String, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "register_plugin_surface")?;
+    let token = state.plugin_surfaces.register(html)?;
+    Ok(format_plugin_surface_url(&token))
+}
+
+#[tauri::command]
+fn unregister_plugin_surface(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    token_or_url: String,
+) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "unregister_plugin_surface")?;
+    let _ = state.plugin_surfaces.unregister(&token_or_url);
     Ok(())
 }
 
@@ -6406,6 +6633,13 @@ pub fn run() {
                 state.as_deref().map(|s| &s.inline_visuals),
                 &request,
             )
+        })
+        .register_uri_scheme_protocol("nous-plugin", |ctx, request| {
+            let state = ctx.app_handle().try_state::<DesktopState>();
+            build_plugin_surface_http_response(
+                state.as_deref().map(|s| &s.plugin_surfaces),
+                &request,
+            )
         });
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -6442,6 +6676,7 @@ pub fn run() {
             hub_url: Mutex::new(initial_hub_url),
             dropped_files: DroppedFileAllowlist::new(),
             inline_visuals: InlineVisualStore::new(),
+            plugin_surfaces: PluginSurfaceStore::new(),
             web_preview_allowlist: WebPreviewAllowlist::new(),
             new_window_rate_limiter: NewWindowRateLimiter::new(),
             drag_hover_by_window: PerWindowDragHoverState::new(),
@@ -6501,6 +6736,8 @@ pub fn run() {
             set_window_theme_chrome,
             register_inline_visual,
             unregister_inline_visual,
+            register_plugin_surface,
+            unregister_plugin_surface,
             confirm_quit_ack,
             confirm_app_quit,
             set_window_title,
@@ -7681,6 +7918,187 @@ mod tests {
         assert!(!is_allowed_external_url("http://nous-app.localhost/"));
         assert!(!is_allowed_external_url("https://nous-app.localhost/"));
         assert!(!is_allowed_external_url("nous-app://localhost/"));
+    }
+
+    #[test]
+    fn plugin_surface_store_enforces_lru_eviction_unregister_and_size_limit() {
+        let store = PluginSurfaceStore::new();
+        assert!(store.is_empty());
+
+        // Oversized (> 4 MiB) payloads MUST be rejected cleanly
+        let huge = "x".repeat(PLUGIN_SURFACE_MAX_BYTES + 1);
+        let err = store
+            .register(huge)
+            .expect_err("payload > 4 MiB must be rejected");
+        assert!(err.contains("4 MiB"));
+        assert!(store.is_empty());
+
+        // Fill up to 64-entry cap
+        let mut tokens = Vec::with_capacity(PLUGIN_SURFACE_MAX_ENTRIES);
+        for i in 0..PLUGIN_SURFACE_MAX_ENTRIES {
+            let tok = store
+                .register(format!("<div>plugin-{}</div>", i))
+                .expect("valid plugin HTML should register");
+            tokens.push(tok);
+        }
+        assert_eq!(store.len(), PLUGIN_SURFACE_MAX_ENTRIES);
+
+        // Touch tokens[0] via lookup so it becomes MRU; tokens[1] is now the LRU victim
+        assert_eq!(
+            store.get(&tokens[0]).as_deref(),
+            Some("<div>plugin-0</div>")
+        );
+
+        let extra = store
+            .register("<div>plugin-extra</div>".to_string())
+            .expect("registering 65th entry should evict LRU");
+        assert_eq!(store.len(), PLUGIN_SURFACE_MAX_ENTRIES);
+        assert!(store.contains_token(&tokens[0]));
+        assert!(!store.contains_token(&tokens[1]));
+        assert_eq!(store.get(&tokens[1]), None);
+        assert_eq!(
+            store.get(&extra).as_deref(),
+            Some("<div>plugin-extra</div>")
+        );
+
+        // Unregister works with bare token, non-Windows scheme URL, and Windows localhost URL
+        assert!(store.unregister(&extra));
+        assert!(!store.contains_token(&extra));
+
+        let non_win_url = format_plugin_surface_url_for_os(&tokens[0], false);
+        assert_eq!(non_win_url, format!("nous-plugin://localhost/{}", tokens[0]));
+        assert!(store.unregister(&non_win_url));
+        assert!(!store.contains_token(&tokens[0]));
+
+        let win_url = format_plugin_surface_url_for_os(&tokens[2], true);
+        assert_eq!(win_url, format!("http://nous-plugin.localhost/{}", tokens[2]));
+        assert!(store.unregister(&win_url));
+        assert!(!store.contains_token(&tokens[2]));
+
+        // Path traversal / cross-scheme / invalid tokens are rejected cleanly
+        assert_eq!(extract_plugin_surface_token("/../etc/passwd"), None);
+        assert_eq!(extract_plugin_surface_token("nous-plugin://evil.example/abc"), None);
+        assert_eq!(extract_plugin_surface_token("nous-visual://localhost/abc"), None);
+        assert_eq!(extract_plugin_surface_token("http://nous-visual.localhost/abc"), None);
+        assert_eq!(extract_plugin_surface_token("http://example.com/abc"), None);
+        assert!(!store.unregister("../etc/passwd"));
+    }
+
+    #[test]
+    fn nous_plugin_protocol_response_enforces_strict_csp_nosniff_and_404() {
+        let store = PluginSurfaceStore::new();
+        let html = "<!doctype html><html><body><script>window.nous && 1</script></body></html>";
+        let token = store.register(html.to_string()).unwrap();
+
+        let get_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::GET)
+            .uri(format!("nous-plugin://localhost/{}", token))
+            .body(Vec::new())
+            .unwrap();
+        let res = build_plugin_surface_http_response(Some(&store), &get_req);
+        assert_eq!(res.status(), tauri::http::StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            res.headers()
+                .get("Content-Security-Policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(PLUGIN_SURFACE_CSP)
+        );
+        assert_eq!(
+            res.headers()
+                .get("X-Content-Type-Options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            res.headers()
+                .get("Cache-Control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(res.body().as_slice(), html.as_bytes());
+
+        // HEAD returns headers with empty body
+        let head_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::HEAD)
+            .uri(format!("nous-plugin://localhost/{}", token))
+            .body(Vec::new())
+            .unwrap();
+        let head_res = build_plugin_surface_http_response(Some(&store), &head_req);
+        assert_eq!(head_res.status(), tauri::http::StatusCode::OK);
+        assert!(head_res.body().is_empty());
+
+        // Windows-style URI path works identically
+        let win_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::GET)
+            .uri(format!("http://nous-plugin.localhost/{}", token))
+            .body(Vec::new())
+            .unwrap();
+        let win_res = build_plugin_surface_http_response(Some(&store), &win_req);
+        assert_eq!(win_res.status(), tauri::http::StatusCode::OK);
+        assert_eq!(win_res.body().as_slice(), html.as_bytes());
+
+        // Unknown token returns 404 text/plain with nosniff + no-store
+        let missing_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::GET)
+            .uri("nous-plugin://localhost/00000000-0000-0000-0000-000000000000")
+            .body(Vec::new())
+            .unwrap();
+        let missing_res = build_plugin_surface_http_response(Some(&store), &missing_req);
+        assert_eq!(missing_res.status(), tauri::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            missing_res
+                .headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            missing_res
+                .headers()
+                .get("X-Content-Type-Options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // Non-GET/HEAD method returns 405
+        let post_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::POST)
+            .uri(format!("nous-plugin://localhost/{}", token))
+            .body(Vec::new())
+            .unwrap();
+        let post_res = build_plugin_surface_http_response(Some(&store), &post_req);
+        assert_eq!(
+            post_res.status(),
+            tauri::http::StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    #[test]
+    fn rejects_nous_plugin_top_level_navigation_external_leak_and_untrusted_caller() {
+        for raw in [
+            "nous-plugin://localhost/550e8400-e29b-41d4-a716-446655440000",
+            "http://nous-plugin.localhost/550e8400-e29b-41d4-a716-446655440000",
+            "https://nous-plugin.localhost/550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert!(!is_internal_app_navigation_url_with_dev(&parsed, false));
+            assert!(!is_internal_app_navigation_url_with_dev(&parsed, true));
+            assert!(!is_internal_app_navigation_url(&parsed));
+            assert!(!is_allowed_external_url(raw));
+            assert!(validate_web_preview_child_url(raw).is_err());
+        }
+
+        // Untrusted webview callers MUST be rejected for plugin surface IPC registration
+        assert!(ensure_trusted_cockpit_caller("main", "register_plugin_surface").is_ok());
+        assert!(ensure_trusted_cockpit_caller("nous-popout-1", "register_plugin_surface").is_ok());
+        assert!(ensure_trusted_cockpit_caller("web-preview", "register_plugin_surface").is_err());
+        assert!(ensure_trusted_cockpit_caller("evil-webview", "unregister_plugin_surface").is_err());
     }
 
     #[test]

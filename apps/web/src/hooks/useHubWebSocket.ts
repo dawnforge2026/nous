@@ -50,6 +50,11 @@ import {
 } from "../components/conversation/useSessionNativeCapabilities.js";
 import { dispatchExternalDelegationUpdatedEvent } from "../components/conversation/federation-events.js";
 import { dispatchSessionQueueUpdatedEvent } from "../components/conversation/useSessionQueue.js";
+import {
+  dispatchPluginSnapshotUpdatedWsEvent,
+  dispatchPluginsUpdatedWsEvent,
+  refreshHubPlugins,
+} from "../lib/plugin-store.js";
 import type { ProviderNativeCapabilitiesSnapshot, SessionQueueState } from "../lib/api.js";
 import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
 import {
@@ -731,6 +736,7 @@ export function useHubWebSocket({
           liveStreamStore.clearAll();
           setReconnectTick((t) => t + 1);
           setCronEventTick((t) => t + 1);
+          void refreshHubPlugins(hubUrl, { force: true });
           const triggerReconnectFullRefresh = () =>
             void refreshAll(undefined, {
               checkWebBundleOnLegacyHub: true,
@@ -937,6 +943,14 @@ export function useHubWebSocket({
                 trigger: "bootstrap",
                 remoteBundleId: bundleId,
               });
+              return;
+            }
+            if (kind === "plugins_updated") {
+              dispatchPluginsUpdatedWsEvent(hubUrl, rawPayloadObj);
+              return;
+            }
+            if (kind === "plugin_snapshot_updated") {
+              dispatchPluginSnapshotUpdatedWsEvent(hubUrl, rawPayloadObj);
               return;
             }
             if (kind === "sidechat_updated") {

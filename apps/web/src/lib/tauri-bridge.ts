@@ -836,6 +836,40 @@ export async function unregisterInlineVisual(tokenOrUrl: string): Promise<void> 
 }
 
 /**
+ * Registers a zero-network sandboxed Plugin Surface HTML document in the dedicated Tauri
+ * `nous-plugin` protocol store (`nous-plugin://localhost/<token>` on macOS/Linux,
+ * `http://nous-plugin.localhost/<token>` on Windows) so plugin canvases execute under their
+ * own isolated zero-network CSP without sharing capacity with chat inline visuals.
+ * Returns `null` on standard Web browsers or if registration fails (caller falls back to `srcDoc`).
+ */
+export async function registerPluginSurface(html: string): Promise<string | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    const url = await internals.invoke<string>("register_plugin_surface", { html });
+    return typeof url === "string" && url.trim().length > 0 ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes a previously registered Plugin Surface entry from the Tauri `nous-plugin` protocol store.
+ * Accepts either the bare UUID token or the full `nous-plugin://` / `http://nous-plugin.localhost/` URL.
+ */
+export async function unregisterPluginSurface(tokenOrUrl: string): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return;
+  const trimmed = tokenOrUrl.trim();
+  if (!trimmed) return;
+  try {
+    await internals.invoke("unregister_plugin_surface", { tokenOrUrl: trimmed });
+  } catch {
+    // Ignore cleanup errors if entry was already evicted
+  }
+}
+
+/**
  * Confirms application quit after frontend unsaved-draft guards have cleared (PR-A-P0-7).
  */
 export async function confirmAppQuit(): Promise<void> {
