@@ -43,6 +43,12 @@ export function broadcastExternalDelegationUpdated(
   );
   const eventSessionId = activeParent?.id ?? record.parentSessionId;
   const derivedParent = ctx.orchestrator.getSessionWithDerivedState(eventSessionId);
+  const delegationAncestorSessionIds = [
+    ...new Set([
+      ...ctx.orchestrator.getDelegationAncestorSessionIds(eventSessionId),
+      ...ctx.orchestrator.getDelegationAncestorSessionIds(record.parentSessionId),
+    ]),
+  ];
   ctx.broadcastUi({
     scope: "durable",
     event: {
@@ -57,6 +63,7 @@ export function broadcastExternalDelegationUpdated(
         parentSessionId: record.parentSessionId,
         activeParentSessionId: eventSessionId,
         rootSessionId: record.rootSessionId,
+        delegationAncestorSessionIds,
         ...(derivedParent
           ? {
               parentDerivedState: derivedParent.derivedState,
@@ -626,7 +633,12 @@ export function registerFederationRoutes(app: Hono, ctx: HubContext): void {
     try {
       const sessionId = c.req.param("id");
       const scopeParam = c.req.query("scope")?.trim();
-      const scope = scopeParam === "root" ? "root" : "session";
+      const scope =
+        scopeParam === "root"
+          ? "root"
+          : scopeParam === "subtree"
+            ? "subtree"
+            : "session";
       const externalDelegations = ctx.orchestrator.listExternalDelegationsForSession(sessionId, {
         scope,
       });

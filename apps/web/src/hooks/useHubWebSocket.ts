@@ -829,6 +829,7 @@ export function useHubWebSocket({
                 parentActiveSidechatsCount?: number;
                 edgeKind?: string;
                 activeParentSessionId?: string;
+                delegationAncestorSessionIds?: string[];
                 parentDerivedState?: SessionDerivedState;
                 parentActiveDelegationsCount?: number;
                 parentActiveDelegationTargets?: string[];
@@ -1225,6 +1226,11 @@ export function useHubWebSocket({
             if (kind === "external_delegation_updated") {
               const p = parsed.event?.payload;
               const targetParentId = p?.activeParentSessionId || sid;
+              const delegationAncestorSessionIds = Array.isArray(p?.delegationAncestorSessionIds)
+                ? p.delegationAncestorSessionIds.filter(
+                    (id): id is string => typeof id === "string" && id.trim().length > 0,
+                  )
+                : undefined;
               dispatchExternalDelegationUpdatedEvent({
                 ...(typeof p?.action === "string" ? { action: p.action } : {}),
                 ...(p?.delegation ? { delegation: p.delegation } : {}),
@@ -1246,6 +1252,7 @@ export function useHubWebSocket({
                     : p?.delegation?.rootSessionId
                       ? { rootSessionId: p.delegation.rootSessionId }
                       : {}),
+                ...(delegationAncestorSessionIds ? { delegationAncestorSessionIds } : {}),
                 ...(p?.workstreamId !== undefined
                   ? { workstreamId: p.workstreamId }
                   : parsed.event?.workstreamId !== undefined
