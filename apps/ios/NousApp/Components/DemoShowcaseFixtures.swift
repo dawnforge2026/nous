@@ -33,6 +33,7 @@ struct DebugLaunchConfig {
     let isShowcaseEnabled: Bool
     let route: ShowcaseRoute
     let forcedTheme: ColorScheme?
+    let enableClipboardCatchInShowcase: Bool
 
     var modalRoute: String? {
         switch route {
@@ -63,7 +64,14 @@ struct DebugLaunchConfig {
             }
         }
 
-        return DebugLaunchConfig(isShowcaseEnabled: enabled, route: route, forcedTheme: theme)
+        let enableClipboardCatchInShowcase = arguments.contains("-nous-enable-clipboard-catch")
+
+        return DebugLaunchConfig(
+            isShowcaseEnabled: enabled,
+            route: route,
+            forcedTheme: theme,
+            enableClipboardCatchInShowcase: enableClipboardCatchInShowcase
+        )
     }
 }
 

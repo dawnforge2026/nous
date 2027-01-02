@@ -299,7 +299,15 @@ private struct NousShareComposerView: View {
                 }
             }
             .task {
-                let extracted = await Self.extractItems(from: extensionContext)
+                let snapshots: [ShareExtensionInputItemSnapshot] = ((extensionContext?.inputItems as? [NSExtensionItem]) ?? []).map { item in
+                    let attrText = item.attributedContentText?.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let providers = (item.attachments ?? []).map { SendableShareItemProviderBox(provider: $0) }
+                    return ShareExtensionInputItemSnapshot(
+                        attributedText: (attrText?.isEmpty == false) ? attrText : nil,
+                        providers: providers
+                    )
+                }
+                let extracted = await ShareExtensionItemLoader.extractItems(from: snapshots)
                 payload = extracted
                 normalizedPost = SharedPostNormalizer.normalize(
                     rawURL: extracted.sharedUrl,
@@ -340,12 +348,23 @@ private struct NousShareComposerView: View {
         onOpenURL(deepLink)
         onComplete()
     }
+}
 
-    private static func extractItems(from context: NSExtensionContext?) async -> ExtractedSharePayload {
+private struct SendableShareItemProviderBox: @unchecked Sendable {
+    let provider: NSItemProvider
+}
+
+private struct ShareExtensionInputItemSnapshot: Sendable {
+    let attributedText: String?
+    let providers: [SendableShareItemProviderBox]
+}
+
+/// Executes outside `@MainActor` isolation because `NSItemProvider.loadItem(forTypeIdentifier:options:completionHandler:)`
+/// invokes its Objective-C completion handler on a background XPC dispatch queue. Keeping these helpers inside
+/// `@MainActor`-isolated `NousShareComposerView` causes Swift 6 to emit `_swift_task_checkIsolatedSwift` and trap.
+private enum ShareExtensionItemLoader {
+    nonisolated static func extractItems(from inputItems: [ShareExtensionInputItemSnapshot]) async -> ExtractedSharePayload {
         var result = ExtractedSharePayload()
-        guard let inputItems = context?.inputItems as? [NSExtensionItem] else {
-            return result
-        }
 
         var imageCount = 0
         var fileCount = 0
@@ -353,14 +372,13 @@ private struct NousShareComposerView: View {
         let maxFiles = 3
 
         for item in inputItems {
-            if let attrText = item.attributedContentText?.string.trimmingCharacters(in: .whitespacesAndNewlines),
-               !attrText.isEmpty, result.sharedText == nil {
+            if let attrText = item.attributedText, !attrText.isEmpty, result.sharedText == nil {
                 result.sharedText = attrText
             }
-            guard let attachments = item.attachments else { continue }
-            for provider in attachments {
+            for box in item.providers {
+                let provider = box.provider
                 if result.sharedUrl == nil && provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-                    if let url = await loadURL(from: provider) {
+                    if let url = await loadURL(from: box) {
                         if url.isFileURL {
                             if fileCount < maxFiles,
                                let filePayload = loadFileAttachment(from: url, index: fileCount + 1) {
@@ -373,12 +391,12 @@ private struct NousShareComposerView: View {
                     }
                 }
                 if result.sharedText == nil && provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-                    if let text = await loadText(from: provider) {
+                    if let text = await loadText(from: box) {
                         result.sharedText = text
                     }
                 }
                 if imageCount < maxImages && provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                    if let imageBytes = await loadDownsampledImageData(from: provider) {
+                    if let imageBytes = await loadDownsampledImageData(from: box) {
                         imageCount += 1
                         result.attachments.append(NousSharedAttachmentPayload(
                             data: imageBytes,
@@ -389,14 +407,14 @@ private struct NousShareComposerView: View {
                     continue
                 }
                 if fileCount < maxFiles && provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {
-                    if let filePayload = await loadFileFromProvider(provider, typeIdentifier: UTType.pdf.identifier, defaultMime: "application/pdf", defaultExt: "pdf", index: fileCount + 1) {
+                    if let filePayload = await loadFileFromProvider(box, typeIdentifier: UTType.pdf.identifier, defaultMime: "application/pdf", defaultExt: "pdf", index: fileCount + 1) {
                         result.attachments.append(filePayload)
                         fileCount += 1
                     }
                     continue
                 }
                 if fileCount < maxFiles && provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                    if let fileURL = await loadURL(from: provider, typeIdentifier: UTType.fileURL.identifier),
+                    if let fileURL = await loadURL(from: box, typeIdentifier: UTType.fileURL.identifier),
                        fileURL.isFileURL,
                        let filePayload = loadFileAttachment(from: fileURL, index: fileCount + 1) {
                         result.attachments.append(filePayload)
@@ -408,9 +426,12 @@ private struct NousShareComposerView: View {
         return result
     }
 
-    private static func loadURL(from provider: NSItemProvider, typeIdentifier: String = UTType.url.identifier) async -> URL? {
+    nonisolated private static func loadURL(
+        from box: SendableShareItemProviderBox,
+        typeIdentifier: String = UTType.url.identifier
+    ) async -> URL? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
+            box.provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
                 if let url = item as? URL {
                     continuation.resume(returning: url)
                 } else if let str = item as? String, let url = URL(string: str) {
@@ -422,9 +443,9 @@ private struct NousShareComposerView: View {
         }
     }
 
-    private static func loadText(from provider: NSItemProvider) async -> String? {
+    nonisolated private static func loadText(from box: SendableShareItemProviderBox) async -> String? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+            box.provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
                 if let str = item as? String {
                     continuation.resume(returning: str)
                 } else if let attr = item as? NSAttributedString {
@@ -436,15 +457,15 @@ private struct NousShareComposerView: View {
         }
     }
 
-    private static func loadFileFromProvider(
-        _ provider: NSItemProvider,
+    nonisolated private static func loadFileFromProvider(
+        _ box: SendableShareItemProviderBox,
         typeIdentifier: String,
         defaultMime: String,
         defaultExt: String,
         index: Int
     ) async -> NousSharedAttachmentPayload? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
+            box.provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
                 let maxFileBytes = 12 * 1024 * 1024
                 if let url = item as? URL,
                    let data = try? Data(contentsOf: url),
@@ -468,7 +489,7 @@ private struct NousShareComposerView: View {
         }
     }
 
-    private static func loadFileAttachment(from url: URL, index: Int) -> NousSharedAttachmentPayload? {
+    nonisolated private static func loadFileAttachment(from url: URL, index: Int) -> NousSharedAttachmentPayload? {
         let maxFileBytes = 12 * 1024 * 1024
         let ext = url.pathExtension.lowercased()
         let mime: String
@@ -485,9 +506,9 @@ private struct NousShareComposerView: View {
         return NousSharedAttachmentPayload(data: data, filename: filename, mimeType: mime)
     }
 
-    private static func loadDownsampledImageData(from provider: NSItemProvider) async -> Data? {
+    nonisolated private static func loadDownsampledImageData(from box: SendableShareItemProviderBox) async -> Data? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
+            box.provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
                 let rawData: Data?
                 if let url = item as? URL {
                     // Use CGImageSourceCreateWithURL directly to avoid decoding full multi-MB images into RAM.
@@ -518,7 +539,7 @@ private struct NousShareComposerView: View {
         }
     }
 
-    private static func downsampleImageSource(_ source: CGImageSource, maxPixelSize: Int) -> Data? {
+    nonisolated private static func downsampleImageSource(_ source: CGImageSource, maxPixelSize: Int) -> Data? {
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,

@@ -1787,4 +1787,38 @@ final class NousAppUITests: XCTestCase {
             "Save as Default toggle must exist"
         )
     }
+
+    // MARK: - Swift 6 Non-MainActor Clipboard Detection Regression Test
+
+    func testClipboardProbableURLDetectionDoesNotTrapUnderSwift6() {
+        UIPasteboard.general.string = "https://example.com/swift6-clipboard-regression-check"
+        defer { UIPasteboard.general.items = [] }
+
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-nous-showcase",
+            "-nous-disable-animations",
+            "-nous-route", "sessions",
+            "-nous-enable-clipboard-catch",
+            "-nous-theme", "light",
+            "-nous-locale", "en",
+        ]
+        app.launch()
+
+        // Must stay alive (no SIGTRAP / _dispatch_assert_queue_fail on com.apple.UIKit.pasteboard.completion-queue)
+        let catchPill = app.descendants(matching: .any)["clipboard-smart-catch-pill"]
+        XCTAssertTrue(
+            ensureExists(catchPill, timeout: 8),
+            "UIPasteboard.detectPatterns completion must run off @MainActor without trapping and show the Clipboard Smart-Catch Pill"
+        )
+        XCTAssertEqual(app.state, .runningForeground, "App must remain running in foreground after clipboard pattern detection")
+
+        let dismissButton = app.buttons["clipboard-smart-catch-dismiss-button"]
+        XCTAssertTrue(ensureExists(dismissButton, timeout: 3), "Clipboard Smart-Catch Pill must expose Dismiss button")
+        dismissButton.tap()
+        XCTAssertTrue(
+            catchPill.waitForNonExistence(timeout: 4),
+            "Dismissing Clipboard Smart-Catch Pill must hide the floating pill"
+        )
+    }
 }
