@@ -110,6 +110,7 @@ import {
   type WarmAcpClientRouter,
   type WarmAcpHandle,
 } from "./acp-warm-pool.js";
+import { buildPromptContentBlocks } from "./artifact-prompt.js";
 export {
   resolveRunnableProviderCommand,
   type ResolveRunnableCommandOptions,
@@ -146,6 +147,10 @@ export interface AcpServerLaunchConfig {
   sandboxAllowMachLookup?: string[];
   /** Optional extra read-only workspace directories mounted via `--add-dir` for AGY ACP sandboxes. */
   additionalReadDirs?: string[];
+  /** Optional isolated local directory where non-inline-image artifacts are materialized for this provider. */
+  artifactCacheDir?: string;
+  /** Optional explicit override for provider-native local video reading capability (defaults to `true` for `agy-acp`). */
+  supportsNativeVideoRead?: boolean;
   /** Optional provider-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy?: AcpPermissionPolicy;
   /**
@@ -210,6 +215,8 @@ export interface AcpApprovalPrompt {
 
 export interface AcpRunTurnOptions {
   runId?: string;
+  /** Optional Hub session ID used to scope materialized local artifact cache subdirectories. */
+  sessionId?: string;
   cwd: string;
   prompt: string;
   systemPrompt?: string;
@@ -232,6 +239,10 @@ export interface AcpRunTurnOptions {
   acpPermissionPolicy?: AcpPermissionPolicy;
   /** Optional extra read-only workspace directories mounted via `--add-dir` for AGY ACP sandboxes. */
   additionalReadDirs?: string[];
+  /** Optional isolated local directory where non-inline-image artifacts are materialized for this provider. */
+  artifactCacheDir?: string;
+  /** Optional explicit override for provider-native local video reading capability (defaults to `true` for `agy-acp`). */
+  supportsNativeVideoRead?: boolean;
   artifacts?: ArtifactRef[];
   sandbox?: SandboxSpec | null;
   mcpServers?: McpServerConfig[];
@@ -467,8 +478,6 @@ const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   supportsMcpOverAcp: false,
   supportsNativeFork: false,
 };
-
-const MAX_INLINE_IMAGE_ARTIFACT_BYTES = 10 * 1024 * 1024;
 
 export function resolveFinalTurnTextAndNarration(params: {
   preToolSegments: readonly string[];
@@ -4240,62 +4249,6 @@ export function extractPlanUpdateFromToolCall(tool: {
 }
 
 /**
- * Builds ACP `ContentBlock[]` for `session/prompt`, converting image artifacts into native
- * ACP `image` blocks when the agent advertises `promptCapabilities.image` (fetching over the
- * signed Hub `downloadUrl` with SHA-256 verification), and falling back to standard ACP
- * `resource_link` blocks for non-image files or non-image-capable agents.
- */
-async function buildPromptContentBlocks(
-  textBlocks: string | readonly string[],
-  artifacts: ArtifactRef[] | undefined,
-  supportsImagePrompt: boolean,
-): Promise<acp.ContentBlock[]> {
-  const texts = typeof textBlocks === "string" ? [textBlocks] : [...textBlocks];
-  const blocks: acp.ContentBlock[] = texts.map((text) => ({ type: "text", text }));
-  if (!artifacts || artifacts.length === 0) return blocks;
-
-  for (const art of artifacts) {
-    const isImage = art.mime.toLowerCase().startsWith("image/");
-    if (
-      supportsImagePrompt &&
-      isImage &&
-      art.downloadUrl &&
-      art.byteSize <= MAX_INLINE_IMAGE_ARTIFACT_BYTES
-    ) {
-      try {
-        const res = await fetch(art.downloadUrl, { signal: AbortSignal.timeout(15_000) });
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          const actualSha = createHash("sha256").update(buf).digest("hex");
-          if (!art.sha256 || actualSha === art.sha256) {
-            blocks.push({
-              type: "image",
-              data: buf.toString("base64"),
-              mimeType: art.mime,
-              uri: art.downloadUrl,
-            });
-            continue;
-          }
-        }
-      } catch {
-        // Fall back gracefully to resource_link so transient fetch failures never abort the turn
-      }
-    }
-
-    if (art.downloadUrl) {
-      blocks.push({
-        type: "resource_link",
-        uri: art.downloadUrl,
-        name: art.filename ?? art.artifactId,
-        mimeType: art.mime,
-      });
-    }
-  }
-
-  return blocks;
-}
-
-/**
  * Unified ACP-First Provider Adapter (`@agentclientprotocol/sdk@2.15.0`).
  * Drives `agy acp`, `codex-acp`, `claude-agent-acp`, and any standards-compliant ACP server.
  *
@@ -6511,6 +6464,16 @@ export class AcpProviderAdapter {
           promptTextBlocks,
           opts.artifacts,
           activeEntry.supportsImagePrompt,
+          {
+            providerId: this.config.id,
+            providerFamily: resolveProviderFamily(this.config),
+            command: this.config.command,
+            supportsNativeVideoRead:
+              opts.supportsNativeVideoRead ?? this.config.supportsNativeVideoRead,
+            sessionId: opts.sessionId ?? sessionId,
+            artifactCacheDir: opts.artifactCacheDir ?? this.config.artifactCacheDir,
+            signal: opts.signal,
+          },
         );
         const roundUsages: AcpUsageMetrics[] = [];
         let sentinelRetryCount = 0;

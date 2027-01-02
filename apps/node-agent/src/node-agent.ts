@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { cpus, freemem, homedir, loadavg, totalmem } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import WebSocket from "ws";
@@ -36,6 +36,9 @@ import {
   BrowserBridge,
   currentArch,
   currentPlatform,
+  DEFAULT_ARTIFACT_CACHE_GC_INTERVAL_MS,
+  DEFAULT_ARTIFACT_CACHE_MAX_BYTES,
+  DEFAULT_ARTIFACT_CACHE_TTL_MS,
   DesktopCuaBridge,
   DesktopCuaError,
   detectOsSandboxKind,
@@ -52,7 +55,10 @@ import {
   probeBrowserCapabilities,
   probeLocalCliVersions,
   probeNodeProviderQuota,
+  pruneArtifactCache,
+  redactArtifactUrl,
   redactBrowserText,
+  resolveDefaultArtifactCacheDir,
   runDoctor,
   runLocalCliUpdate,
   syncManifestDependencies,
@@ -65,6 +71,7 @@ import {
   type ProbeLocalCliVersionsOptions,
   type ProbeNodeProviderQuotaOptions,
   type ProviderQuotaExecutionConfig,
+  type PruneArtifactCacheResult,
   type RunLocalCliUpdateOptions,
   type SandboxSpec,
 } from "@nous/node-runtimes";
@@ -309,6 +316,14 @@ export interface NodeAgentOptions {
   mcpSchemaGcIntervalMs?: number;
   /** TTL (ms) before an inactive session-scoped `nous-hub_<hex>` MCP schema directory is pruned (default 24h). */
   mcpSchemaGcTtlMs?: number;
+  /** Optional isolated directory for materialized non-inline-image artifacts (defaults to `<profileRootDir>/cache/artifacts` or `<tmpdir>/nous-artifact-cache`). */
+  artifactCacheDir?: string;
+  /** Periodic interval (ms) for bounded TTL + size-cap artifact cache GC (default 1h; 0 disables periodic timer). */
+  artifactCacheGcIntervalMs?: number;
+  /** TTL (ms) before cached materialized artifacts are evicted (default 24h). */
+  artifactCacheGcTtlMs?: number;
+  /** Maximum total byte budget retained in the local artifact cache before oldest-first eviction (default 1 GiB). */
+  artifactCacheMaxBytes?: number;
 }
 
 export const DEFAULT_PROVIDER_PROBE_TIMEOUT_MS = 30_000;
@@ -415,6 +430,8 @@ export function buildTurnSandboxSpec(opts: {
   providerAllowMachLookup?: string[];
   mcpServers?: readonly McpServerConfig[];
   additionalReadDirs?: string[];
+  /** Node-side isolated artifact cache root mounted read-only in OS sandboxes (NEVER passed to `agy acp --add-dir`). */
+  artifactCacheDir?: string;
   profileRootDir?: string;
   nodeSandbox?: NodeSandboxAllowlistOptions;
 }): SandboxSpec {
@@ -435,6 +452,7 @@ export function buildTurnSandboxSpec(opts: {
         ...(opts.providerAllowReadDirs ?? []),
         ...(opts.providerAllowWriteDirs ?? []),
         ...(opts.additionalReadDirs ?? []),
+        ...(opts.artifactCacheDir?.trim() ? [opts.artifactCacheDir.trim()] : []),
       ]
         .map((d) => d.trim())
         .filter(Boolean),
@@ -747,6 +765,11 @@ export class NodeAgent {
   private readonly mcpSchemaGcIntervalMs: number;
   private readonly mcpSchemaGcTtlMs: number;
   private mcpSchemaGcTimer: NodeJS.Timeout | null = null;
+  private readonly artifactCacheDir: string;
+  private readonly artifactCacheGcIntervalMs: number;
+  private readonly artifactCacheGcTtlMs: number;
+  private readonly artifactCacheMaxBytes: number;
+  private artifactCacheGcTimer: NodeJS.Timeout | null = null;
   private pendingHandoverTakeover: boolean;
   private drainingForHandover = false;
   private handoverDrainCompleting = false;
@@ -823,6 +846,27 @@ export class NodeAgent {
       opts.mcpSchemaGcTtlMs >= 0
         ? Math.trunc(opts.mcpSchemaGcTtlMs)
         : DEFAULT_MCP_SCHEMA_GC_TTL_MS;
+    this.artifactCacheDir = resolve(
+      opts.artifactCacheDir?.trim() || resolveDefaultArtifactCacheDir(opts.profileRootDir),
+    );
+    this.artifactCacheGcIntervalMs =
+      typeof opts.artifactCacheGcIntervalMs === "number" &&
+      Number.isFinite(opts.artifactCacheGcIntervalMs) &&
+      opts.artifactCacheGcIntervalMs >= 0
+        ? Math.trunc(opts.artifactCacheGcIntervalMs)
+        : DEFAULT_ARTIFACT_CACHE_GC_INTERVAL_MS;
+    this.artifactCacheGcTtlMs =
+      typeof opts.artifactCacheGcTtlMs === "number" &&
+      Number.isFinite(opts.artifactCacheGcTtlMs) &&
+      opts.artifactCacheGcTtlMs >= 0
+        ? Math.trunc(opts.artifactCacheGcTtlMs)
+        : DEFAULT_ARTIFACT_CACHE_TTL_MS;
+    this.artifactCacheMaxBytes =
+      typeof opts.artifactCacheMaxBytes === "number" &&
+      Number.isFinite(opts.artifactCacheMaxBytes) &&
+      opts.artifactCacheMaxBytes >= 0
+        ? Math.trunc(opts.artifactCacheMaxBytes)
+        : DEFAULT_ARTIFACT_CACHE_MAX_BYTES;
     this.cliVersionsOptions = opts.cliVersionsOptions;
     this.cliUpdateOptions = opts.cliUpdateOptions;
     this.providerQuotaOptions = opts.providerQuotaOptions;
@@ -1486,12 +1530,67 @@ export class NodeAgent {
     }
   }
 
+  public get artifactCachePath(): string {
+    return this.artifactCacheDir;
+  }
+
+  public pruneArtifactCache(opts?: {
+    ttlMs?: number;
+    maxTotalBytes?: number;
+    nowMs?: number;
+    logger?: (message: string) => void;
+  }): PruneArtifactCacheResult {
+    return pruneArtifactCache({
+      cacheRoot: this.artifactCacheDir,
+      ttlMs: opts?.ttlMs ?? this.artifactCacheGcTtlMs,
+      maxTotalBytes: opts?.maxTotalBytes ?? this.artifactCacheMaxBytes,
+      nowMs: opts?.nowMs,
+      logger: opts?.logger,
+    });
+  }
+
+  private runArtifactCacheGcSafe(): void {
+    try {
+      this.pruneArtifactCache();
+    } catch {
+      // Best-effort GC must never disrupt startup, periodic ticks, or provider turns.
+    }
+  }
+
+  private startArtifactCacheGc(): void {
+    try {
+      mkdirSync(this.artifactCacheDir, { recursive: true, mode: 0o700 });
+    } catch {
+      // Best-effort cache dir pre-creation so OS sandbox read mounts succeed immediately
+    }
+    this.runArtifactCacheGcSafe();
+    if (this.artifactCacheGcTimer) {
+      clearInterval(this.artifactCacheGcTimer);
+      this.artifactCacheGcTimer = null;
+    }
+    if (this.artifactCacheGcIntervalMs > 0) {
+      this.artifactCacheGcTimer = setInterval(() => {
+        if (this.stopped) return;
+        this.runArtifactCacheGcSafe();
+      }, this.artifactCacheGcIntervalMs);
+      this.artifactCacheGcTimer.unref?.();
+    }
+  }
+
+  private stopArtifactCacheGc(): void {
+    if (this.artifactCacheGcTimer) {
+      clearInterval(this.artifactCacheGcTimer);
+      this.artifactCacheGcTimer = null;
+    }
+  }
+
   public async start(waitForConnectedMs = 10_000): Promise<void> {
     this.stopped = false;
     if (this.shutdownAbort.signal.aborted) {
       this.shutdownAbort = new AbortController();
     }
     this.startMcpSchemaGc();
+    this.startArtifactCacheGc();
     this.browser.startIdleReaper();
     this.connectSocket();
     await this.waitUntilConnected(waitForConnectedMs);
@@ -1689,6 +1788,7 @@ export class NodeAgent {
     }
     this.stopHeartbeatAndPing();
     this.stopMcpSchemaGc();
+    this.stopArtifactCacheGc();
     this.herdrStatusWatcher?.stop();
     this.unsubscribeInteractivePtyStatus();
     this.browser.stopIdleReaper();
@@ -2584,6 +2684,7 @@ export class NodeAgent {
                 providerAllowMachLookup: adapter.sandboxAllowMachLookup,
                 mcpServers: mergedMcpServers,
                 additionalReadDirs: parsed.additionalReadDirs,
+                artifactCacheDir: this.artifactCacheDir,
                 profileRootDir: this.profileRootDir,
                 nodeSandbox: this.sandboxPolicy,
               })
@@ -2897,6 +2998,8 @@ export class NodeAgent {
           runState.completion = (async () => {
             const turnResult = await adapter.runTurn({
               runId: parsed.runId,
+              sessionId: parsed.sessionId,
+              artifactCacheDir: this.artifactCacheDir,
               cwd: parsed.cwd,
               prompt: parsed.userPrompt,
               systemPrompt: parsed.systemPrompt,
@@ -3216,7 +3319,7 @@ export class NodeAgent {
               ? `${parsed.text}\n\n${parsed.artifacts
                   .map(
                     (a) =>
-                      `[Attached artifact: ${a.filename ?? a.artifactId} (${a.mime}${a.downloadUrl ? `, url=${a.downloadUrl}` : ""})]`,
+                      `[Attached artifact: ${a.filename ?? a.artifactId} (${a.mime}${a.downloadUrl ? `, url=${redactArtifactUrl(a.downloadUrl)}` : ""})]`,
                   )
                   .join("\n")}`
               : parsed.text;
@@ -3334,6 +3437,7 @@ export class NodeAgent {
                   providerAllowMachLookup: adapter.sandboxAllowMachLookup,
                   mcpServers: mergedMcpServers,
                   additionalReadDirs: effectiveAdditionalReadDirs,
+                  artifactCacheDir: this.artifactCacheDir,
                   profileRootDir: this.profileRootDir,
                   nodeSandbox: this.sandboxPolicy,
                 })

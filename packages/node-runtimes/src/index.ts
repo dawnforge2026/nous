@@ -27,6 +27,8 @@ export * from "./mobile-cua-flow-compiler.js";
 export * from "./mobile-cua-flow-runner.js";
 export * from "./mobile-cua.js";
 export * from "./visual-grounding.js";
+export * from "./artifact-cache.js";
+export * from "./video-understanding.js";
 export * from "./doctor.js";
 export * from "./cli-versions.js";
 export * from "./provider-quota.js";
