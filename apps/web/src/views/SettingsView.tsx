@@ -67,6 +67,7 @@ import {
   ChannelsSettingsSection,
   NodesSettingsSection,
 } from "./settings/ChannelsAndNodesSettingsSection.js";
+import { PluginsSettingsSection } from "./settings/PluginsSettingsSection.js";
 import {
   AdvancedSettingsSection,
   InvariantsSettingsSection,
@@ -110,6 +111,7 @@ export interface SettingsViewProps {
   onDisconnect: () => Promise<void>;
   onCheckUpdates: () => void;
   onOpenSession?: (sessionId: string) => void;
+  onOpenPluginSurface?: (pluginId: string, surfaceId: string, slot?: string) => void;
   onKnowledgeDirtyChange?: (dirty: boolean) => void;
   webBundleStatus?: WebBundleStatus | null;
   onWebBundleStatusChange?: (status: WebBundleStatus | null) => void;
@@ -144,6 +146,7 @@ export function SettingsView({
   onDisconnect,
   onCheckUpdates,
   onOpenSession,
+  onOpenPluginSurface,
   onKnowledgeDirtyChange,
   webBundleStatus: webBundleStatusProp,
   onWebBundleStatusChange,
@@ -639,6 +642,13 @@ export function SettingsView({
               diagnosticsBusy={diagnosticsBusy}
               onRefreshNodes={onRefreshNodes}
               onCopyDesktopDiagnostics={handleCopyDesktopDiagnostics}
+            />
+          )}
+
+          {activeSection === "plugins" && (
+            <PluginsSettingsSection
+              hubUrl={hubUrl}
+              onOpenPluginSurface={onOpenPluginSurface}
             />
           )}
 

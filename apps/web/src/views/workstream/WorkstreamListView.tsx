@@ -51,7 +51,10 @@ import {
 import { extractWorkstreamAnchors, type ExtractedWorkstreamAnchors } from "./anchor-extractor.js";
 import { WorkstreamAnchorChips } from "./WorkstreamAnchorStrip.js";
 import { WorkstreamQuickPeekDrawer } from "./WorkstreamQuickPeekDrawer.js";
+import { WorkstreamsSlotSwitcher } from "./WorkstreamsSlotSwitcher.js";
 import { WorkflowRecipesPanel } from "../../components/WorkflowRecipesPanel.js";
+import { getWorkstreamsTabSurfaces, useHubPlugins } from "../../lib/plugin-store.js";
+import type { PluginSummaryItem } from "../../lib/api.js";
 
 export { stripLeadingDuplicateHeading } from "./helpers.js";
 
@@ -67,6 +70,8 @@ export interface WorkstreamListViewProps {
   isMacOverlay?: boolean;
   onOpenWorkstream: (workstreamId: string) => void;
   onOpenSession?: (sessionId: string) => void;
+  onOpenPluginSurface?: (pluginId: string, surfaceId: string, slot?: string) => void;
+  pluginsOverride?: readonly PluginSummaryItem[];
   onCreateWorkstream?: () => void;
   onNavigateNeedsYou?: () => void;
   onRefresh?: () => void;
@@ -111,6 +116,8 @@ export const WorkstreamListView = memo(function WorkstreamListView({
   isMacOverlay = false,
   onOpenWorkstream,
   onOpenSession,
+  onOpenPluginSurface,
+  pluginsOverride,
   onCreateWorkstream,
   onNavigateNeedsYou,
   onRefresh,
@@ -189,6 +196,11 @@ export const WorkstreamListView = memo(function WorkstreamListView({
 
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
+  const pluginStore = useHubPlugins(hubUrl, pluginsOverride);
+  const workstreamsTabSurfaces = useMemo(
+    () => getWorkstreamsTabSurfaces(pluginStore.plugins),
+    [pluginStore.plugins],
+  );
 
   const automatedRecipeCount = useMemo(
     () => workstreams.filter((ws) => isAutomatedRecipeWorkstream(ws)).length,
@@ -738,6 +750,17 @@ export const WorkstreamListView = memo(function WorkstreamListView({
           )}
         </div>
       </header>
+
+      {/* Workstreams Slot Switcher (Native Board / Recipes / Discovered workstreams.tab Plugin Canvases) */}
+      {workstreamsTabSurfaces.length > 0 && onOpenPluginSurface && (
+        <WorkstreamsSlotSwitcher
+          activeView={showRecipes ? "recipes" : "native"}
+          surfaces={workstreamsTabSurfaces}
+          onSelectNative={() => setShowRecipes(false)}
+          onSelectRecipes={hubUrl ? () => setShowRecipes(true) : undefined}
+          onSelectPluginSurface={(pid, sid) => onOpenPluginSurface(pid, sid, "workstreams.tab")}
+        />
+      )}
 
       {/* Mobile-only compact meta strip for secondary counts & pending approvals (<= 640px) */}
       <div className="nous-mobile-meta-strip">

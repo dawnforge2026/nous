@@ -5,6 +5,7 @@ import {
   configureTurnBookmarksHub,
   syncTurnBookmarksFromHub,
 } from "../lib/turn-bookmarks.js";
+import { clearHubPluginsStore, refreshHubPlugins } from "../lib/plugin-store.js";
 import {
   authenticateHubSession,
   defaultHubBaseUrl,
@@ -1622,13 +1623,15 @@ export function useHubConnection({
     await logoutHubSession(activeUrl);
   }
 
-  // Sync server-backed turn bookmarks with Hub on connect (seamless 1-time localStorage migration & 404 fallback)
+  // Sync server-backed turn bookmarks & discovered plugins with Hub on connect
   useEffect(() => {
     if (connState === "connected" && hubUrl) {
       configureTurnBookmarksHub(hubUrl);
       void syncTurnBookmarksFromHub(hubUrl);
+      void refreshHubPlugins(hubUrl);
     } else {
       configureTurnBookmarksHub(null);
+      clearHubPluginsStore();
     }
   }, [connState, hubUrl]);
 

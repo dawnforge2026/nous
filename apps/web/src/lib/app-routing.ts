@@ -15,7 +15,8 @@ export type MainRoute =
   | ({ kind: "browser" } & BrowserTakeoverRouteParams)
   | { kind: "observatory" }
   | { kind: "settings" }
-  | { kind: "spotlight" };
+  | { kind: "spotlight" }
+  | { kind: "plugin"; pluginId: string; surfaceId: string; slot?: string };
 
 export type Route = MainRoute;
 
@@ -73,6 +74,10 @@ export function routeToHash(route: MainRoute): string {
       return "#/settings";
     case "spotlight":
       return "#/spotlight";
+    case "plugin":
+      return route.slot === "workstreams.tab"
+        ? `#/workstreams/canvas/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.surfaceId)}`
+        : `#/plugins/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.surfaceId)}`;
   }
 }
 
@@ -169,6 +174,22 @@ export function hashToRoute(hash: string): MainRoute | null {
       if (!nodeId) return null;
       return { kind: "cua", nodeId };
     }
+    if (head === "plugins") {
+      const pluginId = decodePart(parts[1]);
+      const surfaceId = decodePart(parts[2]);
+      if (!pluginId || !surfaceId) return null;
+      return { kind: "plugin", pluginId, surfaceId };
+    }
+    return null;
+  }
+
+  if (parts.length === 4) {
+    if (head === "workstreams" && parts[1] === "canvas") {
+      const pluginId = decodePart(parts[2]);
+      const surfaceId = decodePart(parts[3]);
+      if (!pluginId || !surfaceId) return null;
+      return { kind: "plugin", pluginId, surfaceId, slot: "workstreams.tab" };
+    }
     return null;
   }
 
@@ -200,6 +221,13 @@ export function routesEqual(a: MainRoute, b: MainRoute): boolean {
         (a.leaseId ?? "") === (b.leaseId ?? "") &&
         (a.takeoverId ?? "") === (b.takeoverId ?? "") &&
         (a.mode ?? "") === (b.mode ?? "")
+      );
+    case "plugin":
+      return (
+        b.kind === "plugin" &&
+        a.pluginId === b.pluginId &&
+        a.surfaceId === b.surfaceId &&
+        (a.slot ?? "") === (b.slot ?? "")
       );
     default:
       return true;
@@ -318,7 +346,7 @@ export function classifyDurableWsEvent(event: {
   const isTerminalCancel =
     kind === "cancelled" || (kind === "job_state" && event.payload?.state === "cancelled");
 
-  if (kind === "web_bundle_updated") {
+  if (kind === "web_bundle_updated" || kind === "plugins_updated" || kind === "plugin_snapshot_updated") {
     return {
       scopes: [],
       incrementEventTick: false,

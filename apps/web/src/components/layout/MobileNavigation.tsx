@@ -76,6 +76,7 @@ export interface MobileUnifiedHeaderProps {
   activeWorkstream: WorkstreamSummary | null;
   activeBot: BotSummary | null;
   activeProject: ProjectSummary | null;
+  activePluginSurfaceTitle?: string | null;
   resolvedTheme: ResolvedTheme;
   wsConnected: boolean;
   inspectorOpen: boolean;
@@ -93,9 +94,18 @@ export function resolveMobileHeaderMeta(params: {
   activeWorkstream: WorkstreamSummary | null;
   activeBot: BotSummary | null;
   activeProject: ProjectSummary | null;
+  activePluginSurfaceTitle?: string | null;
   wsConnected: boolean;
 }): { title: string; dotClass: string; dotLabel: string; showBack: boolean } {
-  const { route, activeSession, activeWorkstream, activeBot, activeProject, wsConnected } = params;
+  const {
+    route,
+    activeSession,
+    activeWorkstream,
+    activeBot,
+    activeProject,
+    activePluginSurfaceTitle,
+    wsConnected,
+  } = params;
   const connDot = wsConnected ? "online" : "offline";
   const connLabel = wsConnected ? "Hub 已连接" : "Hub 重连中";
 
@@ -148,6 +158,13 @@ export function resolveMobileHeaderMeta(params: {
       return { title: "观测台", dotClass: connDot, dotLabel: connLabel, showBack: false };
     case "settings":
       return { title: "设置", dotClass: connDot, dotLabel: connLabel, showBack: false };
+    case "plugin":
+      return {
+        title: activePluginSurfaceTitle || route.surfaceId || "插件视图",
+        dotClass: connDot,
+        dotLabel: connLabel,
+        showBack: false,
+      };
     default:
       return { title: "Nous", dotClass: connDot, dotLabel: connLabel, showBack: false };
   }
@@ -159,6 +176,7 @@ export function MobileUnifiedHeader({
   activeWorkstream,
   activeBot,
   activeProject,
+  activePluginSurfaceTitle,
   resolvedTheme,
   wsConnected,
   inspectorOpen,
@@ -175,6 +193,7 @@ export function MobileUnifiedHeader({
     activeWorkstream,
     activeBot,
     activeProject,
+    activePluginSurfaceTitle,
     wsConnected,
   });
 
@@ -260,7 +279,13 @@ export function resolveActiveMobileTab(route: MainRoute, moreSheetOpen: boolean)
   if (moreSheetOpen) return "more";
   if (route.kind === "session") return "chats";
   if (route.kind === "inbox") return "inbox";
-  if (route.kind === "workstreams" || route.kind === "workstream") return "workstreams";
+  if (
+    route.kind === "workstreams" ||
+    route.kind === "workstream" ||
+    (route.kind === "plugin" && route.slot === "workstreams.tab")
+  ) {
+    return "workstreams";
+  }
   return "more";
 }
 

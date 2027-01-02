@@ -1171,6 +1171,8 @@ export function useCockpitSessions({
       pageTitle = "运行观测与定时任务 — Nous";
     } else if (route.kind === "settings") {
       pageTitle = "系统设置 — Nous";
+    } else if (route.kind === "plugin") {
+      pageTitle = `${route.surfaceId} (${route.pluginId}) — Nous`;
     }
     void setWindowTitle(pageTitle);
   }, [
