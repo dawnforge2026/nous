@@ -25,6 +25,7 @@ import {
 } from "./knowledge.js";
 import { AcpPermissionPolicySchema, ApprovalRulesConfigSchema } from "./policy.js";
 import { ProviderQuotaPolicySchema } from "./cli-quota.js";
+import { PiRoleProfilesSchema } from "./pi-role-routing.js";
 
 export const ProfileNameSchema = z
   .string()
@@ -86,6 +87,8 @@ export const ProfileProviderConfigSchema = z.object({
   piMcpExposure: PiMcpExposureSchema.optional(),
   /** Optional MCP tool names exposed directly in pi-acp deferred/codemode modes. */
   piDirectMcpTools: z.array(z.string().trim().min(1)).optional(),
+  /** Optional declarative heterogeneous model role routing profiles for pi-acp. */
+  piRoleProfiles: PiRoleProfilesSchema.optional(),
   /** Optional extra read-only workspace directories mounted via `--add-dir` (e.g. `agy acp --add-dir`). */
   additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
   /** Optional per-provider override for ACP permission handling (`auto_l1` | `strict_ask` | `bypass`). */

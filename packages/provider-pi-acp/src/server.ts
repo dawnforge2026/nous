@@ -17,8 +17,15 @@ import {
   SettingsManager,
   VERSION as PI_SDK_VERSION,
 } from "@earendil-works/pi-coding-agent";
-import type { PiMcpExposure, SessionPermissionMode } from "@nous/protocol";
+import type { PiMcpExposure, PiRoleProfiles, SessionPermissionMode } from "@nous/protocol";
 import { discoverPiModelsFromDir } from "@nous/provider-acp";
+import { BackgroundTaskRegistry, createBackgroundTasksExtension } from "./extensions/background-tasks.js";
+import {
+  createCoreErgonomicsExtension,
+  PI_ACP_HARNESS_PROMPT,
+  type PiCompactionTelemetryPayload,
+} from "./extensions/core-ergonomics.js";
+import { createWebAndDocsExtension } from "./extensions/web-and-docs.js";
 import { convertAcpMcpServerToPiConfig, wrapMcpExtensionFactory } from "./mcp-bridge.js";
 import {
   buildStructuredToolMeta,
@@ -27,8 +34,11 @@ import {
   isInternalDiscoveryTool,
   isPiFileToolName,
   isReadOnlyPlanShellCommand,
+  isReadOnlyTaskManageAction,
   isVerifiedHubMcpServer,
   normalizeMcpServerNamespace,
+  PI_EDIT_TOOLS,
+  PI_READ_ONLY_TOOLS,
   requestAcpToolPermission,
   resolvePiToolPath,
 } from "./permission-bridge.js";
@@ -94,8 +104,73 @@ export type PiSessionModeId =
   | "read_only";
 
 const PI_PERMISSION_MODES = new Set<string>(["full_access", "auto_edit", "ask", "read_only"]);
-const PI_READ_ONLY_TOOLS = new Set<string>(["read", "grep", "find", "ls"]);
-const PI_EDIT_TOOLS = new Set<string>(["edit", "write"]);
+
+const PI_BUILTIN_NORMAL_TOOLS: readonly string[] = [
+  "+read",
+  "+write",
+  "+edit",
+  "+bash",
+  "+grep",
+  "+find",
+  "+ls",
+];
+
+const PI_BUILTIN_READ_ONLY_TOOLS: readonly string[] = [
+  "-bash",
+  "-edit",
+  "-write",
+  "-powershell",
+  "+read",
+  "+grep",
+  "+find",
+  "+ls",
+];
+
+const PI_READ_ONLY_EXCLUDED_TOOLS: readonly string[] = [
+  "write",
+  "edit",
+  "edit_batch",
+  "bash",
+  "bash_bg",
+  "powershell",
+  "task_manage",
+];
+
+/**
+ * Deterministic resting tool order frozen per session to maximize Prefix KV Prompt Cache hit rates.
+ */
+export const CANONICAL_PI_TOOL_ORDER: readonly string[] = [
+  "read",
+  "write",
+  "edit",
+  "edit_batch",
+  "bash",
+  "bash_bg",
+  "task_manage",
+  "grep",
+  "find",
+  "ls",
+  "update_plan",
+  "web_fetch",
+  "web_search",
+  "read_document",
+  "tool_search",
+  "codemode",
+];
+
+function computeDeterministicToolOrder(activeToolNames: readonly string[]): string[] {
+  const rank = new Map<string, number>();
+  CANONICAL_PI_TOOL_ORDER.forEach((name, idx) => rank.set(name, idx));
+  const unique = [...new Set(activeToolNames)];
+  return unique.sort((a, b) => {
+    const ra = rank.get(a);
+    const rb = rank.get(b);
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return a.localeCompare(b);
+  });
+}
 
 export const PI_ACP_AVAILABLE_MODES: readonly acp.SessionMode[] = [
   {
@@ -217,6 +292,13 @@ export interface PiAcpServerOptions {
   mcpConnectTimeoutMs?: number;
   /** Optional per-tool timeout in seconds for provenance-verified Hub MCP servers (defaults to 1800s). */
   hubMcpTimeoutSeconds?: number;
+  /**
+   * Append the concise modular Pi operational harness prompt without replacing Bot SOUL.
+   * Defaults to `true`; can be set to `false` for tests that assert exact raw system prompts.
+   */
+  enableHarnessPrompt?: boolean;
+  /** Optional declarative heterogeneous model role profiles overriding `<agentDir>/settings.json`. */
+  roleProfiles?: PiRoleProfiles;
 }
 
 interface ManagedPiSession {
@@ -229,6 +311,7 @@ interface ManagedPiSession {
   session: AgentSession;
   sessionManager: SessionManager;
   modelRuntime: ModelRuntime;
+  backgroundTasks: BackgroundTaskRegistry;
   mcpExtensionApi: ExtensionAPI | null;
   registeredMcpSignature: string;
   verifiedHubMcpServerNames: Set<string>;
@@ -236,6 +319,7 @@ interface ManagedPiSession {
   activeTurnToken: symbol | null;
   cancelRequested: boolean;
   activeClient: acp.AgentContext | null;
+  lastClient: acp.AgentContext | null;
   preWriteSnapshots: Map<string, string | null>;
   toolArgsByCallId: Map<string, { toolName: string; args: Record<string, unknown> }>;
   codemodePendingImages: Map<string, PiImageContent[]>;
@@ -648,7 +732,7 @@ function buildToolCallDiffBlocks(
   preWriteSnapshot: string | null | undefined,
 ): acp.ToolCallContent[] {
   const lower = toolName.toLowerCase();
-  if (lower === "edit") {
+  if (lower === "edit" || lower === "edit_batch") {
     const rawPath = typeof args.path === "string" ? args.path : "";
     if (!rawPath) return [];
     let absPath: string;
@@ -723,6 +807,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       ? Math.trunc(options.mcpConnectTimeoutMs)
       : MCP_CONNECT_WAIT_TIMEOUT_MS;
   const hubMcpTimeoutSeconds = options.hubMcpTimeoutSeconds;
+  const enableHarnessPrompt = options.enableHarnessPrompt !== false;
 
   // Hard isolation invariant: ensure Pi's internal `getAgentDir()` ALWAYS points to our
   // isolated profile directory and NEVER falls back to `~/.pi/agent`.
@@ -889,6 +974,49 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
 
     let managedRef: ManagedPiSession | null = null;
     let capturedMcpApi: ExtensionAPI | null = null;
+    const backgroundTasks = new BackgroundTaskRegistry();
+
+    const notifySessionPlanUpdate = async (entries: acp.PlanEntry[]): Promise<void> => {
+      const managed = managedRef;
+      const client = managed?.activeClient ?? managed?.lastClient;
+      if (!managed || !client) return;
+      await client
+        .notify(acp.methods.client.session.update, {
+          sessionId: managed.sessionId,
+          update: {
+            sessionUpdate: "plan",
+            entries,
+          },
+        })
+        .catch(() => undefined);
+    };
+
+    const notifySessionCompaction = async (
+      payload: PiCompactionTelemetryPayload,
+    ): Promise<void> => {
+      const managed = managedRef;
+      const client = managed?.activeClient ?? managed?.lastClient;
+      if (!managed || !client) return;
+      // Emit standalone ACP `session/compaction_update` notification (handled natively by
+      // AcpProviderAdapter -> extractAcpExtensionNotification) without violating ACP 2.15's
+      // strict `session/update` union schema.
+      await client
+        .notify("session/compaction_update", {
+          sessionId: managed.sessionId,
+          status: payload.status,
+          ...(payload.compactionId ? { compactionId: payload.compactionId } : {}),
+          ...(payload.tokensBefore !== undefined ? { tokensBefore: payload.tokensBefore } : {}),
+          ...(payload.tokensAfter !== undefined ? { tokensAfter: payload.tokensAfter } : {}),
+          ...(payload.summary ? { summary: payload.summary } : {}),
+          _meta: {
+            reason: payload.reason,
+            willRetry: payload.willRetry,
+            fromExtension: payload.fromExtension,
+            ...(payload.aborted !== undefined ? { aborted: payload.aborted } : {}),
+          },
+        })
+        .catch(() => undefined);
+    };
 
     const bridgeExtension: ExtensionFactory = (pi) => {
       capturedMcpApi = pi;
@@ -940,20 +1068,32 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         // Enforce orthogonal Plan mode read-only planning ceiling (even when bypassPermissions / full_access is enabled)
         if (managed.planMode || managed.currentModeId === "plan") {
           const lowerTool = event.toolName.toLowerCase();
-          if (lowerTool === "edit" || lowerTool === "write") {
+          if (PI_EDIT_TOOLS.has(lowerTool)) {
             return {
               block: true,
               reason: `Plan mode is read-only: "${event.toolName}" is blocked until switched back to "default" mode.`,
             };
           }
-          if (lowerTool === "bash" || lowerTool === "powershell") {
+          if (lowerTool === "bash" || lowerTool === "powershell" || lowerTool === "bash_bg") {
             const cmd = typeof inputObj.command === "string" ? inputObj.command : "";
+            if (lowerTool === "bash_bg" && inputObj.isDaemon === true) {
+              return {
+                block: true,
+                reason: `Plan mode is read-only: daemon processes via "${event.toolName}" are blocked until switched back to "default" mode.`,
+              };
+            }
             if (!isReadOnlyPlanShellCommand(cmd)) {
               return {
                 block: true,
                 reason: `Plan mode is read-only: mutating shell command via "${event.toolName}" is blocked until switched back to "default" mode.`,
               };
             }
+          }
+          if (lowerTool === "task_manage" && !isReadOnlyTaskManageAction(inputObj)) {
+            return {
+              block: true,
+              reason: `Plan mode is read-only: mutating task_manage action is blocked until switched back to "default" mode.`,
+            };
           }
         }
 
@@ -993,12 +1133,16 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         }
 
         const lowerToolName = event.toolName.toLowerCase();
+        const isReadOnlyCall =
+          PI_READ_ONLY_TOOLS.has(lowerToolName) ||
+          (lowerToolName === "task_manage" && isReadOnlyTaskManageAction(inputObj));
+
         if (managed.permissionModeExplicit && managed.permissionMode === "auto_edit") {
-          if (PI_READ_ONLY_TOOLS.has(lowerToolName) || PI_EDIT_TOOLS.has(lowerToolName)) {
+          if (isReadOnlyCall || PI_EDIT_TOOLS.has(lowerToolName)) {
             return undefined;
           }
         } else if (managed.permissionModeExplicit && managed.permissionMode === "ask") {
-          if (PI_READ_ONLY_TOOLS.has(lowerToolName)) {
+          if (isReadOnlyCall) {
             return undefined;
           }
         }
@@ -1142,6 +1286,32 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
 
     const extensionFactories: Array<{ name: string; factory: ExtensionFactory; hidden: boolean }> = [
       { name: "nous-pi-acp-bridge", factory: bridgeExtension, hidden: true },
+      {
+        name: "nous-core-ergonomics",
+        factory: createCoreErgonomicsExtension({
+          cwd,
+          readOnly,
+          onPlanUpdate: notifySessionPlanUpdate,
+          onCompactionEvent: notifySessionCompaction,
+        }),
+        hidden: true,
+      },
+      {
+        name: "nous-background-tasks",
+        factory: createBackgroundTasksExtension({
+          cwd,
+          registry: backgroundTasks,
+        }),
+        hidden: true,
+      },
+      {
+        name: "nous-web-and-docs",
+        factory: createWebAndDocsExtension({
+          cwd,
+          agentDir,
+        }),
+        hidden: true,
+      },
       { name: "mcp", factory: mcpExtension, hidden: true },
     ];
     if (mcpExposure === "codemode") {
@@ -1158,6 +1328,23 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       });
     }
 
+    const systemPromptResourceOpts =
+      params.systemPrompt?.mode === "replace"
+        ? {
+            systemPrompt: enableHarnessPrompt
+              ? `${params.systemPrompt.text}\n\n${PI_ACP_HARNESS_PROMPT}`
+              : params.systemPrompt.text,
+          }
+        : params.systemPrompt?.mode === "append"
+          ? {
+              appendSystemPrompt: enableHarnessPrompt
+                ? [PI_ACP_HARNESS_PROMPT, params.systemPrompt.text]
+                : [params.systemPrompt.text],
+            }
+          : enableHarnessPrompt
+            ? { appendSystemPrompt: [PI_ACP_HARNESS_PROMPT] }
+            : {};
+
     const resourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir,
@@ -1166,11 +1353,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       noThemes: true,
       noPromptTemplates: true,
       noContextFiles: true,
-      ...(params.systemPrompt?.mode === "replace"
-        ? { systemPrompt: params.systemPrompt.text }
-        : params.systemPrompt?.mode === "append"
-          ? { appendSystemPrompt: [params.systemPrompt.text] }
-          : {}),
+      ...systemPromptResourceOpts,
       extensionFactories,
     });
     await resourceLoader.reload();
@@ -1197,6 +1380,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       settingsManager,
       sessionManager: params.sessionManager,
       resourceLoader,
+      tools: readOnly ? [...PI_BUILTIN_READ_ONLY_TOOLS] : [...PI_BUILTIN_NORMAL_TOOLS],
+      ...(readOnly ? { excludeTools: [...PI_READ_ONLY_EXCLUDED_TOOLS] } : {}),
       ...(initialModel ? { model: initialModel } : {}),
       ...(params.initialThinkingLevel ? { thinkingLevel: params.initialThinkingLevel } : {}),
     });
@@ -1204,6 +1389,17 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     await session.bindExtensions({
       mode: "rpc",
     });
+
+    // Freeze deterministic resting tool order before turn 1 to protect Prefix KV Prompt Cache hit rates.
+    const currentActiveTools = session.getActiveToolNames();
+    const deterministicActiveTools = computeDeterministicToolOrder(currentActiveTools);
+    if (
+      deterministicActiveTools.length !== currentActiveTools.length ||
+      deterministicActiveTools.some((name, idx) => name !== currentActiveTools[idx])
+    ) {
+      session.setActiveToolsByName([]);
+      session.setActiveToolsByName(deterministicActiveTools);
+    }
 
     const initialPermissionMode: SessionPermissionMode = readOnly
       ? "read_only"
@@ -1236,6 +1432,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       session,
       sessionManager: params.sessionManager,
       modelRuntime,
+      backgroundTasks,
       mcpExtensionApi: capturedMcpApi,
       registeredMcpSignature: "",
       verifiedHubMcpServerNames: new Set(),
@@ -1243,6 +1440,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       activeTurnToken: null,
       cancelRequested: false,
       activeClient: null,
+      lastClient: null,
       preWriteSnapshots: new Map(),
       toolArgsByCallId: new Map(),
       codemodePendingImages: new Map(),
@@ -1345,6 +1543,11 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
   async function disposeManagedSession(managed: ManagedPiSession): Promise<void> {
     sessions.delete(managed.sessionId);
     managed.codemodePendingImages.clear();
+    try {
+      await managed.backgroundTasks.dispose();
+    } catch {
+      // ignore background task teardown errors
+    }
     try {
       await managed.session.abort();
     } catch {
@@ -1664,6 +1867,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       managed.activeTurnToken = myTurnToken;
       managed.cancelRequested = false;
       managed.activeClient = ctx.client;
+      managed.lastClient = ctx.client;
 
       const nativeSlash = parseLeadingNativeSlashCommand(ctx.params.prompt);
       if (nativeSlash) {
@@ -2142,7 +2346,10 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       const managed = sessions.get(ctx.params.sessionId);
       if (!managed) return;
       managed.cancelRequested = true;
-      await managed.session.abort();
+      await Promise.allSettled([
+        managed.backgroundTasks.killAll(),
+        managed.session.abort(),
+      ]);
     });
 
   return { app, disposeAll };
