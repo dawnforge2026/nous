@@ -84,6 +84,30 @@ function normalizeProfileName(value: string | null | undefined): string | undefi
 }
 
 /**
+ * Identifies SideChat sessions that must never pollute main session lists or sidebar tabs.
+ */
+export function isSidechatSession(s: Pick<SessionSummary, "id" | "edgeKind">): boolean {
+  return s.edgeKind === "sidechat" || s.id.startsWith("side_");
+}
+
+/**
+ * Filters out any SideChat rows while preserving the original array reference when already clean.
+ */
+export function filterMainSessions<T extends Pick<SessionSummary, "id" | "edgeKind">>(
+  list: readonly T[],
+): T[] {
+  let hasSidechat = false;
+  for (let i = 0; i < list.length; i++) {
+    if (isSidechatSession(list[i]!)) {
+      hasSidechat = true;
+      break;
+    }
+  }
+  if (!hasSidechat) return list as T[];
+  return list.filter((s) => !isSidechatSession(s));
+}
+
+/**
  * Applies incremental `/api/v1/sync/delta` upserts and deletes to an entity array
  * keyed by `id`, returning the original array reference when unchanged.
  */
@@ -244,15 +268,16 @@ export function useHubConnection({
         reloadOnAnyActiveSessionChange?: boolean;
       },
     ) => {
+      const filteredNextSessions = filterMainSessions(nextSessions);
       const prevSessions = opts?.prevSessionsOverride ?? stateSnapshotRef.current.sessions;
-      setSessions(nextSessions);
-      onPruneLiveForSessionsRef.current(nextSessions);
+      setSessions(filteredNextSessions);
+      onPruneLiveForSessionsRef.current(filteredNextSessions);
 
       const activeRouteSessionId =
         routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
       const reconciliation = detectSessionReconciliationChange({
         prevSessions,
-        nextSessions,
+        nextSessions: filteredNextSessions,
         activeRouteSessionId,
         reloadOnAnyActiveSessionChange: opts?.reloadOnAnyActiveSessionChange,
       });
@@ -353,14 +378,17 @@ export function useHubConnection({
               ),
             );
           }
-          if (delta.upserts.sessions.length > 0 || deletedByType.session.size > 0) {
-            sessionUpsertCount += delta.upserts.sessions.length;
+          const mainSessionUpserts = filterMainSessions(delta.upserts.sessions);
+          if (mainSessionUpserts.length > 0 || deletedByType.session.size > 0) {
+            sessionUpsertCount += mainSessionUpserts.length;
             sessionDeleteCount += deletedByType.session.size;
             const prevSessions = stateSnapshotRef.current.sessions;
-            const nextSessions = mergeEntityUpsertsAndDeletes(
-              prevSessions,
-              delta.upserts.sessions,
-              deletedByType.session,
+            const nextSessions = filterMainSessions(
+              mergeEntityUpsertsAndDeletes(
+                prevSessions,
+                mainSessionUpserts,
+                deletedByType.session,
+              ),
             );
             if (nextSessions !== prevSessions) {
               reconcileFreshSessions(nextSessions, { prevSessionsOverride: prevSessions });
@@ -729,7 +757,7 @@ export function useHubConnection({
             : undefined);
         const nextNodes = bootRes.nodes ?? [];
         const nextBots = bootRes.bots ?? [];
-        const nextSessions = bootRes.sessions ?? [];
+        const nextSessions = filterMainSessions(bootRes.sessions ?? []);
         const nextProjects = bootRes.projects ?? [];
         const nextWorkstreams = bootRes.workstreams ?? [];
         const nextInbox = bootRes.inbox;
@@ -952,7 +980,7 @@ export function useHubConnection({
         hubUrlRef.current = targetUrl;
         setNodes(cached.nodes);
         setBots(cached.bots);
-        setSessions(cached.sessions);
+        setSessions(filterMainSessions(cached.sessions));
         setProjects(cached.projects);
         setWorkstreams(cached.workstreams);
         setInbox(cached.inbox);
@@ -1018,7 +1046,7 @@ export function useHubConnection({
               hubUrlRef.current = prevHubUrl;
               setNodes(prevSnapshot.nodes);
               setBots(prevSnapshot.bots);
-              setSessions(prevSnapshot.sessions);
+              setSessions(filterMainSessions(prevSnapshot.sessions));
               setProjects(prevSnapshot.projects);
               setWorkstreams(prevSnapshot.workstreams);
               setInbox(prevSnapshot.inbox);

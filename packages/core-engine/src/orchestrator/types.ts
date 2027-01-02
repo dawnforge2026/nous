@@ -403,6 +403,7 @@ export interface SessionRecord {
   nextWakeupAt?: number | null;
   activeDelegationsCount?: number;
   activeDelegationTargets?: string[];
+  activeSidechatsCount?: number;
   pendingAttentionCount?: number;
   turnCount: number;
   stepCount: number;

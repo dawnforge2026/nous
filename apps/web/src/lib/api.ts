@@ -785,6 +785,7 @@ export interface SessionSummary {
   nextWakeupAt?: number | null;
   activeDelegationsCount?: number;
   activeDelegationTargets?: string[];
+  activeSidechatsCount?: number;
   pendingAsyncContinuation?: PendingAsyncContinuation | null;
   pendingAttentionCount?: number;
   turnCount: number;

@@ -988,6 +988,9 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         ...(clampedEffort !== undefined ? { effort: clampedEffort } : {}),
       });
       const sidechat = ctx.orchestrator.toSidechatSummary(session);
+      const resolvedParentId = sidechat.parentSessionId || parentSessionId;
+      const parentActiveSidechatsCount =
+        ctx.orchestrator.computeSessionDerivedState(resolvedParentId)?.activeSidechatsCount ?? 0;
       ctx.broadcastUi({
         scope: "durable",
         event: {
@@ -995,7 +998,8 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           sessionId: session.id,
           payload: {
             action: "created",
-            parentSessionId,
+            parentSessionId: resolvedParentId,
+            parentActiveSidechatsCount,
             sidechatId: session.id,
             sidechat,
           },
@@ -1042,6 +1046,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       const sidechat = ctx.orchestrator.toSidechatSummary(
         ctx.services.turnLifecycle.mergeLiveSessionUsage(updated),
       );
+      const resolvedParentId = sidechat.parentSessionId || updated.parentSessionId;
+      const parentActiveSidechatsCount = resolvedParentId
+        ? (ctx.orchestrator.computeSessionDerivedState(resolvedParentId)?.activeSidechatsCount ?? 0)
+        : 0;
       ctx.broadcastUi({
         scope: "durable",
         event: {
@@ -1049,7 +1057,8 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           sessionId: updated.id,
           payload: {
             action: "updated",
-            parentSessionId: updated.parentSessionId,
+            parentSessionId: resolvedParentId,
+            parentActiveSidechatsCount,
             sidechatId: updated.id,
             sidechat,
           },
@@ -1456,6 +1465,11 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         const sidechat = ctx.orchestrator.toSidechatSummary(
           ctx.services.turnLifecycle.mergeLiveSessionUsage(session),
         );
+        const resolvedParentId = sidechat.parentSessionId || session.parentSessionId;
+        const parentActiveSidechatsCount = resolvedParentId
+          ? (ctx.orchestrator.computeSessionDerivedState(resolvedParentId)?.activeSidechatsCount ??
+              0)
+          : 0;
         ctx.broadcastUi({
           scope: "durable",
           event: {
@@ -1463,7 +1477,8 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
             sessionId: session.id,
             payload: {
               action: "updated",
-              parentSessionId: session.parentSessionId,
+              parentSessionId: resolvedParentId,
+              parentActiveSidechatsCount,
               sidechatId: session.id,
               sidechat,
             },
@@ -1576,6 +1591,22 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     }
     ctx.services.delegation.wakeAffectedBatchParents(res.affectedBatchParents);
     const now = Date.now();
+    let deletedSidechatParentId: string | null = null;
+    let deletedSidechatParentActiveCount: number | undefined;
+    if (existing?.edgeKind === "sidechat" && existing.parentSessionId) {
+      let target = ctx.orchestrator.getSession(existing.parentSessionId);
+      const visited = new Set<string>();
+      while (target && target.rolledOverTo !== null && !visited.has(target.id)) {
+        visited.add(target.id);
+        const next = ctx.orchestrator.getSession(target.rolledOverTo);
+        if (!next) break;
+        target = next;
+      }
+      deletedSidechatParentId = target?.id ?? existing.parentSessionId;
+      deletedSidechatParentActiveCount =
+        ctx.orchestrator.computeSessionDerivedState(deletedSidechatParentId)?.activeSidechatsCount ??
+        0;
+    }
     ctx.broadcastUi({
       scope: "durable",
       event: {
@@ -1583,8 +1614,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         sessionId,
         payload: {
           sessionId,
-          ...(existing?.edgeKind === "sidechat" && existing.parentSessionId
-            ? { parentSessionId: existing.parentSessionId, edgeKind: "sidechat" }
+          ...(deletedSidechatParentId
+            ? {
+                parentSessionId: deletedSidechatParentId,
+                edgeKind: "sidechat",
+                parentActiveSidechatsCount: deletedSidechatParentActiveCount ?? 0,
+              }
             : {}),
           deletedSessionIds: res.deletedSessionIds,
           cancelledApprovals,

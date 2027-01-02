@@ -775,7 +775,8 @@ async function run() {
     const secondSidechat = sidechatsAfterSecond.find((s) => s.id !== firstSidechat.id);
     assert(secondSidechat, "Expected distinct second sidechat record");
 
-    // Verify SideChat inherits parent L1 (`full_access`), can toggle L1 -> L0 (read_only) -> L1 (inherit), and switch model independently to `claude-sonnet-4-6`
+    // Verify SideChat inherits parent L1 (`full_access`) without showing a redundant Follow Parent item,
+    // can toggle L1 -> L0 (read_only) -> L1 (full_access), and switch model independently to `claude-sonnet-4-6`
     const permTrigger = page.locator('[data-testid="sidechat-permission-trigger"]');
     assertEqual(
       await permTrigger.getAttribute("data-permission-level"),
@@ -783,6 +784,11 @@ async function run() {
       "SideChat on L1 parent must inherit L1 by default",
     );
     await permTrigger.click();
+    assertEqual(
+      await page.locator('[data-testid="sidechat-permission-option-inherit"]').count(),
+      0,
+      "SideChat permission picker must not render redundant Follow Parent / inherit option",
+    );
     await page.locator('[data-testid="sidechat-permission-option-read_only"]').click();
     await page.waitForTimeout(200);
     assertEqual(
@@ -791,12 +797,12 @@ async function run() {
       "SideChat permission should switch to L0 (read_only)",
     );
     await permTrigger.click();
-    await page.locator('[data-testid="sidechat-permission-option-inherit"]').click();
+    await page.locator('[data-testid="sidechat-permission-option-full_access"]').click();
     await page.waitForTimeout(200);
     assertEqual(
       await permTrigger.getAttribute("data-permission-level"),
       "L1",
-      "SideChat permission should restore to inherited L1",
+      "SideChat permission should restore to full_access (L1)",
     );
 
     await page.locator('[data-testid="sidechat-model-picker"]').click();

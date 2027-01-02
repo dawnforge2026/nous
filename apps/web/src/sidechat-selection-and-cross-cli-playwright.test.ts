@@ -734,7 +734,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       expect(await page.getByTestId("sidechat-can-run-switch").count()).toBe(0);
       const scPermTrigger = page.getByTestId("sidechat-permission-trigger");
       await scPermTrigger.waitFor({ state: "visible" });
-      expect((await scPermTrigger.textContent()) ?? "").toContain("跟随");
+      expect((await scPermTrigger.textContent()) ?? "").not.toContain("跟随");
       expect((await scPermTrigger.textContent()) ?? "").toContain("Full Access");
       // Empty SideChat textarea stays compact (<= 44px, never inflated to ~100-140px)
       const scEmptyMetrics = await page.evaluate(() => {
@@ -846,11 +846,12 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       { timeout: 5_000 },
     );
 
-    // 5b. Interactive SideChat permission mode pill toggle (inherit -> read_only -> inherit) + empty textarea height stability across resize & reopen
+    // 5b. Interactive SideChat permission mode pill toggle (full_access -> read_only -> full_access, no inherit item) + empty textarea height stability across resize & reopen
     const scPermTriggerInteractive = page.getByTestId("sidechat-permission-trigger");
     await scPermTriggerInteractive.click();
     const scPermMenu = page.getByTestId("sidechat-permission-menu");
     await scPermMenu.waitFor({ state: "visible" });
+    expect(await page.getByTestId("sidechat-permission-option-inherit").count()).toBe(0);
     await page.getByTestId("sidechat-permission-option-read_only").click();
     await scPermMenu.waitFor({ state: "hidden", timeout: 5_000 });
     await page.waitForFunction(
@@ -864,7 +865,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     expect((await scPermTriggerInteractive.textContent()) ?? "").toContain("Read Only");
     await scPermTriggerInteractive.click();
     await scPermMenu.waitFor({ state: "visible", timeout: 5_000 });
-    await page.getByTestId("sidechat-permission-option-inherit").click();
+    await page.getByTestId("sidechat-permission-option-full_access").click();
     await scPermMenu.waitFor({ state: "hidden", timeout: 5_000 });
     await page.waitForFunction(
       () =>
@@ -874,7 +875,8 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       undefined,
       { timeout: 5_000 },
     );
-    expect((await scPermTriggerInteractive.textContent()) ?? "").toContain("跟随");
+    expect((await scPermTriggerInteractive.textContent()) ?? "").toContain("Full Access");
+    expect((await scPermTriggerInteractive.textContent()) ?? "").not.toContain("跟随");
 
     // Narrow -> wide resize must NEVER leave empty SideChat textarea inflated
     const origViewport = page.viewportSize() ?? { width: 1360, height: 860 };

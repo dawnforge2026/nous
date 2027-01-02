@@ -130,7 +130,8 @@ struct SessionsListView: View {
                 guard state == .running
                     || state == .needsYou
                     || state == .waitingWakeup
-                    || state == .waitingDelegation else {
+                    || state == .waitingDelegation
+                    || session.hasActiveSidechats else {
                     continue
                 }
             case .archived:
@@ -149,7 +150,13 @@ struct SessionsListView: View {
                     result.needsYou.append(session)
                 case .waitingWakeup, .waitingDelegation:
                     result.waiting.append(session)
-                case .idle, .error, .closed:
+                case .idle:
+                    if session.hasActiveSidechats {
+                        result.running.append(session)
+                    } else {
+                        result.recent.append(session)
+                    }
+                case .error, .closed:
                     result.recent.append(session)
                 }
             }
@@ -1176,11 +1183,30 @@ struct SessionsListView: View {
         }
     }
 
+    private func sidechatRunningBadge(count: Int) -> some View {
+        let label = count > 1
+            ? L10n.t("SideChat ×\(count)", "旁聊 ×\(count)")
+            : L10n.t("SideChat running", "旁聊运行中")
+        return HStack(spacing: 4) {
+            PulsingStatusDot(color: NousTheme.accent, isPulsing: true, size: 5)
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(NousTheme.accent)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(NousTheme.accentSoft, in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityIdentifier("session-row-sidechat-running-badge")
+    }
+
     @ViewBuilder
     private func sessionRow(_ session: SessionSummary, botLookup: [String: BotSummary]) -> some View {
         let bot = botLookup[session.botId]
         let botName = bot?.name ?? session.botId
         let trailingBadges = prioritizedTrailingBadges(for: session)
+        let activeSidechats = session.activeSidechatsCount ?? 0
 
         Button {
             Haptics.light()
@@ -1197,6 +1223,9 @@ struct SessionsListView: View {
                             Image(systemName: "pin.fill")
                                 .font(.caption2)
                                 .foregroundStyle(NousTheme.accent)
+                        }
+                        if session.effectiveDerivedState == .idle && activeSidechats > 0 {
+                            PulsingStatusDot(color: NousTheme.accent, isPulsing: true, size: 6)
                         }
                         Text(session.displayTitle)
                             .font(.subheadline.weight(.semibold))
@@ -1219,6 +1248,10 @@ struct SessionsListView: View {
                         SessionStateBadge(state: session.effectiveDerivedState)
                             .fixedSize(horizontal: true, vertical: false)
 
+                        if activeSidechats > 0 {
+                            sidechatRunningBadge(count: activeSidechats)
+                        }
+
                         Text(botName)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(NousTheme.inkTertiary)
@@ -1233,6 +1266,7 @@ struct SessionsListView: View {
                 }
             }
             .padding(.vertical, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

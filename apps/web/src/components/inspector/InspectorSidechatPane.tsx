@@ -51,7 +51,6 @@ import {
   inferClientUploadMimeType,
   isAbortError,
   resolveSidechatEffectivePermissionMode,
-  SESSION_PERMISSION_INHERIT_META,
   SESSION_PERMISSION_MODE_META,
   SESSION_PERMISSION_MODE_RANK,
   updateSidechat,
@@ -2083,7 +2082,11 @@ function InspectorSidechatPaneInner({
         return;
       }
       const prevMode = activeSidechat ? (activeSidechat.permissionMode ?? null) : draftPermissionMode;
-      if (nextMode === prevMode) return;
+      const prevEffective = resolveSidechatEffectivePermissionMode(
+        prevMode,
+        parentEffectivePermissionMode,
+      );
+      if (nextMode === prevMode || (prevMode === null && nextMode === prevEffective)) return;
       if (!activeSidechat) {
         setDraftPermissionMode(nextMode);
         return;
@@ -2110,10 +2113,7 @@ function InspectorSidechatPaneInner({
         setSidechats((prev) =>
           prev.map((s) => (s.id === activeSidechat.id ? res.sidechat : s)),
         );
-        const nextModeLabel =
-          nextMode === null
-            ? SESSION_PERMISSION_INHERIT_META.label
-            : SESSION_PERMISSION_MODE_META[nextMode].label;
+        const nextModeLabel = SESSION_PERMISSION_MODE_META[nextEffective].label;
         toast.success(`旁聊权限已切换为：${nextModeLabel}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "更新权限失败");
@@ -2321,7 +2321,9 @@ function InspectorSidechatPaneInner({
           setSidechats((prev) =>
             prev.map((s) => (s.id === activeSidechat.id ? res.sidechat : s)),
           );
-          toast.success("已切换为跟随主会话权限");
+          toast.success(
+            `旁聊权限已切换为：${SESSION_PERMISSION_MODE_META[parentEffectivePermissionMode].label}`,
+          );
         }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "切换旁聊权限失败");
@@ -4113,12 +4115,11 @@ function InspectorSidechatPaneInner({
               </Popover.Portal>
             </Popover.Root>
 
-              {/* Dynamic Inheritance & Monotonic Permission Selector (shared Radix DropdownMenu) */}
+              {/* Monotonic 4-Mode Permission Selector (shared Radix DropdownMenu) */}
               <PermissionModePicker
                 value={currentPermissionMode}
                 effectiveMode={currentEffectivePermissionMode}
                 onChange={(next) => void handleSetPermissionMode(next)}
-                allowInherit
                 parentEffectiveMode={parentEffectivePermissionMode}
                 lockedReadOnly={parentIsNonOwnerLocked}
                 lockedBehavior="disabled"
@@ -4133,17 +4134,11 @@ function InspectorSidechatPaneInner({
                   "data-permission-level": currentCanRun ? "L1" : "L0",
                   "data-parent-readonly": parentIsReadOnly ? "true" : "false",
                 }}
-                ariaLabel={
-                  currentPermissionMode === null
-                    ? `切换旁聊权限 (跟随主会话 · ${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].shortLabel})`
-                    : `切换旁聊权限 (${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].shortLabel})`
-                }
+                ariaLabel={`切换旁聊权限 (${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].shortLabel})`}
                 title={
                   parentIsNonOwnerLocked
                     ? "只读 · 主会话为非 Owner 锁定只读，不可修改权限"
-                    : currentPermissionMode === null
-                      ? `跟随主会话 · 当前生效 ${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].shortLabel}`
-                      : `${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].label}（受主会话权限上限 ${SESSION_PERMISSION_MODE_META[parentEffectivePermissionMode].shortLabel} 约束）`
+                    : `${SESSION_PERMISSION_MODE_META[currentEffectivePermissionMode].label}（受主会话权限上限 ${SESSION_PERMISSION_MODE_META[parentEffectivePermissionMode].shortLabel} 约束）`
                 }
               />
             </div>

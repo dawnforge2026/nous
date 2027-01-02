@@ -80,9 +80,11 @@ private final class RecordingSyncDelegate: SyncEngineDelegate {
     var receivedMetadata: [HubBootstrapMetadata] = []
     var cronUpdatedCount: Int = 0
     var latestSnapshot: CachedHubSnapshot?
+    var receivedSnapshots: [CachedHubSnapshot] = []
 
     func syncEngineDidUpdateSnapshot(_ snapshot: CachedHubSnapshot) {
         latestSnapshot = snapshot
+        receivedSnapshots.append(snapshot)
     }
 
     func syncEngineDidUpdateConnection(_ status: ConnectionStatus) {}
@@ -632,5 +634,283 @@ final class CoreRuntimeVoiceAndSyncTests: XCTestCase {
         XCTAssertTrue(alerts.contains(where: { $0.kind == .browserTakeoverReq && $0.prefersNeedsYouTab }))
         XCTAssertTrue(alerts.contains(where: { $0.kind == .terminalAttentionOpened && $0.prefersNeedsYouTab }))
         XCTAssertTrue(alerts.contains(where: { $0.kind == .turnFailed }))
+    }
+
+    // MARK: - 6. SessionSummary activeSidechatsCount Decoding & SyncEngine SideChat Isolation
+
+    func testSessionSummaryDecodesActiveSidechatsCountAndPreservesHasActiveSidechats() throws {
+        let withActiveJson = """
+        {
+          "id": "sess_parent_1",
+          "botId": "bot_1",
+          "nodeId": "node_1",
+          "provider": "codex-acp",
+          "model": "gpt-5.4",
+          "status": "idle",
+          "activeSidechatsCount": 2,
+          "updatedAt": 1700000000100
+        }
+        """
+        let decodedActive = try JSONDecoder().decode(SessionSummary.self, from: Data(withActiveJson.utf8))
+        XCTAssertEqual(decodedActive.activeSidechatsCount, 2)
+        XCTAssertTrue(decodedActive.hasActiveSidechats)
+
+        // Encode & re-decode roundtrip preserves activeSidechatsCount
+        let reEncoded = try JSONEncoder().encode(decodedActive)
+        let roundTripped = try JSONDecoder().decode(SessionSummary.self, from: reEncoded)
+        XCTAssertEqual(roundTripped.activeSidechatsCount, 2)
+        XCTAssertTrue(roundTripped.hasActiveSidechats)
+
+        // Zero active sidechats decodes as 0 and hasActiveSidechats == false
+        let withZeroJson = """
+        {
+          "id": "sess_parent_zero",
+          "botId": "bot_1",
+          "nodeId": "node_1",
+          "provider": "codex-acp",
+          "model": "gpt-5.4",
+          "status": "idle",
+          "activeSidechatsCount": 0
+        }
+        """
+        let decodedZero = try JSONDecoder().decode(SessionSummary.self, from: Data(withZeroJson.utf8))
+        XCTAssertEqual(decodedZero.activeSidechatsCount, 0)
+        XCTAssertFalse(decodedZero.hasActiveSidechats)
+
+        // Omitted field decodes as nil and hasActiveSidechats == false
+        let omittedJson = """
+        {
+          "id": "sess_parent_omitted",
+          "botId": "bot_1",
+          "nodeId": "node_1",
+          "provider": "codex-acp",
+          "model": "gpt-5.4",
+          "status": "idle"
+        }
+        """
+        let decodedOmitted = try JSONDecoder().decode(SessionSummary.self, from: Data(omittedJson.utf8))
+        XCTAssertNil(decodedOmitted.activeSidechatsCount)
+        XCTAssertFalse(decodedOmitted.hasActiveSidechats)
+
+        // Backward-compatible memberwise init defaults activeSidechatsCount to nil
+        let defaultInit = SessionSummary(id: "sess_init_default", botId: "bot_1", nodeId: "node_1")
+        XCTAssertNil(defaultInit.activeSidechatsCount)
+        XCTAssertFalse(defaultInit.hasActiveSidechats)
+
+        let explicitInit = SessionSummary(
+            id: "sess_init_active",
+            botId: "bot_1",
+            nodeId: "node_1",
+            activeSidechatsCount: 1
+        )
+        XCTAssertEqual(explicitInit.activeSidechatsCount, 1)
+        XCTAssertTrue(explicitInit.hasActiveSidechats)
+    }
+
+    func testSyncEngineExcludesSidechatSessionsAcrossBootstrapDeltaAndCacheHydration() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nous-sync-sidechat-filter-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+        let cache = EncryptedCacheStore(baseDirectory: tmpDir, keychain: keychain)
+        let hub = HubProfile(
+            id: "hub_sidechat_filter",
+            name: "Filter Test Hub",
+            profileName: "home",
+            networkBoundary: .lan,
+            directUrls: ["http://127.0.0.1:8787"],
+            relay: nil,
+            deviceId: "dev_filter",
+            deviceFingerprint: String(repeating: "c", count: 64),
+            hubFingerprint: nil,
+            storagePolicy: .memoryOnly
+        )
+        try keychain.saveDeviceToken("tok_filter", hubId: hub.id)
+
+        // Pre-seed cache with a stray sidechat session to verify cache hydration strips it immediately
+        let cachedWithStray = CachedHubSnapshot(
+            latestSyncSeq: 0,
+            sessions: [
+                SessionSummary(id: "sess_cached_parent", botId: "bot_1", nodeId: "node_1", updatedAt: 100),
+                SessionSummary(id: "side_cached_leak", botId: "bot_1", nodeId: "node_1", edgeKind: "sidechat", updatedAt: 101),
+            ]
+        )
+        try await cache.saveSnapshot(cachedWithStray, hubId: hub.id, policy: hub.storagePolicy)
+
+        let mockTransport = MockTrack1Transport { _, path, _ in
+            if path.hasPrefix("/api/v1/bootstrap") {
+                let json = """
+                {
+                  "authenticated": true,
+                  "latestSyncSeq": 10,
+                  "nodes": [],
+                  "bots": [],
+                  "projects": [],
+                  "workstreams": [],
+                  "sessions": [
+                    {
+                      "id": "sess_parent_1",
+                      "botId": "bot_1",
+                      "nodeId": "node_1",
+                      "edgeKind": "root",
+                      "provider": "codex-acp",
+                      "model": "gpt-5.4",
+                      "status": "idle",
+                      "activeSidechatsCount": 1,
+                      "updatedAt": 1700000001000
+                    },
+                    {
+                      "id": "side_boot_prefix",
+                      "botId": "bot_1",
+                      "nodeId": "node_1",
+                      "edgeKind": "root",
+                      "provider": "codex-acp",
+                      "model": "gpt-5.4",
+                      "status": "running",
+                      "updatedAt": 1700000001500
+                    },
+                    {
+                      "id": "sess_boot_edge_sidechat",
+                      "botId": "bot_1",
+                      "nodeId": "node_1",
+                      "edgeKind": "sidechat",
+                      "provider": "codex-acp",
+                      "model": "gpt-5.4",
+                      "status": "running",
+                      "updatedAt": 1700000001600
+                    }
+                  ],
+                  "inbox": { "generatedAt": 1, "pendingApprovals": [], "pendingDecisions": [], "pendingDrafts": [], "pendingTakeovers": [], "pendingTerminalAttention": [], "offlineNodes": [], "failedJobs": [], "actionableCount": 0, "totalCount": 0 }
+                }
+                """
+                return HubHttpResponse(status: 200, headers: [:], body: Data(json.utf8))
+            }
+
+            if path.hasPrefix("/api/v1/sync/delta") {
+                let json = """
+                {
+                  "reset": false,
+                  "latestSyncSeq": 11,
+                  "hasMore": false,
+                  "upserts": {
+                    "bots": [],
+                    "nodes": [],
+                    "workstreams": [],
+                    "sessions": [
+                      {
+                        "id": "sess_parent_1",
+                        "botId": "bot_1",
+                        "nodeId": "node_1",
+                        "edgeKind": "root",
+                        "provider": "codex-acp",
+                        "model": "gpt-5.4",
+                        "status": "idle",
+                        "activeSidechatsCount": 2,
+                        "updatedAt": 1700000002000
+                      },
+                      {
+                        "id": "side_delta_prefix",
+                        "botId": "bot_1",
+                        "nodeId": "node_1",
+                        "edgeKind": "root",
+                        "provider": "codex-acp",
+                        "model": "gpt-5.4",
+                        "status": "running",
+                        "updatedAt": 1700000002500
+                      },
+                      {
+                        "id": "sess_delta_edge_sidechat",
+                        "botId": "bot_1",
+                        "nodeId": "node_1",
+                        "edgeKind": "sidechat",
+                        "provider": "codex-acp",
+                        "model": "gpt-5.4",
+                        "status": "running",
+                        "updatedAt": 1700000002600
+                      },
+                      {
+                        "id": "sess_normal_2",
+                        "botId": "bot_1",
+                        "nodeId": "node_1",
+                        "edgeKind": "root",
+                        "provider": "codex-acp",
+                        "model": "gpt-5.4",
+                        "status": "idle",
+                        "updatedAt": 1700000001800
+                      }
+                    ]
+                  },
+                  "deletes": []
+                }
+                """
+                return HubHttpResponse(status: 200, headers: [:], body: Data(json.utf8))
+            }
+
+            if path.contains("/sessions/side_delta_prefix/events") {
+                let json = """
+                {
+                  "events": [],
+                  "hasMore": false,
+                  "session": {
+                    "id": "side_delta_prefix",
+                    "botId": "bot_1",
+                    "nodeId": "node_1",
+                    "edgeKind": "sidechat",
+                    "provider": "codex-acp",
+                    "model": "gpt-5.4",
+                    "status": "running",
+                    "updatedAt": 1700000003000
+                  }
+                }
+                """
+                return HubHttpResponse(status: 200, headers: [:], body: Data(json.utf8))
+            }
+
+            return HubHttpResponse(status: 200, headers: [:], body: Data(#"{"ok":true}"#.utf8))
+        }
+
+        let router = SmartRouter(
+            hub: hub,
+            deviceToken: "tok_filter",
+            identity: nil,
+            enablePathMonitor: false,
+            directFactory: { _, _, _ in mockTransport }
+        )
+        let delegate = await MainActor.run { RecordingSyncDelegate() }
+        let engine = SyncEngine(
+            hub: hub,
+            router: router,
+            cacheStore: cache,
+            deltaCoalesceMs: 0,
+            delegate: delegate
+        )
+
+        // 1. Cache hydration + bootstrap merge must exclude both prefix and edgeKind sidechats while keeping parent with activeSidechatsCount
+        try await engine.start()
+        let hydratedAndBootSnapshots = await MainActor.run { delegate.receivedSnapshots }
+        XCTAssertGreaterThanOrEqual(hydratedAndBootSnapshots.count, 2)
+        XCTAssertEqual(hydratedAndBootSnapshots.first?.sessions.map(\.id), ["sess_cached_parent"])
+        XCTAssertTrue(hydratedAndBootSnapshots.allSatisfy { !$0.sessions.contains(where: \.isSidechatSession) })
+        let bootSnap = await engine.currentSnapshot()
+        XCTAssertEqual(bootSnap.sessions.map(\.id), ["sess_parent_1"])
+        XCTAssertEqual(bootSnap.sessions.first?.activeSidechatsCount, 1)
+        XCTAssertEqual(bootSnap.sessions.first?.hasActiveSidechats, true)
+
+        // 2. Delta applyDelta must exclude sidechat upserts while updating parent's activeSidechatsCount and keeping normal sessions
+        try await engine.refreshDelta()
+        let deltaSnap = await engine.currentSnapshot()
+        XCTAssertEqual(deltaSnap.sessions.map(\.id), ["sess_parent_1", "sess_normal_2"])
+        XCTAssertEqual(deltaSnap.sessions.first(where: { $0.id == "sess_parent_1" })?.activeSidechatsCount, 2)
+        XCTAssertNil(deltaSnap.sessions.first(where: { $0.id == "sess_normal_2" })?.activeSidechatsCount)
+
+        // 3. Fetching events for a sidechat session whose payload includes `session` must NOT leak it into snapshot.sessions
+        _ = try await engine.fetchSessionEvents(sessionId: "side_delta_prefix")
+        let postEventsSnap = await engine.currentSnapshot()
+        XCTAssertEqual(postEventsSnap.sessions.map(\.id), ["sess_parent_1", "sess_normal_2"])
+        XCTAssertFalse(postEventsSnap.sessions.contains(where: \.isSidechatSession))
+
+        await engine.stop()
     }
 }

@@ -732,12 +732,28 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
 
     const bots: ReturnType<typeof ctx.orchestrator.listBots> = [];
     const nodes: ReturnType<typeof ctx.orchestrator.listNodes> = [];
-    const rawUpsertedSessions: SessionRecord[] = [];
+    const upsertedSessionsById = new Map<string, SessionRecord>();
     const sessions: Array<
       (SessionRecord & { activeTurnStartedAt?: number }) | ReturnType<typeof trimSessionForMobile>
     > = [];
     const workstreams: ReturnType<typeof ctx.orchestrator.listWorkstreams> = [];
     const deletes: Array<{ entityType: SyncEntityType; entityId: string }> = [];
+
+    const resolveActiveParentForSidechat = (
+      parentId: string | null | undefined,
+    ): SessionRecord | null => {
+      if (!parentId) return null;
+      let target = ctx.orchestrator.getSession(parentId);
+      const visited = new Set<string>();
+      while (target && target.rolledOverTo !== null && !visited.has(target.id)) {
+        visited.add(target.id);
+        const next = ctx.orchestrator.getSession(target.rolledOverTo);
+        if (!next) break;
+        target = next;
+      }
+      if (!target || target.edgeKind === "sidechat") return null;
+      return target;
+    };
 
     const allWorkstreamsById = new Map<
       string,
@@ -754,6 +770,10 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
 
     for (const item of latestOpByKey.values()) {
       if (item.op === "delete") {
+        // SideChat sessions are never included in main session lists; skip noisy side_* delete tombstones.
+        if (item.entityType === "session" && item.entityId.startsWith("side_")) {
+          continue;
+        }
         deletes.push({ entityType: item.entityType, entityId: item.entityId });
         continue;
       }
@@ -768,8 +788,17 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       } else if (item.entityType === "session") {
         const sess = ctx.orchestrator.getSession(item.entityId);
         if (sess) {
-          rawUpsertedSessions.push(sess);
-        } else {
+          if (sess.edgeKind === "sidechat") {
+            // Never leak sidechat rows into main delta upserts; instead refresh the active parent
+            // session so clients receive its updated `activeSidechatsCount` in real time.
+            const activeParent = resolveActiveParentForSidechat(sess.parentSessionId);
+            if (activeParent && !upsertedSessionsById.has(activeParent.id)) {
+              upsertedSessionsById.set(activeParent.id, activeParent);
+            }
+          } else {
+            upsertedSessionsById.set(sess.id, sess);
+          }
+        } else if (!item.entityId.startsWith("side_")) {
           deletes.push({ entityType: "session", entityId: item.entityId });
         }
       } else if (item.entityType === "workstream") {
@@ -783,6 +812,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       }
     }
 
+    const rawUpsertedSessions = [...upsertedSessionsById.values()];
     if (rawUpsertedSessions.length > 0) {
       const enrichedSessions = ctx.orchestrator.attachSessionDerivedStates(rawUpsertedSessions);
       const activeIds = enrichedSessions

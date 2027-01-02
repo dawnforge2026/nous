@@ -234,18 +234,45 @@ describe("CoreEngine Side Chat (v31 migration, unlisted semantics, permissions &
       .get(r1.runId) as { permission_level: string };
     expect(job1.permission_level).toBe("L0");
 
-    // Parent derivedState MUST NOT become waiting_delegation while sidechat is running!
+    // Parent derivedState MUST NOT become waiting_delegation while sidechat is running,
+    // while activeSidechatsCount orthogonally reports 1 live sidechat!
     const parentWithDerived = orch.getSessionWithDerivedState(parent.id);
     expect(parentWithDerived?.derivedState).toBe("idle");
     expect(parentWithDerived?.activeDelegationsCount ?? 0).toBe(0);
+    expect(parentWithDerived?.activeSidechatsCount).toBe(1);
 
-    // Toggle canRun=true and closed=true on L1 parent's sidechat
+    // A second concurrently running sidechat increments activeSidechatsCount to 2 without flipping parent derivedState
+    const side2 = orch.createSidechatSession({ parentSessionId: parent.id, firstQuestion: "Second running sidechat" });
+    const rSide2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "req_side_second_1",
+      sessionId: side2.id,
+      userPrompt: "Check logs",
+    });
+    const parentWithTwo = orch.getSessionWithDerivedState(parent.id);
+    expect(parentWithTwo?.derivedState).toBe("idle");
+    expect(parentWithTwo?.activeSidechatsCount).toBe(2);
+
+    // Completing side2 drops activeSidechatsCount back to 1
+    orch.ingestTurnEvent({
+      sessionId: side2.id,
+      runId: rSide2.runId,
+      generation: rSide2.generation,
+      event: { type: "done", finalText: "Logs look clean." },
+    });
+    expect(orch.getSessionWithDerivedState(parent.id)?.activeSidechatsCount).toBe(1);
+    orch.deleteSession(side2.id);
+
+    // Toggle canRun=true and closed=true on L1 parent's sidechat — closed sidechat excluded from activeSidechatsCount
     const updated = orch.updateSidechat(side.id, { canRun: true, closed: true });
     expect(updated?.sidechatCanRun).toBe(true);
     expect(updated?.sidechatClosed).toBe(true);
+    expect(orch.getSessionWithDerivedState(parent.id)?.activeSidechatsCount).toBe(0);
 
-    // Cancel running job so next turn uses L1 cap
+    // Reopen + cancel running job so next turn uses L1 cap
+    orch.updateSidechat(side.id, { closed: false });
     orch.cancelSessionTree(side.id, "test_reset");
+    expect(orch.getSessionWithDerivedState(parent.id)?.activeSidechatsCount).toBe(0);
     expect(orch.getSessionEffectivePermission(side.id)).toBe("L1");
 
     const r2 = orch.submitTurn({

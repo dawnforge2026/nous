@@ -127,6 +127,41 @@ export function SidebarAttentionBadge({
   );
 }
 
+export function SidebarSidechatRunningBadge({ count }: { count?: number | null }) {
+  const activeCount = typeof count === "number" && count > 0 ? Math.trunc(count) : 0;
+  if (activeCount <= 0) return null;
+  const label = activeCount === 1 ? "旁聊运行中" : `旁聊 ×${activeCount}`;
+  const tooltip =
+    activeCount === 1
+      ? "有 1 个旁聊正在后台运行"
+      : `有 ${activeCount} 个旁聊正在后台运行`;
+  return (
+    <span
+      data-testid="sidebar-sidechat-running-badge"
+      data-active-sidechats-count={activeCount}
+      className="ui-badge ui-badge-accent"
+      style={{
+        padding: "0 5px",
+        fontSize: 10,
+        lineHeight: "16px",
+        flexShrink: 0,
+        whiteSpace: "nowrap",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 3,
+      }}
+      title={tooltip}
+    >
+      <span
+        className="status-dot running"
+        style={{ width: 5, height: 5, flexShrink: 0 }}
+        aria-hidden="true"
+      />
+      <span>{label}</span>
+    </span>
+  );
+}
+
 export function PlanMiniBadge({ sess }: { sess: SessionSummary }) {
   const derivedState = resolveEffectiveDerivedState(sess);
   const isWaitingDelegation = derivedState === "waiting_delegation";
@@ -263,16 +298,27 @@ export function SidebarSessionRow({
   const derivedState =
     hasLiveAttention && baseDerivedState !== "closed" ? "needs_you" : baseDerivedState;
   const derivedMeta = getSessionDerivedStateMeta(derivedState);
+  const activeSidechatsCount =
+    typeof sess.activeSidechatsCount === "number" && sess.activeSidechatsCount > 0
+      ? Math.trunc(sess.activeSidechatsCount)
+      : 0;
+  const showSidechatIdleRunningDot = derivedState === "idle" && activeSidechatsCount > 0;
   const showCompletedUnread =
     derivedState === "idle" && !active && unseenStatus === "completed";
   const showErrorUnread =
     !active && unseenStatus === "error" && derivedState !== "closed";
-  const showStatusDot = derivedState !== "idle" || showCompletedUnread || showErrorUnread;
-  const effectiveDotClass = showCompletedUnread
-    ? "online"
-    : showErrorUnread && derivedState === "idle"
-      ? "danger"
-      : derivedMeta.dotClass;
+  const showStatusDot =
+    derivedState !== "idle" ||
+    showSidechatIdleRunningDot ||
+    showCompletedUnread ||
+    showErrorUnread;
+  const effectiveDotClass = showSidechatIdleRunningDot
+    ? "running"
+    : showCompletedUnread
+      ? "online"
+      : showErrorUnread && derivedState === "idle"
+        ? "danger"
+        : derivedMeta.dotClass;
   const showDerivedPill = derivedMeta.showPillInSidebar;
   const delegationTargetsText =
     sess.activeDelegationTargets && sess.activeDelegationTargets.length > 0
@@ -289,11 +335,15 @@ export function SidebarSessionRow({
             : "协作进行中"
           : derivedState === "needs_you" && sess.pendingAttentionCount
             ? `${derivedMeta.label} (${sess.pendingAttentionCount})`
-            : showCompletedUnread
-              ? "任务已完成（未查看）"
-              : showErrorUnread
-                ? "任务执行异常（未查看）"
-                : derivedMeta.label;
+            : showSidechatIdleRunningDot
+              ? activeSidechatsCount === 1
+                ? "有 1 个旁聊正在后台运行"
+                : `有 ${activeSidechatsCount} 个旁聊正在后台运行`
+              : showCompletedUnread
+                ? "任务已完成（未查看）"
+                : showErrorUnread
+                  ? "任务执行异常（未查看）"
+                  : derivedMeta.label;
 
   const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
   const relativeTime = formatRelativeTime(sess.updatedAt);
@@ -694,6 +744,7 @@ export function SidebarSessionRow({
                     异常
                   </span>
                 ) : null}
+                <SidebarSidechatRunningBadge count={activeSidechatsCount} />
                 <PlanMiniBadge sess={sess} />
                 {chain.rolloverCount > 0 && (
                   <span

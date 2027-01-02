@@ -217,7 +217,11 @@ vi.mock("./lib/tauri-bridge.js", () => ({
   syncHubWebBundle: vi.fn(async () => ({ updated: false, reloaded: false, message: "" })),
 }));
 
-import { useHubConnection } from "./hooks/useHubConnection.js";
+import {
+  filterMainSessions,
+  isSidechatSession,
+  useHubConnection,
+} from "./hooks/useHubConnection.js";
 import { resolveActiveSessionWakeup } from "./components/conversation/helpers.js";
 
 interface Deferred<T> {
@@ -907,5 +911,87 @@ describe("useHubConnection: Cross-Hub Isolation, Unsaved Draft Guard, Auth & War
     await harness.flush();
     expect(harness.state.connState).toBe("connected");
     expect(harness.state.activeProfile).toBe("home");
+  });
+
+  it("filters sidechat sessions (edgeKind='sidechat' or id starting with 'side_') across bootstrap, sync/delta, and refreshSessions", async () => {
+    const mainSess = makeSession("sess_main_1", "Main Session");
+    const sideByEdge: SessionSummary = {
+      ...makeSession("custom_sc_1", "SideChat By Edge"),
+      edgeKind: "sidechat",
+      parentSessionId: mainSess.id,
+    };
+    const sideById: SessionSummary = {
+      ...makeSession("side_abc123", "SideChat By Id"),
+      parentSessionId: mainSess.id,
+    };
+
+    expect(isSidechatSession(mainSess)).toBe(false);
+    expect(isSidechatSession(sideByEdge)).toBe(true);
+    expect(isSidechatSession(sideById)).toBe(true);
+    expect(filterMainSessions([mainSess, sideByEdge, sideById]).map((s) => s.id)).toEqual([
+      "sess_main_1",
+    ]);
+
+    // 1. Bootstrap containing leaked sidechats must strip them before committing sessions state
+    apiMocks.fetchHubBootstrap.mockResolvedValue({
+      ...makeBootstrap("A", 20),
+      sessions: [mainSess, sideByEdge, sideById],
+    });
+    apiMocks.hubFetch.mockImplementation(async (base: string, path: string) => {
+      if (path === "/api/v1/sessions") {
+        return {
+          sessions: [
+            { ...mainSess, activeSidechatsCount: 2 },
+            sideByEdge,
+            sideById,
+          ],
+        };
+      }
+      const sec = makeSecondary(base.includes("hub-b") ? "B" : "A");
+      if (path === "/api/v1/observatory?range=7d") return sec.overview;
+      if (path === "/api/v1/drafts") return { drafts: sec.drafts };
+      if (path === "/api/v1/cron") return { jobs: sec.jobs };
+      throw new Error(`Unexpected hubFetch ${base}${path}`);
+    });
+
+    const harness = mountUseHubConnection();
+    await harness.flush();
+    expect(harness.state.sessions.map((s) => s.id)).toEqual(["sess_main_1"]);
+
+    // 2. Sync delta containing leaked sidechat upserts + updated parent activeSidechatsCount
+    apiMocks.fetchSyncDelta.mockResolvedValueOnce({
+      reset: false,
+      latestSyncSeq: 21,
+      hasMore: false,
+      upserts: {
+        bots: [],
+        nodes: [],
+        sessions: [
+          { ...mainSess, activeSidechatsCount: 1 },
+          { ...makeSession("side_new_2", "Leaked Delta SideChat"), edgeKind: "sidechat" },
+          makeSession("side_prefix_only", "Leaked Prefix SideChat"),
+        ],
+        workstreams: [],
+      },
+      deletes: [],
+      inbox: null,
+    });
+    let summary: { sessionUpsertCount: number; sessionDeleteCount: number } | null = null;
+    const outcome = await harness.state.applySyncDelta(undefined, {
+      onAppliedSummary: (s) => {
+        summary = s;
+      },
+    });
+    await harness.flush();
+    expect(outcome).toBe("applied");
+    expect(summary).toEqual({ sessionUpsertCount: 1, sessionDeleteCount: 0 });
+    expect(harness.state.sessions.map((s) => s.id)).toEqual(["sess_main_1"]);
+    expect(harness.state.sessions[0]?.activeSidechatsCount).toBe(1);
+
+    // 3. refreshSessions must also filter sidechats while preserving parent's activeSidechatsCount
+    await harness.state.refreshSessions();
+    await harness.flush();
+    expect(harness.state.sessions.map((s) => s.id)).toEqual(["sess_main_1"]);
+    expect(harness.state.sessions[0]?.activeSidechatsCount).toBe(2);
   });
 });

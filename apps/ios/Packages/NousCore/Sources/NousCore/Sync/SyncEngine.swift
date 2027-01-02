@@ -173,11 +173,12 @@ public actor SyncEngine {
 
         // 1. 0ms instant hydration from per-Hub encrypted cache (or memory)
         var needsFullOnlineHydration = false
-        if let cached = try? await cacheStore.loadSnapshot(
+        if var cached = try? await cacheStore.loadSnapshot(
             hubId: hub.id,
             policy: hub.storagePolicy,
             ttlDays: hub.cacheTtlDays
         ) {
+            cached.sessions.removeAll(where: \.isSidechatSession)
             self.snapshot = cached
             await notifySnapshot()
             if cached.isSessionListCapped || cached.sessions.count >= EncryptedCacheStore.maxCachedSessions {
@@ -1661,10 +1662,18 @@ public actor SyncEngine {
                 await MainActor.run { del?.syncEngineDidReceiveHubMetadata(meta) }
             }
             // Preserve existing non-nil `latestPlan` across mobile-trimmed bootstrap payloads
-            let existingById = Dictionary(snapshot.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
-            let mergedSessions = boot.sessions.map { incoming in
-                Self.mergeSessionPreservingPlan(incoming: incoming, existing: existingById[incoming.id])
-            }
+            // and exclude sidechat sessions so they never enter the main sessions list.
+            let existingById = Dictionary(
+                snapshot.sessions
+                    .filter { !$0.isSidechatSession }
+                    .map { ($0.id, $0) },
+                uniquingKeysWith: { _, newer in newer }
+            )
+            let mergedSessions = boot.sessions
+                .filter { !$0.isSidechatSession }
+                .map { incoming in
+                    Self.mergeSessionPreservingPlan(incoming: incoming, existing: existingById[incoming.id])
+                }
             snapshot = CachedHubSnapshot(
                 latestSyncSeq: boot.latestSyncSeq,
                 bots: boot.bots,
@@ -1703,8 +1712,13 @@ public actor SyncEngine {
             for n in upserts.nodes { nodesById[n.id] = n }
             snapshot.nodes = nodesById.values.sorted(by: { $0.name < $1.name })
 
-            var sessionsById = Dictionary(snapshot.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
-            for s in upserts.sessions {
+            var sessionsById = Dictionary(
+                snapshot.sessions
+                    .filter { !$0.isSidechatSession }
+                    .map { ($0.id, $0) },
+                uniquingKeysWith: { _, newer in newer }
+            )
+            for s in upserts.sessions where !s.isSidechatSession {
                 sessionsById[s.id] = Self.mergeSessionPreservingPlan(incoming: s, existing: sessionsById[s.id])
             }
             snapshot.sessions = sessionsById.values.sorted(by: { $0.updatedAt > $1.updatedAt })
@@ -2147,7 +2161,13 @@ public actor SyncEngine {
     }
 
     private func upsertSessionInSnapshot(_ session: SessionSummary) {
-        var map = Dictionary(snapshot.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        guard !session.isSidechatSession else { return }
+        var map = Dictionary(
+            snapshot.sessions
+                .filter { !$0.isSidechatSession }
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { _, newer in newer }
+        )
         map[session.id] = Self.mergeSessionPreservingPlan(incoming: session, existing: map[session.id])
         snapshot.sessions = map.values.sorted(by: { $0.updatedAt > $1.updatedAt })
     }

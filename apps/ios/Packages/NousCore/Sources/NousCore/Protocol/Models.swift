@@ -1103,6 +1103,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public var pendingWakeupsCount: Int?
     public var nextWakeupAt: Int64?
     public var activeDelegationsCount: Int?
+    public var activeSidechatsCount: Int?
     public var pendingAttentionCount: Int?
     public var turnCount: Int
     public var stepCount: Int
@@ -1151,6 +1152,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         pendingWakeupsCount: Int? = nil,
         nextWakeupAt: Int64? = nil,
         activeDelegationsCount: Int? = nil,
+        activeSidechatsCount: Int? = nil,
         pendingAttentionCount: Int? = nil,
         turnCount: Int = 0,
         stepCount: Int = 0,
@@ -1198,6 +1200,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         self.pendingWakeupsCount = pendingWakeupsCount
         self.nextWakeupAt = nextWakeupAt
         self.activeDelegationsCount = activeDelegationsCount
+        self.activeSidechatsCount = activeSidechatsCount
         self.pendingAttentionCount = pendingAttentionCount
         self.turnCount = turnCount
         self.stepCount = stepCount
@@ -1223,7 +1226,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         case permissionMode, ownerLockedReadonly, extraConfigOptions
         case contextWindowTokens, lastTurnInputTokens, lastTurnContextTokens, peakContextTokens
         case generation, status, derivedState
-        case pendingWakeupsCount, nextWakeupAt, activeDelegationsCount, pendingAttentionCount
+        case pendingWakeupsCount, nextWakeupAt, activeDelegationsCount, activeSidechatsCount, pendingAttentionCount
         case turnCount, stepCount, totalInputTokens, totalCachedTokens, totalOutputTokens
         case rolledOverTo, latestPlan, planSummary, archived, pinned
         case firstUserPreview, lastMessagePreview, activeTurnStartedAt, createdAt, updatedAt
@@ -1290,6 +1293,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         self.pendingWakeupsCount = try c.decodeIfPresent(Int.self, forKey: .pendingWakeupsCount)
         self.nextWakeupAt = try c.decodeIfPresent(Int64.self, forKey: .nextWakeupAt)
         self.activeDelegationsCount = try c.decodeIfPresent(Int.self, forKey: .activeDelegationsCount)
+        self.activeSidechatsCount = try c.decodeIfPresent(Int.self, forKey: .activeSidechatsCount)
         self.pendingAttentionCount = try c.decodeIfPresent(Int.self, forKey: .pendingAttentionCount)
         self.turnCount = try c.decodeIfPresent(Int.self, forKey: .turnCount) ?? 0
         self.stepCount = try c.decodeIfPresent(Int.self, forKey: .stepCount) ?? 0
@@ -1348,6 +1352,11 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         if lowerId.hasPrefix("side_") { return true }
         let lowerEdge = edgeKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lowerEdge == "sidechat"
+    }
+
+    /// True when one or more contextual SideChats attached to this parent session are actively running.
+    public var hasActiveSidechats: Bool {
+        (activeSidechatsCount ?? 0) > 0
     }
 
     /// Sanitized single-line preview for session lists, stripping raw system envelopes

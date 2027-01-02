@@ -373,20 +373,57 @@ export function wireUiEventBridges(
       evt.kind === "error" ||
       evt.kind === "cancelled" ||
       isTerminalJobState;
-    const wsId = isWorkstreamRefreshKind
-      ? ctx.orchestrator.getSession(evt.sessionId)?.workstreamId
-      : undefined;
-    if (wsId) {
-      const payloadWithWs =
+    const isSidechatLifecycleKind =
+      evt.kind === "user_msg" ||
+      evt.kind === "assistant_final" ||
+      evt.kind === "error" ||
+      evt.kind === "cancelled" ||
+      evt.kind === "approval_req" ||
+      evt.kind === "approval_res" ||
+      evt.kind === "job_state";
+    const eventSession =
+      isWorkstreamRefreshKind || isSidechatLifecycleKind
+        ? ctx.orchestrator.getSession(evt.sessionId)
+        : null;
+    let sidechatEnrichment: Record<string, unknown> | null = null;
+    if (
+      isSidechatLifecycleKind &&
+      eventSession?.edgeKind === "sidechat" &&
+      eventSession.parentSessionId
+    ) {
+      let activeParent = ctx.orchestrator.getSession(eventSession.parentSessionId);
+      const visited = new Set<string>();
+      while (activeParent && activeParent.rolledOverTo !== null && !visited.has(activeParent.id)) {
+        visited.add(activeParent.id);
+        const next = ctx.orchestrator.getSession(activeParent.rolledOverTo);
+        if (!next) break;
+        activeParent = next;
+      }
+      const parentId = activeParent?.id ?? eventSession.parentSessionId;
+      const parentActiveSidechatsCount =
+        ctx.orchestrator.computeSessionDerivedState(parentId)?.activeSidechatsCount ?? 0;
+      sidechatEnrichment = {
+        edgeKind: "sidechat",
+        parentSessionId: parentId,
+        parentActiveSidechatsCount,
+      };
+    }
+    const wsId = isWorkstreamRefreshKind ? eventSession?.workstreamId : undefined;
+    if (wsId || sidechatEnrichment) {
+      const payloadWithExtras =
         evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
-          ? { ...(evt.payload as Record<string, unknown>), workstreamId: wsId }
+          ? {
+              ...(evt.payload as Record<string, unknown>),
+              ...(wsId ? { workstreamId: wsId } : {}),
+              ...(sidechatEnrichment ?? {}),
+            }
           : evt.payload;
       ctx.broadcastUi({
         scope: "durable",
         event: {
           ...evt,
-          workstreamId: wsId,
-          payload: payloadWithWs,
+          ...(wsId ? { workstreamId: wsId } : {}),
+          payload: payloadWithExtras,
         },
       });
     } else {
