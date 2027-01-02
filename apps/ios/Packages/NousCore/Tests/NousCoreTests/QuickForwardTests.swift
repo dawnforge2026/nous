@@ -714,4 +714,54 @@ final class QuickForwardTests: XCTestCase {
         )
         XCTAssertEqual(missingDefaultOutcome, .targetNotConfigured)
     }
+
+    // MARK: - 5. Share Extension openHostApp ABI & Responder-Chain Safety Guard
+
+    func testShareExtensionOpenHostAppDistinguishesUIApplicationAndUISceneSafely() throws {
+        // QuickForwardTests.swift -> NousCoreTests -> Tests -> NousCore -> Packages -> apps/ios
+        let iosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let vcURL = iosRoot
+            .appendingPathComponent("NousShareExtension")
+            .appendingPathComponent("NousShareViewController.swift")
+        let source = try String(contentsOf: vcURL, encoding: .utf8)
+
+        // 1. Must explicitly separate Pass 1 (UIApplication + NSDictionary) and Pass 2 (UIScene + UIScene.OpenExternalURLOptions)
+        let appPassRange = try XCTUnwrap(source.range(of: "if current is UIApplication"))
+        let scenePassRange = try XCTUnwrap(source.range(of: "if current is UIScene"))
+        XCTAssertLessThan(
+            appPassRange.lowerBound,
+            scenePassRange.lowerBound,
+            "openHostApp must prefer UIApplication responder before falling back to UIScene"
+        )
+        XCTAssertTrue(source.contains("typealias AppOpenURLFunc = @convention(c)"))
+        XCTAssertTrue(source.contains("NSDictionary,"))
+        XCTAssertTrue(source.contains("NSDictionary()"))
+        XCTAssertTrue(source.contains("typealias SceneOpenURLFunc = @convention(c)"))
+        XCTAssertTrue(source.contains("UIScene.OpenExternalURLOptions"))
+        XCTAssertTrue(source.contains("UIScene.OpenExternalURLOptions()"))
+
+        // 2. ObjC block ABI safety: completion parameter must be @convention(block), never a raw Swift closure
+        XCTAssertTrue(source.contains("(@convention(block) (Bool) -> Void)?"))
+        XCTAssertFalse(
+            source.contains("NSDictionary, ((Bool) -> Void)?"),
+            "Passing a raw Swift closure to @convention(c) ObjC openURL:options:completionHandler: is ABI-unsafe"
+        )
+
+        // 3. No premature synchronous completeRequest race & double-submit guard
+        XCTAssertTrue(source.contains("onOpenAndComplete"))
+        XCTAssertTrue(source.contains("isSubmitting"))
+        XCTAssertFalse(
+            source.contains("onOpenURL(deepLink)\n        onComplete()"),
+            "completeRequest must wait for openHostApp completion instead of firing synchronously"
+        )
+
+        // 4. Swift 6 @MainActor callback trap prevention: ObjC block created in nonisolated helper
+        XCTAssertTrue(source.contains("nonisolated static func makeObjCCompletionBlock"))
+        XCTAssertTrue(source.contains("nonisolated static func makeBoolCompletionHandler"))
+    }
 }
