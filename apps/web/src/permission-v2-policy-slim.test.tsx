@@ -189,7 +189,7 @@ describe("Permission V2 Policy Slim UI", () => {
         onReloadProviderHealth={vi.fn().mockResolvedValue(undefined)}
       />,
     );
-    expect(runtimeHtml).toContain("All 10 standard MCP tool groups enabled by default");
+    expect(runtimeHtml).toContain("All 11 standard MCP tool groups enabled by default");
     expect(runtimeHtml).toContain('data-testid="bot-allow-lifecycle-toggle"');
     expect(runtimeHtml).toContain("nous_lifecycle_manage");
     expect(runtimeHtml).not.toContain("tool-group-chip-");

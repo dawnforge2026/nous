@@ -63,6 +63,8 @@ export interface PluginCanvasHostProps {
   pluginId: string;
   surfaceId: string;
   slot?: string;
+  /** Compact embedded chrome (e.g. inside `workstream.subtab`) without topbar drag region or Workstreams switcher. */
+  compactChrome?: boolean;
   /** Optional deterministic plugins list override (useful for component/SSR tests). */
   pluginsOverride?: readonly PluginSummaryItem[];
   workstreamId?: string | null;
@@ -89,6 +91,7 @@ export function PluginCanvasHost({
   pluginId,
   surfaceId,
   slot,
+  compactChrome = false,
   pluginsOverride,
   workstreamId = null,
   isMobileViewport = false,
@@ -662,18 +665,29 @@ export function PluginCanvasHost({
     }
   }, [plugin?.permissionsHash]);
 
-  const dragProps = macDragRegionProps(Boolean(isMacOverlay));
-  const showWorkstreamsSwitcher = effectiveSlot === "workstreams.tab";
+  const isCompactChrome = Boolean(compactChrome || effectiveSlot === "workstream.subtab");
+  const dragProps = isCompactChrome ? {} : macDragRegionProps(Boolean(isMacOverlay));
+  const showWorkstreamsSwitcher = effectiveSlot === "workstreams.tab" && !isCompactChrome;
 
   return (
-    <div className="nous-plugin-host-root" data-testid="plugin-canvas-host" data-plugin-id={pluginId}>
+    <div
+      className="nous-plugin-host-root"
+      data-testid="plugin-canvas-host"
+      data-plugin-id={pluginId}
+      data-slot={effectiveSlot || undefined}
+      data-compact-chrome={isCompactChrome ? "true" : "false"}
+    >
       {/* Compact Craft 3.0 Top Header Bar */}
       <header
-        className="nous-plugin-host-header"
+        className={`nous-plugin-host-header${isCompactChrome ? " nous-plugin-host-header--compact" : ""}`}
         {...dragProps}
-        style={{
-          paddingLeft: Math.max(isMobileViewport ? 10 : 16, topBarLeftInset),
-        }}
+        style={
+          isCompactChrome
+            ? undefined
+            : {
+                paddingLeft: Math.max(isMobileViewport ? 10 : 16, topBarLeftInset),
+              }
+        }
       >
         <div {...dragProps} className="nous-plugin-host-title-group">
           <Tooltip content="零网络沙箱隔离 (sandbox='allow-scripts'，无 allow-same-origin，不暴露凭据)">
@@ -686,9 +700,15 @@ export function PluginCanvasHost({
               <ShieldCheck size={13.5} />
             </span>
           </Tooltip>
-          <h1 {...dragProps} className="nous-plugin-host-title">
-            {surface?.title ?? plugin?.name ?? pluginId}
-          </h1>
+          {isCompactChrome ? (
+            <span className="nous-plugin-host-title nous-plugin-host-title--compact">
+              {surface?.title ?? plugin?.name ?? pluginId}
+            </span>
+          ) : (
+            <h1 {...dragProps} className="nous-plugin-host-title">
+              {surface?.title ?? plugin?.name ?? pluginId}
+            </h1>
+          )}
           {plugin && (
             <span className="ui-badge" style={{ flexShrink: 0, fontSize: 11 }}>
               {plugin.name}

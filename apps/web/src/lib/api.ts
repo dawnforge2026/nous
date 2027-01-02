@@ -456,6 +456,7 @@ export const DEFAULT_MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
   "channel",
   "scheduling",
   "decisions",
+  "plugins",
 ];
 
 

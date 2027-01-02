@@ -26,7 +26,7 @@ export function parseSkillInstallTarget(raw: string): SkillInstallTarget {
 }
 
 /** Internal Nous platform meta-skills (excluded from external AI installs unless `--include-meta`). */
-const INTERNAL_META_SKILLS = new Set(["bot-architect", "skill-distiller"]);
+const INTERNAL_META_SKILLS = new Set(["bot-architect", "plugin-builder", "skill-distiller"]);
 
 export interface BundledSkillSummary {
   name: string;
@@ -202,7 +202,7 @@ function copyDirRecursive(srcDir: string, dstDir: string, force: boolean): numbe
 /**
  * Installs Nous `agentskills.io` skills into external AI discovery directories.
  * By default installs ONLY the single mainstream entrypoint skill (`nous/` + `references/*.md`, ~55 tokens always-loaded).
- * Pass `includeMeta: true` to also install internal Nous platform meta-skills (`bot-architect`, `skill-distiller`).
+ * Pass `includeMeta: true` to also install internal Nous platform meta-skills (`bot-architect`, `plugin-builder`, `skill-distiller`).
  */
 export function installBundledSkills(opts: {
   target: SkillInstallTarget;

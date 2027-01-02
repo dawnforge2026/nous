@@ -102,6 +102,7 @@ import {
   isAutomatedRecipeWorkstream,
 } from "../../views/workstream/helpers.js";
 import {
+  getSidebarNavSurfaces,
   getWorkstreamsTabSurfaces,
   resolveWorkstreamsNavRoute,
   useHubPlugins,
@@ -373,6 +374,10 @@ function CockpitSidebarInner({
   const pluginStore = useHubPlugins(hubUrl, pluginsOverride);
   const workstreamsTabSurfaces = useMemo(
     () => getWorkstreamsTabSurfaces(pluginStore.plugins),
+    [pluginStore.plugins],
+  );
+  const sidebarNavSurfaces = useMemo(
+    () => getSidebarNavSurfaces(pluginStore.plugins),
     [pluginStore.plugins],
   );
   const defaultWorkstreamsRoute = useMemo(
@@ -2477,6 +2482,92 @@ function CockpitSidebarInner({
         )}
       </div>
 
+      {/* Dedicated Compact `sidebar.nav` Plugin Extension Slot Section */}
+      {sidebarNavSurfaces.length > 0 && (
+        <nav
+          className="nous-sidebar-nav-plugins-section"
+          aria-label="插件导航视图"
+          data-testid="sidebar-nav-plugins-section"
+        >
+          <div className="nous-sidebar-nav-plugins-heading">
+            <span>插件视图</span>
+          </div>
+          {sidebarNavSurfaces.map((entry) => {
+            const isSurfActive =
+              route.kind === "plugin" &&
+              route.pluginId === entry.plugin.id &&
+              route.surfaceId === entry.surface.id;
+            return (
+              <button
+                key={`sidebar-nav-plugin-${entry.plugin.id}:${entry.surface.id}`}
+                type="button"
+                className="sidebar-nav-item nous-sidebar-nav-plugin-item"
+                data-testid={`sidebar-nav-plugin-${entry.plugin.id}-${entry.surface.id}`}
+                data-plugin-status={entry.plugin.status}
+                data-active={isSurfActive}
+                title={`${entry.plugin.name} · ${entry.surface.title}`}
+                onClick={() =>
+                  onNavigate({
+                    kind: "plugin",
+                    pluginId: entry.plugin.id,
+                    surfaceId: entry.surface.id,
+                    slot: "sidebar.nav",
+                  })
+                }
+              >
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    minWidth: 0,
+                    overflow: "hidden",
+                  }}
+                >
+                  {entry.isPendingApproval ? (
+                    <ShieldAlert size={13} color="var(--status-warn)" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <Puzzle size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                  )}
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {entry.surface.title}
+                  </span>
+                </span>
+                <span className="nous-sidebar-plugin-badges">
+                  {entry.isPendingApproval && (
+                    <span
+                      className="nous-ws-slot-tab-badge"
+                      data-testid={`sidebar-nav-plugin-pending-${entry.plugin.id}-${entry.surface.id}`}
+                      data-tone="warn"
+                    >
+                      待审批
+                    </span>
+                  )}
+                  {entry.isEnabled &&
+                    entry.plugin.summaryBadges.slice(0, 2).map((badge, idx) => (
+                      <span
+                        key={`${badge.label}-${idx}`}
+                        className="nous-ws-slot-tab-badge"
+                        data-testid={`sidebar-nav-plugin-badge-${entry.plugin.id}-${idx}`}
+                        data-tone={badge.tone ?? "neutral"}
+                        title={badge.label}
+                      >
+                        {badge.count !== undefined ? badge.count : badge.label}
+                      </span>
+                    ))}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
+
       {/* Contextual Alerts Above Footer (Public HTTP warning, Browser Takeover ONLY when pendingTakeoverCount > 0) */}
       {(showPublicHttpWarning || pendingTakeoverCount > 0) && (
         <div
@@ -2897,6 +2988,10 @@ export function CollapsedSidebarRail({
     () => resolveWorkstreamsNavRoute(railPlugins.plugins),
     [railPlugins.plugins],
   );
+  const railSidebarNavSurfaces = useMemo(
+    () => getSidebarNavSurfaces(railPlugins.plugins),
+    [railPlugins.plugins],
+  );
   return (
     <div
       className="nous-collapsed-rail"
@@ -3035,6 +3130,47 @@ export function CollapsedSidebarRail({
             </span>
           </button>
         )}
+        {railSidebarNavSurfaces.map((entry) => {
+          const active =
+            route.kind === "plugin" &&
+            route.pluginId === entry.plugin.id &&
+            route.surfaceId === entry.surface.id;
+          return (
+            <button
+              key={`rail-plugin-${entry.plugin.id}:${entry.surface.id}`}
+              type="button"
+              className="nous-icon-btn"
+              data-testid={`collapsed-rail-plugin-${entry.plugin.id}-${entry.surface.id}`}
+              data-active={active}
+              style={{ width: 30, height: 30, position: "relative" }}
+              onClick={() =>
+                onNavigate({
+                  kind: "plugin",
+                  pluginId: entry.plugin.id,
+                  surfaceId: entry.surface.id,
+                  slot: "sidebar.nav",
+                })
+              }
+              title={`${entry.plugin.name} · ${entry.surface.title}`}
+              aria-label={entry.surface.title}
+            >
+              {entry.isPendingApproval ? <ShieldAlert size={14} color="var(--status-warn)" /> : <Puzzle size={14} />}
+              {entry.isPendingApproval && (
+                <span
+                  style={{
+                    position: "absolute",
+                    top: 4,
+                    right: 4,
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    background: "var(--status-warn)",
+                  }}
+                />
+              )}
+            </button>
+          );
+        })}
         <button
           type="button"
           className="nous-icon-btn"

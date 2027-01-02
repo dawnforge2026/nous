@@ -810,7 +810,7 @@ export function registerSystemCommands(ctx: CliContext): void {
     .command("install")
     .description("Install the single `nous` agentskills.io skill (+ references/) into external AI tools")
     .option("--target <target>", "claude | codex | antigravity | cursor | agents | all", "agents")
-    .option("--include-meta", "Also install internal platform meta-skills (bot-architect, skill-distiller)", false)
+    .option("--include-meta", "Also install internal platform meta-skills (bot-architect, plugin-builder, skill-distiller)", false)
     .option("--dir <dir>", "Override install directory directly")
     .option("--project <dir>", "Project root when --target agents or all", process.cwd())
     .option("--skills-dir <dir>", "Optional custom source skills directory")

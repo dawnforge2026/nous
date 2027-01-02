@@ -82,7 +82,7 @@ describe("@nous/cli", () => {
   it("bundles single mainstream `nous` skill (+ references/) and installs only 1 top-level skill into external AI tools by default", () => {
     const skills = listBundledSkills();
     const names = skills.map((s) => s.name);
-    expect(names).toEqual(["bot-architect", "nous", "skill-distiller"]);
+    expect(names).toEqual(["bot-architect", "nous", "plugin-builder", "skill-distiller"]);
 
     const nousSkill = skills.find((s) => s.name === "nous");
     expect(nousSkill?.scope).toBe("external_cli");
@@ -139,8 +139,15 @@ describe("@nous/cli", () => {
       includeMeta: true,
       homeDir: fakeHome,
     });
-    expect(withMeta.skills).toEqual(["bot-architect", "nous", "skill-distiller"]);
+    expect(withMeta.skills).toEqual(["bot-architect", "nous", "plugin-builder", "skill-distiller"]);
     expect(existsSync(join(fakeHome, ".claude", "skills", "bot-architect", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".claude", "skills", "plugin-builder", "SKILL.md"))).toBe(true);
+
+    const pluginBuilderSkill = readBundledSkill("plugin-builder");
+    expect(pluginBuilderSkill?.markdown).toContain("nous_plugin_validate");
+    expect(pluginBuilderSkill?.markdown).toContain("window.nous");
+    expect(pluginBuilderSkill?.markdown).toContain("workstream.subtab");
+    expect(pluginBuilderSkill?.markdown).toContain("sidebar.nav");
   });
 
   it("scaffolds physically isolated work/home instances and renders verified 3-OS deployment artifacts", () => {

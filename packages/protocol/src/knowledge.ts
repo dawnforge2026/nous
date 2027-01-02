@@ -565,6 +565,7 @@ export const MCP_TOOL_GROUPS = [
   "channel",
   "scheduling",
   "decisions",
+  "plugins",
   "lifecycle",
 ] as const;
 
@@ -592,6 +593,7 @@ export const DEFAULT_MCP_TOOL_GROUPS = [
   "channel",
   "scheduling",
   "decisions",
+  "plugins",
 ] as const satisfies readonly McpToolGroup[];
 
 export function isOptInMcpToolGroup(group: McpToolGroup): boolean {

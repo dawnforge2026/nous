@@ -7,6 +7,7 @@ import { registerKnowledgeCoreMcpTools } from "./knowledge-core.js";
 import { registerLifecycleMcpTools } from "./lifecycle.js";
 import { registerMemoryMcpTools } from "./memory.js";
 import { registerMobileCuaMcpTools } from "./mobile-cua.js";
+import { registerPluginsMcpTools } from "./plugins.js";
 import { registerRaceMcpTools } from "./race.js";
 import { registerRecipeMcpTools } from "./recipes.js";
 import { registerVisualGroundingMcpTools } from "./visual-grounding.js";
@@ -53,6 +54,9 @@ export const MCP_REGISTRARS: readonly HubMcpRegistrarEntry[] = [
   { id: "desktop-cua", group: "computer", register: registerDesktopCuaMcpTools },
   { id: "mobile-cua", group: "mobile", register: registerMobileCuaMcpTools },
   { id: "visual-grounding", group: "browser", register: registerVisualGroundingMcpTools },
+
+  // Plugins authoring & inspection
+  { id: "plugins", group: "plugins", register: registerPluginsMcpTools },
 
   // Lifecycle opt-in
   { id: "lifecycle", group: "lifecycle", register: registerLifecycleMcpTools },
