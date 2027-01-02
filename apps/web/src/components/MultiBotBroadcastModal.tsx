@@ -658,7 +658,6 @@ export function MultiBotBroadcastModal({
         }).catch(() => undefined);
       }
 
-      toast.success(`已创建协作室「${created.room.title}」`);
       onOpenChange(false);
       dispatchOpenCollabRoom(created.room.id);
     } catch (err) {

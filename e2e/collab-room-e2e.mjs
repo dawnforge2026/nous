@@ -804,11 +804,6 @@ async function run() {
     await page.waitForTimeout(200);
     await assertViewportGeometryAndContrast(page, "light-390x844-mobile");
     if (screenshotDir) {
-      await page.evaluate(() => {
-        for (const el of document.querySelectorAll("[data-sonner-toaster]")) {
-          el.setAttribute("style", "display:none");
-        }
-      });
       await page.screenshot({ path: join(screenshotDir, "06-collab-room-mobile-390x844.png") });
     }
 

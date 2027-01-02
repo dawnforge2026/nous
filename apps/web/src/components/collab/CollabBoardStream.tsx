@@ -185,15 +185,6 @@ export function CollabBoardStream({
                 }
               : { action };
       await advanceCollabRoomCouncil(hubUrl, room.id, payload);
-      const msg =
-        action === "start_blind"
-          ? "已开启盲投阶段 (Blind Round)"
-          : action === "reveal"
-            ? "已揭晓盲投并进入交叉评审 (Critique)"
-            : action === "start_synthesis"
-              ? "已进入共识综合阶段 (Synthesis)"
-              : "已标记圆桌决议达成 (Decided)";
-      toast.success(msg);
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "推进圆桌阶段失败");

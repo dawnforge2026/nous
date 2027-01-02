@@ -124,7 +124,6 @@ export function CollabGoalBlackboard({
         acceptanceCriteria: criteria,
         expectedRevision: goal.revision,
       });
-      toast.success("已更新共享目标黑板");
       setEditingObjective(false);
       await onRefresh();
     } catch (err) {
@@ -146,7 +145,6 @@ export function CollabGoalBlackboard({
         expectedRevision: goal.revision,
       });
       setDecisionDraft("");
-      toast.success("已记录共识决策");
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "记录决策失败");
@@ -170,7 +168,6 @@ export function CollabGoalBlackboard({
         expectedRevision: goal.revision,
       });
       setQuestionDraft("");
-      toast.success("已添加待决问题");
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "添加问题失败");
@@ -186,7 +183,6 @@ export function CollabGoalBlackboard({
         resolveOpenQuestionId: questionId,
         expectedRevision: goal.revision,
       });
-      toast.success("已标记问题已解决");
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "更新问题失败");
@@ -215,7 +211,6 @@ export function CollabGoalBlackboard({
       setTaskTitleDraft("");
       setTaskDependsDraft("");
       setTaskVerifyDraft("");
-      toast.success("已添加 DAG 任务节点");
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "添加任务失败");
@@ -230,13 +225,21 @@ export function CollabGoalBlackboard({
     try {
       const res = await dispatchCollabRoomTasks(hubUrl, room.id);
       if (res.dispatched.length > 0) {
-        toast.success(`已派发 ${res.dispatched.length} 个就绪任务`);
+        toast.success(`已派发 ${res.dispatched.length} 个就绪任务`, {
+          id: "collab-room-status",
+          duration: 1800,
+        });
       } else if (res.skipped.length > 0) {
         toast.warning(`有 ${res.skipped.length} 个任务被跳过`, {
+          id: "collab-room-status",
           description: res.skipped.map((s) => `${s.taskId}: ${s.reason}`).join("; "),
+          duration: 2400,
         });
       } else {
-        toast.info("当前没有可派发的就绪任务");
+        toast.info("当前没有可派发的就绪任务", {
+          id: "collab-room-status",
+          duration: 1800,
+        });
       }
       await onRefresh();
     } catch (err) {

@@ -71,7 +71,6 @@ export function PromoteToRoomPopover({
         ...(selectedBotIds.length > 0 ? { bots: selectedBotIds } : {}),
         ...(briefNote.trim() ? { briefNote: briefNote.trim() } : {}),
       });
-      toast.success(`已创建协作室「${res.room.title}」`);
       setOpen(false);
       setTitleDraft("");
       setBriefNote("");

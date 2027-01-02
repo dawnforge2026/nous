@@ -154,7 +154,6 @@ export function CollabRoomStage({
     if (!trimmed || trimmed === room.title) return;
     try {
       await updateCollabRoom(hubUrl, room.id, { title: trimmed });
-      toast.success("已更新协作室标题");
       await refresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "更新标题失败");
@@ -165,7 +164,6 @@ export function CollabRoomStage({
     if (nextPolicy === room.floorPolicy) return;
     try {
       await updateCollabRoom(hubUrl, room.id, { floorPolicy: nextPolicy });
-      toast.success(`已切换发言模式为 ${formatCollabFloorLabel(nextPolicy)}`);
       await refresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "切换模式失败");
@@ -176,10 +174,8 @@ export function CollabRoomStage({
     try {
       if (isPaused) {
         await resumeCollabRoom(hubUrl, room.id);
-        toast.success("已恢复协作室运行");
       } else {
         await pauseCollabRoom(hubUrl, room.id);
-        toast.success("已暂停协作室自动唤醒");
       }
       await refresh();
     } catch (err) {
@@ -190,7 +186,6 @@ export function CollabRoomStage({
   async function handleLinkWorkstream(workstreamId: string | null) {
     try {
       await updateCollabRoom(hubUrl, room.id, { workstreamId });
-      toast.success(workstreamId ? "已关联需求 Workstream" : "已解除需求关联");
       await refresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "更新需求关联失败");
@@ -200,7 +195,7 @@ export function CollabRoomStage({
   async function handleArchiveRoom() {
     try {
       await archiveCollabRoom(hubUrl, room.id, "archived_from_web");
-      toast.success("已归档协作室");
+      toast.success("已归档协作室", { id: "collab-room-status", duration: 1800 });
       await refresh();
       onRoomArchived?.();
     } catch (err) {
@@ -258,9 +253,12 @@ export function CollabRoomStage({
     try {
       const res = await dispatchCollabRoomTasks(hubUrl, room.id);
       if (res.dispatched.length > 0) {
-        toast.success(`已派发 ${res.dispatched.length} 个就绪任务`);
+        toast.success(`已派发 ${res.dispatched.length} 个就绪任务`, {
+          id: "collab-room-status",
+          duration: 1800,
+        });
       } else {
-        toast.info("暂无可派发的就绪任务");
+        toast.info("暂无可派发的就绪任务", { id: "collab-room-status", duration: 1800 });
       }
       await refresh();
     } catch (err) {
@@ -453,7 +451,10 @@ export function CollabRoomStage({
                   className="radix-menu-item"
                   onSelect={() => {
                     void copyTextToClipboard(room.id).then(() =>
-                      toast.success("已复制 Room ID"),
+                      toast.success("已复制 Room ID", {
+                        id: "collab-room-status",
+                        duration: 1600,
+                      }),
                     );
                   }}
                 >

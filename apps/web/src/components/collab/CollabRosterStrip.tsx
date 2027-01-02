@@ -88,7 +88,6 @@ export function CollabRosterStrip({
         provider: bot.defaultProvider,
         model: bot.defaultModel,
       });
-      toast.success(`已邀请 @${uniqueHandle} 加入协作室`);
       setInviteOpen(false);
       setHandleDraft("");
       await onRefresh();
