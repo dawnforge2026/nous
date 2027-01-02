@@ -568,15 +568,9 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       return c.json({ error: "DEVICE_NOT_FOUND", message: `Unknown device: ${deviceId}` }, 404);
     }
 
-    // Revoke matching relay peer if present & sever active E2EE tunnel immediately
-    const matchingPeer = ctx.orchestrator.getRelayPeerByFingerprint(revoked.fingerprint);
-    if (matchingPeer) {
-      ctx.orchestrator.revokeRelayPeer(matchingPeer.peerId);
-      ctx.cloudPort.disconnectPeer(matchingPeer.peerId, "DEVICE_REVOKED");
-      ctx.services.relayTunnel.disconnectPeerChannels(matchingPeer.peerId, "DEVICE_REVOKED");
-    }
-
-    // Disconnect all direct & virtual /ws/ui, /ws/browser, and /ws/pty sockets bound to this device with code 4001
+    // Disconnect all direct & virtual /ws/ui, /ws/browser, /ws/mobile, and /ws/pty sockets
+    // bound to this device with code 4001 BEFORE severing the relay peer tunnel so virtual
+    // relay channels receive explicit ws_close(4001) and are counted accurately.
     const closedUiSockets = ctx.uiSockets.disconnectDevice(deviceId, 4001, "DEVICE_REVOKED");
     const closedBrowserSockets = ctx.browserStream.disconnectDevice(
       deviceId,
@@ -589,6 +583,14 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       "DEVICE_REVOKED",
     );
     const closedPtySockets = ctx.ptyProxy.disconnectDevice(deviceId, 4001, "DEVICE_REVOKED");
+
+    // Revoke matching relay peer if present & sever active E2EE tunnel immediately
+    const matchingPeer = ctx.orchestrator.getRelayPeerByFingerprint(revoked.fingerprint);
+    if (matchingPeer) {
+      ctx.orchestrator.revokeRelayPeer(matchingPeer.peerId);
+      ctx.cloudPort.disconnectPeer(matchingPeer.peerId, "DEVICE_REVOKED");
+      ctx.services.relayTunnel.disconnectPeerChannels(matchingPeer.peerId, "DEVICE_REVOKED");
+    }
 
     return c.json({
       ok: true,

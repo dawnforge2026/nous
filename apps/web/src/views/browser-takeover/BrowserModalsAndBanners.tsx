@@ -557,7 +557,11 @@ export function BrowserContextBanners({
               <Lock size={11} /> 已保护性暂停 {pausedBotCount} 个同档案 Bot 写入
             </span>
           )}
-          {statusMsg && <span className="ui-badge">{statusMsg}</span>}
+          {statusMsg && (
+            <span className="ui-badge" data-testid="browser-status-msg">
+              {statusMsg}
+            </span>
+          )}
           {ssoHealth && (
             <span
               className={`ui-badge ${

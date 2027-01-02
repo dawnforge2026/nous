@@ -11,6 +11,7 @@ import {
 import {
   MAX_BROWSER_VIEWERS_PER_PROFILE,
   type BrowserViewerEntry,
+  type BrowserViewerTransport,
   type InteractiveProfileLock,
   type PausedBrowserLeaseEntry,
 } from "../browser-takeover-helpers.js";
@@ -67,11 +68,55 @@ export class BrowserStreamProxy {
     this.pingIntervalMs = opts.pingIntervalMs ?? BROWSER_WS_PING_INTERVAL_MS;
   }
 
+  private isViewerOpen(viewer: BrowserViewerEntry): boolean {
+    if (viewer.transport) {
+      return viewer.transport.isOpen();
+    }
+    return Boolean(viewer.ws && viewer.ws.readyState === viewer.ws.OPEN);
+  }
+
+  private getViewerBufferedAmount(viewer: BrowserViewerEntry): number {
+    if (viewer.transport) {
+      return viewer.transport.bufferedAmount();
+    }
+    return viewer.ws?.bufferedAmount ?? 0;
+  }
+
+  private sendToViewer(viewer: BrowserViewerEntry, rawStr: string): void {
+    if (viewer.transport) {
+      viewer.transport.send(rawStr);
+      return;
+    }
+    viewer.ws?.send(rawStr);
+  }
+
+  private closeViewer(viewer: BrowserViewerEntry, code?: number, reason?: string): void {
+    if (viewer.transport) {
+      try {
+        viewer.transport.close(code, reason);
+      } finally {
+        viewer.detach?.();
+      }
+      return;
+    }
+    viewer.ws?.close(code, reason);
+  }
+
   public startHeartbeat(): void {
     if (this.heartbeatTimer || this.pingIntervalMs <= 0) return;
     this.heartbeatTimer = setInterval(() => {
       for (const viewer of [...this.browserViewers.values()]) {
         const ws = viewer.ws;
+        if (!ws) {
+          if (viewer.transport && !viewer.transport.isOpen()) {
+            try {
+              this.closeViewer(viewer, 1001, "TRANSPORT_CLOSED");
+            } catch {
+              // ignore
+            }
+          }
+          continue;
+        }
         if (ws.readyState !== ws.OPEN) {
           try {
             ws.terminate();
@@ -116,7 +161,21 @@ export class BrowserStreamProxy {
       if (viewer.deviceId !== deviceId) continue;
       closed += 1;
       try {
-        viewer.ws.close(code, reason);
+        this.closeViewer(viewer, code, reason);
+      } catch {
+        // ignore
+      }
+    }
+    return closed;
+  }
+
+  public disconnectPeer(peerId: string, code = 4001, reason = "PEER_REVOKED"): number {
+    let closed = 0;
+    for (const viewer of [...this.browserViewers.values()]) {
+      if (viewer.peerId !== peerId) continue;
+      closed += 1;
+      try {
+        this.closeViewer(viewer, code, reason);
       } catch {
         // ignore
       }
@@ -139,7 +198,7 @@ export class BrowserStreamProxy {
     for (const otherId of viewerIds) {
       if (otherId === excludeViewerId) continue;
       const other = this.browserViewers.get(otherId);
-      if (other && other.mode === "interactive" && other.ws.readyState === other.ws.OPEN) {
+      if (other && other.mode === "interactive" && this.isViewerOpen(other)) {
         return other;
       }
     }
@@ -158,8 +217,9 @@ export class BrowserStreamProxy {
       viewer.takeoverId = undefined;
       if (viewer.mode === "interactive") {
         viewer.mode = "spectate";
-        if (viewer.ws.readyState === viewer.ws.OPEN) {
-          viewer.ws.send(
+        if (this.isViewerOpen(viewer)) {
+          this.sendToViewer(
+            viewer,
             JSON.stringify({
               type: "status",
               profileId: viewer.profileId,
@@ -192,19 +252,19 @@ export class BrowserStreamProxy {
   ): void {
     const rawStr = JSON.stringify(payload);
     const sendIfReady = (viewer: BrowserViewerEntry) => {
-      if (viewer.ws.readyState !== viewer.ws.OPEN) return;
-      if (opts?.isFrame && viewer.ws.bufferedAmount > BROWSER_WS_MAX_BUFFERED_BYTES) {
+      if (!this.isViewerOpen(viewer)) return;
+      if (opts?.isFrame && this.getViewerBufferedAmount(viewer) > BROWSER_WS_MAX_BUFFERED_BYTES) {
         // Never silently drop a frame under pacing=ack (which permanently deadlocks ack-paced streaming)
         // and NEVER fabricate synthetic acks — close the stalled viewer so NodeAgent cleanly tears it down.
         try {
-          viewer.ws.close(1008, "backpressure_timeout");
+          this.closeViewer(viewer, 1008, "backpressure_timeout");
         } catch {
           // ignore
         }
         return;
       }
       try {
-        viewer.ws.send(rawStr);
+        this.sendToViewer(viewer, rawStr);
       } catch {
         // ignore send errors on closing socket
       }
@@ -245,9 +305,10 @@ export class BrowserStreamProxy {
           viewer &&
           viewer.nodeId === nodeId &&
           viewer.profileId === profileId &&
-          viewer.ws.readyState === viewer.ws.OPEN
+          this.isViewerOpen(viewer)
         ) {
-          viewer.ws.send(
+          this.sendToViewer(
+            viewer,
             JSON.stringify({
               ...event,
               profileId,
@@ -267,8 +328,9 @@ export class BrowserStreamProxy {
         if (viewerIds) {
           for (const vid of viewerIds) {
             const viewer = this.browserViewers.get(vid);
-            if (viewer && viewer.ws.readyState === viewer.ws.OPEN) {
-              viewer.ws.send(
+            if (viewer && this.isViewerOpen(viewer)) {
+              this.sendToViewer(
+                viewer,
                 JSON.stringify({
                   ...event,
                   profileId,
@@ -324,9 +386,10 @@ export class BrowserStreamProxy {
     this.opts.locks.clearInteractiveProfileLocksForNode(nodeId);
     for (const viewer of [...this.browserViewers.values()]) {
       if (viewer.nodeId !== nodeId) continue;
-      if (viewer.ws.readyState === viewer.ws.OPEN) {
+      if (this.isViewerOpen(viewer)) {
         try {
-          viewer.ws.send(
+          this.sendToViewer(
+            viewer,
             JSON.stringify({
               type: "stream_closed",
               profileId: viewer.profileId,
@@ -338,7 +401,7 @@ export class BrowserStreamProxy {
           // ignore
         }
         try {
-          viewer.ws.close(1012, reason);
+          this.closeViewer(viewer, 1012, reason);
         } catch {
           // ignore
         }
@@ -346,21 +409,53 @@ export class BrowserStreamProxy {
     }
   }
 
-  public async handleBrowserProxySocket(
-    ws: WebSocket,
+  private attachViewerCore(
     nodeId: string,
     profileId: string,
     opts: {
       maxFps: number;
       mode: BrowserStreamMode;
       forceSpectate?: boolean;
+      peerId?: string;
       deviceId?: string;
       leaseId?: string;
       takeoverId?: string;
+      ws?: WebSocket;
+      transport?: BrowserViewerTransport;
     },
-  ): Promise<void> {
+  ): {
+    viewerId: string | null;
+    handleInboundText: (rawText: string) => void;
+    detach: () => void;
+    ready: Promise<void>;
+  } {
+    const sendRaw = (payload: string) => {
+      if (opts.transport) {
+        if (opts.transport.isOpen()) {
+          opts.transport.send(payload);
+        }
+        return;
+      }
+      if (opts.ws && opts.ws.readyState === opts.ws.OPEN) {
+        opts.ws.send(payload);
+      }
+    };
+    const closeEndpoint = (code?: number, reason?: string) => {
+      if (opts.transport) {
+        opts.transport.close(code, reason);
+        return;
+      }
+      opts.ws?.close(code, reason);
+    };
+    const isEndpointOpen = () => {
+      if (opts.transport) {
+        return opts.transport.isOpen();
+      }
+      return Boolean(opts.ws && opts.ws.readyState === opts.ws.OPEN);
+    };
+
     if (!this.opts.nodeBridge.isNodeConnected(nodeId)) {
-      ws.send(
+      sendRaw(
         JSON.stringify({
           type: "error",
           profileId,
@@ -368,14 +463,19 @@ export class BrowserStreamProxy {
           message: `Node ${nodeId} is offline`,
         }),
       );
-      ws.close(4004, "Node offline");
-      return;
+      closeEndpoint(4004, "Node offline");
+      return {
+        viewerId: null,
+        handleInboundText: () => {},
+        detach: () => {},
+        ready: Promise.resolve(),
+      };
     }
 
     const key = `${nodeId}::${profileId}`;
     let profileViewers = this.browserViewersByProfile.get(key);
     if (profileViewers && profileViewers.size >= MAX_BROWSER_VIEWERS_PER_PROFILE) {
-      ws.send(
+      sendRaw(
         JSON.stringify({
           type: "error",
           profileId,
@@ -383,46 +483,17 @@ export class BrowserStreamProxy {
           message: `Maximum concurrent browser viewers (${MAX_BROWSER_VIEWERS_PER_PROFILE}) reached for profile "${profileId}"`,
         }),
       );
-      ws.close(1013, "Too many viewers");
-      return;
+      closeEndpoint(1013, "Too many viewers");
+      return {
+        viewerId: null,
+        handleInboundText: () => {},
+        detach: () => {},
+        ready: Promise.resolve(),
+      };
     }
 
     const viewerId = `vw_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const effectiveMode: BrowserStreamMode = opts.forceSpectate ? "spectate" : opts.mode;
-    const viewer: BrowserViewerEntry = {
-      viewerId,
-      ws,
-      nodeId,
-      profileId,
-      mode: effectiveMode,
-      ...(opts.forceSpectate ? { forceSpectate: true } : {}),
-      ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
-      ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
-      ...(opts.takeoverId ? { takeoverId: opts.takeoverId } : {}),
-      maxFps: opts.maxFps,
-      connectedAt: Date.now(),
-    };
-    this.viewerAlive.set(ws, true);
-    ws.on("pong", () => {
-      this.viewerAlive.set(ws, true);
-    });
-
-    if (!profileViewers) {
-      profileViewers = new Set<string>();
-      this.browserViewersByProfile.set(key, profileViewers);
-    }
-    profileViewers.add(viewerId);
-    this.browserViewers.set(viewerId, viewer);
-
-    if (viewer.mode === "interactive") {
-      this.opts.locks.acquireInteractiveProfileLock({
-        viewerId,
-        nodeId,
-        profileId,
-        ...(viewer.leaseId ? { leaseId: viewer.leaseId } : {}),
-        ...(viewer.takeoverId ? { takeoverId: viewer.takeoverId } : {}),
-      });
-    }
 
     let closed = false;
     let streamStarted = false;
@@ -460,11 +531,45 @@ export class BrowserStreamProxy {
       }
     };
 
-    ws.on("message", (raw) => {
-      this.viewerAlive.set(ws, true);
+    const viewer: BrowserViewerEntry = {
+      viewerId,
+      ...(opts.ws ? { ws: opts.ws } : {}),
+      ...(opts.transport ? { transport: opts.transport } : {}),
+      detach: cleanup,
+      nodeId,
+      profileId,
+      mode: effectiveMode,
+      ...(opts.forceSpectate ? { forceSpectate: true } : {}),
+      ...(opts.peerId ? { peerId: opts.peerId } : {}),
+      ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
+      ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
+      ...(opts.takeoverId ? { takeoverId: opts.takeoverId } : {}),
+      maxFps: opts.maxFps,
+      connectedAt: Date.now(),
+    };
+
+    if (!profileViewers) {
+      profileViewers = new Set<string>();
+      this.browserViewersByProfile.set(key, profileViewers);
+    }
+    profileViewers.add(viewerId);
+    this.browserViewers.set(viewerId, viewer);
+
+    if (viewer.mode === "interactive") {
+      this.opts.locks.acquireInteractiveProfileLock({
+        viewerId,
+        nodeId,
+        profileId,
+        ...(viewer.leaseId ? { leaseId: viewer.leaseId } : {}),
+        ...(viewer.takeoverId ? { takeoverId: viewer.takeoverId } : {}),
+      });
+    }
+
+    const handleInboundText = (rawText: string) => {
+      if (closed) return;
       let rawJson: unknown;
       try {
-        rawJson = JSON.parse(raw.toString("utf-8"));
+        rawJson = JSON.parse(rawText);
       } catch {
         return;
       }
@@ -488,8 +593,8 @@ export class BrowserStreamProxy {
 
       if (msg.type === "set_mode") {
         if (viewer.forceSpectate && msg.mode === "interactive") {
-          if (ws.readyState === ws.OPEN) {
-            ws.send(
+          if (isEndpointOpen()) {
+            sendRaw(
               JSON.stringify({
                 type: "error",
                 profileId,
@@ -515,8 +620,8 @@ export class BrowserStreamProxy {
         } else {
           this.opts.locks.releaseInteractiveProfileLockByViewer(viewerId, nodeId, profileId);
         }
-        if (ws.readyState === ws.OPEN) {
-          ws.send(
+        if (isEndpointOpen()) {
+          sendRaw(
             JSON.stringify({
               type: "status",
               profileId,
@@ -538,8 +643,8 @@ export class BrowserStreamProxy {
 
       // Input event (`input_mouse`, `input_keyboard`, `input_touch`, `insert_text`)
       if (viewer.mode === "spectate") {
-        if (ws.readyState === ws.OPEN) {
-          ws.send(
+        if (isEndpointOpen()) {
+          sendRaw(
             JSON.stringify({
               type: "error",
               profileId,
@@ -572,63 +677,142 @@ export class BrowserStreamProxy {
         { profileId, viewerId, event: msg },
         "control",
       );
-    });
+    };
 
-    ws.on("close", cleanup);
-    ws.on("error", cleanup);
-
-    try {
-      const started = await this.opts.nodeBridge.callNodeRpc<{
-        profileId?: string;
-        viewerId?: string;
-        streamPort?: number;
-        maxFps?: number;
-      }>(
-        nodeId,
-        "browser.stream_start",
-        { profileId, viewerId, maxFps: opts.maxFps },
-        { priority: "control", timeoutMs: 25_000 },
-      );
-      streamStarted = true;
-      if (closed || ws.readyState !== ws.OPEN) {
-        // Client disconnected while browser.stream_start was in flight -> immediately stop orphaned stream
-        stopNodeStreamOnce();
-        return;
-      }
-      const nodeRec = this.opts.orchestrator.getNode(nodeId);
-      ws.send(
-        JSON.stringify({
-          type: "stream_ready",
-          profileId: started?.profileId ?? profileId,
-          viewerId,
-          ...(typeof started?.streamPort === "number" ? { streamPort: started.streamPort } : {}),
-          mode: viewer.mode,
-          ...(nodeRec?.platform ? { nodePlatform: nodeRec.platform } : {}),
-          pausedBotCount: this.opts.locks.countFrozenSiblingBots(nodeId, profileId),
-        }),
-      );
-    } catch (err) {
-      if (!closed && ws.readyState === ws.OPEN) {
-        ws.send(
+    const ready = (async () => {
+      try {
+        const started = await this.opts.nodeBridge.callNodeRpc<{
+          profileId?: string;
+          viewerId?: string;
+          streamPort?: number;
+          maxFps?: number;
+        }>(
+          nodeId,
+          "browser.stream_start",
+          { profileId, viewerId, maxFps: opts.maxFps },
+          { priority: "control", timeoutMs: 25_000 },
+        );
+        streamStarted = true;
+        if (closed || !isEndpointOpen()) {
+          // Client disconnected while browser.stream_start was in flight -> immediately stop orphaned stream
+          stopNodeStreamOnce();
+          return;
+        }
+        const nodeRec = this.opts.orchestrator.getNode(nodeId);
+        sendRaw(
           JSON.stringify({
-            type: "error",
-            profileId,
+            type: "stream_ready",
+            profileId: started?.profileId ?? profileId,
             viewerId,
-            code: "STREAM_START_FAILED",
-            message: err instanceof Error ? err.message : String(err),
+            ...(typeof started?.streamPort === "number" ? { streamPort: started.streamPort } : {}),
+            mode: viewer.mode,
+            ...(nodeRec?.platform ? { nodePlatform: nodeRec.platform } : {}),
+            pausedBotCount: this.opts.locks.countFrozenSiblingBots(nodeId, profileId),
           }),
         );
-        ws.close(1011, "Stream start failed");
+      } catch (err) {
+        if (!closed && isEndpointOpen()) {
+          sendRaw(
+            JSON.stringify({
+              type: "error",
+              profileId,
+              viewerId,
+              code: "STREAM_START_FAILED",
+              message: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          closeEndpoint(1011, "Stream start failed");
+        }
+        cleanup();
       }
-      cleanup();
+    })();
+
+    return {
+      viewerId,
+      handleInboundText,
+      detach: cleanup,
+      ready,
+    };
+  }
+
+  public async handleBrowserProxySocket(
+    ws: WebSocket,
+    nodeId: string,
+    profileId: string,
+    opts: {
+      maxFps: number;
+      mode: BrowserStreamMode;
+      forceSpectate?: boolean;
+      deviceId?: string;
+      leaseId?: string;
+      takeoverId?: string;
+    },
+  ): Promise<void> {
+    this.viewerAlive.set(ws, true);
+    ws.on("pong", () => {
+      this.viewerAlive.set(ws, true);
+    });
+
+    const attached = this.attachViewerCore(nodeId, profileId, {
+      ...opts,
+      ws,
+    });
+    if (!attached.viewerId) {
+      return;
     }
+
+    ws.on("message", (raw) => {
+      this.viewerAlive.set(ws, true);
+      attached.handleInboundText(raw.toString("utf-8"));
+    });
+    ws.on("close", attached.detach);
+    ws.on("error", attached.detach);
+
+    await attached.ready;
+  }
+
+  /**
+   * Attaches a virtual `/ws/browser/:nodeId/:profileId` viewer bridged over an E2EE Relay tunnel,
+   * sharing 100% of direct viewer invariants (independent viewerId, 8-viewer cap, real-ack only,
+   * `READ_ONLY_SPECTATE` guard, exclusive `interactiveProfileLocks`, `disconnectDevice(4001)`,
+   * and backpressure guard).
+   */
+  public attachVirtualViewer(
+    transport: BrowserViewerTransport,
+    nodeId: string,
+    profileId: string,
+    opts: {
+      maxFps: number;
+      mode: BrowserStreamMode;
+      forceSpectate?: boolean;
+      deviceId?: string;
+      leaseId?: string;
+      takeoverId?: string;
+    },
+  ): {
+    viewerId: string | null;
+    handleInboundText: (raw: string) => void;
+    detach: () => void;
+  } {
+    const attached = this.attachViewerCore(nodeId, profileId, {
+      ...opts,
+      peerId: transport.peerId,
+      deviceId: opts.deviceId ?? transport.deviceId,
+      transport,
+    });
+    void attached.ready;
+    return {
+      viewerId: attached.viewerId,
+      handleInboundText: attached.handleInboundText,
+      detach: attached.detach,
+    };
   }
 
   public closeAll(): void {
     this.stopHeartbeat();
     for (const viewer of [...this.browserViewers.values()]) {
       try {
-        viewer.ws.close();
+        this.closeViewer(viewer);
       } catch {
         // ignore
       }

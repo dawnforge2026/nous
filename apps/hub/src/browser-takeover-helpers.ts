@@ -53,13 +53,26 @@ export interface PausedBrowserLeaseEntry {
   pausedAt: number;
 }
 
+export interface BrowserViewerTransport {
+  readonly id?: string;
+  readonly peerId?: string;
+  readonly deviceId?: string;
+  isOpen(): boolean;
+  bufferedAmount(): number;
+  send(raw: string): void;
+  close(code?: number, reason?: string): void;
+}
+
 export interface BrowserViewerEntry {
   viewerId: string;
-  ws: WebSocket;
+  ws?: WebSocket;
+  transport?: BrowserViewerTransport;
+  detach?: () => void;
   nodeId: string;
   profileId: string;
   mode: BrowserStreamMode;
   forceSpectate?: boolean;
+  peerId?: string;
   deviceId?: string;
   leaseId?: string;
   takeoverId?: string;

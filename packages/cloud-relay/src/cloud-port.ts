@@ -1380,6 +1380,7 @@ interface PendingVirtualWsOpen {
 interface ActiveVirtualWsState {
   channelId: string;
   closed: boolean;
+  closeInfo?: { code?: number; reason?: string };
   bufferedMessages: string[];
   messageHandlers: Set<(data: string) => void>;
   closeHandlers: Set<(info: { code?: number; reason?: string }) => void>;
@@ -1986,6 +1987,7 @@ export class E2eeRelayPeerClient {
       close: (code = 1000, reason = "CLIENT_CLOSED") => {
         if (state.closed) return;
         state.closed = true;
+        state.closeInfo = { code, reason };
         this.activeVirtualWs.delete(channelId);
         try {
           this.sendEnvelope({
@@ -2022,6 +2024,14 @@ export class E2eeRelayPeerClient {
         };
       },
       onClose: (handler) => {
+        if (state.closed) {
+          try {
+            handler(state.closeInfo ?? {});
+          } catch {
+            // Isolate
+          }
+          return () => {};
+        }
         state.closeHandlers.add(handler);
         return () => {
           state.closeHandlers.delete(handler);
@@ -2550,6 +2560,7 @@ export class E2eeRelayPeerClient {
       const state = this.activeVirtualWs.get(id);
       if (!state || state.closed) return;
       state.closed = true;
+      state.closeInfo = { code, reason };
       this.activeVirtualWs.delete(id);
       for (const h of state.closeHandlers) {
         try {
@@ -2599,6 +2610,7 @@ export class E2eeRelayPeerClient {
     for (const [id, state] of this.activeVirtualWs.entries()) {
       if (state.closed) continue;
       state.closed = true;
+      state.closeInfo = { code: 4001, reason };
       this.activeVirtualWs.delete(id);
       for (const h of state.closeHandlers) {
         try {
