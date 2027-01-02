@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CollabRoomTurnEventSchema } from "./collab-room.js";
 import {
   ArtifactRefSchema,
   EffortLevelSchema,
@@ -321,6 +322,7 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   AcpExtensionTurnEventSchema,
   ProviderFailoverTurnEventSchema,
   NativeMetaEventSchema,
+  CollabRoomTurnEventSchema,
   z.object({
     type: z.literal("model_switch"),
     fromProvider: z.string(),
