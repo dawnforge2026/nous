@@ -289,6 +289,7 @@ struct ConversationDetailView: View {
                             rebuildTimelineCache()
                         }
                         .onChange(of: store.activeHubId) { _, _ in
+                            scrollController.dispatchGuard.invalidatePending()
                             scrollController.cancelPendingTasks()
                             scrollController.cancelPrependRestore()
                         }

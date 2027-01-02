@@ -414,7 +414,9 @@ struct SideChatSheetView: View {
         }
         .onChange(of: store.activeHubId) { _, _ in
             stopActiveTurnTracking()
-            scrollController.detach()
+            scrollController.dispatchGuard.invalidatePending()
+            scrollController.cancelPendingTasks()
+            scrollController.cancelPrependRestore()
         }
         .onDisappear {
             stopActiveTurnTracking()

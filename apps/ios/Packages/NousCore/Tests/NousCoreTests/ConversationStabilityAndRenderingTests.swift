@@ -14,9 +14,11 @@ private final class DelayedEventsMockTransport: HubTransport, @unchecked Sendabl
     private var _eventsRequestCount: Int = 0
 
     var eventsRequestCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return _eventsRequestCount
+        lock.withLock { _eventsRequestCount }
+    }
+
+    private func recordEventsRequest() {
+        lock.withLock { _eventsRequestCount += 1 }
     }
 
     init(
@@ -39,9 +41,7 @@ private final class DelayedEventsMockTransport: HubTransport, @unchecked Sendabl
         timeoutSeconds: TimeInterval
     ) async throws -> HubHttpResponse {
         if path.contains("/events") {
-            lock.lock()
-            _eventsRequestCount += 1
-            lock.unlock()
+            recordEventsRequest()
             if delayMs > 0 {
                 try await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
