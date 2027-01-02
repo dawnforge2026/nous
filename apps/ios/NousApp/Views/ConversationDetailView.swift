@@ -15,6 +15,7 @@ private struct SubagentRowItem: Identifiable, Equatable {
 private struct MemoizedTimelineData {
     var items: [ConversationTimelineItem] = []
     var priorChapterItems: [String: [ConversationTimelineItem]] = [:]
+    var rowIds: Set<String> = []
     var turnsWithDedicatedThinking: Set<Int> = []
     var turnsWithErroredTools: Set<Int> = []
     var approvalResolutionsById: [String: SessionEvent] = [:]
@@ -188,6 +189,14 @@ struct ConversationDetailView: View {
             && store.priorChapters.isEmpty
     }
 
+    private var scrollContainerKey: String {
+        "\(store.activeHubId ?? ""):\(sessionId)"
+    }
+
+    private func timelineContainsRowId(_ rowId: String) -> Bool {
+        cachedTimeline.rowIds.contains(rowId)
+    }
+
     // MARK: - Body
 
     var body: some View {
@@ -233,7 +242,7 @@ struct ConversationDetailView: View {
 
                             // Isolated leaf view observes only isPinnedToBottom & isViewportShort
                             ScrollToBottomFloatingButton(scrollController: scrollController) {
-                                scrollController.requestScrollToBottom(animated: true)
+                                scrollController.requestScrollToBottom(animated: true, expectedSessionKey: scrollContainerKey)
                             }
                         }
                         .onAppear {
@@ -250,23 +259,39 @@ struct ConversationDetailView: View {
                             tryScrollToHighlightTurnIfNeeded(proxy: proxy)
                         }
                         .onChange(of: store.activeSessionEvents) { _, _ in
+                            // Never mutate or trigger scrollTo when Hub switch / session teardown empties events
+                            // or when incoming events belong to a different session.
+                            guard store.selectedSessionId == sessionId,
+                                  store.loadedSessionId == sessionId else {
+                                return
+                            }
                             let prevLastId = cachedTimeline.items.last?.id
                             rebuildTimelineCache()
                             rebuildFindMatchCache()
                             tryScrollToHighlightTurnIfNeeded(proxy: proxy)
 
-                            let nextLastId = cachedTimeline.items.last?.id
-                            if scrollController.hasSettledInitialScroll,
+                            if let nextLastId = cachedTimeline.items.last?.id,
+                               !cachedTimeline.items.isEmpty,
+                               scrollController.hasSettledInitialScroll,
                                nextLastId != prevLastId,
                                scrollController.isPinnedToBottom,
                                !isLoadingMoreHistory,
                                scrollController.pendingPrependAnchorId == nil,
                                highlightTurnIndex == nil || didScrollToHighlightTurn {
-                                scrollController.requestScrollToBottom(animated: true)
+                                scrollController.requestScrollToBottom(animated: true, expectedSessionKey: scrollContainerKey)
                             }
                         }
                         .onChange(of: store.priorChapters) { _, _ in
+                            guard store.selectedSessionId == sessionId,
+                                  store.loadedSessionId == sessionId else {
+                                return
+                            }
                             rebuildTimelineCache()
+                        }
+                        .onChange(of: store.activeHubId) { _, _ in
+                            scrollController.dispatchGuard.invalidatePending()
+                            scrollController.cancelPendingTasks()
+                            scrollController.cancelPrependRestore()
                         }
                         .onChange(of: findQuery) { _, _ in
                             rebuildFindMatchCache()
@@ -300,12 +325,22 @@ struct ConversationDetailView: View {
                                 showPlanExpanded = false
                             }
                         }
-                        if focused && scrollController.isPinnedToBottom {
-                            scrollController.requestScrollToBottom(animated: true)
-                            Task { @MainActor in
+                        scrollController.keyboardFocusScrollTask?.cancel()
+                        scrollController.keyboardFocusScrollTask = nil
+                        if focused && scrollController.isPinnedToBottom && !cachedTimeline.items.isEmpty {
+                            let targetKey = scrollContainerKey
+                            let targetSid = sessionId
+                            let targetHubId = store.activeHubId
+                            scrollController.requestScrollToBottom(animated: true, expectedSessionKey: targetKey)
+                            scrollController.keyboardFocusScrollTask = Task { @MainActor in
                                 try? await Task.sleep(for: .milliseconds(260))
-                                guard composerBridge.isFocused && scrollController.isPinnedToBottom else { return }
-                                scrollController.requestScrollToBottom(animated: true)
+                                guard !Task.isCancelled,
+                                      store.selectedSessionId == targetSid,
+                                      store.activeHubId == targetHubId,
+                                      composerBridge.isFocused,
+                                      scrollController.isPinnedToBottom,
+                                      !cachedTimeline.items.isEmpty else { return }
+                                scrollController.requestScrollToBottom(animated: true, expectedSessionKey: targetKey)
                             }
                         }
                     },
@@ -313,8 +348,8 @@ struct ConversationDetailView: View {
                         presentSlashAction(action)
                     },
                     onComposerHeightChange: { _ in
-                        if scrollController.isPinnedToBottom {
-                            scrollController.requestScrollToBottom(animated: false)
+                        if scrollController.isPinnedToBottom && !cachedTimeline.items.isEmpty {
+                            scrollController.requestScrollToBottom(animated: false, expectedSessionKey: scrollContainerKey)
                         }
                     }
                 )
@@ -323,7 +358,9 @@ struct ConversationDetailView: View {
         .background(NousTheme.canvas)
         .environment(\.nousFilePreviewContext, filePreviewContext)
         .environment(\.nousOnAsyncContentHeightChange, {
-            scrollController.requestScrollToBottomIfPinned(animated: false)
+            if !cachedTimeline.items.isEmpty {
+                scrollController.requestScrollToBottomIfPinned(animated: false, expectedSessionKey: scrollContainerKey)
+            }
         })
         .navigationTitle(session?.displayTitle ?? L10n.t("Session", "会话"))
         .navigationBarTitleDisplayMode(.inline)
@@ -369,6 +406,7 @@ struct ConversationDetailView: View {
             }
         }
         .task(id: sessionId) {
+            let targetHubId = store.activeHubId
             scrollController.resetForSession(
                 startAtTop: startAtTop,
                 hasHighlightTurn: highlightTurnIndex != nil
@@ -382,7 +420,13 @@ struct ConversationDetailView: View {
             didSeedDockItems = false
             fetchedSubagentSummaries = []
 
+            guard store.selectedSessionId == sessionId else { return }
             await store.openSession(sessionId)
+            guard !Task.isCancelled,
+                  store.selectedSessionId == sessionId,
+                  store.activeHubId == targetHubId else {
+                return
+            }
             rebuildTimelineCache()
             rebuildFindMatchCache()
             seedDockStateIfNeeded()
@@ -399,12 +443,24 @@ struct ConversationDetailView: View {
             _ = await capsTask
             _ = await queueTask
             if let res = await subagentsTask {
+                guard !Task.isCancelled,
+                      store.selectedSessionId == sessionId,
+                      store.activeHubId == targetHubId else {
+                    return
+                }
                 fetchedSubagentSummaries = res.subagents
                 rebuildTimelineCache()
-                if scrollController.isPinnedToBottom && !startAtTop && highlightTurnIndex == nil && !isLoadingMoreHistory {
-                    scrollController.requestScrollToBottom(animated: false)
+                if scrollController.isPinnedToBottom
+                    && !startAtTop
+                    && highlightTurnIndex == nil
+                    && !isLoadingMoreHistory
+                    && (!cachedTimeline.items.isEmpty || !store.priorChapters.isEmpty) {
+                    scrollController.requestScrollToBottom(animated: false, expectedSessionKey: scrollContainerKey)
                 }
             }
+        }
+        .onDisappear {
+            scrollController.detach()
         }
         .onChange(of: fetchedSubagentSummaries) { _, _ in
             rebuildTimelineCache()
@@ -756,9 +812,27 @@ struct ConversationDetailView: View {
             }
         }
 
+        var rowIds = Set<String>()
+        rowIds.reserveCapacity(mainItems.count + chapters.count * 8)
+        for item in mainItems {
+            rowIds.insert(item.id)
+        }
+        for ch in chapters {
+            rowIds.insert("chapter-header-\(ch.id)")
+            for item in chapterItemsMap[ch.id] ?? [] {
+                switch item {
+                case .event:
+                    rowIds.insert("ch-\(ch.id)-\(item.id)")
+                case .toolGroup, .subagentOverview:
+                    rowIds.insert(item.id)
+                }
+            }
+        }
+
         cachedTimeline = MemoizedTimelineData(
             items: mainItems,
             priorChapterItems: chapterItemsMap,
+            rowIds: rowIds,
             turnsWithDedicatedThinking: turnsWithThinking,
             turnsWithErroredTools: turnsWithErroredTools,
             approvalResolutionsById: approvalResById,
@@ -803,7 +877,7 @@ struct ConversationDetailView: View {
     @ViewBuilder
     private func conversationScrollContainer(proxy: ScrollViewProxy) -> some View {
         ConversationListScrollContainer(
-            sessionId: sessionId,
+            sessionId: scrollContainerKey,
             initialAnchor: initialScrollAnchor,
             proxy: proxy,
             bottomAnchorId: "conversation-bottom-anchor",
@@ -822,6 +896,15 @@ struct ConversationDetailView: View {
         ) {
             conversationTimelineContent(proxy: proxy)
         }
+        // Keep loading & empty states outside the `List` structural hierarchy so hydrating or
+        // collapsing events never swaps mutually-exclusive `if/else` branches around `conversation-bottom-anchor`.
+        .overlay {
+            if isInitialLoadingState {
+                initialConversationLoadingView
+            } else if cachedTimeline.items.isEmpty && store.priorChapters.isEmpty && session?.isActiveTurn != true {
+                emptyConversationView
+            }
+        }
     }
 
     @ViewBuilder
@@ -833,66 +916,32 @@ struct ConversationDetailView: View {
                 .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
         }
 
-        if isInitialLoadingState {
-            initialConversationLoadingView
-                .id("conversation-initial-loading")
-                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
-        } else if cachedTimeline.items.isEmpty && store.priorChapters.isEmpty && session?.isActiveTurn != true {
-            emptyConversationView
-                .id("conversation-empty-state")
-                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
-        } else {
-            // Loaded Prior Rollover Chapters — flattened directly into top-level List rows so
-            // UIKit UICollectionView virtualizes every historical item individually.
-            ForEach(store.priorChapters) { chapter in
-                let chapterItems = cachedTimeline.priorChapterItems[chapter.id] ?? []
-                HStack(spacing: 8) {
-                    Rectangle().fill(NousTheme.hairline).frame(height: 1)
-                    Text(L10n.t(
-                        "Chapter Gen \(chapter.generation.generationIndex)",
-                        "第 \(chapter.generation.generationIndex) 代章节"
-                    ))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(NousTheme.inkTertiary)
-                    .fixedSize()
-                    Rectangle().fill(NousTheme.hairline).frame(height: 1)
-                }
-                .id("chapter-header-\(chapter.id)")
-                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
-
-                ForEach(chapterItems) { item in
-                    switch item {
-                    case .event(let ev):
-                        eventRow(ev)
-                            .id("ch-\(chapter.id)-\(item.id)")
-                            .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
-                    case .toolGroup(_, let calls):
-                        ToolGroupRowView(calls: calls, initiallyExpanded: false) { tapped in
-                            Haptics.light()
-                            inspectedToolCall = tapped
-                        }
-                        .equatable()
-                        .id(item.id)
-                        .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
-                    case .subagentOverview(_, let lanes):
-                        SubagentOverviewCardView(lanes: lanes) { tapped in
-                            Haptics.light()
-                            inspectedSubagent = tapped
-                        }
-                        .id(item.id)
-                        .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
-                    }
-                }
+        // Loaded Prior Rollover Chapters — flattened directly into top-level List rows so
+        // UIKit UICollectionView virtualizes every historical item individually.
+        ForEach(store.priorChapters) { chapter in
+            let chapterItems = cachedTimeline.priorChapterItems[chapter.id] ?? []
+            HStack(spacing: 8) {
+                Rectangle().fill(NousTheme.hairline).frame(height: 1)
+                Text(L10n.t(
+                    "Chapter Gen \(chapter.generation.generationIndex)",
+                    "第 \(chapter.generation.generationIndex) 代章节"
+                ))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(NousTheme.inkTertiary)
+                .fixedSize()
+                Rectangle().fill(NousTheme.hairline).frame(height: 1)
             }
+            .id("chapter-header-\(chapter.id)")
+            .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
 
-            ForEach(cachedTimeline.items) { item in
+            ForEach(chapterItems) { item in
                 switch item {
                 case .event(let ev):
                     eventRow(ev)
-                        .id(item.id)
+                        .id("ch-\(chapter.id)-\(item.id)")
                         .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
                 case .toolGroup(_, let calls):
-                    ToolGroupRowView(calls: calls, initiallyExpanded: startAtTop) { tapped in
+                    ToolGroupRowView(calls: calls, initiallyExpanded: false) { tapped in
                         Haptics.light()
                         inspectedToolCall = tapped
                     }
@@ -910,6 +959,30 @@ struct ConversationDetailView: View {
             }
         }
 
+        ForEach(cachedTimeline.items) { item in
+            switch item {
+            case .event(let ev):
+                eventRow(ev)
+                    .id(item.id)
+                    .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+            case .toolGroup(_, let calls):
+                ToolGroupRowView(calls: calls, initiallyExpanded: startAtTop) { tapped in
+                    Haptics.light()
+                    inspectedToolCall = tapped
+                }
+                .equatable()
+                .id(item.id)
+                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+            case .subagentOverview(_, let lanes):
+                SubagentOverviewCardView(lanes: lanes) { tapped in
+                    Haptics.light()
+                    inspectedSubagent = tapped
+                }
+                .id(item.id)
+                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
+            }
+        }
+
         // Dedicated child view isolates 20Hz streaming updates from historical rows & parent @State
         StreamingTailView(
             liveStream: store.liveStream,
@@ -923,12 +996,10 @@ struct ConversationDetailView: View {
         .conversationListRow(horizontalPadding: 16, verticalPadding: 0)
 
         // Optimistic Offline Queued Mutation Bubbles (with clock icon, Cancel & 1-tap Retry)
-        if !sessionPendingOfflineMutations.isEmpty {
-            ForEach(sessionPendingOfflineMutations) { queued in
-                offlinePendingMutationBubble(queued)
-                    .id("offline-queued-\(queued.id.uuidString)")
-                    .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
-            }
+        ForEach(sessionPendingOfflineMutations) { queued in
+            offlinePendingMutationBubble(queued)
+                .id("offline-queued-\(queued.id.uuidString)")
+                .conversationListRow(horizontalPadding: 16, verticalPadding: 7)
         }
 
         // Concrete trailing bottom anchor row on ALL iOS versions for deterministic scrollTo(.bottom)
@@ -940,44 +1011,71 @@ struct ConversationDetailView: View {
     }
 
     private func settleInitialScrollAfterHydration(proxy: ScrollViewProxy) {
+        scrollController.initialSettleTask?.cancel()
+        scrollController.initialSettleTask = nil
+
         let targetSessionId = sessionId
+        let targetHubId = store.activeHubId
+        let targetKey = scrollContainerKey
+        guard store.selectedSessionId == targetSessionId,
+              store.loadedSessionId == targetSessionId else {
+            return
+        }
+
         if highlightTurnIndex != nil {
             tryScrollToHighlightTurnIfNeeded(proxy: proxy)
             if !didScrollToHighlightTurn {
-                Task { @MainActor in
+                scrollController.initialSettleTask = Task { @MainActor in
                     await Task.yield()
-                    guard sessionId == targetSessionId else { return }
+                    guard !Task.isCancelled,
+                          sessionId == targetSessionId,
+                          store.selectedSessionId == targetSessionId,
+                          store.activeHubId == targetHubId else { return }
                     scrollController.hasSettledInitialScroll = true
                 }
             }
             return
         }
         if startAtTop {
-            Task { @MainActor in
+            scrollController.initialSettleTask = Task { @MainActor in
                 await Task.yield()
                 try? await Task.sleep(for: .milliseconds(80))
-                guard sessionId == targetSessionId else { return }
+                guard !Task.isCancelled,
+                      sessionId == targetSessionId,
+                      store.selectedSessionId == targetSessionId,
+                      store.activeHubId == targetHubId else { return }
                 scrollController.hasSettledInitialScroll = true
             }
             return
         }
 
-        scrollController.requestScrollToBottom(animated: false)
-        Task { @MainActor in
+        if !cachedTimeline.items.isEmpty || !store.priorChapters.isEmpty {
+            scrollController.requestScrollToBottom(animated: false, expectedSessionKey: targetKey)
+        }
+        scrollController.initialSettleTask = Task { @MainActor in
             await Task.yield()
             try? await Task.sleep(for: .milliseconds(60))
-            guard sessionId == targetSessionId else { return }
-            if scrollController.isPinnedToBottom {
-                scrollController.requestScrollToBottom(animated: false)
+            guard !Task.isCancelled,
+                  sessionId == targetSessionId,
+                  store.selectedSessionId == targetSessionId,
+                  store.activeHubId == targetHubId else { return }
+            if scrollController.isPinnedToBottom && (!cachedTimeline.items.isEmpty || !store.priorChapters.isEmpty) {
+                scrollController.requestScrollToBottom(animated: false, expectedSessionKey: targetKey)
             }
             try? await Task.sleep(for: .milliseconds(80))
-            guard sessionId == targetSessionId else { return }
+            guard !Task.isCancelled,
+                  sessionId == targetSessionId,
+                  store.selectedSessionId == targetSessionId,
+                  store.activeHubId == targetHubId else { return }
             scrollController.hasSettledInitialScroll = true
         }
     }
 
     private func tryScrollToHighlightTurnIfNeeded(proxy: ScrollViewProxy) {
-        guard let targetTurn = highlightTurnIndex, !didScrollToHighlightTurn else { return }
+        guard let targetTurn = highlightTurnIndex,
+              !didScrollToHighlightTurn,
+              store.selectedSessionId == sessionId,
+              store.loadedSessionId == sessionId else { return }
         // Prefer matching assistant_final or user_msg on the target turn
         let matchingEvents = store.activeSessionEvents.filter {
             $0.turnIndex == targetTurn && $0.isConversationalVisible && $0.payload["superseded"]?.boolValue != true
@@ -986,16 +1084,39 @@ struct ConversationDetailView: View {
             ?? matchingEvents.first else {
             return
         }
+        let targetRowId = "ev-\(targetEvent.id)"
+        guard timelineContainsRowId(targetRowId) else { return }
+
         didScrollToHighlightTurn = true
         highlightedEventId = targetEvent.id
-        Task { @MainActor in
+
+        let targetSessionId = sessionId
+        let targetHubId = store.activeHubId
+        let targetKey = scrollContainerKey
+        let generation = scrollController.currentGeneration
+        scrollController.highlightScrollTask?.cancel()
+        scrollController.highlightScrollTask = Task { @MainActor in
+            await Task.yield()
             try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled,
+                  store.selectedSessionId == targetSessionId,
+                  store.activeHubId == targetHubId,
+                  scrollController.dispatchGuard.canExecuteInGeneration(generation, expectedSessionKey: targetKey),
+                  timelineContainsRowId(targetRowId) else {
+                return
+            }
             withAnimation(.easeInOut(duration: 0.24)) {
-                proxy.scrollTo("ev-\(targetEvent.id)", anchor: .center)
+                proxy.scrollTo(targetRowId, anchor: .center)
             }
             try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled,
+                  store.selectedSessionId == targetSessionId,
+                  store.activeHubId == targetHubId else {
+                return
+            }
             scrollController.hasSettledInitialScroll = true
             try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
             if highlightedEventId == targetEvent.id {
                 withAnimation(.easeOut(duration: 0.3)) {
                     highlightedEventId = nil
@@ -1005,8 +1126,15 @@ struct ConversationDetailView: View {
     }
 
     private func triggerLoadEarlierHistory(proxy: ScrollViewProxy, isManualTap: Bool) {
-        guard canLoadMoreHistory, !isLoadingMoreHistory else { return }
+        guard canLoadMoreHistory,
+              !isLoadingMoreHistory,
+              store.selectedSessionId == sessionId else { return }
         if isManualTap { Haptics.light() }
+
+        let targetSessionId = sessionId
+        let targetHubId = store.activeHubId
+        let targetKey = scrollContainerKey
+        let generation = scrollController.currentGeneration
 
         let anchorId: String? = {
             if let firstChapter = store.priorChapters.first {
@@ -1027,18 +1155,20 @@ struct ConversationDetailView: View {
             if let chapter = earliestChapterWithMore {
                 await store.loadEarlierChapterEvents(chapterSessionId: chapter.id)
             } else if store.hasMoreSessionEvents {
-                await store.loadEarlierSessionEvents(sessionId: sessionId)
+                await store.loadEarlierSessionEvents(sessionId: targetSessionId)
             } else if store.nextPreviousChapterGeneration != nil {
-                await store.loadPreviousRolloverChapter(for: sessionId)
+                await store.loadPreviousRolloverChapter(for: targetSessionId)
             }
+
+            guard store.selectedSessionId == targetSessionId,
+                  store.activeHubId == targetHubId,
+                  scrollController.prependToken == token else { return }
 
             let didAddOlderItems =
                 store.activeSessionEvents.count > beforeEventCount
                 || (beforeEarliestSeq != nil && store.earliestLoadedSeq != nil && store.earliestLoadedSeq! < beforeEarliestSeq!)
                 || store.priorChapters.count > beforeChapterCount
                 || store.priorChapters.reduce(0) { $0 + $1.events.count } > beforeChapterEventCount
-
-            guard scrollController.prependToken == token else { return }
 
             if didAddOlderItems {
                 var insertTxn = Transaction()
@@ -1059,6 +1189,10 @@ struct ConversationDetailView: View {
                         // so UICollectionView jumps cleanly to the previous top item with zero flicker.
                         await Task.yield()
                         guard scrollController.prependToken == token,
+                              store.selectedSessionId == targetSessionId,
+                              store.activeHubId == targetHubId,
+                              scrollController.dispatchGuard.canExecuteInGeneration(generation, expectedSessionKey: targetKey),
+                              timelineContainsRowId(anchorId),
                               scrollController.currentOffsetY < 320,
                               !scrollController.isUserScrollingDown,
                               (!scrollController.isPinnedToBottom || isManualTap) else {
@@ -1073,10 +1207,15 @@ struct ConversationDetailView: View {
                             proxy.scrollTo(anchorId, anchor: .top)
                         }
                         // Brief non-animated settle pass if UICollectionView self-sizing drifted near top
-                        let targetSid = sessionId
-                        Task { @MainActor in
+                        scrollController.prependSettleTask?.cancel()
+                        scrollController.prependSettleTask = Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(45))
-                            guard sessionId == targetSid,
+                            guard !Task.isCancelled,
+                                  sessionId == targetSessionId,
+                                  store.selectedSessionId == targetSessionId,
+                                  store.activeHubId == targetHubId,
+                                  scrollController.dispatchGuard.canExecuteInGeneration(generation, expectedSessionKey: targetKey),
+                                  timelineContainsRowId(anchorId),
                                   !scrollController.isUserScrolling,
                                   !scrollController.isPinnedToBottom,
                                   scrollController.currentOffsetY < 160 else { return }
@@ -1225,7 +1364,7 @@ struct ConversationDetailView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(NousTheme.inkSecondary)
         }
-        .frame(maxWidth: .infinity, minHeight: 220)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.vertical, 32)
         .contentShape(Rectangle())
         .onTapGesture {
@@ -1255,7 +1394,7 @@ struct ConversationDetailView: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: 280)
         }
-        .frame(maxWidth: .infinity, minHeight: 220)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.vertical, 32)
         .contentShape(Rectangle())
         .onTapGesture {
@@ -1470,10 +1609,25 @@ struct ConversationDetailView: View {
     }
 
     private func scrollToFindMatch(eventId: String, proxy: ScrollViewProxy) {
-        // Target the top-level List row ID so UIKit-backed List deterministically scrolls the match into view.
+        // Defer past current SwiftUI update and verify target row exists before invoking proxy.scrollTo.
         let targetId = "ev-\(eventId)"
-        withAnimation(.easeInOut(duration: 0.22)) {
-            proxy.scrollTo(targetId, anchor: .center)
+        let targetSessionId = sessionId
+        let targetHubId = store.activeHubId
+        let targetKey = scrollContainerKey
+        let generation = scrollController.currentGeneration
+        scrollController.findScrollTask?.cancel()
+        scrollController.findScrollTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled,
+                  store.selectedSessionId == targetSessionId,
+                  store.activeHubId == targetHubId,
+                  scrollController.dispatchGuard.canExecuteInGeneration(generation, expectedSessionKey: targetKey),
+                  timelineContainsRowId(targetId) else {
+                return
+            }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                proxy.scrollTo(targetId, anchor: .center)
+            }
         }
     }
 

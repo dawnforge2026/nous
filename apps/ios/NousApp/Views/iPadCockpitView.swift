@@ -684,6 +684,7 @@ struct iPadCockpitView: View {
 
     @ViewBuilder
     private var detailColumn: some View {
+        let hubScope = store.activeHubId ?? ""
         if let roomId = store.selectedCollabRoomId {
             CollabRoomView(
                 store: store,
@@ -693,7 +694,7 @@ struct iPadCockpitView: View {
                     Task { await store.openSession(sid) }
                 }
             )
-            .id(roomId)
+            .id("\(hubScope):\(roomId)")
         } else if let pluginTarget = store.selectedPluginTarget, store.selectedSessionId == nil, store.selectedWorkstreamId == nil {
             PluginCanvasView(
                 store: store,
@@ -712,7 +713,7 @@ struct iPadCockpitView: View {
                     Task { await store.openSession(sessionId) }
                 }
             )
-            .id(pluginTarget.id)
+            .id("\(hubScope):\(pluginTarget.id)")
         } else if let wsId = store.selectedWorkstreamId, store.selectedSessionId == nil {
             WorkstreamDetailView(
                 store: store,
@@ -723,7 +724,7 @@ struct iPadCockpitView: View {
                     Task { await store.openSession(sessionId) }
                 }
             )
-            .id(wsId)
+            .id("\(hubScope):\(wsId)")
         } else if let sessionId = store.selectedSessionId {
             ConversationDetailView(
                 store: store,
@@ -732,7 +733,7 @@ struct iPadCockpitView: View {
                 highlightTurnIndex: store.pendingHighlightTurnIndex,
                 showInlineOfflineBanner: false
             )
-            .id(sessionId)
+            .id("\(hubScope):\(sessionId)")
         } else {
             emptyDetailView
         }

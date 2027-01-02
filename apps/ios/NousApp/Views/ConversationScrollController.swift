@@ -31,12 +31,54 @@ final class ConversationScrollController {
     @ObservationIgnored var lastTriggerAt: Date = .distantPast
     @ObservationIgnored var lastLegacyPaginateAt: Date = .distantPast
     @ObservationIgnored var lastExplicitScrollToBottomAt: Date = .distantPast
+    @ObservationIgnored var dispatchGuard = ConversationScrollDispatchGuard()
+    @ObservationIgnored private var pendingScrollOnAttachAnimated: Bool? = nil
+    @ObservationIgnored var deferredScrollTask: Task<Void, Never>? = nil
     @ObservationIgnored var settleBottomTask: Task<Void, Never>? = nil
     @ObservationIgnored var prependCleanupTask: Task<Void, Never>? = nil
+    @ObservationIgnored var initialSettleTask: Task<Void, Never>? = nil
+    @ObservationIgnored var highlightScrollTask: Task<Void, Never>? = nil
+    @ObservationIgnored var findScrollTask: Task<Void, Never>? = nil
+    @ObservationIgnored var prependSettleTask: Task<Void, Never>? = nil
+    @ObservationIgnored var keyboardFocusScrollTask: Task<Void, Never>? = nil
 
-    /// Imperative scroll handler registered by `IOS18ConversationScrollContainer` (or legacy `ScrollViewProxy`).
+    /// Imperative scroll handler registered by `ConversationListScrollContainer`.
     /// Marked `@ObservationIgnored` so calling `requestScrollToBottom` at 20Hz NEVER invalidates any SwiftUI view body.
-    @ObservationIgnored var performScrollToBottom: ((Bool) -> Void)? = nil
+    @ObservationIgnored var performScrollToBottom: (@MainActor (Bool, ConversationScrollDispatchGuard.Ticket) -> Void)? = nil
+
+    var isAttached: Bool {
+        dispatchGuard.isAttached
+    }
+
+    var currentGeneration: UInt64 {
+        dispatchGuard.generation
+    }
+
+    var activeSessionKey: String? {
+        dispatchGuard.activeSessionKey
+    }
+
+    func attach(
+        sessionKey: String,
+        performScrollToBottom: @escaping @MainActor (Bool, ConversationScrollDispatchGuard.Ticket) -> Void
+    ) {
+        let pendingAnimated = pendingScrollOnAttachAnimated
+        cancelPendingTasks()
+        cancelPrependRestore()
+        dispatchGuard.attach(sessionKey: sessionKey)
+        self.performScrollToBottom = performScrollToBottom
+        if let pendingAnimated {
+            requestScrollToBottom(animated: pendingAnimated, expectedSessionKey: sessionKey)
+        }
+    }
+
+    func detach() {
+        pendingScrollOnAttachAnimated = nil
+        dispatchGuard.detach()
+        cancelPendingTasks()
+        cancelPrependRestore()
+        performScrollToBottom = nil
+    }
 
     @discardableResult
     func beginPrependCapture(anchorId: String?) -> Int {
@@ -58,17 +100,33 @@ final class ConversationScrollController {
         prependReadyForRestore = false
         prependCleanupTask?.cancel()
         prependCleanupTask = nil
+        prependSettleTask?.cancel()
+        prependSettleTask = nil
     }
 
     func cancelPendingTasks() {
+        pendingScrollOnAttachAnimated = nil
+        deferredScrollTask?.cancel()
+        deferredScrollTask = nil
         settleBottomTask?.cancel()
         settleBottomTask = nil
         prependCleanupTask?.cancel()
         prependCleanupTask = nil
+        initialSettleTask?.cancel()
+        initialSettleTask = nil
+        highlightScrollTask?.cancel()
+        highlightScrollTask = nil
+        findScrollTask?.cancel()
+        findScrollTask = nil
+        prependSettleTask?.cancel()
+        prependSettleTask = nil
+        keyboardFocusScrollTask?.cancel()
+        keyboardFocusScrollTask = nil
     }
 
     func resetForSession(startAtTop: Bool, hasHighlightTurn: Bool) {
         hasSettledInitialScroll = false
+        dispatchGuard.invalidatePending()
         cancelPendingTasks()
         cancelPrependRestore()
         lastContentHeight = 0
@@ -86,18 +144,44 @@ final class ConversationScrollController {
         }
     }
 
-    func requestScrollToBottom(animated: Bool) {
+    func requestScrollToBottom(animated: Bool, expectedSessionKey: String? = nil) {
+        guard let ticket = dispatchGuard.issueTicket(expectedSessionKey: expectedSessionKey) else {
+            if dispatchGuard.shouldDeferUntilInitialAttach {
+                pendingScrollOnAttachAnimated = animated
+                if !isPinnedToBottom {
+                    isPinnedToBottom = true
+                }
+            }
+            return
+        }
+
         cancelPrependRestore()
         lastExplicitScrollToBottomAt = Date()
         if !isPinnedToBottom {
             isPinnedToBottom = true
         }
-        performScrollToBottom?(animated)
+
+        deferredScrollTask?.cancel()
+        deferredScrollTask = nil
+        settleBottomTask?.cancel()
+        settleBottomTask = nil
+
+        // Coalesce and yield past the current SwiftUI `Update.dispatchActions()` / layout transaction
+        // so `UICollectionView` commits all structural diff updates before `proxy.scrollTo(...)` runs.
+        deferredScrollTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self,
+                  !Task.isCancelled,
+                  self.dispatchGuard.canExecute(ticket, expectedSessionKey: expectedSessionKey) else {
+                return
+            }
+            self.performScrollToBottom?(animated, ticket)
+        }
     }
 
-    func requestScrollToBottomIfPinned(animated: Bool) {
+    func requestScrollToBottomIfPinned(animated: Bool, expectedSessionKey: String? = nil) {
         guard isPinnedToBottom else { return }
-        requestScrollToBottom(animated: animated)
+        requestScrollToBottom(animated: animated, expectedSessionKey: expectedSessionKey)
     }
 }
 
@@ -205,9 +289,13 @@ struct ConversationListScrollContainer<Content: View>: View {
     }
 
     var body: some View {
+        // NOTE: Do NOT attach `.defaultScrollAnchor(.bottom, ...)` to a UIKit `UICollectionView`-backed
+        // `List`. Combining `.defaultScrollAnchor` with dynamic row updates / Hub switching triggers
+        // `UICollectionView._validateScrollingTargetIndexPath:` `NSInternalInconsistencyException` inside
+        // SwiftUI's `UpdateCoalescingCollectionView.updateContent()`. Initial bottom positioning is
+        // handled exclusively by the deferred, generation-guarded `ConversationScrollController`.
         if #available(iOS 18.0, *) {
             baseList
-                .defaultScrollAnchor(initialAnchor, for: .initialOffset)
                 .modifier(IOS18ScrollGeometryModifier(
                     scrollController: scrollController,
                     canLoadMore: canLoadMore,
@@ -216,7 +304,6 @@ struct ConversationListScrollContainer<Content: View>: View {
                 ))
         } else {
             baseList
-                .defaultScrollAnchor(initialAnchor)
         }
     }
 
@@ -240,27 +327,34 @@ struct ConversationListScrollContainer<Content: View>: View {
         )
         .accessibilityIdentifier(accessibilityId)
         .onAppear {
-            scrollController.performScrollToBottom = { animated in
-                executeScrollToBottom(animated: animated)
+            scrollController.attach(sessionKey: sessionId) { animated, ticket in
+                executeScrollToBottom(animated: animated, ticket: ticket)
+            }
+            if initialAnchor == .bottom && scrollController.isPinnedToBottom && !scrollController.hasSettledInitialScroll {
+                scrollController.requestScrollToBottom(animated: false, expectedSessionKey: sessionId)
             }
         }
-        .onChange(of: sessionId) { _, _ in
-            scrollController.cancelPendingTasks()
-            scrollController.cancelPrependRestore()
-            scrollController.performScrollToBottom = { animated in
-                executeScrollToBottom(animated: animated)
+        .onChange(of: sessionId) { _, nextSessionId in
+            scrollController.attach(sessionKey: nextSessionId) { animated, ticket in
+                executeScrollToBottom(animated: animated, ticket: ticket)
+            }
+            if initialAnchor == .bottom && scrollController.isPinnedToBottom && !scrollController.hasSettledInitialScroll {
+                scrollController.requestScrollToBottom(animated: false, expectedSessionKey: nextSessionId)
             }
         }
         .onDisappear {
-            scrollController.cancelPendingTasks()
-            scrollController.performScrollToBottom = nil
+            scrollController.detach()
         }
     }
 
     /// Deterministic anchor-based scroll-to-bottom using `ScrollViewProxy.scrollTo(bottomAnchorId, anchor: .bottom)`.
-    /// Targeting the concrete trailing anchor row inside the `UICollectionView`-backed `List` avoids
-    /// blank-canvas overshoot while two-stage settle passes reconcile dynamic self-sizing tail cells.
-    private func executeScrollToBottom(animated: Bool) {
+    /// Always runs after yielding past SwiftUI's current `Update` pass and verifies the generation/ticket guard
+    /// before touching `proxy.scrollTo(...)`, plus two-stage guarded settle passes for self-sizing tail cells.
+    private func executeScrollToBottom(animated: Bool, ticket: ConversationScrollDispatchGuard.Ticket) {
+        let targetSessionId = sessionId
+        guard scrollController.dispatchGuard.canExecute(ticket, expectedSessionKey: targetSessionId) else {
+            return
+        }
         scrollController.settleBottomTask?.cancel()
         scrollController.settleBottomTask = nil
         scrollController.cancelPrependRestore()
@@ -285,7 +379,10 @@ struct ConversationListScrollContainer<Content: View>: View {
         let targetAnchor = bottomAnchorId
         scrollController.settleBottomTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(firstDelayMs))
-            guard !Task.isCancelled, scrollController.isPinnedToBottom, !scrollController.isUserScrolling else { return }
+            guard !Task.isCancelled,
+                  scrollController.dispatchGuard.canExecute(ticket, expectedSessionKey: targetSessionId),
+                  scrollController.isPinnedToBottom,
+                  !scrollController.isUserScrolling else { return }
             if abs(scrollController.lastDistanceFromBottom) > 4 {
                 scrollController.lastExplicitScrollToBottomAt = Date()
                 var txn = Transaction()
@@ -296,7 +393,10 @@ struct ConversationListScrollContainer<Content: View>: View {
             }
 
             try? await Task.sleep(for: .milliseconds(140))
-            guard !Task.isCancelled, scrollController.isPinnedToBottom, !scrollController.isUserScrolling else { return }
+            guard !Task.isCancelled,
+                  scrollController.dispatchGuard.canExecute(ticket, expectedSessionKey: targetSessionId),
+                  scrollController.isPinnedToBottom,
+                  !scrollController.isUserScrolling else { return }
             if abs(scrollController.lastDistanceFromBottom) > 4 {
                 scrollController.lastExplicitScrollToBottomAt = Date()
                 var txn = Transaction()

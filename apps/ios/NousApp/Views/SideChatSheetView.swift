@@ -412,8 +412,15 @@ struct SideChatSheetView: View {
                 cancelDictation()
             }
         }
+        .onChange(of: store.activeHubId) { _, _ in
+            stopActiveTurnTracking()
+            scrollController.dispatchGuard.invalidatePending()
+            scrollController.cancelPendingTasks()
+            scrollController.cancelPrependRestore()
+        }
         .onDisappear {
             stopActiveTurnTracking()
+            scrollController.detach()
             cancelDictation()
             cleanupSideChatPendingTempFiles()
         }
@@ -702,11 +709,14 @@ struct SideChatSheetView: View {
         }
     }
 
+    private var sidechatScrollContainerKey: String {
+        "\(store.activeHubId ?? ""):\(selectedSidechatId ?? "draft")"
+    }
+
     @ViewBuilder
     private func sidechatScrollContainer(proxy: ScrollViewProxy) -> some View {
-        let activeSid = selectedSidechatId ?? "draft"
         ConversationListScrollContainer(
-            sessionId: activeSid,
+            sessionId: sidechatScrollContainerKey,
             initialAnchor: .bottom,
             proxy: proxy,
             bottomAnchorId: "sidechat-bottom",
@@ -722,6 +732,24 @@ struct SideChatSheetView: View {
         ) {
             sidechatTimelineContent(proxy: proxy)
         }
+        .overlay {
+            if isLoadingEvents && timelineItems.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(NousTheme.accent)
+                    Text(L10n.t("Loading messages…", "正在加载消息…"))
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+            } else if timelineItems.isEmpty && !isSidechatRunning {
+                Text(L10n.t("Waiting for reply…", "等待回复中…"))
+                    .font(.footnote)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+            }
+        }
     }
 
     @ViewBuilder
@@ -729,27 +757,6 @@ struct SideChatSheetView: View {
         if hasMoreEarlierEvents || (hasLoadedEarlierEvents && !timelineItems.isEmpty) {
             sidechatPaginationHeader(proxy: proxy)
                 .id("sidechat-history-header")
-                .conversationListRow(horizontalPadding: 14, verticalPadding: 6)
-        }
-
-        if isLoadingEvents && timelineItems.isEmpty {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small).tint(NousTheme.accent)
-                Text(L10n.t("Loading messages…", "正在加载消息…"))
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.inkSecondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 28)
-            .id("sidechat-loading")
-            .conversationListRow(horizontalPadding: 14, verticalPadding: 6)
-        } else if timelineItems.isEmpty && !isSidechatRunning {
-            Text(L10n.t("Waiting for reply…", "等待回复中…"))
-                .font(.footnote)
-                .foregroundStyle(NousTheme.inkSecondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
-                .id("sidechat-waiting")
                 .conversationListRow(horizontalPadding: 14, verticalPadding: 6)
         }
 
@@ -930,6 +937,9 @@ struct SideChatSheetView: View {
         if isManualTap { Haptics.light() }
         historyLoadError = nil
 
+        let targetHubId = store.activeHubId
+        let targetKey = "\(targetHubId ?? ""):\(sid)"
+        let generation = scrollController.currentGeneration
         let anchorId = timelineItems.first?.id
         let token = scrollController.beginPrependCapture(anchorId: anchorId)
         isLoadingEarlierBySidechat[sid] = true
@@ -943,10 +953,12 @@ struct SideChatSheetView: View {
                     turnsLimit: 5,
                     maxEvents: 120
                 )
-                guard selectedSidechatId == sid else {
-                    var state = paginationBySidechat[sid] ?? SessionEventPaginationState()
-                    state.applyOlderPage(older: res.events, hasMore: res.hasMore)
-                    paginationBySidechat[sid] = state
+                guard selectedSidechatId == sid, store.activeHubId == targetHubId else {
+                    if store.activeHubId == targetHubId {
+                        var state = paginationBySidechat[sid] ?? SessionEventPaginationState()
+                        state.applyOlderPage(older: res.events, hasMore: res.hasMore)
+                        paginationBySidechat[sid] = state
+                    }
                     return
                 }
 
@@ -969,6 +981,10 @@ struct SideChatSheetView: View {
                         if let anchorId {
                             await Task.yield()
                             guard scrollController.prependToken == token,
+                                  selectedSidechatId == sid,
+                                  store.activeHubId == targetHubId,
+                                  scrollController.dispatchGuard.canExecuteInGeneration(generation, expectedSessionKey: targetKey),
+                                  timelineItems.contains(where: { $0.id == anchorId }),
                                   scrollController.currentOffsetY < 320,
                                   !scrollController.isUserScrollingDown,
                                   (!scrollController.isPinnedToBottom || isManualTap) else {
@@ -982,9 +998,14 @@ struct SideChatSheetView: View {
                             withTransaction(txn) {
                                 proxy.scrollTo(anchorId, anchor: .top)
                             }
-                            Task { @MainActor in
+                            scrollController.prependSettleTask?.cancel()
+                            scrollController.prependSettleTask = Task { @MainActor in
                                 try? await Task.sleep(for: .milliseconds(45))
-                                guard selectedSidechatId == sid,
+                                guard !Task.isCancelled,
+                                      selectedSidechatId == sid,
+                                      store.activeHubId == targetHubId,
+                                      scrollController.dispatchGuard.canExecuteInGeneration(generation, expectedSessionKey: targetKey),
+                                      timelineItems.contains(where: { $0.id == anchorId }),
                                       !scrollController.isUserScrolling,
                                       !scrollController.isPinnedToBottom,
                                       scrollController.currentOffsetY < 160 else { return }

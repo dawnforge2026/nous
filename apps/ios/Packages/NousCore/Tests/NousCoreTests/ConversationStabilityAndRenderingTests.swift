@@ -8,10 +8,29 @@ private final class DelayedEventsMockTransport: HubTransport, @unchecked Sendabl
 
     private let delayMs: UInt64
     private let eventsJson: Data
+    private let bootstrapJson: Data
+    private let latestSyncSeq: Int
+    private let lock = NSLock()
+    private var _eventsRequestCount: Int = 0
 
-    init(delayMs: UInt64 = 120, eventsJson: Data) {
+    var eventsRequestCount: Int {
+        lock.withLock { _eventsRequestCount }
+    }
+
+    private func recordEventsRequest() {
+        lock.withLock { _eventsRequestCount += 1 }
+    }
+
+    init(
+        delayMs: UInt64 = 120,
+        eventsJson: Data,
+        bootstrapJson: Data = #"{"sessions":[],"bots":[],"nodes":[],"projects":[],"workstreams":[],"inbox":{"pendingApprovals":[],"pendingDecisions":[],"failedJobs":[],"actionableCount":0},"latestSyncSeq":1}"#.data(using: .utf8)!,
+        latestSyncSeq: Int = 1
+    ) {
         self.delayMs = delayMs
         self.eventsJson = eventsJson
+        self.bootstrapJson = bootstrapJson
+        self.latestSyncSeq = latestSyncSeq
     }
 
     func request(
@@ -22,6 +41,7 @@ private final class DelayedEventsMockTransport: HubTransport, @unchecked Sendabl
         timeoutSeconds: TimeInterval
     ) async throws -> HubHttpResponse {
         if path.contains("/events") {
+            recordEventsRequest()
             if delayMs > 0 {
                 try await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
@@ -30,8 +50,11 @@ private final class DelayedEventsMockTransport: HubTransport, @unchecked Sendabl
         if path.contains("/rollover-chain") {
             return HubHttpResponse(status: 404, headers: [:], body: Data())
         }
-        let emptyBootstrap = #"{"sessions":[],"bots":[],"nodes":[],"projects":[],"workstreams":[],"inbox":{"pendingApprovals":[],"pendingDecisions":[],"failedJobs":[],"actionableCount":0},"latestSyncSeq":1}"#.data(using: .utf8)!
-        return HubHttpResponse(status: 200, headers: ["content-type": "application/json"], body: emptyBootstrap)
+        if path.contains("/sync/delta") {
+            let deltaJson = #"{"reset":false,"latestSyncSeq":\#(latestSyncSeq),"hasMore":false}"#.data(using: .utf8)!
+            return HubHttpResponse(status: 200, headers: ["content-type": "application/json"], body: deltaJson)
+        }
+        return HubHttpResponse(status: 200, headers: ["content-type": "application/json"], body: bootstrapJson)
     }
 
     func openUiEventStream(
@@ -539,5 +562,338 @@ final class ConversationStabilityAndRenderingTests: XCTestCase {
         XCTAssertTrue(downwardFling.isUserDownwardScroll)
         XCTAssertTrue(downwardFling.shouldCancelPrepend)
         XCTAssertFalse(downwardFling.shouldTriggerLoadMore)
+    }
+
+    // MARK: - 9. Deferred Scroll Dispatch Guard (Attachment, Coalescing, Reset & Detach Policy)
+
+    func testConversationScrollDispatchGuardDeferralCancellationAndDetachmentPolicy() {
+        var guardState = ConversationScrollDispatchGuard()
+
+        // 1. Initial unattached state allows deferring an early initial-hydration request, never issuing live tickets
+        XCTAssertFalse(guardState.isAttached)
+        XCTAssertFalse(guardState.isDetached)
+        XCTAssertTrue(guardState.shouldDeferUntilInitialAttach)
+        XCTAssertNil(guardState.issueTicket())
+
+        // 2. Attach for Hub A session
+        let gen1 = guardState.attach(sessionKey: "hub_a:sess_1")
+        XCTAssertTrue(guardState.isAttached)
+        XCTAssertFalse(guardState.isDetached)
+        XCTAssertFalse(guardState.shouldDeferUntilInitialAttach)
+        XCTAssertEqual(guardState.activeSessionKey, "hub_a:sess_1")
+        XCTAssertEqual(gen1, 1)
+
+        // Mismatched expectedSessionKey is rejected
+        XCTAssertNil(guardState.issueTicket(expectedSessionKey: "hub_b:sess_1"))
+
+        // 3. Coalescing: issuing a newer ticket invalidates earlier deferred/settle tickets
+        guard let ticket1 = guardState.issueTicket(expectedSessionKey: "hub_a:sess_1") else {
+            return XCTFail("Expected ticket1 when attached")
+        }
+        XCTAssertTrue(guardState.canExecute(ticket1, expectedSessionKey: "hub_a:sess_1"))
+        XCTAssertFalse(guardState.canExecute(ticket1, expectedSessionKey: "hub_b:sess_1"))
+
+        guard let ticket2 = guardState.issueTicket(expectedSessionKey: "hub_a:sess_1") else {
+            return XCTFail("Expected ticket2 when attached")
+        }
+        XCTAssertFalse(guardState.canExecute(ticket1), "Newer ticket MUST supersede older pending deferred scroll")
+        XCTAssertTrue(guardState.canExecute(ticket2))
+
+        // 4. invalidatePending() (e.g. resetForSession) fences prior tickets while keeping mounted container attachable
+        let gen2 = guardState.invalidatePending()
+        XCTAssertEqual(gen2, gen1 + 1)
+        XCTAssertTrue(guardState.isAttached)
+        XCTAssertFalse(guardState.canExecute(ticket2))
+        XCTAssertFalse(guardState.canExecuteInGeneration(gen1, expectedSessionKey: "hub_a:sess_1"))
+        XCTAssertTrue(guardState.canExecuteInGeneration(gen2, expectedSessionKey: "hub_a:sess_1"))
+
+        guard let ticket3 = guardState.issueTicket(expectedSessionKey: "hub_a:sess_1") else {
+            return XCTFail("Expected ticket3 after invalidatePending")
+        }
+        XCTAssertTrue(guardState.canExecute(ticket3))
+
+        // 5. Re-attaching for Hub B fences Hub A tickets immediately
+        let gen3 = guardState.attach(sessionKey: "hub_b:sess_2")
+        XCTAssertGreaterThan(gen3, gen2)
+        XCTAssertFalse(guardState.canExecute(ticket3))
+        XCTAssertFalse(guardState.canExecuteInGeneration(gen2, expectedSessionKey: "hub_a:sess_1"))
+        XCTAssertTrue(guardState.canExecuteInGeneration(gen3, expectedSessionKey: "hub_b:sess_2"))
+
+        // 6. Detach (onDisappear) permanently fences all tickets AND blocks queueing late scrolls
+        let gen4 = guardState.detach()
+        XCTAssertGreaterThan(gen4, gen3)
+        XCTAssertFalse(guardState.isAttached)
+        XCTAssertTrue(guardState.isDetached)
+        XCTAssertFalse(guardState.shouldDeferUntilInitialAttach, "Detached disappearing view must NEVER queue late scroll requests")
+        XCTAssertNil(guardState.activeSessionKey)
+        XCTAssertNil(guardState.issueTicket())
+        XCTAssertFalse(guardState.canExecuteInGeneration(gen3, expectedSessionKey: "hub_b:sess_2"))
+        XCTAssertFalse(guardState.canExecuteInGeneration(gen4))
+    }
+
+    // MARK: - 10. Hub Switch Fences Stale `openSession` From Previous Hub (`openSessionEpoch`)
+
+    @MainActor
+    func testResetActiveHubRuntimeStateFencesStaleOpenSessionFromPreviousHub() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nous-hub-fence-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+        let cache = EncryptedCacheStore(baseDirectory: tmpDir, keychain: keychain)
+        let suite = "org.nous.tests.hubfence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hubA = HubProfile(
+            id: "hub_a_fence",
+            name: "Hub A",
+            profileName: "home",
+            networkBoundary: .lan,
+            directUrls: ["http://127.0.0.1:8788"],
+            relay: nil,
+            deviceId: "dev_a",
+            deviceFingerprint: String(repeating: "a", count: 64),
+            hubFingerprint: String(repeating: "1", count: 64),
+            storagePolicy: .memoryOnly
+        )
+        let hubB = HubProfile(
+            id: "hub_b_fence",
+            name: "Hub B",
+            profileName: "work",
+            networkBoundary: .lan,
+            directUrls: ["http://127.0.0.1:8789"],
+            relay: nil,
+            deviceId: "dev_b",
+            deviceFingerprint: String(repeating: "b", count: 64),
+            hubFingerprint: String(repeating: "2", count: 64),
+            storagePolicy: .memoryOnly
+        )
+
+        let hubsData = try JSONEncoder().encode([hubA, hubB])
+        defaults.set(hubsData, forKey: "nous.ios.hubs.v1")
+        defaults.set(hubA.id, forKey: "nous.ios.activeHubId.v1")
+
+        let hubAEvents = """
+        {
+          "events": [
+            {"seq": 1, "eventId": "ev_hub_a_stale", "sessionId": "sess_shared", "turnIndex": 1, "generation": 1, "kind": "assistant_final", "payload": {"finalText": "STALE FROM HUB A"}, "createdAt": 1000}
+          ],
+          "hasMore": false
+        }
+        """.data(using: .utf8)!
+
+        let hubBEvents = """
+        {
+          "events": [
+            {"seq": 1, "eventId": "ev_hub_b_fresh", "sessionId": "sess_shared", "turnIndex": 1, "generation": 1, "kind": "assistant_final", "payload": {"finalText": "FRESH FROM HUB B"}, "createdAt": 2000}
+          ],
+          "hasMore": false
+        }
+        """.data(using: .utf8)!
+
+        let hubABootstrap = #"{"sessions":[{"id":"sess_shared","botId":"bot_a","nodeId":"n1","title":"Hub A Shared"}],"bots":[],"nodes":[],"projects":[],"workstreams":[],"inbox":{"pendingApprovals":[],"pendingDecisions":[],"failedJobs":[],"actionableCount":0},"latestSyncSeq":1}"#.data(using: .utf8)!
+        let hubBBootstrap = #"{"sessions":[{"id":"sess_shared","botId":"bot_b","nodeId":"n2","title":"Hub B Shared"}],"bots":[],"nodes":[],"projects":[],"workstreams":[],"inbox":{"pendingApprovals":[],"pendingDecisions":[],"failedJobs":[],"actionableCount":0},"latestSyncSeq":2}"#.data(using: .utf8)!
+
+        let slowTransportA = DelayedEventsMockTransport(delayMs: 180, eventsJson: hubAEvents, bootstrapJson: hubABootstrap)
+        let fastTransportB = DelayedEventsMockTransport(delayMs: 10, eventsJson: hubBEvents, bootstrapJson: hubBBootstrap)
+
+        let store = MultiHubStore(
+            keychain: keychain,
+            cacheStore: cache,
+            userDefaults: defaults,
+            syncEngineFactory: { hub, token, identity, delegate in
+                let transport = (hub.id == hubA.id) ? slowTransportA : fastTransportB
+                let router = SmartRouter(
+                    hub: hub,
+                    deviceToken: token,
+                    identity: identity,
+                    enablePathMonitor: false,
+                    directFactory: { _, _, _ in transport }
+                )
+                return SyncEngine(hub: hub, router: router, cacheStore: cache, delegate: delegate)
+            }
+        )
+
+        await store.connectActiveHub(force: true)
+
+        // Start a slow openSession("sess_shared") on Hub A
+        let staleHubAOpen = Task { @MainActor in
+            await store.openSession("sess_shared")
+        }
+        try await Task.sleep(nanoseconds: 35_000_000)
+
+        // Switch to Hub B while Hub A's fetch is still in flight
+        await store.switchHub(to: hubB.id)
+        await store.openSession("sess_shared")
+
+        // Wait for Hub A's delayed response to finish — epoch fence MUST drop it completely
+        await staleHubAOpen.value
+        try await Task.sleep(nanoseconds: 180_000_000)
+
+        XCTAssertEqual(store.activeHubId, hubB.id)
+        XCTAssertEqual(store.selectedSessionId, "sess_shared")
+        XCTAssertEqual(store.loadedSessionId, "sess_shared")
+        XCTAssertEqual(store.activeSessionEvents.map(\.eventId), ["ev_hub_b_fresh"])
+        XCTAssertFalse(
+            store.activeSessionEvents.contains(where: { $0.eventId == "ev_hub_a_stale" }),
+            "Stale in-flight openSession from Hub A MUST NEVER overwrite Hub B state after switchHub"
+        )
+    }
+
+    // MARK: - 11. Rapid A -> B -> A Hub Switching With Cached Snapshots & Coalesced `openSession`
+
+    @MainActor
+    func testRapidHubSwitchABAWithCachedSnapshotsAndCoalescedOpenSession() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nous-hub-aba-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+        let cache = EncryptedCacheStore(baseDirectory: tmpDir, keychain: keychain)
+        let suite = "org.nous.tests.hubaba.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hubA = HubProfile(
+            id: "hub_alpha_aba",
+            name: "Alpha Hub",
+            profileName: "home",
+            networkBoundary: .lan,
+            directUrls: ["http://127.0.0.1:8790"],
+            relay: nil,
+            deviceId: "dev_a",
+            deviceFingerprint: String(repeating: "a", count: 64),
+            hubFingerprint: String(repeating: "3", count: 64),
+            storagePolicy: .ephemeralEncrypted
+        )
+        let hubB = HubProfile(
+            id: "hub_beta_aba",
+            name: "Beta Hub",
+            profileName: "work",
+            networkBoundary: .lan,
+            directUrls: ["http://127.0.0.1:8791"],
+            relay: nil,
+            deviceId: "dev_b",
+            deviceFingerprint: String(repeating: "b", count: 64),
+            hubFingerprint: String(repeating: "4", count: 64),
+            storagePolicy: .ephemeralEncrypted
+        )
+
+        let hubsData = try JSONEncoder().encode([hubA, hubB])
+        defaults.set(hubsData, forKey: "nous.ios.hubs.v1")
+        defaults.set(hubA.id, forKey: "nous.ios.activeHubId.v1")
+
+        // Pre-seed encrypted caches for BOTH Hubs so engine.start() hydrates in 0ms
+        let snapA = CachedHubSnapshot(
+            latestSyncSeq: 10,
+            sessions: [SessionSummary(id: "sess_a", botId: "bot_a", nodeId: "n1", title: "Alpha Session")],
+            savedAtMs: 1_750_000_000_000
+        )
+        let snapB = CachedHubSnapshot(
+            latestSyncSeq: 20,
+            sessions: [SessionSummary(id: "sess_b", botId: "bot_b", nodeId: "n2", title: "Beta Session")],
+            savedAtMs: 1_750_000_000_100
+        )
+        try await cache.saveSnapshot(snapA, hubId: hubA.id, policy: .ephemeralEncrypted)
+        try await cache.saveSnapshot(snapB, hubId: hubB.id, policy: .ephemeralEncrypted)
+
+        let cachedEventA = SessionEvent(
+            seq: 1,
+            eventId: "ev_a_1",
+            sessionId: "sess_a",
+            turnIndex: 1,
+            generation: 1,
+            kind: "assistant_final",
+            payload: .object(["finalText": .string("Alpha reply")]),
+            createdAt: 1000
+        )
+        let cachedEventB = SessionEvent(
+            seq: 1,
+            eventId: "ev_b_1",
+            sessionId: "sess_b",
+            turnIndex: 1,
+            generation: 1,
+            kind: "assistant_final",
+            payload: .object(["finalText": .string("Beta reply")]),
+            createdAt: 2000
+        )
+        try await cache.saveSessionEvents([cachedEventA], sessionId: "sess_a", hubId: hubA.id, policy: .ephemeralEncrypted)
+        try await cache.saveSessionEvents([cachedEventB], sessionId: "sess_b", hubId: hubB.id, policy: .ephemeralEncrypted)
+
+        let hubAEvents = """
+        {
+          "events": [
+            {"seq": 1, "eventId": "ev_a_1", "sessionId": "sess_a", "turnIndex": 1, "generation": 1, "kind": "assistant_final", "payload": {"finalText": "Alpha reply"}, "createdAt": 1000}
+          ],
+          "hasMore": false
+        }
+        """.data(using: .utf8)!
+        let hubBEvents = """
+        {
+          "events": [
+            {"seq": 1, "eventId": "ev_b_1", "sessionId": "sess_b", "turnIndex": 1, "generation": 1, "kind": "assistant_final", "payload": {"finalText": "Beta reply"}, "createdAt": 2000}
+          ],
+          "hasMore": false
+        }
+        """.data(using: .utf8)!
+
+        let hubABootstrap = #"{"sessions":[{"id":"sess_a","botId":"bot_a","nodeId":"n1","title":"Alpha Session"}],"bots":[],"nodes":[],"projects":[],"workstreams":[],"inbox":{"pendingApprovals":[],"pendingDecisions":[],"failedJobs":[],"actionableCount":0},"latestSyncSeq":10}"#.data(using: .utf8)!
+        let hubBBootstrap = #"{"sessions":[{"id":"sess_b","botId":"bot_b","nodeId":"n2","title":"Beta Session"}],"bots":[],"nodes":[],"projects":[],"workstreams":[],"inbox":{"pendingApprovals":[],"pendingDecisions":[],"failedJobs":[],"actionableCount":0},"latestSyncSeq":20}"#.data(using: .utf8)!
+
+        let transportA = DelayedEventsMockTransport(delayMs: 50, eventsJson: hubAEvents, bootstrapJson: hubABootstrap, latestSyncSeq: 10)
+        let transportB = DelayedEventsMockTransport(delayMs: 50, eventsJson: hubBEvents, bootstrapJson: hubBBootstrap, latestSyncSeq: 20)
+
+        let store = MultiHubStore(
+            keychain: keychain,
+            cacheStore: cache,
+            userDefaults: defaults,
+            syncEngineFactory: { hub, token, identity, delegate in
+                let transport = (hub.id == hubA.id) ? transportA : transportB
+                let router = SmartRouter(
+                    hub: hub,
+                    deviceToken: token,
+                    identity: identity,
+                    enablePathMonitor: false,
+                    directFactory: { _, _, _ in transport }
+                )
+                return SyncEngine(hub: hub, router: router, cacheStore: cache, delegate: delegate)
+            }
+        )
+
+        // 1. Connect Hub A, open sess_a with TWO concurrent overlapping openSession calls (must coalesce to 1 fetch)
+        await store.connectActiveHub(force: true)
+        async let call1: Void = store.openSession("sess_a")
+        async let call2: Void = store.openSession("sess_a")
+        _ = await (call1, call2)
+
+        XCTAssertEqual(transportA.eventsRequestCount, 1, "Concurrent overlapping openSession calls for the same (hubId, sessionId) MUST coalesce into a single fetch")
+        XCTAssertEqual(store.selectedSessionId, "sess_a")
+        XCTAssertEqual(store.activeSessionEvents.map(\.eventId), ["ev_a_1"])
+
+        // 2. Switch to Hub B, select sess_b so BOTH Hubs have persisted selectedSessionId
+        await store.switchHub(to: hubB.id)
+        await store.openSession("sess_b")
+        XCTAssertEqual(store.selectedSessionId, "sess_b")
+        XCTAssertEqual(store.activeSessionEvents.map(\.eventId), ["ev_b_1"])
+
+        // 3. Rapid A -> B -> A switching with 0ms cache hydration & persisted session auto-restore
+        await store.switchHub(to: hubA.id)
+        await store.switchHub(to: hubB.id)
+        await store.switchHub(to: hubA.id)
+
+        // Allow auto-restore openSession to settle
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(store.activeHubId, hubA.id)
+        XCTAssertEqual(store.selectedSessionId, "sess_a", "Rapid A -> B -> A switch MUST cleanly restore Hub A's persisted session")
+        XCTAssertEqual(store.loadedSessionId, "sess_a")
+        XCTAssertEqual(store.activeSessionEvents.map(\.eventId), ["ev_a_1"])
+        XCTAssertFalse(
+            store.activeSessionEvents.contains(where: { $0.sessionId == "sess_b" }),
+            "Hub B events must never leak into Hub A after rapid A -> B -> A switching"
+        )
     }
 }
