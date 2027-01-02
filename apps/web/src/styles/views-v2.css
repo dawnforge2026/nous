@@ -2455,6 +2455,46 @@
   line-height: 1.5;
 }
 
+.v2-ws-peek-dispatch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.v2-ws-peek-dispatch-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+}
+
+.v2-ws-peek-dispatch-target .v2-ws-peek-section-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.v2-ws-peek-dispatch-bot-select {
+  width: auto;
+  min-width: 112px;
+  max-width: 220px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 24px 0 8px;
+  font-size: 12px;
+  font-weight: 540;
+  border-radius: var(--radius-sm);
+  flex: 0 1 auto;
+}
+
+.v2-ws-peek-dispatch-open-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .v2-ws-peek-dispatch-form {
   display: flex;
   align-items: center;
@@ -2650,6 +2690,22 @@
 
   .v2-ws-peek-body {
     padding: 12px 14px 16px;
+  }
+
+  .v2-ws-peek-dispatch-bot-select {
+    font-size: 16px;
+    min-height: 36px;
+    height: 36px;
+    max-width: 100%;
+  }
+
+  .v2-ws-peek-dispatch-input {
+    font-size: 16px;
+    min-height: 38px;
+  }
+
+  .v2-ws-peek-dispatch-form .ui-btn {
+    min-height: 38px;
   }
 
   .v2-ws-peek-footer {

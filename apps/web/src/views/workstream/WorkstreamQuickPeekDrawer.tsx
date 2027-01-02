@@ -79,7 +79,35 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
   const [dispatchPrompt, setDispatchPrompt] = useState("");
   const [dispatching, setDispatching] = useState(false);
   const [lastDispatchedSessionId, setLastDispatchedSessionId] = useState<string | null>(null);
+  const [selectedBotId, setSelectedBotId] = useState<string>("");
+  const [botSelectionMeta, setBotSelectionMeta] = useState<{
+    workstreamId: string | null;
+    manual: boolean;
+  }>({ workstreamId: null, manual: false });
   const panelRef = useRef<HTMLElement | null>(null);
+
+  const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
+
+  const workstreamSessions = useMemo(() => {
+    if (!workstream || !sessions || sessions.length === 0) return [];
+    return sessions.filter((s) => s.workstreamId === workstream.id);
+  }, [workstream, sessions]);
+
+  const recentTasks = useMemo(
+    () => buildWorkstreamLogicalTasks(workstreamSessions, pendingApprovals).slice(0, MAX_RECENT_SESSIONS),
+    [workstreamSessions, pendingApprovals],
+  );
+
+  const defaultBotId = useMemo(() => {
+    if (workstream?.coordinatorBotId && botById.has(workstream.coordinatorBotId)) {
+      return workstream.coordinatorBotId;
+    }
+    const recentBotId = recentTasks[0]?.latest.botId;
+    if (recentBotId && botById.has(recentBotId)) {
+      return recentBotId;
+    }
+    return bots[0]?.id ?? "";
+  }, [workstream?.coordinatorBotId, recentTasks, botById, bots]);
 
   // Reset per-workstream transient state when switching target workstream
   useEffect(() => {
@@ -87,7 +115,40 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
     setDispatchPrompt("");
     setDispatching(false);
     setLastDispatchedSessionId(null);
+    setSelectedBotId(defaultBotId);
+    setBotSelectionMeta({ workstreamId: workstream?.id ?? null, manual: false });
   }, [workstream?.id]);
+
+  // Keep selectedBotId synced with smart default unless user manually picked a valid Bot
+  useEffect(() => {
+    const currentWsId = workstream?.id ?? null;
+    if (botSelectionMeta.workstreamId !== currentWsId) {
+      setSelectedBotId(defaultBotId);
+      setBotSelectionMeta({ workstreamId: currentWsId, manual: false });
+      return;
+    }
+    const selectionInvalid = !selectedBotId || !botById.has(selectedBotId);
+    if (!botSelectionMeta.manual || selectionInvalid) {
+      if (selectedBotId !== defaultBotId) {
+        setSelectedBotId(defaultBotId);
+      }
+      if (selectionInvalid && botSelectionMeta.manual) {
+        setBotSelectionMeta({ workstreamId: currentWsId, manual: false });
+      }
+    }
+  }, [workstream?.id, defaultBotId, selectedBotId, botSelectionMeta, botById]);
+
+  const effectiveSelectedBotId =
+    botSelectionMeta.workstreamId === (workstream?.id ?? null) &&
+    selectedBotId &&
+    botById.has(selectedBotId)
+      ? selectedBotId
+      : defaultBotId;
+
+  const dispatchBot = useMemo(
+    () => (effectiveSelectedBotId ? botById.get(effectiveSelectedBotId) ?? null : null),
+    [effectiveSelectedBotId, botById],
+  );
 
   // Close cleanly on Escape key
   useEffect(() => {
@@ -102,18 +163,6 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [workstream, onClose]);
-
-  const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
-
-  const workstreamSessions = useMemo(() => {
-    if (!workstream || !sessions || sessions.length === 0) return [];
-    return sessions.filter((s) => s.workstreamId === workstream.id);
-  }, [workstream, sessions]);
-
-  const recentTasks = useMemo(
-    () => buildWorkstreamLogicalTasks(workstreamSessions, pendingApprovals).slice(0, MAX_RECENT_SESSIONS),
-    [workstreamSessions, pendingApprovals],
-  );
 
   const anchors = useMemo(
     () => (workstream ? extractWorkstreamAnchors(workstream) : null),
@@ -161,12 +210,9 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
       const trimmed = dispatchPrompt.trim();
       if (!trimmed || dispatching) return;
 
-      const targetBot =
-        (workstream.coordinatorBotId ? botById.get(workstream.coordinatorBotId) : null) ??
-        bots[0] ??
-        null;
+      const targetBot = dispatchBot;
       if (!targetBot) {
-        toast.error("当前没有可用的负责人 Bot，请先创建 Bot");
+        toast.error("当前没有可用的目标 Bot，请先创建 Bot");
         return;
       }
 
@@ -214,7 +260,7 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
         setDispatching(false);
       }
     },
-    [workstream, hubUrl, dispatchPrompt, dispatching, botById, bots, onRefresh],
+    [workstream, hubUrl, dispatchPrompt, dispatching, dispatchBot, onRefresh],
   );
 
   if (!workstream || !anchors) return null;
@@ -224,7 +270,6 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
   const coordinator = workstream.coordinatorBotId
     ? botById.get(workstream.coordinatorBotId) ?? null
     : null;
-  const dispatchBot = coordinator ?? bots[0] ?? null;
 
   const pendingApprovalCount = metrics?.pendingApprovalCount ?? 0;
   const activeSessionCount = metrics?.activeLogicalCount ?? workstream.activeSessionCount;
@@ -427,16 +472,6 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
               <span className="v2-ws-peek-section-label">
                 近期关联会话 ({recentTasks.length})
               </span>
-              {lastDispatchedSessionId && onOpenSession && (
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-subtle ui-btn-xs"
-                  onClick={() => onOpenSession(lastDispatchedSessionId)}
-                >
-                  <span>打开刚派发会话</span>
-                  <ArrowUpRight size={11.5} />
-                </button>
-              )}
             </div>
 
             {recentTasks.length === 0 ? (
@@ -489,8 +524,54 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
           {/* Compact Quick Dispatch Input */}
           {!isArchived && hubUrl && (
             <section className="v2-ws-peek-section">
-              <div className="v2-ws-peek-section-label">
-                快速派发给 {dispatchBot ? dispatchBot.name : "负责人 Bot"}
+              <div className="v2-ws-peek-dispatch-head">
+                <div className="v2-ws-peek-dispatch-target">
+                  <label
+                    htmlFor="workstream-quick-dispatch-bot-select"
+                    className="v2-ws-peek-section-label"
+                  >
+                    快速派发给
+                  </label>
+                  <select
+                    id="workstream-quick-dispatch-bot-select"
+                    aria-label="选择派发目标 Bot"
+                    data-testid="workstream-quick-dispatch-bot-select"
+                    className="ui-select ui-select-sm v2-ws-peek-dispatch-bot-select"
+                    value={effectiveSelectedBotId}
+                    disabled={dispatching || bots.length === 0}
+                    onChange={(e) => {
+                      setSelectedBotId(e.target.value);
+                      setBotSelectionMeta({
+                        workstreamId: workstream.id,
+                        manual: true,
+                      });
+                    }}
+                  >
+                    {bots.length === 0 ? (
+                      <option value="">暂无可用 Bot</option>
+                    ) : (
+                      bots.map((bot) => (
+                        <option key={bot.id} value={bot.id}>
+                          {bot.id === workstream.coordinatorBotId
+                            ? `${bot.name} (负责人)`
+                            : bot.name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                {lastDispatchedSessionId && onOpenSession && (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-subtle ui-btn-xs v2-ws-peek-dispatch-open-btn"
+                    data-testid="workstream-quick-dispatch-open-session"
+                    onClick={() => onOpenSession(lastDispatchedSessionId)}
+                  >
+                    <span>打开刚创建会话</span>
+                    <ArrowUpRight size={11.5} />
+                  </button>
+                )}
               </div>
               <form
                 className="v2-ws-peek-dispatch-form"
@@ -499,9 +580,13 @@ export const WorkstreamQuickPeekDrawer = memo(function WorkstreamQuickPeekDrawer
               >
                 <input
                   type="text"
-                  className="ui-input"
+                  className="ui-input v2-ws-peek-dispatch-input"
                   data-testid="workstream-quick-dispatch-input"
-                  aria-label="快速向负责人 Bot 派发指令"
+                  aria-label={
+                    dispatchBot
+                      ? `快速向 ${dispatchBot.name} 派发指令`
+                      : "快速向目标 Bot 派发指令"
+                  }
                   placeholder={
                     dispatchBot
                       ? `向 ${dispatchBot.name} 派发本需求的新任务指令...`
