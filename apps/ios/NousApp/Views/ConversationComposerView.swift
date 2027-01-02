@@ -58,12 +58,44 @@ final class ConversationComposerBridge {
     }
 }
 
-private struct PendingPhotoAttachment: Identifiable {
+private enum ComposerAttachmentKind: Equatable {
+    case image
+    case video(durationSeconds: Double?)
+    case file
+}
+
+private enum ComposerAttachmentUploadState: Equatable {
+    case processing
+    case uploading
+    case uploaded(ArtifactRef)
+    case failed(String)
+}
+
+private struct PendingComposerAttachment: Identifiable {
     let id: String
-    let ref: ArtifactRef
+    var filename: String
+    var mimeType: String
+    var byteSize: Int
+    var kind: ComposerAttachmentKind
+    var thumbnailData: Data?
     #if canImport(UIKit)
-    let thumbnail: UIImage?
+    var thumbnail: UIImage?
     #endif
+    var retryData: Data?
+    var localTempFileURL: URL?
+    var state: ComposerAttachmentUploadState
+
+    var uploadedRef: ArtifactRef? {
+        if case .uploaded(let ref) = state { return ref }
+        return nil
+    }
+
+    var isInFlight: Bool {
+        switch state {
+        case .processing, .uploading: return true
+        case .uploaded, .failed: return false
+        }
+    }
 }
 
 private struct DownsampledPhotoPayload: Sendable {
@@ -94,18 +126,29 @@ struct ConversationComposerView: View {
 
     @State private var composerText: String = ""
     @State private var lastReportedCardHeight: CGFloat = 0
-    @State private var pendingAttachments: [PendingPhotoAttachment] = []
-    @State private var selectedPhotoItem: PhotosPickerItem? = nil
+    @State private var pendingAttachments: [PendingComposerAttachment] = []
+    @State private var selectedMediaItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
+    @State private var showFileImporter = false
+    @State private var previewAttachmentArtifact: ArtifactRef? = nil
     @State private var activeUploadCount: Int = 0
     @State private var isSendingTurn = false
     @State private var isQueueActionBusy = false
     @State private var isComposerFocused: Bool = false
     @State private var composerFeedbackToast: String? = nil
+    @State private var composerFeedbackIsError: Bool = false
     @State private var composerFeedbackDismissTask: Task<Void, Never>? = nil
 
+    private var hasInFlightAttachment: Bool {
+        activeUploadCount > 0 || pendingAttachments.contains(where: \.isInFlight)
+    }
+
+    private var uploadedAttachmentRefs: [ArtifactRef] {
+        pendingAttachments.compactMap(\.uploadedRef)
+    }
+
     private var isUploadingAttachment: Bool {
-        activeUploadCount > 0
+        hasInFlightAttachment
     }
 
     // Slash hub & native commands state
@@ -168,6 +211,12 @@ struct ConversationComposerView: View {
             || !pendingAttachments.isEmpty
     }
 
+    private var hasSendableContent: Bool {
+        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || activeNativeCommand != nil
+            || !uploadedAttachmentRefs.isEmpty
+    }
+
     private var activeSlashToken: UnifiedSlashTokenMatch? {
         guard activeNativeCommand == nil else { return nil }
         return UnifiedSlashHubHelper.activeSlashToken(in: composerText)
@@ -219,6 +268,7 @@ struct ConversationComposerView: View {
         .animation(.easeInOut(duration: 0.16), value: isComposerFocused)
         .onChange(of: sessionId) { oldId, newId in
             store.setComposerDraft(composerText, for: oldId)
+            cleanupAllPendingTempFiles()
             activeNativeCommand = nil
             cancelActiveVoiceHold()
             restoreDraftState(for: newId)
@@ -287,21 +337,41 @@ struct ConversationComposerView: View {
         }
         .onDisappear {
             cancelActiveVoiceHold()
+            cleanupAllPendingTempFiles()
             composerFeedbackDismissTask?.cancel()
             composerFeedbackDismissTask = nil
         }
-        .onChange(of: selectedPhotoItem) { _, item in
-            guard let item else { return }
+        .onChange(of: selectedMediaItems) { _, items in
+            guard !items.isEmpty else { return }
+            let batch = items
+            selectedMediaItems = []
+            let targetSessionId = sessionId
             Task {
-                await uploadPickedPhoto(item)
-                selectedPhotoItem = nil
+                for item in batch {
+                    await attachPickedMediaItem(item, targetSessionId: targetSessionId)
+                }
             }
         }
         .photosPicker(
             isPresented: $showPhotoPicker,
-            selection: $selectedPhotoItem,
-            matching: .images
+            selection: $selectedMediaItems,
+            maxSelectionCount: 5,
+            matching: .any(of: [.images, .videos])
         )
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            handleFileImportResult(result)
+        }
+        .sheet(item: $previewAttachmentArtifact) { artifact in
+            if artifact.isVideo {
+                VideoLightboxSheet(artifact: artifact, store: store)
+            } else {
+                ImageLightboxSheet(artifact: artifact, store: store)
+            }
+        }
         .sheet(isPresented: $showNativeSlashSheet, onDismiss: {
             initialTemplateForSlashSheet = nil
             executePendingSlashSheetAction()
@@ -359,18 +429,20 @@ struct ConversationComposerView: View {
     // MARK: - Composer Feedback Banner, Voice Error Toast, Hold-to-Speak HUD & Confirm Bar
 
     private func composerFeedbackBanner(_ message: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "info.circle.fill")
+        let isErr = composerFeedbackIsError
+        return HStack(spacing: 8) {
+            Image(systemName: isErr ? "exclamationmark.triangle.fill" : "info.circle.fill")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(NousTheme.inkSecondary)
+                .foregroundStyle(isErr ? NousTheme.danger : NousTheme.inkSecondary)
             Text(message)
                 .font(.caption)
-                .foregroundStyle(NousTheme.inkPrimary)
-                .lineLimit(2)
+                .foregroundStyle(isErr ? NousTheme.danger : NousTheme.inkPrimary)
+                .lineLimit(3)
             Spacer(minLength: 4)
             Button {
                 composerFeedbackDismissTask?.cancel()
                 composerFeedbackToast = nil
+                composerFeedbackIsError = false
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
@@ -382,19 +454,26 @@ struct ConversationComposerView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .calmCard(cornerRadius: 12, fill: NousTheme.surfaceElevated, border: NousTheme.hairline)
+        .calmCard(
+            cornerRadius: 12,
+            fill: isErr ? NousTheme.danger.opacity(0.08) : NousTheme.surfaceElevated,
+            border: isErr ? NousTheme.danger.opacity(0.28) : NousTheme.hairline
+        )
         .padding(.horizontal, 12)
         .padding(.bottom, 4)
         .accessibilityIdentifier("conversation-composer-feedback-banner")
     }
 
-    private func showComposerFeedback(_ message: String) {
+    private func showComposerFeedback(_ message: String, isError: Bool = false) {
         composerFeedbackDismissTask?.cancel()
+        composerFeedbackIsError = isError
         composerFeedbackToast = message
+        let durationSeconds: Double = isError ? 6.0 : 2.4
         composerFeedbackDismissTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2.4))
+            try? await Task.sleep(for: .seconds(durationSeconds))
             guard !Task.isCancelled else { return }
             composerFeedbackToast = nil
+            composerFeedbackIsError = false
         }
     }
 
@@ -731,46 +810,12 @@ struct ConversationComposerView: View {
                 .padding(.horizontal, 14)
             }
 
-            // Downsampled Image Thumbnail Preview Chips with 44x44pt delete hit targets
+            // Pending Attachment Tray: Images, 720p Videos (thumbnail + play badge + duration/size), and File Chips
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         ForEach(pendingAttachments) { item in
-                            ZStack(alignment: .topTrailing) {
-                                #if canImport(UIKit)
-                                if let thumb = item.thumbnail {
-                                    Image(uiImage: thumb)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 56, height: 56)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                } else {
-                                    attachmentFallbackThumb
-                                }
-                                #else
-                                attachmentFallbackThumb
-                                #endif
-                                Button {
-                                    Haptics.light()
-                                    pendingAttachments.removeAll(where: { $0.id == item.id })
-                                    store.removeComposerDraftAttachment(id: item.id, for: sessionId)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                        .symbolRenderingMode(.palette)
-                                        .foregroundStyle(.white, Color.black.opacity(0.78))
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .offset(x: 14, y: -14)
-                                .accessibilityLabel(L10n.t("Remove attachment", "移除附件"))
-                                .accessibilityIdentifier("conversation-pending-attachment-remove-\(item.id)")
-                            }
-                            .padding(.top, 8)
-                            .padding(.trailing, 8)
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier("conversation-pending-attachment-\(item.id)")
+                            pendingAttachmentChip(item)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -825,11 +870,22 @@ struct ConversationComposerView: View {
                             showPhotoPicker = true
                         } label: {
                             Label(
-                                L10n.t("Photos / Attachments", "图片 / 附件"),
+                                L10n.t("Photos & Videos", "照片 / 视频"),
                                 systemImage: "photo.on.rectangle.angled"
                             )
                         }
                         .accessibilityIdentifier("composer-menu-photos")
+
+                        Button {
+                            Haptics.light()
+                            showFileImporter = true
+                        } label: {
+                            Label(
+                                L10n.t("Choose File / Document", "选择文件 / 文档"),
+                                systemImage: "doc.badge.plus"
+                            )
+                        }
+                        .accessibilityIdentifier("composer-menu-files")
 
                         #if canImport(UIKit)
                         Button {
@@ -918,7 +974,6 @@ struct ConversationComposerView: View {
                         .contentShape(Rectangle())
                     }
                     .padding(-5)
-                    .disabled(uploading)
                     .accessibilityLabel(L10n.t("Composer actions", "输入框更多操作"))
                     .accessibilityIdentifier("conversation-attach-button")
 
@@ -1001,7 +1056,7 @@ struct ConversationComposerView: View {
                             }
                             .padding(.vertical, -5)
                             .buttonStyle(CalmPressButtonStyle())
-                            .disabled(isQueueActionBusy || isSendingTurn)
+                            .disabled(isQueueActionBusy || isSendingTurn || hasInFlightAttachment || !hasSendableContent)
                             .accessibilityLabel(L10n.t("Queue follow-up prompt", "加入后续排队"))
                             .accessibilityIdentifier("conversation-queue-turn-button")
                         }
@@ -1019,7 +1074,11 @@ struct ConversationComposerView: View {
                                         .resizable()
                                         .scaledToFit()
                                         .frame(width: 34, height: 34)
-                                        .foregroundStyle(NousTheme.primaryButtonBg)
+                                        .foregroundStyle(
+                                            (hasInFlightAttachment || !hasSendableContent)
+                                                ? NousTheme.inkTertiary.opacity(0.45)
+                                                : NousTheme.primaryButtonBg
+                                        )
                                 }
                             }
                             .frame(minWidth: 44, minHeight: 44)
@@ -1027,7 +1086,7 @@ struct ConversationComposerView: View {
                         }
                         .padding(-5)
                         .buttonStyle(CalmPressButtonStyle())
-                        .disabled(isSendingTurn || isQueueActionBusy)
+                        .disabled(isSendingTurn || isQueueActionBusy || hasInFlightAttachment || !hasSendableContent)
                         .accessibilityLabel(isRunning ? L10n.t("Steer now", "立即插话") : L10n.t("Send", "发送"))
                         .accessibilityIdentifier("conversation-send-button")
                     } else {
@@ -1556,8 +1615,196 @@ struct ConversationComposerView: View {
     private var attachmentFallbackThumb: some View {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
             .fill(NousTheme.surfaceSubtle)
-            .frame(width: 56, height: 56)
+            .frame(width: 58, height: 58)
             .overlay(Image(systemName: "photo").foregroundStyle(NousTheme.inkSecondary))
+    }
+
+    private var videoFallbackThumb: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color.black.opacity(0.75))
+            .frame(width: 72, height: 58)
+            .overlay(Image(systemName: "video.fill").foregroundStyle(.white.opacity(0.75)))
+    }
+
+    @ViewBuilder
+    private func pendingAttachmentChip(_ item: PendingComposerAttachment) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                switch item.kind {
+                case .image:
+                    #if canImport(UIKit)
+                    if let thumb = item.thumbnail {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 58, height: 58)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    } else {
+                        attachmentFallbackThumb
+                    }
+                    #else
+                    attachmentFallbackThumb
+                    #endif
+
+                case .video(let durationSeconds):
+                    ZStack {
+                        #if canImport(UIKit)
+                        if let thumb = item.thumbnail {
+                            Image(uiImage: thumb)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 76, height: 58)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        } else {
+                            videoFallbackThumb
+                                .frame(width: 76, height: 58)
+                        }
+                        #else
+                        videoFallbackThumb
+                            .frame(width: 76, height: 58)
+                        #endif
+
+                        if case .uploaded = item.state {
+                            Circle()
+                                .fill(Color.black.opacity(0.58))
+                                .frame(width: 24, height: 24)
+                                .overlay(
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .offset(x: 1)
+                                )
+                        }
+
+                        VStack {
+                            Spacer()
+                            HStack(spacing: 3) {
+                                if let secs = durationSeconds, secs > 0 {
+                                    Text(VideoUploadPolicy.formatDuration(secs))
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.black.opacity(0.68), in: Capsule())
+                                } else if item.byteSize > 0 {
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(item.byteSize), countStyle: .file))
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.black.opacity(0.68), in: Capsule())
+                                }
+                                Spacer()
+                            }
+                            .padding(4)
+                        }
+                    }
+                    .frame(width: 76, height: 58)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                case .file:
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.fill")
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.accent)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.filename)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                            if item.byteSize > 0 {
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(item.byteSize), countStyle: .file))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 58)
+                    .frame(maxWidth: 164)
+                    .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                    )
+                }
+            }
+            .overlay {
+                switch item.state {
+                case .processing:
+                    ZStack {
+                        Color.black.opacity(0.55)
+                        VStack(spacing: 3) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                            Text(L10n.t("720p…", "压缩中"))
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                case .uploading:
+                    ZStack {
+                        Color.black.opacity(0.45)
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                case .failed:
+                    Button {
+                        Haptics.medium()
+                        Task { await retryUploadAttachment(id: item.id, targetSessionId: sessionId) }
+                    } label: {
+                        ZStack {
+                            Color.red.opacity(0.78)
+                            VStack(spacing: 2) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.bold))
+                                Text(L10n.t("Retry", "重试"))
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(.white)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("conversation-pending-attachment-retry-\(item.id)")
+
+                case .uploaded:
+                    EmptyView()
+                }
+            }
+            .onTapGesture {
+                if let ref = item.uploadedRef, ref.isImage || ref.isVideo {
+                    Haptics.light()
+                    previewAttachmentArtifact = ref
+                }
+            }
+
+            Button {
+                Haptics.light()
+                removePendingAttachment(id: item.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, Color.black.opacity(0.78))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .offset(x: 14, y: -14)
+            .accessibilityLabel(L10n.t("Remove attachment", "移除附件"))
+            .accessibilityIdentifier("conversation-pending-attachment-remove-\(item.id)")
+        }
+        .padding(.top, 8)
+        .padding(.trailing, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-pending-attachment-\(item.id)")
     }
 
     private func offlineOutboxStrip(count: Int) -> some View {
@@ -1720,13 +1967,13 @@ struct ConversationComposerView: View {
         } else {
             text = rawText
         }
-        let refs = pendingAttachments.map(\.ref)
-        guard (!text.isEmpty || !refs.isEmpty), !isQueueActionBusy, !isSendingTurn else { return }
+        let refs = uploadedAttachmentRefs
+        guard (!text.isEmpty || !refs.isEmpty), !hasInFlightAttachment, !isQueueActionBusy, !isSendingTurn else { return }
 
         Haptics.selection()
         isQueueActionBusy = true
         let targetSessionId = sessionId
-        let payloadText = text.isEmpty ? "[Attached image]" : text
+        let payloadText = text.isEmpty ? defaultAttachmentFallbackText(for: refs) : text
         Task {
             let ok = await store.enqueueSessionTurn(
                 sessionId: targetSessionId,
@@ -1740,6 +1987,7 @@ struct ConversationComposerView: View {
                 if sessionId == targetSessionId {
                     composerText = ""
                     activeNativeCommand = nil
+                    cleanupAllPendingTempFiles()
                     pendingAttachments = []
                 }
                 Haptics.success()
@@ -1749,10 +1997,20 @@ struct ConversationComposerView: View {
         }
     }
 
+    private func defaultAttachmentFallbackText(for refs: [ArtifactRef]) -> String {
+        if refs.contains(where: \.isVideo) {
+            return "[Attached video]"
+        }
+        if refs.contains(where: \.isImage) {
+            return "[Attached image]"
+        }
+        return "[Attached file]"
+    }
+
     private func submitComposerDraft() {
         let rawText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixCmd = activeNativeCommand
-        let refs = pendingAttachments.map(\.ref)
+        let refs = uploadedAttachmentRefs
 
         // Intercept direct-typed native slash commands (/compact, /plan, /clear, /model, /effort,
         // /rename, provider immediate/remap/mode commands) and Tier 4b blocked commands on Send
@@ -1827,12 +2085,12 @@ struct ConversationComposerView: View {
         } else {
             text = rawText
         }
-        guard (!text.isEmpty || !refs.isEmpty), !isSendingTurn else { return }
+        guard (!text.isEmpty || !refs.isEmpty), !hasInFlightAttachment, !isSendingTurn else { return }
 
         Haptics.medium()
         isSendingTurn = true
         let targetSessionId = sessionId
-        let payloadText = text.isEmpty ? "[Attached image]" : text
+        let payloadText = text.isEmpty ? defaultAttachmentFallbackText(for: refs) : text
         Task {
             let ok = await store.sendTurnOrSteer(
                 sessionId: targetSessionId,
@@ -1845,6 +2103,7 @@ struct ConversationComposerView: View {
                 if sessionId == targetSessionId {
                     composerText = ""
                     activeNativeCommand = nil
+                    cleanupAllPendingTempFiles()
                     pendingAttachments = []
                 }
             } else {
@@ -2006,7 +2265,13 @@ struct ConversationComposerView: View {
         applyVoiceTransitionAction(action)
     }
 
-    // MARK: - Per-Session Draft Attachment Restoration, Clipboard Paste & 48MP ImageIO Downsampling
+    // MARK: - Per-Session Draft Attachment Restoration, Multi-Media / File Importer, 720p Video & ImageIO
+
+    private func attachmentKind(for ref: ArtifactRef, durationSeconds: Double? = nil) -> ComposerAttachmentKind {
+        if ref.isImage { return .image }
+        if ref.isVideo { return .video(durationSeconds: durationSeconds) }
+        return .file
+    }
 
     private func restoreDraftState(for targetSessionId: String) {
         composerText = store.composerDraft(for: targetSessionId)
@@ -2014,13 +2279,24 @@ struct ConversationComposerView: View {
         #if canImport(UIKit)
         pendingAttachments = savedAttachments.map { draft in
             let thumb = draft.thumbnailData.flatMap { UIImage(data: $0) }
-            return PendingPhotoAttachment(id: draft.id, ref: draft.ref, thumbnail: thumb)
+            return PendingComposerAttachment(
+                id: draft.id,
+                filename: draft.ref.filename ?? draft.ref.artifactId,
+                mimeType: draft.ref.mime,
+                byteSize: draft.ref.byteSize,
+                kind: attachmentKind(for: draft.ref, durationSeconds: draft.durationSeconds),
+                thumbnailData: draft.thumbnailData,
+                thumbnail: thumb,
+                retryData: nil,
+                localTempFileURL: nil,
+                state: .uploaded(draft.ref)
+            )
         }
-        // Gracefully hydrate missing thumbnails via Hub artifact cache/fetch
-        let missingThumbs = savedAttachments.filter { $0.thumbnailData == nil }
-        if !missingThumbs.isEmpty {
+        // Gracefully hydrate missing image thumbnails via Hub artifact cache/fetch (skip videos/files).
+        let missingImageThumbs = savedAttachments.filter { $0.thumbnailData == nil && $0.ref.isImage }
+        if !missingImageThumbs.isEmpty {
             Task { @MainActor in
-                for draft in missingThumbs {
+                for draft in missingImageThumbs {
                     guard let rawData = try? await store.fetchArtifactData(
                         artifactId: draft.ref.artifactId,
                         downloadUrl: draft.ref.downloadUrl
@@ -2032,15 +2308,16 @@ struct ConversationComposerView: View {
                     let updated = ComposerDraftAttachment(
                         id: draft.id,
                         ref: draft.ref,
-                        thumbnailData: thumbBytes
+                        thumbnailData: thumbBytes,
+                        durationSeconds: draft.durationSeconds
                     )
-                    // Only re-persist if the attachment still exists in the draft
                     if store.composerDraftAttachments(for: targetSessionId).contains(where: { $0.id == draft.id }) {
                         store.appendComposerDraftAttachment(updated, for: targetSessionId)
                         if sessionId == targetSessionId,
                            let idx = pendingAttachments.firstIndex(where: { $0.id == draft.id }) {
                             let img = processed.thumbnailCGImage.map { UIImage(cgImage: $0) } ?? UIImage(data: thumbBytes)
-                            pendingAttachments[idx] = PendingPhotoAttachment(id: draft.id, ref: draft.ref, thumbnail: img)
+                            pendingAttachments[idx].thumbnailData = thumbBytes
+                            pendingAttachments[idx].thumbnail = img
                         }
                     }
                 }
@@ -2048,9 +2325,33 @@ struct ConversationComposerView: View {
         }
         #else
         pendingAttachments = savedAttachments.map { draft in
-            PendingPhotoAttachment(id: draft.id, ref: draft.ref)
+            PendingComposerAttachment(
+                id: draft.id,
+                filename: draft.ref.filename ?? draft.ref.artifactId,
+                mimeType: draft.ref.mime,
+                byteSize: draft.ref.byteSize,
+                kind: attachmentKind(for: draft.ref, durationSeconds: draft.durationSeconds),
+                thumbnailData: draft.thumbnailData,
+                retryData: nil,
+                localTempFileURL: nil,
+                state: .uploaded(draft.ref)
+            )
         }
         #endif
+    }
+
+    private func removePendingAttachment(id: String) {
+        if let idx = pendingAttachments.firstIndex(where: { $0.id == id }) {
+            VideoAttachmentProcessor.cleanupTempFile(pendingAttachments[idx].localTempFileURL)
+            pendingAttachments.remove(at: idx)
+        }
+        store.removeComposerDraftAttachment(id: id, for: sessionId)
+    }
+
+    private func cleanupAllPendingTempFiles() {
+        for item in pendingAttachments {
+            VideoAttachmentProcessor.cleanupTempFile(item.localTempFileURL)
+        }
     }
 
     #if canImport(UIKit)
@@ -2139,83 +2440,431 @@ struct ConversationComposerView: View {
         targetSessionId explicitSessionId: String? = nil
     ) async {
         let targetSessionId = explicitSessionId ?? sessionId
-        activeUploadCount += 1
-        defer { activeUploadCount = max(0, activeUploadCount - 1) }
+        let attachmentId = UUID().uuidString
         let processed = await Task.detached(priority: .userInitiated) {
             Self.downsamplePhotoWithImageIO(rawData: rawData)
         }.value
-        do {
-            let uploaded = try await store.uploadAttachment(
-                data: processed.uploadData,
+
+        let resolvedFilename = filename ?? "photo-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
+        if sessionId == targetSessionId {
+            #if canImport(UIKit)
+            let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
+                ?? processed.thumbnailData.flatMap { UIImage(data: $0) }
+            pendingAttachments.append(PendingComposerAttachment(
+                id: attachmentId,
+                filename: resolvedFilename,
                 mimeType: processed.mimeType,
-                sessionId: targetSessionId,
-                filename: filename ?? "shared-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
+                byteSize: processed.uploadData.count,
+                kind: .image,
+                thumbnailData: processed.thumbnailData,
+                thumbnail: thumbImage,
+                retryData: processed.uploadData,
+                localTempFileURL: nil,
+                state: .uploading
+            ))
+            #else
+            pendingAttachments.append(PendingComposerAttachment(
+                id: attachmentId,
+                filename: resolvedFilename,
+                mimeType: processed.mimeType,
+                byteSize: processed.uploadData.count,
+                kind: .image,
+                thumbnailData: processed.thumbnailData,
+                retryData: processed.uploadData,
+                localTempFileURL: nil,
+                state: .uploading
+            ))
+            #endif
+        }
+
+        await performAttachmentUpload(
+            attachmentId: attachmentId,
+            data: processed.uploadData,
+            mimeType: processed.mimeType,
+            filename: resolvedFilename,
+            thumbnailData: processed.thumbnailData,
+            durationSeconds: nil,
+            targetSessionId: targetSessionId
+        )
+    }
+
+    private func attachPickedMediaItem(_ item: PhotosPickerItem, targetSessionId: String) async {
+        if VideoAttachmentProcessor.isVideoPickerItem(item) {
+            await attachPickedVideoItem(item, targetSessionId: targetSessionId)
+            return
+        }
+        guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else {
+            return
+        }
+        await uploadRawImageData(
+            rawData,
+            filename: nil,
+            targetSessionId: targetSessionId
+        )
+    }
+
+    private func attachPickedVideoItem(_ item: PhotosPickerItem, targetSessionId: String) async {
+        let attachmentId = UUID().uuidString
+        let placeholderName = "video-\(Int(Date().timeIntervalSince1970)).mp4"
+        if sessionId == targetSessionId {
+            #if canImport(UIKit)
+            pendingAttachments.append(PendingComposerAttachment(
+                id: attachmentId,
+                filename: placeholderName,
+                mimeType: "video/mp4",
+                byteSize: 0,
+                kind: .video(durationSeconds: nil),
+                thumbnailData: nil,
+                thumbnail: nil,
+                retryData: nil,
+                localTempFileURL: nil,
+                state: .processing
+            ))
+            #else
+            pendingAttachments.append(PendingComposerAttachment(
+                id: attachmentId,
+                filename: placeholderName,
+                mimeType: "video/mp4",
+                byteSize: 0,
+                kind: .video(durationSeconds: nil),
+                thumbnailData: nil,
+                retryData: nil,
+                localTempFileURL: nil,
+                state: .processing
+            ))
+            #endif
+        }
+        activeUploadCount += 1
+        defer { activeUploadCount = max(0, activeUploadCount - 1) }
+
+        do {
+            guard let picked = try await item.loadTransferable(type: PickedMovieTransferable.self) else {
+                throw VideoPreparationError.unreadableVideo
+            }
+            let prepared = try await VideoAttachmentProcessor.prepareVideo(
+                from: picked.url,
+                originalFilename: placeholderName,
+                ownsSourceFile: true
             )
-            let draft = ComposerDraftAttachment(
-                id: uploaded.id,
-                ref: uploaded,
-                thumbnailData: processed.thumbnailData
+            await finalizePreparedVideoAndUpload(
+                attachmentId: attachmentId,
+                prepared: prepared,
+                targetSessionId: targetSessionId
             )
-            store.appendComposerDraftAttachment(draft, for: targetSessionId)
+        } catch {
+            if sessionId == targetSessionId {
+                pendingAttachments.removeAll(where: { $0.id == attachmentId })
+            }
+            Haptics.error()
+            showComposerFeedback(
+                (error as? VideoPreparationError)?.localizedBannerMessage ?? error.localizedDescription,
+                isError: true
+            )
+        }
+    }
+
+    private func handleFileImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let err):
+            Haptics.error()
+            showComposerFeedback(err.localizedDescription, isError: true)
+        case .success(let urls):
+            let targetSessionId = sessionId
+            Task {
+                for url in urls.prefix(5) {
+                    await attachFileURL(url, targetSessionId: targetSessionId)
+                }
+            }
+        }
+    }
+
+    private func attachFileURL(_ url: URL, targetSessionId: String) async {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        let filename = url.lastPathComponent
+        let utType = UTType(filenameExtension: url.pathExtension)
+        let mime = utType?.preferredMIMEType ?? "application/octet-stream"
+
+        if VideoAttachmentProcessor.isVideoFileURL(url, mimeType: mime) {
+            let attachmentId = UUID().uuidString
             if sessionId == targetSessionId {
                 #if canImport(UIKit)
-                let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
-                    ?? processed.thumbnailData.flatMap { UIImage(data: $0) }
-                if !pendingAttachments.contains(where: { $0.id == uploaded.id }) {
-                    pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
-                }
+                pendingAttachments.append(PendingComposerAttachment(
+                    id: attachmentId,
+                    filename: filename,
+                    mimeType: "video/mp4",
+                    byteSize: 0,
+                    kind: .video(durationSeconds: nil),
+                    thumbnailData: nil,
+                    thumbnail: nil,
+                    retryData: nil,
+                    localTempFileURL: nil,
+                    state: .processing
+                ))
                 #else
-                if !pendingAttachments.contains(where: { $0.id == uploaded.id }) {
-                    pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
-                }
+                pendingAttachments.append(PendingComposerAttachment(
+                    id: attachmentId,
+                    filename: filename,
+                    mimeType: "video/mp4",
+                    byteSize: 0,
+                    kind: .video(durationSeconds: nil),
+                    thumbnailData: nil,
+                    retryData: nil,
+                    localTempFileURL: nil,
+                    state: .processing
+                ))
                 #endif
+            }
+            activeUploadCount += 1
+            defer { activeUploadCount = max(0, activeUploadCount - 1) }
+
+            do {
+                let prepared = try await VideoAttachmentProcessor.prepareVideo(
+                    from: url,
+                    originalFilename: filename,
+                    ownsSourceFile: false
+                )
+                await finalizePreparedVideoAndUpload(
+                    attachmentId: attachmentId,
+                    prepared: prepared,
+                    targetSessionId: targetSessionId
+                )
+            } catch {
+                if sessionId == targetSessionId {
+                    pendingAttachments.removeAll(where: { $0.id == attachmentId })
+                }
+                Haptics.error()
+                showComposerFeedback(
+                (error as? VideoPreparationError)?.localizedBannerMessage ?? error.localizedDescription,
+                isError: true
+            )
+            }
+            return
+        }
+
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            Haptics.error()
+            showComposerFeedback(L10n.t("Unable to read selected file.", "无法读取所选文件。"), isError: true)
+            return
+        }
+
+        if case .exceedsMaxSize(let actual, let limit) = VideoUploadPolicy.validateFinalUploadSize(byteCount: data.count) {
+            Haptics.error()
+            let actualStr = ByteCountFormatter.string(fromByteCount: Int64(actual), countStyle: .file)
+            let limitStr = ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file)
+            showComposerFeedback(
+                L10n.t(
+                    "File is \(actualStr), exceeding the \(limitStr) upload limit.",
+                    "文件大小为 \(actualStr)，已超过 \(limitStr) 上传上限。"
+                ),
+                isError: true
+            )
+            return
+        }
+
+        if mime.hasPrefix("image/") {
+            await uploadRawImageData(data, filename: filename, targetSessionId: targetSessionId)
+            return
+        }
+
+        let attachmentId = UUID().uuidString
+        if sessionId == targetSessionId {
+            #if canImport(UIKit)
+            pendingAttachments.append(PendingComposerAttachment(
+                id: attachmentId,
+                filename: filename,
+                mimeType: mime,
+                byteSize: data.count,
+                kind: .file,
+                thumbnailData: nil,
+                thumbnail: nil,
+                retryData: data,
+                localTempFileURL: nil,
+                state: .uploading
+            ))
+            #else
+            pendingAttachments.append(PendingComposerAttachment(
+                id: attachmentId,
+                filename: filename,
+                mimeType: mime,
+                byteSize: data.count,
+                kind: .file,
+                thumbnailData: nil,
+                retryData: data,
+                localTempFileURL: nil,
+                state: .uploading
+            ))
+            #endif
+        }
+
+        await performAttachmentUpload(
+            attachmentId: attachmentId,
+            data: data,
+            mimeType: mime,
+            filename: filename,
+            thumbnailData: nil,
+            durationSeconds: nil,
+            targetSessionId: targetSessionId
+        )
+    }
+
+    private func finalizePreparedVideoAndUpload(
+        attachmentId: String,
+        prepared: PreparedVideoAttachment,
+        targetSessionId: String
+    ) async {
+        // If user removed the pending chip while transcoding, clean up the temp file immediately and abort upload.
+        if sessionId == targetSessionId && !pendingAttachments.contains(where: { $0.id == attachmentId }) {
+            VideoAttachmentProcessor.cleanupTempFile(prepared.fileURL)
+            return
+        }
+
+        if sessionId == targetSessionId,
+           let idx = pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+            pendingAttachments[idx].filename = prepared.filename
+            pendingAttachments[idx].mimeType = prepared.mimeType
+            pendingAttachments[idx].byteSize = prepared.byteSize
+            pendingAttachments[idx].kind = .video(durationSeconds: prepared.durationSeconds)
+            pendingAttachments[idx].thumbnailData = prepared.thumbnailData
+            #if canImport(UIKit)
+            pendingAttachments[idx].thumbnail = prepared.thumbnailImage
+            #endif
+            pendingAttachments[idx].localTempFileURL = prepared.fileURL
+            pendingAttachments[idx].state = .uploading
+        }
+
+        do {
+            let videoBytes = try Data(contentsOf: prepared.fileURL, options: [.mappedIfSafe])
+            let uploaded = try await store.uploadAttachment(
+                data: videoBytes,
+                mimeType: prepared.mimeType,
+                sessionId: targetSessionId,
+                filename: prepared.filename
+            )
+            VideoAttachmentProcessor.cleanupTempFile(prepared.fileURL)
+            let draft = ComposerDraftAttachment(
+                id: attachmentId,
+                ref: uploaded,
+                thumbnailData: prepared.thumbnailData,
+                durationSeconds: prepared.durationSeconds
+            )
+            store.appendComposerDraftAttachment(draft, for: targetSessionId)
+            if sessionId == targetSessionId,
+               let idx = pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                pendingAttachments[idx].localTempFileURL = nil
+                pendingAttachments[idx].state = .uploaded(uploaded)
             }
             Haptics.success()
         } catch {
+            if sessionId == targetSessionId,
+               let idx = pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                pendingAttachments[idx].state = .failed(error.localizedDescription)
+            } else {
+                VideoAttachmentProcessor.cleanupTempFile(prepared.fileURL)
+            }
             Haptics.error()
         }
     }
 
-    private func uploadPickedPhoto(_ item: PhotosPickerItem) async {
-        let targetSessionId = sessionId
+    private func performAttachmentUpload(
+        attachmentId: String,
+        data: Data,
+        mimeType: String,
+        filename: String,
+        thumbnailData: Data?,
+        durationSeconds: Double?,
+        targetSessionId: String
+    ) async {
         activeUploadCount += 1
         defer { activeUploadCount = max(0, activeUploadCount - 1) }
-        guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else { return }
-
-        let processed = await Task.detached(priority: .userInitiated) {
-            Self.downsamplePhotoWithImageIO(rawData: rawData)
-        }.value
 
         do {
             let uploaded = try await store.uploadAttachment(
-                data: processed.uploadData,
-                mimeType: processed.mimeType,
+                data: data,
+                mimeType: mimeType,
                 sessionId: targetSessionId,
-                filename: "photo-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
+                filename: filename
             )
             let draft = ComposerDraftAttachment(
-                id: uploaded.id,
+                id: attachmentId,
                 ref: uploaded,
-                thumbnailData: processed.thumbnailData
+                thumbnailData: thumbnailData,
+                durationSeconds: durationSeconds
             )
             store.appendComposerDraftAttachment(draft, for: targetSessionId)
-            if sessionId == targetSessionId {
-                #if canImport(UIKit)
-                let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
-                    ?? processed.thumbnailData.flatMap { UIImage(data: $0) }
-                if !pendingAttachments.contains(where: { $0.id == uploaded.id }) {
-                    pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
-                }
-                #else
-                if !pendingAttachments.contains(where: { $0.id == uploaded.id }) {
-                    pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
-                }
-                #endif
+            if sessionId == targetSessionId,
+               let idx = pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                pendingAttachments[idx].retryData = nil
+                pendingAttachments[idx].state = .uploaded(uploaded)
             }
             Haptics.success()
         } catch {
+            if sessionId == targetSessionId,
+               let idx = pendingAttachments.firstIndex(where: { $0.id == attachmentId }) {
+                pendingAttachments[idx].state = .failed(error.localizedDescription)
+            }
             Haptics.error()
         }
+    }
+
+    private func retryUploadAttachment(id: String, targetSessionId: String) async {
+        guard let idx = pendingAttachments.firstIndex(where: { $0.id == id }) else { return }
+        let item = pendingAttachments[idx]
+        pendingAttachments[idx].state = .uploading
+
+        if let tempURL = item.localTempFileURL {
+            activeUploadCount += 1
+            defer { activeUploadCount = max(0, activeUploadCount - 1) }
+            do {
+                let bytes = try Data(contentsOf: tempURL, options: [.mappedIfSafe])
+                let uploaded = try await store.uploadAttachment(
+                    data: bytes,
+                    mimeType: item.mimeType,
+                    sessionId: targetSessionId,
+                    filename: item.filename
+                )
+                VideoAttachmentProcessor.cleanupTempFile(tempURL)
+                let duration: Double? = {
+                    if case .video(let d) = item.kind { return d }
+                    return nil
+                }()
+                let draft = ComposerDraftAttachment(
+                    id: id,
+                    ref: uploaded,
+                    thumbnailData: item.thumbnailData,
+                    durationSeconds: duration
+                )
+                store.appendComposerDraftAttachment(draft, for: targetSessionId)
+                if sessionId == targetSessionId,
+                   let currentIdx = pendingAttachments.firstIndex(where: { $0.id == id }) {
+                    pendingAttachments[currentIdx].localTempFileURL = nil
+                    pendingAttachments[currentIdx].state = .uploaded(uploaded)
+                }
+                Haptics.success()
+            } catch {
+                if sessionId == targetSessionId,
+                   let currentIdx = pendingAttachments.firstIndex(where: { $0.id == id }) {
+                    pendingAttachments[currentIdx].state = .failed(error.localizedDescription)
+                }
+                Haptics.error()
+            }
+            return
+        }
+
+        guard let data = item.retryData else {
+            pendingAttachments[idx].state = .failed("Missing attachment data")
+            return
+        }
+        await performAttachmentUpload(
+            attachmentId: id,
+            data: data,
+            mimeType: item.mimeType,
+            filename: item.filename,
+            thumbnailData: item.thumbnailData,
+            durationSeconds: nil,
+            targetSessionId: targetSessionId
+        )
     }
 
     private nonisolated static func downsamplePhotoWithImageIO(rawData: Data) -> DownsampledPhotoPayload {

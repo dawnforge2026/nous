@@ -248,8 +248,20 @@ struct MarkdownContentView: View, Equatable {
         return SvgDiagramHelper.extractUnclosedTrailingSvgSource(from: text)
     }
 
+    private var partitionedArtifacts: PartitionedArtifacts {
+        artifacts.partitioned()
+    }
+
     private var imageArtifacts: [ArtifactRef] {
-        artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
+        partitionedArtifacts.images
+    }
+
+    private var videoArtifacts: [ArtifactRef] {
+        partitionedArtifacts.videos
+    }
+
+    private var fileArtifacts: [ArtifactRef] {
+        partitionedArtifacts.files
     }
 
     private var blockSpacing: CGFloat {
@@ -309,6 +321,40 @@ struct MarkdownContentView: View, Equatable {
                     lightboxArtifact = tapped
                 }
             }
+
+            if !videoArtifacts.isEmpty {
+                VideoAttachmentStrip(artifacts: videoArtifacts, store: store) { tapped in
+                    lightboxArtifact = tapped
+                }
+            }
+
+            if !fileArtifacts.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(fileArtifacts) { fileRef in
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.fill")
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.accent)
+                            Text(fileRef.filename ?? fileRef.artifactId)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                            if fileRef.byteSize > 0 {
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(fileRef.byteSize), countStyle: .file))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                        )
+                    }
+                }
+            }
         }
         .environment(\.openURL, OpenURLAction { url in
             if let ref = resolveClickableFileRef(from: url) {
@@ -326,7 +372,11 @@ struct MarkdownContentView: View, Equatable {
             return .systemAction
         })
         .sheet(item: $lightboxArtifact) { artifact in
-            ImageLightboxSheet(artifact: artifact, store: store)
+            if artifact.isVideo {
+                VideoLightboxSheet(artifact: artifact, store: store)
+            } else {
+                ImageLightboxSheet(artifact: artifact, store: store)
+            }
         }
         .sheet(item: $presentedFilePreview) { request in
             FilePreviewSheetView(

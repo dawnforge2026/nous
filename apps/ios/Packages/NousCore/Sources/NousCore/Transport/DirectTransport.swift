@@ -335,7 +335,14 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
         if let sessionId, !sessionId.isEmpty {
             headers["x-session-id"] = sessionId
         }
-        let res = try await request(method: "POST", path: "/api/v1/artifacts", headers: headers, body: data, timeoutSeconds: 30)
+        let uploadTimeout = ArtifactUploadTimeoutPolicy.timeoutSeconds(forByteCount: data.count)
+        let res = try await request(
+            method: "POST",
+            path: "/api/v1/artifacts",
+            headers: headers,
+            body: data,
+            timeoutSeconds: uploadTimeout
+        )
         guard (200..<300).contains(res.status) else {
             throw HubTransportError.uploadFailed("HTTP \(res.status): \(res.text)")
         }

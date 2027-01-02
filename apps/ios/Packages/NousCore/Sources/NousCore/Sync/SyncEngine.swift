@@ -1227,9 +1227,13 @@ public actor SyncEngine {
         return res.device
     }
 
-    /// Fetches raw artifact bytes via the active `HubTransport` so images render reliably
+    /// Fetches raw artifact bytes via the active `HubTransport` so images and videos render reliably
     /// across BOTH Direct LAN/VPN and E2EE Relay tunnels.
-    public func fetchArtifactData(artifactId: String, downloadUrl: String? = nil) async throws -> Data {
+    public func fetchArtifactData(
+        artifactId: String,
+        downloadUrl: String? = nil,
+        timeoutSeconds: TimeInterval = 25
+    ) async throws -> Data {
         let path: String
         if let rawUrl = downloadUrl, let comps = URLComponents(string: rawUrl), !comps.path.isEmpty {
             if let q = comps.percentEncodedQuery, !q.isEmpty {
@@ -1241,7 +1245,13 @@ public actor SyncEngine {
             path = "/api/v1/artifacts/\(urlEscape(artifactId))"
         }
         return try await executeWithRevocationGuard { transport in
-            let res = try await transport.request(method: "GET", path: path, headers: [:], body: nil, timeoutSeconds: 25)
+            let res = try await transport.request(
+                method: "GET",
+                path: path,
+                headers: [:],
+                body: nil,
+                timeoutSeconds: timeoutSeconds
+            )
             if res.status == 401 {
                 throw HubTransportError.unauthorized
             }
@@ -1249,6 +1259,32 @@ public actor SyncEngine {
                 throw HubTransportError.httpError(status: res.status, body: res.text)
             }
             return res.body
+        }
+    }
+
+    /// Requests a fresh short-lived signed artifact URL (`GET /api/v1/artifacts/:id/sign`) when
+    /// connected over Direct LAN/VPN so `AVPlayer` can stream with HTTP byte-range support.
+    /// Returns `nil` over E2EE Relay because `AVPlayer` cannot dial the encrypted relay tunnel directly.
+    public func fetchSignedDirectArtifactUrl(artifactId: String) async throws -> URL? {
+        try await executeWithRevocationGuard { transport in
+            guard transport.transportKind != .e2eeRelay else {
+                return nil
+            }
+            let signed = try await transport.getJSON(
+                path: "/api/v1/artifacts/\(urlEscape(artifactId))/sign",
+                as: ArtifactSignResponse.self,
+                timeoutSeconds: 15
+            )
+            if let direct = transport as? DirectTransport,
+               let rel = signed.relativeDownloadPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rel.isEmpty {
+                let baseStr = direct.baseUrl.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let normalizedRel = rel.hasPrefix("/") ? rel : "/\(rel)"
+                if let resolved = URL(string: baseStr + normalizedRel) {
+                    return resolved
+                }
+            }
+            return URL(string: signed.downloadUrl)
         }
     }
 

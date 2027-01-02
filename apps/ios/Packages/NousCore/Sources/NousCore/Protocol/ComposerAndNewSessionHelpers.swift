@@ -9,15 +9,19 @@ public struct ComposerDraftAttachment: Identifiable, Equatable, Sendable {
     public let ref: ArtifactRef
     /// Compact ImageIO-downsampled JPEG thumbnail bytes (UIKit-free so `NousCore` stays portable).
     public let thumbnailData: Data?
+    /// Optional video duration in seconds for restoring video duration badges across session switches.
+    public let durationSeconds: Double?
 
     public init(
         id: String? = nil,
         ref: ArtifactRef,
-        thumbnailData: Data? = nil
+        thumbnailData: Data? = nil,
+        durationSeconds: Double? = nil
     ) {
         self.id = id ?? ref.id
         self.ref = ref
         self.thumbnailData = thumbnailData
+        self.durationSeconds = durationSeconds
     }
 }
 

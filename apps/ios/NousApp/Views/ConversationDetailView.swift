@@ -500,7 +500,11 @@ struct ConversationDetailView: View {
             }
         }
         .sheet(item: $lightboxArtifact) { artifact in
-            ImageLightboxSheet(artifact: artifact, store: store)
+            if artifact.isVideo {
+                VideoLightboxSheet(artifact: artifact, store: store)
+            } else {
+                ImageLightboxSheet(artifact: artifact, store: store)
+            }
         }
         .sheet(item: $pendingSharePayload) { payload in
             ActivityShareSheet(payload: payload)
@@ -704,12 +708,12 @@ struct ConversationDetailView: View {
                 }
             } else if ev.kind == "user_msg" || ev.kind == "user_steer" {
                 let rawText = ev.textContent ?? ""
-                let imageArts = ev.artifacts.filter(\.isImage)
-                let fileArts = ev.artifacts.filter { !$0.isImage }
+                let partitioned = ev.artifacts.partitioned()
                 if let existing = prevUserCache[ev.id],
                    existing.rawText == rawText,
-                   existing.imageArtifacts == imageArts,
-                   existing.fileArtifacts == fileArts {
+                   existing.imageArtifacts == partitioned.images,
+                   existing.videoArtifacts == partitioned.videos,
+                   existing.fileArtifacts == partitioned.files {
                     userCache[ev.id] = existing
                 } else {
                     userCache[ev.id] = PrecomputedUserRowData.build(
@@ -2373,6 +2377,8 @@ struct ChannelOrDelegationMessageCard: View {
     let parsed: ParsedUserMessage
     let isSteer: Bool
     let imageArtifacts: [ArtifactRef]
+    var videoArtifacts: [ArtifactRef] = []
+    var fileArtifacts: [ArtifactRef] = []
     let store: MultiHubStore
     let isFindMatch: Bool
     let isActiveFindMatch: Bool
@@ -2451,6 +2457,40 @@ struct ChannelOrDelegationMessageCard: View {
             if !imageArtifacts.isEmpty {
                 ArtifactThumbnailStrip(artifacts: imageArtifacts, store: store) { tapped in
                     onTapArtifact(tapped)
+                }
+            }
+
+            if !videoArtifacts.isEmpty {
+                VideoAttachmentStrip(artifacts: videoArtifacts, store: store) { tapped in
+                    onTapArtifact(tapped)
+                }
+            }
+
+            if !fileArtifacts.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(fileArtifacts) { fileRef in
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.fill")
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.accent)
+                            Text(fileRef.filename ?? fileRef.artifactId)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                            if fileRef.byteSize > 0 {
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(fileRef.byteSize), countStyle: .file))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                        )
+                    }
                 }
             }
 
