@@ -516,6 +516,8 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
           reqPath === "/api/v1/cli-quota/custom-providers" ||
           reqPath.startsWith("/api/v1/cli-quota/custom-providers/") ||
           reqPath === "/api/v1/observatory/compact" ||
+          reqPath === "/api/v1/plugins/reload" ||
+          /^\/api\/v1\/plugins\/[^/]+\/approve$/.test(reqPath) ||
           reqPath === "/api/v1/devices/pairing-tickets" ||
           /^\/api\/v1\/devices\/[^/]+\/revoke$/.test(reqPath))) ||
       (method === "DELETE" && /^\/api\/v1\/nodes\/[^/]+$/.test(reqPath)) ||

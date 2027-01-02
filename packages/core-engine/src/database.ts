@@ -37,8 +37,9 @@ import { applyMigrationV46 } from "./migrations/v46-permission-mode.js";
 import { applyMigrationV47 } from "./migrations/v47-relay-peer-scopes.js";
 import { applyMigrationV48 } from "./migrations/v48-browser-takeover-handoff.js";
 import { applyMigrationV49 } from "./migrations/v49-workstream-creator.js";
+import { applyMigrationV50 } from "./migrations/v50-plugins.js";
 
-export const SCHEMA_VERSION = 49;
+export const SCHEMA_VERSION = 50;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -973,6 +974,8 @@ export class CoreDatabase {
     if (prevSchemaVersion < 48) applyMigrationV48(this.db);
     // Idempotent v49 migration: workstreams.{creator_session_id,creator_bot_id}
     if (prevSchemaVersion < 49) applyMigrationV49(this.db);
+    // Idempotent v50 migration: generic plugin_states, plugin_snapshots, plugin_kv
+    if (prevSchemaVersion < 50) applyMigrationV50(this.db);
 
     if (prevSchemaVersion < SCHEMA_VERSION) {
       this.db

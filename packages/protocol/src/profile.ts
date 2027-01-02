@@ -42,16 +42,22 @@ export type NetworkBoundary = z.infer<typeof NetworkBoundarySchema>;
 export const ChannelKindSchema = z.enum(["feishu", "telegram", "web", "webhook"]);
 export type ChannelKind = z.infer<typeof ChannelKindSchema>;
 
-export const NousProfilePathsSchema = z.object({
-  rootDir: z.string().min(1),
-  dbPath: z.string().min(1),
-  artifactDir: z.string().min(1),
-  knowledgeDir: z.string().min(1),
-  keysDir: z.string().min(1),
-  browserProfilesDir: z.string().min(1),
-  credentialsFile: z.string().min(1),
-  logsDir: z.string().min(1),
-});
+export const NousProfilePathsSchema = z
+  .object({
+    rootDir: z.string().min(1),
+    dbPath: z.string().min(1),
+    artifactDir: z.string().min(1),
+    knowledgeDir: z.string().min(1),
+    keysDir: z.string().min(1),
+    browserProfilesDir: z.string().min(1),
+    credentialsFile: z.string().min(1),
+    logsDir: z.string().min(1),
+    pluginsDir: z.string().min(1).optional(),
+  })
+  .transform((paths) => ({
+    ...paths,
+    pluginsDir: paths.pluginsDir ?? join(paths.rootDir, "plugins"),
+  }));
 export type NousProfilePaths = z.infer<typeof NousProfilePathsSchema>;
 
 export const PiMcpExposureSchema = z.enum(["deferred", "direct", "codemode"]);
@@ -501,6 +507,7 @@ export function buildDefaultProfileConfig(
       browserProfilesDir: join(rootDir, "browser-profiles"),
       credentialsFile: join(rootDir, "secrets", "credentials.env"),
       logsDir: join(rootDir, "logs"),
+      pluginsDir: join(rootDir, "plugins"),
     },
     channels: {
       enabled: isWork ? ["feishu", "web", "webhook"] : ["telegram", "web", "webhook"],
@@ -637,6 +644,7 @@ export function assertProfilesPhysicallyIsolated(
         "browserProfilesDir",
         "credentialsFile",
         "logsDir",
+        "pluginsDir",
       ];
 
       for (const k of pathKeys) {

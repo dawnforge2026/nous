@@ -121,7 +121,7 @@ const FORBIDDEN_POSIX_SYSTEM_ROOTS = [
   "/sbin",
 ];
 
-function canonicalizePathPreservingMissingTail(inputPath: string): string {
+export function canonicalizePathPreservingMissingTail(inputPath: string): string {
   const abs = resolve(inputPath);
   const tail: string[] = [];
   let cursor = abs;
@@ -139,7 +139,7 @@ function canonicalizePathPreservingMissingTail(inputPath: string): string {
   }
 }
 
-function isUnderCanonicalDir(candidate: string, allowedDir: string): boolean {
+export function isUnderCanonicalDir(candidate: string, allowedDir: string): boolean {
   const isWin = process.platform === "win32";
   const normCand = isWin ? candidate.toLowerCase() : candidate;
   const normDir = (isWin ? allowedDir.toLowerCase() : allowedDir).replace(/[\\/]+$/, "");
@@ -147,7 +147,7 @@ function isUnderCanonicalDir(candidate: string, allowedDir: string): boolean {
   return normCand.startsWith(`${normDir}${sep}`);
 }
 
-function isForbiddenSystemOrSensitivePath(rawOrCanonical: string): string | null {
+export function isForbiddenSystemOrSensitivePath(rawOrCanonical: string): string | null {
   const normalizedSlashes = rawOrCanonical.replace(/\\/g, "/");
   const lowerPath = normalizedSlashes.toLowerCase();
 
@@ -209,7 +209,7 @@ function isAllowedRemoteNodeTokenPath(rawPath: string): boolean {
   return false;
 }
 
-function buildDefaultAllowedTokenDirs(): string[] {
+export function buildDefaultAllowedTokenDirs(): string[] {
   const home = homedir();
   const candidates: Array<string | undefined> = [
     join(home, ".nous"),

@@ -136,6 +136,7 @@ export function initProfile(opts: {
     cfg.paths.browserProfilesDir,
     dirname(cfg.paths.credentialsFile),
     cfg.paths.logsDir,
+    cfg.paths.pluginsDir,
     join(cfg.paths.rootDir, "providers", "pi"),
     ...cfg.node.workspaceRoots,
     ...cfg.node.allowedRoots,

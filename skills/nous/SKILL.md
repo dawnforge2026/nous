@@ -18,6 +18,7 @@ Use `nous` whenever you need to dispatch AI sessions, run commands, manage persi
    - Optional System 1 visual grounding (`nous_cua_ground_visual` / `nous cua ground-visual`, `<canvas>`/low-A11y fallback) -> read `references/cua-visual.md`
    - Persistent background terminals (`herdr-core` / `nous pty`) -> read `references/pty.md`
    - Per-turn Hidden Git Refs & atomic rollback (`nous timemachine`) -> read `references/timemachine.md`
+   - Generic Plugin System (`nous plugins`, manifest approval gate, SWR data sources) -> read `references/plugins.md`
    - Workstreams, Observatory, `doctor --sync`, dual-instance `work`/`home` profiles, 3-OS deploy, `lifecycle`, Cron -> read `references/ops.md`
 
 ## Core Commands

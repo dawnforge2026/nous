@@ -1,0 +1,2001 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { GuardrailError } from "@nous/core-engine";
+import { redactSecrets } from "@nous/knowledge";
+import { hostExec } from "@nous/node-runtimes";
+import {
+  canonicalizePluginPermissionsPayload,
+  HostExecParamsSchema,
+  PLUGIN_DEFAULT_MAX_PAYLOAD_BYTES,
+  PLUGIN_MANIFEST_FILENAME,
+  PLUGIN_MIN_BACKGROUND_REFRESH_SEC,
+  PluginIdSchema,
+  PluginManifestSchema,
+  PluginSummaryBadgeSchema,
+  validatePluginRelativePath,
+  type PluginApproveRequest,
+  type PluginCollectorDataSource,
+  type PluginCommandDataSource,
+  type PluginDataSource,
+  type PluginHttpAuth,
+  type PluginHttpJsonDataSource,
+  type PluginKvResponse,
+  type PluginListResponse,
+  type PluginManifest,
+  type PluginNousQueryDataSource,
+  type PluginReloadResponse,
+  type PluginSnapshotRecord,
+  type PluginSnapshotResponse,
+  type PluginSourceTestResponse,
+  type PluginStatePatchRequest,
+  type PluginStateRecord,
+  type PluginStatus,
+  type PluginSummaryBadge,
+  type PluginSummaryItem,
+  type PluginSurfaceBundleResponse,
+} from "@nous/protocol";
+import type { HubContext } from "../context.js";
+import { buildInboxPayload } from "../routes/health-bootstrap.js";
+import {
+  assertSafeOutboundUrlWithDns,
+  type OutboundDnsLookup,
+} from "../utils/outbound-url.js";
+import { NodeNotConnectedError } from "../ws/node-bridge.js";
+import {
+  buildDefaultAllowedTokenDirs,
+  canonicalizePathPreservingMissingTail,
+  isForbiddenSystemOrSensitivePath,
+  isUnderCanonicalDir,
+} from "./cli-quota-service.js";
+
+export const DEFAULT_PLUGIN_SCHEDULER_TICK_MS = 10_000;
+export const DEFAULT_PLUGIN_STALE_TTL_SEC = 60;
+export const PLUGIN_FAILURE_BACKOFF_BASE_MS = 30_000;
+export const PLUGIN_FAILURE_BACKOFF_MAX_MS = 30 * 60_000; // 30 minutes
+export const PLUGIN_MAX_SURFACE_HTML_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const PLUGIN_MAX_COLLECTOR_SCRIPT_BYTES = 256 * 1024; // 256 KiB
+
+const FORBIDDEN_PLUGIN_ENV_KEYS = new Set([
+  "NOUS_API_TOKEN",
+  "NOUS_HMAC_SECRET",
+  "NOUS_NODE_ENROLL_TOKEN",
+  "NOUS_WEBHOOK_SECRET",
+  "FEISHU_APP_SECRET",
+  "FEISHU_APP_ID",
+  "TELEGRAM_BOT_TOKEN",
+]);
+
+const SENSITIVE_SUBPROCESS_ENV_KEYS = [
+  "NOUS_API_TOKEN",
+  "NOUS_HMAC_SECRET",
+  "NOUS_NODE_ENROLL_TOKEN",
+  "NOUS_WEBHOOK_SECRET",
+  "FEISHU_APP_SECRET",
+  "FEISHU_APP_ID",
+  "TELEGRAM_BOT_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+] as const;
+
+export interface PluginServiceOptions {
+  pluginsDir: string;
+  fetchImpl?: typeof fetch;
+  dnsLookup?: OutboundDnsLookup | null;
+  now?: () => number;
+  schedulerTickMs?: number;
+  credentials?: Record<string, string>;
+  allowedTokenDirs?: string[];
+  hubInternalPaths?: string[];
+}
+
+export interface DiscoveredValidPlugin {
+  valid: true;
+  id: string;
+  pluginDir: string;
+  realPluginDir: string;
+  manifest: PluginManifest;
+  permissionsHash: string;
+}
+
+export interface DiscoveredInvalidPlugin {
+  valid: false;
+  id: string;
+  pluginDir: string;
+  error: string;
+}
+
+export type DiscoveredPlugin = DiscoveredValidPlugin | DiscoveredInvalidPlugin;
+
+export function computePluginPermissionsHash(manifest: PluginManifest): string {
+  const canonical = canonicalizePluginPermissionsPayload(manifest);
+  return createHash("sha256").update(canonical, "utf-8").digest("hex");
+}
+
+/**
+ * Strips attacker-controlled `<meta http-equiv="content-security-policy">` and `<base>` tags
+ * from plugin surface HTML before serving it to zero-network sandboxed iframe hosts.
+ */
+export function sanitizePluginSurfaceHtml(rawHtml: string): string {
+  let cleaned = rawHtml;
+  // Remove any <meta ... http-equiv="content-security-policy" ...> (quoted or unquoted, case-insensitive, multiline)
+  cleaned = cleaned.replace(
+    /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"[^"]*content-security-policy[^"]*"|'[^']*content-security-policy[^']*'|[^\s>]*content-security-policy[^\s>]*)[^>]*>/gi,
+    "",
+  );
+  // Remove any <base ...> tags (and stray </base> tags)
+  cleaned = cleaned.replace(/<\/?base\b[^>]*>/gi, "");
+  return cleaned;
+}
+
+function isPathStrictlyInsideDir(candidateRealPath: string, rootRealDir: string): boolean {
+  const isCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const cmpCand = isCaseInsensitive ? candidateRealPath.toLowerCase() : candidateRealPath;
+  const cmpRoot = isCaseInsensitive ? rootRealDir.toLowerCase() : rootRealDir;
+  const rel = relative(cmpRoot, cmpCand);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * Resolves a plugin-relative POSIX path strictly inside `realPluginDir`, verifying the file
+ * exists, is a regular file, and does not escape via path traversal or symlinks.
+ */
+export function resolvePluginFileSafely(
+  realPluginDir: string,
+  relPath: string,
+  label: string,
+): { ok: true; realPath: string; normalizedRelPath: string } | { ok: false; error: string } {
+  const check = validatePluginRelativePath(relPath);
+  if (!check.ok) {
+    return { ok: false, error: `Invalid ${label} "${relPath}": ${check.error}` };
+  }
+  const absPath = resolve(realPluginDir, ...check.normalized.split("/"));
+  if (!existsSync(absPath)) {
+    return { ok: false, error: `Missing ${label} file "${check.normalized}"` };
+  }
+  let realFilePath: string;
+  try {
+    realFilePath = realpathSync(absPath);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Unable to resolve ${label} "${check.normalized}": ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!isPathStrictlyInsideDir(realFilePath, realPluginDir)) {
+    return {
+      ok: false,
+      error: `${label} "${check.normalized}" escapes plugin root via symlink or path traversal`,
+    };
+  }
+  let st;
+  try {
+    st = statSync(realFilePath);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Unable to stat ${label} "${check.normalized}": ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!st.isFile()) {
+    return { ok: false, error: `${label} "${check.normalized}" must be a regular file` };
+  }
+  return { ok: true, realPath: realFilePath, normalizedRelPath: check.normalized };
+}
+
+/**
+ * Validates a single plugin directory containing `nous-plugin.json` and all referenced
+ * surface entry HTML and collector script paths. Never throws.
+ */
+export function validatePluginDirectory(
+  pluginDir: string,
+  opts?: { expectedId?: string; pluginsRootRealDir?: string },
+): DiscoveredPlugin {
+  const fallbackId = opts?.expectedId ?? basename(pluginDir);
+  try {
+    if (!existsSync(pluginDir)) {
+      return {
+        valid: false,
+        id: fallbackId,
+        pluginDir,
+        error: `Plugin directory does not exist: ${pluginDir}`,
+      };
+    }
+    const realPluginDir = realpathSync(pluginDir);
+    if (!statSync(realPluginDir).isDirectory()) {
+      return {
+        valid: false,
+        id: fallbackId,
+        pluginDir,
+        error: "Plugin path is not a directory",
+      };
+    }
+    if (opts?.pluginsRootRealDir) {
+      if (!isPathStrictlyInsideDir(realPluginDir, opts.pluginsRootRealDir)) {
+        return {
+          valid: false,
+          id: fallbackId,
+          pluginDir,
+          error: "Plugin directory escapes plugins root via symlink",
+        };
+      }
+    }
+
+    const manifestPath = join(realPluginDir, PLUGIN_MANIFEST_FILENAME);
+    if (!existsSync(manifestPath)) {
+      return {
+        valid: false,
+        id: fallbackId,
+        pluginDir,
+        error: `Missing ${PLUGIN_MANIFEST_FILENAME}`,
+      };
+    }
+    const realManifestPath = realpathSync(manifestPath);
+    if (!isPathStrictlyInsideDir(realManifestPath, realPluginDir)) {
+      return {
+        valid: false,
+        id: fallbackId,
+        pluginDir,
+        error: `${PLUGIN_MANIFEST_FILENAME} escapes plugin root via symlink`,
+      };
+    }
+
+    const rawText = readFileSync(realManifestPath, "utf-8");
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(rawText);
+    } catch (err) {
+      return {
+        valid: false,
+        id: fallbackId,
+        pluginDir,
+        error: `Invalid JSON in ${PLUGIN_MANIFEST_FILENAME}: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const parsed = PluginManifestSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      const msg = parsed.error.issues
+        .map((issue) => `${issue.path.join(".") || "manifest"}: ${issue.message}`)
+        .join("; ");
+      return {
+        valid: false,
+        id: fallbackId,
+        pluginDir,
+        error: `Manifest validation failed: ${msg}`,
+      };
+    }
+
+    const manifest = parsed.data;
+    if (opts?.expectedId && manifest.id !== opts.expectedId) {
+      return {
+        valid: false,
+        id: opts.expectedId,
+        pluginDir,
+        error: `Manifest id "${manifest.id}" must match directory name "${opts.expectedId}"`,
+      };
+    }
+
+    for (const surface of manifest.surfaces) {
+      const resolved = resolvePluginFileSafely(
+        realPluginDir,
+        surface.entry,
+        `surface "${surface.id}" entry`,
+      );
+      if (!resolved.ok) {
+        return {
+          valid: false,
+          id: manifest.id,
+          pluginDir,
+          error: resolved.error,
+        };
+      }
+    }
+
+    for (const ds of manifest.dataSources) {
+      if (ds.kind === "collector") {
+        const resolved = resolvePluginFileSafely(
+          realPluginDir,
+          ds.script,
+          `collector dataSource "${ds.id}" script`,
+        );
+        if (!resolved.ok) {
+          return {
+            valid: false,
+            id: manifest.id,
+            pluginDir,
+            error: resolved.error,
+          };
+        }
+      }
+    }
+
+    for (const act of manifest.actions ?? []) {
+      if (act.kind === "collector") {
+        const resolved = resolvePluginFileSafely(
+          realPluginDir,
+          act.script,
+          `collector action "${act.id}" script`,
+        );
+        if (!resolved.ok) {
+          return {
+            valid: false,
+            id: manifest.id,
+            pluginDir,
+            error: resolved.error,
+          };
+        }
+      }
+    }
+
+    const permissionsHash = computePluginPermissionsHash(manifest);
+    return {
+      valid: true,
+      id: manifest.id,
+      pluginDir,
+      realPluginDir,
+      manifest,
+      permissionsHash,
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      id: fallbackId,
+      pluginDir,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function normalizeHostForAllowlist(host: string): string {
+  return host
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
+}
+
+export function isDomainAllowedByPluginPermissions(
+  hostname: string,
+  allowedDomains: readonly string[],
+): boolean {
+  const normHost = normalizeHostForAllowlist(hostname);
+  if (!normHost) return false;
+  for (const rawPattern of allowedDomains) {
+    const pattern = normalizeHostForAllowlist(rawPattern);
+    if (!pattern) continue;
+    if (pattern.startsWith("*.")) {
+      const suffix = pattern.slice(1); // ".example.com"
+      if (normHost.endsWith(suffix) && normHost.length > suffix.length) {
+        return true;
+      }
+    } else if (normHost === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isForbiddenPluginEnvKey(envKey: string): boolean {
+  const upper = envKey.trim().toUpperCase();
+  if (!upper) return true;
+  if (FORBIDDEN_PLUGIN_ENV_KEYS.has(upper)) return true;
+  if (upper.startsWith("FEISHU_") || upper.startsWith("TELEGRAM_")) return true;
+  if (
+    upper.startsWith("NOUS_") &&
+    (upper.includes("TOKEN") || upper.includes("SECRET") || upper.includes("KEY"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isCommandAllowedByPluginPermissions(
+  command: string,
+  allowedCommands: readonly string[],
+): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  for (const entry of allowedCommands) {
+    const norm = entry.trim();
+    if (!norm) continue;
+    if (norm === trimmed) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isNodeAllowedByPluginPermissions(
+  nodeId: string,
+  allowedNodes: readonly string[],
+): boolean {
+  return allowedNodes.includes("*") || allowedNodes.includes(nodeId);
+}
+
+function redactLiteralSecrets(text: string, literalSecrets: readonly string[]): string {
+  let out = redactSecrets(text);
+  for (const secret of literalSecrets) {
+    if (secret && secret.length >= 6) {
+      out = out.split(secret).join("[REDACTED_SECRET]");
+    }
+  }
+  return out;
+}
+
+function redactJsonValue(value: unknown, literalSecrets: readonly string[]): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return redactLiteralSecrets(value, literalSecrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactJsonValue(item, literalSecrets));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactJsonValue(v, literalSecrets);
+    }
+    return out;
+  }
+  return value;
+}
+
+function extractSummaryBadgesFromPayload(
+  payload: unknown,
+  literalSecrets: readonly string[],
+): PluginSummaryBadge[] | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return null;
+  }
+  const obj = payload as Record<string, unknown>;
+  const rawBadges = obj.summaryBadges ?? obj.summary;
+  if (!Array.isArray(rawBadges)) {
+    return null;
+  }
+  const out: PluginSummaryBadge[] = [];
+  for (const item of rawBadges.slice(0, 12)) {
+    const parsed = PluginSummaryBadgeSchema.safeParse(item);
+    if (parsed.success) {
+      out.push({
+        ...parsed.data,
+        label: redactLiteralSecrets(parsed.data.label, literalSecrets).slice(0, 64),
+      });
+    }
+  }
+  return out.length > 0 ? out : null;
+}
+
+async function readResponseWithByteLimit(
+  response: Response,
+  maxBytes: number,
+): Promise<{ text: string; truncated: boolean }> {
+  if (!response.body) {
+    const text = await response.text();
+    const buf = Buffer.from(text, "utf-8");
+    if (buf.byteLength > maxBytes) {
+      throw new GuardrailError(
+        "PLUGIN_PAYLOAD_TOO_LARGE",
+        `HTTP response exceeds maxPayloadBytes (${maxBytes} bytes)`,
+      );
+    }
+    return { text, truncated: false };
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new GuardrailError(
+          "PLUGIN_PAYLOAD_TOO_LARGE",
+          `HTTP response exceeds maxPayloadBytes (${maxBytes} bytes)`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { text: Buffer.concat(chunks, totalBytes).toString("utf-8"), truncated: false };
+}
+
+interface FailureBackoffState {
+  consecutiveFailures: number;
+  nextAllowedAttemptAt: number;
+}
+
+/**
+ * Generic Hub Plugin System service:
+ * - Safe filesystem PluginLoader (manifest validation + anti-traversal/symlink escape checks)
+ * - Anti-TOCTOU SHA-256 permissions fingerprint gate (UI edits never invalidate approvals)
+ * - Multi-node DataSource engine (`nous_query`, `command`, `http_json`, `collector`)
+ * - SWR SQLite caching, single-flight refresh dedup, offline-node graceful degradation
+ * - Mandatory secret redaction + outbound SSRF/networkBoundary/allowlist enforcement
+ * - Lightweight background refresh scheduler with exponential failure backoff
+ */
+export class PluginService {
+  public readonly pluginsDir: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly dnsLookup: OutboundDnsLookup | null | undefined;
+  private readonly nowFn: () => number;
+  private readonly schedulerTickMs: number;
+  private readonly credentials: Record<string, string>;
+  private readonly extraAllowedTokenDirs: string[];
+  private readonly hubInternalPaths: string[];
+
+  private readonly discovered = new Map<string, DiscoveredPlugin>();
+  private readonly inFlightRefreshes = new Map<string, Promise<PluginSnapshotResponse>>();
+  private readonly failureBackoff = new Map<string, FailureBackoffState>();
+  private schedulerTimer: NodeJS.Timeout | null = null;
+  private disposed = false;
+
+  constructor(
+    private readonly ctx: HubContext,
+    opts: PluginServiceOptions,
+  ) {
+    this.pluginsDir = resolve(opts.pluginsDir);
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.dnsLookup = opts.dnsLookup;
+    this.nowFn = opts.now ?? (() => Date.now());
+    this.schedulerTickMs =
+      opts.schedulerTickMs !== undefined
+        ? Math.max(0, Math.trunc(opts.schedulerTickMs))
+        : DEFAULT_PLUGIN_SCHEDULER_TICK_MS;
+    this.credentials = { ...(opts.credentials ?? {}) };
+    this.extraAllowedTokenDirs = (opts.allowedTokenDirs ?? [])
+      .filter((d) => typeof d === "string" && d.trim().length > 0 && isAbsolute(d.trim()))
+      .map((d) => canonicalizePathPreservingMissingTail(d.trim()))
+      .filter((d) => d !== "/" && !/^[a-zA-Z]:\\?$/.test(d) && !isForbiddenSystemOrSensitivePath(d));
+    this.hubInternalPaths = (opts.hubInternalPaths ?? [])
+      .filter((p) => typeof p === "string" && p.trim().length > 0)
+      .map((p) => canonicalizePathPreservingMissingTail(p.trim()));
+  }
+
+  public start(): void {
+    this.disposed = false;
+    this.reload({ broadcast: false });
+    if (this.schedulerTickMs > 0 && !this.schedulerTimer) {
+      this.schedulerTimer = setInterval(() => {
+        this.runSchedulerTick();
+      }, this.schedulerTickMs);
+      this.schedulerTimer.unref?.();
+    }
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    if (this.schedulerTimer) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
+  }
+
+  // ---------- Discovery & State Projection ----------
+
+  public reload(opts?: { broadcast?: boolean }): PluginReloadResponse {
+    const now = this.nowFn();
+    this.discovered.clear();
+
+    if (existsSync(this.pluginsDir)) {
+      let realRoot: string | null = null;
+      try {
+        if (statSync(this.pluginsDir).isDirectory()) {
+          realRoot = realpathSync(this.pluginsDir);
+        }
+      } catch {
+        realRoot = null;
+      }
+
+      if (realRoot) {
+        let entries: string[] = [];
+        try {
+          entries = readdirSync(realRoot).sort();
+        } catch {
+          entries = [];
+        }
+
+        for (const entryName of entries) {
+          if (entryName.startsWith(".")) continue;
+          const candidateDir = join(realRoot, entryName);
+          let isDirOrSymlink = false;
+          try {
+            const lst = lstatSync(candidateDir);
+            isDirOrSymlink = lst.isDirectory() || lst.isSymbolicLink();
+          } catch {
+            continue;
+          }
+          if (!isDirOrSymlink) continue;
+
+          // Validate slug early or record invalid if directory contains a manifest
+          const idCheck = PluginIdSchema.safeParse(entryName);
+          if (!idCheck.success) {
+            if (existsSync(join(candidateDir, PLUGIN_MANIFEST_FILENAME))) {
+              this.discovered.set(entryName, {
+                valid: false,
+                id: entryName,
+                pluginDir: candidateDir,
+                error: `Invalid plugin directory slug "${entryName}": ${idCheck.error.issues[0]?.message ?? "invalid slug"}`,
+              });
+            }
+            continue;
+          }
+
+          const result = validatePluginDirectory(candidateDir, {
+            expectedId: entryName,
+            pluginsRootRealDir: realRoot,
+          });
+          this.discovered.set(result.id, result);
+        }
+      }
+    }
+
+    const plugins = this.buildPluginSummaryList();
+    if (opts?.broadcast !== false) {
+      this.ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "plugins_updated",
+          payload: {
+            action: "reloaded",
+            pluginIds: plugins.map((p) => p.id),
+            updatedAt: now,
+          },
+          createdAt: now,
+        },
+      });
+    }
+
+    return {
+      ok: true,
+      plugins,
+      pluginsDir: this.pluginsDir,
+      reloadedAt: now,
+    };
+  }
+
+  public listPlugins(): PluginListResponse {
+    return {
+      plugins: this.buildPluginSummaryList(),
+      pluginsDir: this.pluginsDir,
+      generatedAt: this.nowFn(),
+    };
+  }
+
+  public getPlugin(pluginId: string): PluginSummaryItem | null {
+    const entry = this.discovered.get(pluginId);
+    if (!entry) return null;
+    const state = this.safeGetState(pluginId);
+    const snapshots = this.safeListSnapshots(pluginId);
+    return this.buildPluginSummaryItem(entry, state, snapshots);
+  }
+
+  public approvePlugin(
+    pluginId: string,
+    rawReq: PluginApproveRequest = {},
+  ): PluginSummaryItem {
+    const entry = this.requireValidPlugin(pluginId);
+    if (
+      rawReq.permissionsHash &&
+      rawReq.permissionsHash.trim() !== entry.permissionsHash
+    ) {
+      throw new GuardrailError(
+        "PLUGIN_PERMISSIONS_HASH_MISMATCH",
+        `Permissions hash mismatch for plugin "${pluginId}": manifest changed since inspection; reload and re-review permissions`,
+      );
+    }
+
+    const existing = this.ctx.orchestrator.getPluginState(pluginId);
+    const now = this.nowFn();
+    const state = this.ctx.orchestrator.upsertPluginState({
+      pluginId,
+      approvedPermissionsHash: entry.permissionsHash,
+      enabled: rawReq.enable !== undefined ? rawReq.enable : (existing?.enabled ?? false),
+      now,
+    });
+
+    const summary = this.buildPluginSummaryItem(
+      entry,
+      state,
+      this.safeListSnapshots(pluginId),
+    );
+    this.ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "plugins_updated",
+        payload: {
+          action: "approved",
+          pluginId,
+          status: summary.status,
+          permissionsHash: entry.permissionsHash,
+          updatedAt: now,
+        },
+        createdAt: now,
+      },
+    });
+    return summary;
+  }
+
+  public updatePluginState(
+    pluginId: string,
+    patch: PluginStatePatchRequest,
+  ): PluginSummaryItem {
+    const entry = this.requireValidPlugin(pluginId);
+    const existing = this.ctx.orchestrator.getPluginState(pluginId);
+    const approved = existing?.approvedPermissionsHash === entry.permissionsHash;
+
+    if (patch.enabled === true && !approved) {
+      throw new GuardrailError(
+        "PLUGIN_NOT_APPROVED",
+        `Plugin "${pluginId}" must be approved before enabling (current status: pending_approval)`,
+      );
+    }
+
+    const nextSlotDefaults: Record<string, string> = { ...(existing?.slotDefaults ?? {}) };
+    if (patch.slotDefaults) {
+      for (const [slot, surfaceId] of Object.entries(patch.slotDefaults)) {
+        if (surfaceId === null || surfaceId.trim() === "") {
+          delete nextSlotDefaults[slot];
+        } else {
+          nextSlotDefaults[slot] = surfaceId.trim();
+        }
+      }
+    }
+
+    const nextConfig =
+      patch.config !== undefined
+        ? (redactJsonValue(patch.config, []) as Record<string, unknown>)
+        : (existing?.config ?? {});
+
+    const now = this.nowFn();
+    const state = this.ctx.orchestrator.upsertPluginState({
+      pluginId,
+      enabled: patch.enabled !== undefined ? patch.enabled : (existing?.enabled ?? false),
+      approvedPermissionsHash: existing?.approvedPermissionsHash ?? null,
+      config: nextConfig,
+      slotDefaults: nextSlotDefaults,
+      now,
+    });
+
+    const summary = this.buildPluginSummaryItem(
+      entry,
+      state,
+      this.safeListSnapshots(pluginId),
+    );
+    this.ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "plugins_updated",
+        payload: {
+          action: "state_updated",
+          pluginId,
+          status: summary.status,
+          updatedAt: now,
+        },
+        createdAt: now,
+      },
+    });
+    return summary;
+  }
+
+  // ---------- Surface Bundle ----------
+
+  public getSurfaceBundle(
+    pluginId: string,
+    surfaceId: string,
+  ): PluginSurfaceBundleResponse {
+    const entry = this.requireValidPlugin(pluginId);
+    const surface = entry.manifest.surfaces.find((s) => s.id === surfaceId);
+    if (!surface) {
+      throw new GuardrailError(
+        "PLUGIN_SURFACE_NOT_FOUND",
+        `Unknown surface "${surfaceId}" on plugin "${pluginId}"`,
+      );
+    }
+
+    // Re-validate path on every read (anti-TOCTOU symlink defense)
+    const resolved = resolvePluginFileSafely(
+      entry.realPluginDir,
+      surface.entry,
+      `surface "${surface.id}" entry`,
+    );
+    if (!resolved.ok) {
+      throw new GuardrailError("PLUGIN_INVALID_SURFACE", resolved.error);
+    }
+
+    const st = statSync(resolved.realPath);
+    if (st.size > PLUGIN_MAX_SURFACE_HTML_BYTES) {
+      throw new GuardrailError(
+        "PLUGIN_SURFACE_TOO_LARGE",
+        `Surface HTML "${surface.entry}" exceeds ${PLUGIN_MAX_SURFACE_HTML_BYTES} bytes`,
+      );
+    }
+
+    const rawHtml = readFileSync(resolved.realPath, "utf-8");
+    const html = sanitizePluginSurfaceHtml(rawHtml);
+    const sha256 = createHash("sha256").update(html, "utf-8").digest("hex");
+
+    return {
+      pluginId: entry.id,
+      surfaceId: surface.id,
+      slot: surface.slot,
+      title: surface.title,
+      entry: resolved.normalizedRelPath,
+      version: entry.manifest.version,
+      permissionsHash: entry.permissionsHash,
+      externalLinkDomains: [...entry.manifest.permissions.externalLinkDomains],
+      html,
+      sha256,
+      fetchedAt: this.nowFn(),
+    };
+  }
+
+  // ---------- Plugin Private KV ----------
+
+  public getKv(pluginId: string, key: string): PluginKvResponse {
+    this.requireValidPlugin(pluginId);
+    const rec = this.ctx.orchestrator.getPluginKv(pluginId, key);
+    return {
+      pluginId,
+      key,
+      found: Boolean(rec),
+      value: rec ? rec.value : null,
+      updatedAt: rec ? rec.updatedAt : null,
+    };
+  }
+
+  public setKv(pluginId: string, key: string, value: unknown): PluginKvResponse {
+    this.requireValidPlugin(pluginId);
+    const redactedValue = redactJsonValue(value, []);
+    const rec = this.ctx.orchestrator.setPluginKv(pluginId, key, redactedValue, this.nowFn());
+    return {
+      pluginId,
+      key: rec.key,
+      found: true,
+      value: rec.value,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  public deleteKv(pluginId: string, key: string): { ok: true; deleted: boolean } {
+    this.requireValidPlugin(pluginId);
+    const deleted = this.ctx.orchestrator.deletePluginKv(pluginId, key);
+    return { ok: true, deleted };
+  }
+
+  // ---------- DataSource SWR Read & Test ----------
+
+  public async getSnapshot(
+    pluginId: string,
+    sourceId: string,
+    opts?: { refresh?: boolean; scopeKey?: string },
+  ): Promise<PluginSnapshotResponse> {
+    const entry = this.requireValidPlugin(pluginId);
+    this.assertPluginApproved(entry);
+    const source = this.requireDataSource(entry, sourceId);
+    const scopeKey = (opts?.scopeKey ?? "").trim().slice(0, 128);
+    const now = this.nowFn();
+
+    const cached = this.ctx.orchestrator.getPluginSnapshot(pluginId, sourceId, scopeKey);
+    const isExpired =
+      !cached || (cached.expiresAt !== null && now >= cached.expiresAt);
+    const targetNodeOffline = this.isSourceTargetNodeOffline(source);
+
+    if (opts?.refresh) {
+      if (targetNodeOffline) {
+        if (cached) {
+          return {
+            ...cached,
+            stale: true,
+            staleReason: "node_offline",
+            refreshing: false,
+          };
+        }
+        return this.buildOfflineFallbackResponse(pluginId, sourceId, scopeKey, source, now);
+      }
+      return await this.runSingleFlightRefresh(entry, source, scopeKey);
+    }
+
+    if (cached && !isExpired) {
+      return {
+        ...cached,
+        stale: false,
+        staleReason: null,
+        refreshing: false,
+      };
+    }
+
+    if (cached && isExpired) {
+      if (targetNodeOffline) {
+        return {
+          ...cached,
+          stale: true,
+          staleReason: "node_offline",
+          refreshing: false,
+        };
+      }
+      // SWR: immediately return cached snapshot and trigger deduplicated background refresh
+      void this.runSingleFlightRefresh(entry, source, scopeKey).catch(() => undefined);
+      return {
+        ...cached,
+        stale: true,
+        staleReason: "expired",
+        refreshing: true,
+      };
+    }
+
+    // No cached snapshot yet
+    if (targetNodeOffline) {
+      return this.buildOfflineFallbackResponse(pluginId, sourceId, scopeKey, source, now);
+    }
+    return await this.runSingleFlightRefresh(entry, source, scopeKey);
+  }
+
+  public async testSource(
+    pluginId: string,
+    sourceId: string,
+    opts?: { scopeKey?: string; allowUnapprovedByAdmin?: boolean },
+  ): Promise<PluginSourceTestResponse> {
+    const entry = this.requireValidPlugin(pluginId);
+    const state = this.ctx.orchestrator.getPluginState(pluginId);
+    const approved = state?.approvedPermissionsHash === entry.permissionsHash;
+    if (!approved && !opts?.allowUnapprovedByAdmin) {
+      throw new GuardrailError(
+        "PLUGIN_NOT_APPROVED",
+        `Plugin "${pluginId}" is not approved; owner approval or admin control-plane authorization is required to test data sources`,
+      );
+    }
+
+    const source = this.requireDataSource(entry, sourceId);
+    const scopeKey = (opts?.scopeKey ?? "").trim().slice(0, 128);
+    const result = await this.executeDataSource(entry, source, scopeKey);
+    return {
+      ok: result.status === "ok",
+      pluginId,
+      sourceId,
+      scopeKey,
+      status: result.status,
+      payload: result.payload,
+      summary: result.summary,
+      error: result.error,
+      durationMs: result.durationMs,
+      fetchedAt: result.fetchedAt,
+    };
+  }
+
+  // ---------- Scheduler & Single-Flight Refresh ----------
+
+  private runSchedulerTick(): void {
+    if (this.disposed) return;
+    const now = this.nowFn();
+    for (const entry of this.discovered.values()) {
+      if (!entry.valid) continue;
+      const state = this.safeGetState(entry.id);
+      if (!state || !state.enabled || state.approvedPermissionsHash !== entry.permissionsHash) {
+        continue;
+      }
+      for (const source of entry.manifest.dataSources) {
+        const intervalSec = source.refreshIntervalSec;
+        if (intervalSec === undefined || intervalSec < PLUGIN_MIN_BACKGROUND_REFRESH_SEC) {
+          continue;
+        }
+        const key = this.refreshKey(entry.id, source.id, "");
+        if (this.inFlightRefreshes.has(key)) continue;
+        const backoff = this.failureBackoff.get(key);
+        if (backoff && now < backoff.nextAllowedAttemptAt) continue;
+        if (this.isSourceTargetNodeOffline(source)) continue;
+
+        const existing = this.ctx.orchestrator.getPluginSnapshot(entry.id, source.id, "");
+        const intervalMs = intervalSec * 1000;
+        if (!existing || now - existing.fetchedAt >= intervalMs) {
+          void this.runSingleFlightRefresh(entry, source, "").catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  private refreshKey(pluginId: string, sourceId: string, scopeKey: string): string {
+    return `${pluginId}:${sourceId}:${scopeKey}`;
+  }
+
+  private runSingleFlightRefresh(
+    entry: DiscoveredValidPlugin,
+    source: PluginDataSource,
+    scopeKey: string,
+  ): Promise<PluginSnapshotResponse> {
+    const key = this.refreshKey(entry.id, source.id, scopeKey);
+    const existingPromise = this.inFlightRefreshes.get(key);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const promise = (async (): Promise<PluginSnapshotResponse> => {
+      const execResult = await this.executeDataSource(entry, source, scopeKey);
+      const ttlSec =
+        source.staleTtlSec ??
+        source.refreshIntervalSec ??
+        DEFAULT_PLUGIN_STALE_TTL_SEC;
+      const expiresAt = ttlSec > 0 ? execResult.fetchedAt + ttlSec * 1000 : execResult.fetchedAt;
+
+      if (execResult.status === "ok") {
+        this.failureBackoff.delete(key);
+      } else {
+        const prev = this.failureBackoff.get(key);
+        const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1;
+        const backoffMs = Math.min(
+          PLUGIN_FAILURE_BACKOFF_MAX_MS,
+          PLUGIN_FAILURE_BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1),
+        );
+        this.failureBackoff.set(key, {
+          consecutiveFailures,
+          nextAllowedAttemptAt: execResult.fetchedAt + backoffMs,
+        });
+      }
+
+      if (execResult.nodeOffline) {
+        const cached = this.ctx.orchestrator.getPluginSnapshot(entry.id, source.id, scopeKey);
+        if (cached) {
+          return {
+            ...cached,
+            stale: true,
+            staleReason: "node_offline",
+            refreshing: false,
+          };
+        }
+        return {
+          pluginId: entry.id,
+          sourceId: source.id,
+          scopeKey,
+          status: "error",
+          payload: null,
+          summary: null,
+          error: execResult.error,
+          fetchedAt: execResult.fetchedAt,
+          expiresAt: null,
+          durationMs: execResult.durationMs,
+          stale: true,
+          staleReason: "node_offline",
+          refreshing: false,
+        };
+      }
+
+      const persisted = this.ctx.orchestrator.upsertPluginSnapshot({
+        pluginId: entry.id,
+        sourceId: source.id,
+        scopeKey,
+        status: execResult.status,
+        payload: execResult.payload,
+        summary: execResult.summary,
+        error: execResult.error,
+        fetchedAt: execResult.fetchedAt,
+        expiresAt,
+        durationMs: execResult.durationMs,
+      });
+
+      this.ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "plugin_snapshot_updated",
+          payload: {
+            pluginId: entry.id,
+            sourceId: source.id,
+            scopeKey,
+            status: persisted.status,
+            fetchedAt: persisted.fetchedAt,
+            expiresAt: persisted.expiresAt,
+            durationMs: persisted.durationMs,
+            summary: persisted.summary,
+          },
+          createdAt: persisted.fetchedAt,
+        },
+      });
+
+      return {
+        ...persisted,
+        stale: false,
+        staleReason: null,
+        refreshing: false,
+      };
+    })().finally(() => {
+      this.inFlightRefreshes.delete(key);
+    });
+
+    this.inFlightRefreshes.set(key, promise);
+    return promise;
+  }
+
+  // ---------- DataSource Execution Backends ----------
+
+  private async executeDataSource(
+    entry: DiscoveredValidPlugin,
+    source: PluginDataSource,
+    scopeKey: string,
+  ): Promise<{
+    status: "ok" | "error";
+    payload: unknown | null;
+    summary: PluginSummaryBadge[] | null;
+    error: string | null;
+    durationMs: number;
+    fetchedAt: number;
+    nodeOffline?: boolean;
+  }> {
+    const startedAt = this.nowFn();
+    const literalSecrets: string[] = [];
+
+    try {
+      let rawPayload: unknown;
+      if (source.kind === "nous_query") {
+        rawPayload = this.executeNousQuery(source);
+      } else if (source.kind === "command") {
+        rawPayload = await this.executeCommandSource(entry, source, scopeKey);
+      } else if (source.kind === "collector") {
+        rawPayload = await this.executeCollectorSource(entry, source, scopeKey);
+      } else {
+        rawPayload = await this.executeHttpJsonSource(entry, source, literalSecrets);
+      }
+
+      const redactedPayload = redactJsonValue(rawPayload, literalSecrets);
+      const summary = extractSummaryBadgesFromPayload(redactedPayload, literalSecrets);
+      const fetchedAt = this.nowFn();
+      return {
+        status: "ok",
+        payload: redactedPayload,
+        summary,
+        error: null,
+        durationMs: Math.max(0, fetchedAt - startedAt),
+        fetchedAt,
+      };
+    } catch (err) {
+      const fetchedAt = this.nowFn();
+      if (err instanceof GuardrailError && err.code === "PLUGIN_PERMISSION_DENIED") {
+        throw err;
+      }
+      if (err instanceof GuardrailError && err.code === "SSRF_URL_BLOCKED") {
+        throw err;
+      }
+      if (err instanceof GuardrailError && err.code === "INVALID_TOKEN_FILE_PATH") {
+        throw err;
+      }
+      if (err instanceof NodeNotConnectedError || (err instanceof GuardrailError && err.code === "NODE_OFFLINE")) {
+        return {
+          status: "error",
+          payload: null,
+          summary: null,
+          error: redactLiteralSecrets(
+            err instanceof Error ? err.message : String(err),
+            literalSecrets,
+          ),
+          durationMs: Math.max(0, fetchedAt - startedAt),
+          fetchedAt,
+          nodeOffline: true,
+        };
+      }
+      return {
+        status: "error",
+        payload: null,
+        summary: null,
+        error: redactLiteralSecrets(
+          err instanceof Error ? err.message : String(err),
+          literalSecrets,
+        ),
+        durationMs: Math.max(0, fetchedAt - startedAt),
+        fetchedAt,
+      };
+    }
+  }
+
+  private executeNousQuery(source: PluginNousQueryDataSource): Record<string, unknown> {
+    const generatedAt = this.nowFn();
+
+    switch (source.query) {
+      case "workstreams.active_with_sessions": {
+        const workstreams = this.ctx.orchestrator.listWorkstreams({ status: "active" });
+        const sessions = this.ctx.orchestrator
+          .listSessions()
+          .filter((s) => !s.archived && s.status !== "closed");
+        const sessionsByWs = new Map<string, typeof sessions>();
+        for (const s of sessions) {
+          if (!s.workstreamId) continue;
+          const bucket = sessionsByWs.get(s.workstreamId) ?? [];
+          bucket.push(s);
+          sessionsByWs.set(s.workstreamId, bucket);
+        }
+        const items = workstreams.map((ws) => ({
+          id: ws.id,
+          title: ws.title,
+          status: ws.status,
+          phase: ws.phase,
+          coordinatorBotId: ws.coordinatorBotId,
+          tags: ws.tags,
+          updatedAt: ws.updatedAt,
+          sessions: (sessionsByWs.get(ws.id) ?? []).map((s) => ({
+            id: s.id,
+            title: s.title,
+            botId: s.botId,
+            nodeId: s.nodeId,
+            status: s.status,
+            stageTag: s.stageTag,
+            turnCount: s.turnCount,
+            updatedAt: s.updatedAt,
+          })),
+        }));
+        return {
+          query: source.query,
+          generatedAt,
+          workstreams: items,
+          summaryBadges: [{ label: "Workstreams", count: items.length, tone: "accent" }],
+        };
+      }
+
+      case "workstreams.all": {
+        const workstreams = this.ctx.orchestrator.listWorkstreams({ status: "all" }).map((ws) => ({
+          id: ws.id,
+          title: ws.title,
+          status: ws.status,
+          phase: ws.phase,
+          coordinatorBotId: ws.coordinatorBotId,
+          tags: ws.tags,
+          createdAt: ws.createdAt,
+          updatedAt: ws.updatedAt,
+          archivedAt: ws.archivedAt,
+        }));
+        return {
+          query: source.query,
+          generatedAt,
+          workstreams,
+          summaryBadges: [{ label: "Workstreams", count: workstreams.length, tone: "neutral" }],
+        };
+      }
+
+      case "sessions.active": {
+        const sessions = this.ctx.orchestrator
+          .listSessions()
+          .filter((s) => !s.archived && s.status !== "closed")
+          .map((s) => ({
+            id: s.id,
+            title: s.title,
+            botId: s.botId,
+            nodeId: s.nodeId,
+            workstreamId: s.workstreamId,
+            stageTag: s.stageTag,
+            status: s.status,
+            provider: s.provider,
+            model: s.model,
+            turnCount: s.turnCount,
+            updatedAt: s.updatedAt,
+          }));
+        const runningCount = sessions.filter((s) => s.status === "running").length;
+        return {
+          query: source.query,
+          generatedAt,
+          sessions,
+          summaryBadges: [
+            { label: "Active", count: sessions.length, tone: "neutral" },
+            ...(runningCount > 0 ? [{ label: "Running", count: runningCount, tone: "accent" as const }] : []),
+          ],
+        };
+      }
+
+      case "state_boards.active": {
+        const boards = this.ctx.orchestrator
+          .listLiveStateBoards({ includeExpired: false, now: generatedAt })
+          .map((b) => ({
+            scope: b.scope,
+            scopeId: b.scopeId,
+            key: b.key,
+            summary: b.summary,
+            content: b.content,
+            updatedAt: b.updatedAt,
+            expiresAt: b.expiresAt,
+          }));
+        return {
+          query: source.query,
+          generatedAt,
+          boards,
+          summaryBadges: [{ label: "Boards", count: boards.length, tone: "neutral" }],
+        };
+      }
+
+      case "inbox.summary": {
+        const inbox = buildInboxPayload(this.ctx);
+        return {
+          query: source.query,
+          generatedAt: inbox.generatedAt,
+          actionableCount: inbox.actionableCount,
+          totalCount: inbox.totalCount,
+          counts: {
+            pendingApprovals: inbox.pendingApprovals.length,
+            pendingDecisions: inbox.pendingDecisions.length,
+            pendingDrafts: inbox.pendingDrafts.length,
+            pendingTakeovers: inbox.pendingTakeovers.length,
+            pendingTerminalAttention: inbox.pendingTerminalAttention.length,
+            offlineNodes: inbox.offlineNodes.length,
+            failedJobs: inbox.failedJobs.length,
+          },
+          summaryBadges: [
+            {
+              label: "Needs You",
+              count: inbox.actionableCount,
+              tone: inbox.actionableCount > 0 ? "warn" : "ok",
+            },
+          ],
+        };
+      }
+
+      case "nodes.summary": {
+        const nodes = this.ctx.orchestrator.listNodes().map((n) => ({
+          id: n.id,
+          name: n.name,
+          platform: n.platform,
+          arch: n.arch,
+          status: n.status,
+          lastHeartbeat: n.lastHeartbeat,
+          cpuLoadPct: n.cpuLoadPct ?? null,
+          memoryUsedMb: n.memoryUsedMb ?? null,
+          agentVersion: n.agentVersion ?? null,
+        }));
+        const onlineCount = nodes.filter((n) => n.status === "online").length;
+        return {
+          query: source.query,
+          generatedAt,
+          nodes,
+          summaryBadges: [
+            {
+              label: "Nodes Online",
+              count: onlineCount,
+              tone: onlineCount > 0 ? "ok" : "warn",
+            },
+          ],
+        };
+      }
+
+      case "bots.summary": {
+        const bots = this.ctx.orchestrator.listBots().map((b) => ({
+          id: b.id,
+          name: b.name,
+          slug: b.slug,
+          description: b.description ?? null,
+          defaultNodeId: b.defaultNodeId,
+          defaultProvider: b.defaultProvider,
+          defaultModel: b.defaultModel,
+          permissionPolicy: b.permissionPolicy,
+          defaultProjectId: b.defaultProjectId ?? null,
+        }));
+        return {
+          query: source.query,
+          generatedAt,
+          bots,
+          summaryBadges: [{ label: "Bots", count: bots.length, tone: "neutral" }],
+        };
+      }
+    }
+  }
+
+  private buildPluginSubprocessEnv(
+    entry: DiscoveredValidPlugin,
+    sourceId: string,
+    scopeKey: string,
+  ): Record<string, string | undefined> {
+    const env: Record<string, string | undefined> = {
+      NOUS_PLUGIN_ID: entry.id,
+      NOUS_PLUGIN_DIR: entry.realPluginDir,
+      NOUS_PLUGIN_SOURCE_ID: sourceId,
+      NOUS_PLUGIN_SCOPE_KEY: scopeKey,
+    };
+    for (const key of SENSITIVE_SUBPROCESS_ENV_KEYS) {
+      env[key] = undefined;
+    }
+    return env;
+  }
+
+  private parseCommandStdout(
+    stdout: string,
+    stderr: string,
+    exitCode: number | null,
+    timedOut: boolean,
+    maxPayloadBytes: number,
+  ): unknown {
+    if (timedOut) {
+      throw new Error("Command timed out");
+    }
+    if (exitCode !== 0) {
+      const detail = (stderr || stdout).trim().slice(0, 500);
+      throw new Error(
+        `Command exited with code ${exitCode ?? "null"}${detail ? `: ${detail}` : ""}`,
+      );
+    }
+    if (Buffer.byteLength(stdout, "utf-8") > maxPayloadBytes) {
+      throw new Error(`Command output exceeds maxPayloadBytes (${maxPayloadBytes} bytes)`);
+    }
+    const trimmed = stdout.trim();
+    if (!trimmed) {
+      return {};
+    }
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      return { text: stdout };
+    }
+  }
+
+  private resolveRemoteExecCwd(nodeId: string, explicitCwd?: string): string {
+    if (explicitCwd && explicitCwd.trim()) return explicitCwd.trim();
+    const node = this.ctx.orchestrator.getNode(nodeId);
+    if (node?.allowedRoots && node.allowedRoots.length > 0 && node.allowedRoots[0]) {
+      return node.allowedRoots[0];
+    }
+    return node?.platform === "win32" ? "C:\\Windows\\Temp" : "/tmp";
+  }
+
+  private async executeCommandSource(
+    entry: DiscoveredValidPlugin,
+    source: PluginCommandDataSource,
+    scopeKey: string,
+  ): Promise<unknown> {
+    if (
+      !isCommandAllowedByPluginPermissions(source.command, entry.manifest.permissions.execCommands)
+    ) {
+      throw new GuardrailError(
+        "PLUGIN_PERMISSION_DENIED",
+        `Command "${source.command}" is not declared in plugin "${entry.id}" permissions.execCommands`,
+      );
+    }
+
+    const timeoutMs = source.timeoutMs ?? 15_000;
+    const maxPayloadBytes = source.maxPayloadBytes ?? PLUGIN_DEFAULT_MAX_PAYLOAD_BYTES;
+
+    if (source.target.scope === "node") {
+      const nodeId = source.target.nodeId!;
+      if (!isNodeAllowedByPluginPermissions(nodeId, entry.manifest.permissions.execNodes)) {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          `Node "${nodeId}" is not declared in plugin "${entry.id}" permissions.execNodes`,
+        );
+      }
+      if (!this.ctx.nodeBridge.isNodeConnected(nodeId)) {
+        throw new NodeNotConnectedError(nodeId);
+      }
+      const rpcParams = HostExecParamsSchema.parse({
+        execId: `plg_${randomUUID().slice(0, 10)}`,
+        command: source.command,
+        args: source.args ?? [],
+        cwd: this.resolveRemoteExecCwd(nodeId, source.cwd),
+        timeoutMs,
+        useSandbox: false,
+      });
+      const res = await this.ctx.nodeBridge.callNodeRpc<{
+        exitCode: number | null;
+        stdout: string;
+        stderr: string;
+        timedOut?: boolean;
+      }>(nodeId, "host.exec", rpcParams, {
+        priority: "normal",
+        timeoutMs: timeoutMs + 5_000,
+      });
+      return this.parseCommandStdout(
+        typeof res?.stdout === "string" ? res.stdout : "",
+        typeof res?.stderr === "string" ? res.stderr : "",
+        res?.exitCode ?? null,
+        Boolean(res?.timedOut),
+        maxPayloadBytes,
+      );
+    }
+
+    const res = await hostExec({
+      command: source.command,
+      args: source.args ?? [],
+      cwd: source.cwd ?? entry.realPluginDir,
+      timeoutMs,
+      maxOutputBytes: maxPayloadBytes,
+      env: this.buildPluginSubprocessEnv(entry, source.id, scopeKey),
+    });
+    return this.parseCommandStdout(
+      res.stdout,
+      res.stderr,
+      res.exitCode,
+      res.timedOut,
+      maxPayloadBytes,
+    );
+  }
+
+  private async executeCollectorSource(
+    entry: DiscoveredValidPlugin,
+    source: PluginCollectorDataSource,
+    scopeKey: string,
+  ): Promise<unknown> {
+    if (
+      !isCommandAllowedByPluginPermissions(source.runtime, entry.manifest.permissions.execCommands)
+    ) {
+      throw new GuardrailError(
+        "PLUGIN_PERMISSION_DENIED",
+        `Collector runtime "${source.runtime}" is not declared in plugin "${entry.id}" permissions.execCommands`,
+      );
+    }
+
+    // Anti-TOCTOU re-validation of script path inside plugin root
+    const resolved = resolvePluginFileSafely(
+      entry.realPluginDir,
+      source.script,
+      `collector "${source.id}" script`,
+    );
+    if (!resolved.ok) {
+      throw new GuardrailError("PLUGIN_PERMISSION_DENIED", resolved.error);
+    }
+
+    const timeoutMs = source.timeoutMs ?? 15_000;
+    const maxPayloadBytes = source.maxPayloadBytes ?? PLUGIN_DEFAULT_MAX_PAYLOAD_BYTES;
+
+    if (source.target.scope === "node") {
+      const nodeId = source.target.nodeId!;
+      if (!isNodeAllowedByPluginPermissions(nodeId, entry.manifest.permissions.execNodes)) {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          `Node "${nodeId}" is not declared in plugin "${entry.id}" permissions.execNodes`,
+        );
+      }
+      if (!this.ctx.nodeBridge.isNodeConnected(nodeId)) {
+        throw new NodeNotConnectedError(nodeId);
+      }
+      const st = statSync(resolved.realPath);
+      if (st.size > PLUGIN_MAX_COLLECTOR_SCRIPT_BYTES) {
+        throw new Error(
+          `Collector script "${source.script}" exceeds remote execution limit (${PLUGIN_MAX_COLLECTOR_SCRIPT_BYTES} bytes)`,
+        );
+      }
+      const scriptBody = readFileSync(resolved.realPath, "utf-8");
+      const flag = source.runtime === "node" ? "-e" : "-c";
+      const rpcParams = HostExecParamsSchema.parse({
+        execId: `plg_${randomUUID().slice(0, 10)}`,
+        command: source.runtime,
+        args: [flag, scriptBody, ...(source.args ?? [])],
+        cwd: this.resolveRemoteExecCwd(nodeId),
+        timeoutMs,
+        useSandbox: false,
+      });
+      const res = await this.ctx.nodeBridge.callNodeRpc<{
+        exitCode: number | null;
+        stdout: string;
+        stderr: string;
+        timedOut?: boolean;
+      }>(nodeId, "host.exec", rpcParams, {
+        priority: "normal",
+        timeoutMs: timeoutMs + 5_000,
+      });
+      return this.parseCommandStdout(
+        typeof res?.stdout === "string" ? res.stdout : "",
+        typeof res?.stderr === "string" ? res.stderr : "",
+        res?.exitCode ?? null,
+        Boolean(res?.timedOut),
+        maxPayloadBytes,
+      );
+    }
+
+    const executable = source.runtime === "node" ? process.execPath : "python3";
+    const res = await hostExec({
+      command: executable,
+      args: [resolved.realPath, ...(source.args ?? [])],
+      cwd: entry.realPluginDir,
+      timeoutMs,
+      maxOutputBytes: maxPayloadBytes,
+      env: this.buildPluginSubprocessEnv(entry, source.id, scopeKey),
+    });
+    return this.parseCommandStdout(
+      res.stdout,
+      res.stderr,
+      res.exitCode,
+      res.timedOut,
+      maxPayloadBytes,
+    );
+  }
+
+  private resolveSafePluginTokenFilePath(rawPath: string): string {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      throw new GuardrailError("INVALID_TOKEN_FILE_PATH", "auth.tokenFilePath must be non-empty");
+    }
+    if (trimmed.includes("\0")) {
+      throw new GuardrailError("INVALID_TOKEN_FILE_PATH", "auth.tokenFilePath must not contain NUL bytes");
+    }
+    const rawSegments = trimmed.replace(/\\/g, "/").split("/");
+    if (rawSegments.includes("..")) {
+      throw new GuardrailError(
+        "INVALID_TOKEN_FILE_PATH",
+        "auth.tokenFilePath must not contain '..' path traversal segments",
+      );
+    }
+    const rawForbidden = isForbiddenSystemOrSensitivePath(trimmed);
+    if (rawForbidden) {
+      throw new GuardrailError(
+        "INVALID_TOKEN_FILE_PATH",
+        `auth.tokenFilePath is blocked (${rawForbidden})`,
+      );
+    }
+    const expanded = trimmed.startsWith("~/")
+      ? join(homedir(), trimmed.slice(2))
+      : trimmed;
+    if (!isAbsolute(expanded)) {
+      throw new GuardrailError(
+        "INVALID_TOKEN_FILE_PATH",
+        "auth.tokenFilePath must be an absolute path or start with '~/'",
+      );
+    }
+    const canonical = canonicalizePathPreservingMissingTail(expanded);
+    const canonicalForbidden = isForbiddenSystemOrSensitivePath(canonical);
+    if (canonicalForbidden) {
+      throw new GuardrailError(
+        "INVALID_TOKEN_FILE_PATH",
+        `auth.tokenFilePath resolves to a blocked location (${canonicalForbidden})`,
+      );
+    }
+    for (const internalPath of this.hubInternalPaths) {
+      if (canonical === internalPath || isUnderCanonicalDir(canonical, internalPath)) {
+        throw new GuardrailError(
+          "INVALID_TOKEN_FILE_PATH",
+          "auth.tokenFilePath cannot reference Hub internal storage paths",
+        );
+      }
+    }
+    const allowedDirs = [...buildDefaultAllowedTokenDirs(), ...this.extraAllowedTokenDirs];
+    if (!allowedDirs.some((dir) => isUnderCanonicalDir(canonical, dir))) {
+      throw new GuardrailError(
+        "INVALID_TOKEN_FILE_PATH",
+        "auth.tokenFilePath must reside under an allowed user config directory",
+      );
+    }
+    return canonical;
+  }
+
+  private resolveHttpAuthHeader(
+    auth: PluginHttpAuth | undefined,
+    literalSecrets: string[],
+  ): { headerName: string; headerValue: string } | null {
+    if (!auth || auth.type === "none") return null;
+
+    let token = "";
+    if (auth.type === "bearer_env" || auth.type === "header_env") {
+      const envKey = auth.envKey?.trim() ?? "";
+      if (!envKey || isForbiddenPluginEnvKey(envKey)) {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          `Access to protected Hub secret env key "${envKey}" is forbidden for plugins`,
+        );
+      }
+      token = (this.credentials[envKey] ?? process.env[envKey] ?? "").trim();
+      if (!token) {
+        throw new Error(`Missing environment credential "${envKey}"`);
+      }
+    } else if (auth.type === "bearer_file" || auth.type === "header_file") {
+      const safePath = this.resolveSafePluginTokenFilePath(auth.tokenFilePath ?? "");
+      if (!existsSync(safePath) || !statSync(safePath).isFile()) {
+        throw new Error("Configured auth token file does not exist");
+      }
+      token = readFileSync(safePath, "utf-8").trim();
+      if (!token) {
+        throw new Error("Configured auth token file is empty");
+      }
+    }
+
+    if (token) {
+      literalSecrets.push(token);
+    }
+
+    if (auth.type === "bearer_env" || auth.type === "bearer_file") {
+      return { headerName: "Authorization", headerValue: `Bearer ${token}` };
+    }
+    const headerName = auth.headerName?.trim() ?? "";
+    if (!headerName) {
+      throw new Error("auth.headerName is required");
+    }
+    return { headerName, headerValue: token };
+  }
+
+  private async executeHttpJsonSource(
+    entry: DiscoveredValidPlugin,
+    source: PluginHttpJsonDataSource,
+    literalSecrets: string[],
+  ): Promise<unknown> {
+    const safeUrl = await assertSafeOutboundUrlWithDns(source.url, {
+      networkBoundary: this.ctx.networkBoundary,
+      label: `Plugin "${entry.id}" dataSource "${source.id}" URL`,
+      errorCode: "SSRF_URL_BLOCKED",
+      dnsLookup: this.dnsLookup,
+    });
+
+    const parsedUrl = new URL(safeUrl);
+    if (
+      !isDomainAllowedByPluginPermissions(parsedUrl.hostname, entry.manifest.permissions.httpDomains)
+    ) {
+      throw new GuardrailError(
+        "PLUGIN_PERMISSION_DENIED",
+        `HTTP domain "${parsedUrl.hostname}" is not declared in plugin "${entry.id}" permissions.httpDomains`,
+      );
+    }
+
+    const timeoutMs = source.timeoutMs ?? 15_000;
+    const maxPayloadBytes = source.maxPayloadBytes ?? PLUGIN_DEFAULT_MAX_PAYLOAD_BYTES;
+
+    if (source.target.scope === "node") {
+      const nodeId = source.target.nodeId!;
+      if (!isNodeAllowedByPluginPermissions(nodeId, entry.manifest.permissions.execNodes)) {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          `Node "${nodeId}" is not declared in plugin "${entry.id}" permissions.execNodes`,
+        );
+      }
+      if (source.auth && source.auth.type !== "none") {
+        throw new GuardrailError(
+          "PLUGIN_PERMISSION_DENIED",
+          'Remote node http_json dataSources cannot inject Hub-side secrets; use target.scope="hub" or auth.type="none"',
+        );
+      }
+      if (!this.ctx.nodeBridge.isNodeConnected(nodeId)) {
+        throw new NodeNotConnectedError(nodeId);
+      }
+      const script = [
+        "const [url, method, headersJson, bodyStr] = process.argv.slice(1);",
+        "const headers = JSON.parse(headersJson || '{}');",
+        "fetch(url, { method, headers, body: method === 'POST' && bodyStr ? bodyStr : undefined, redirect: 'error' })",
+        "  .then(async (r) => { const t = await r.text(); if (!r.ok) { console.error('HTTP ' + r.status + ': ' + t.slice(0, 300)); process.exit(1); } process.stdout.write(t); })",
+        "  .catch((e) => { console.error(String(e)); process.exit(1); });",
+      ].join("\n");
+      const rpcParams = HostExecParamsSchema.parse({
+        execId: `plg_${randomUUID().slice(0, 10)}`,
+        command: "node",
+        args: [
+          "-e",
+          script,
+          safeUrl,
+          source.method ?? "GET",
+          JSON.stringify(source.headers ?? {}),
+          source.body ?? "",
+        ],
+        cwd: this.resolveRemoteExecCwd(nodeId),
+        timeoutMs,
+        useSandbox: false,
+      });
+      const res = await this.ctx.nodeBridge.callNodeRpc<{
+        exitCode: number | null;
+        stdout: string;
+        stderr: string;
+        timedOut?: boolean;
+      }>(nodeId, "host.exec", rpcParams, {
+        priority: "normal",
+        timeoutMs: timeoutMs + 5_000,
+      });
+      return this.parseCommandStdout(
+        typeof res?.stdout === "string" ? res.stdout : "",
+        typeof res?.stderr === "string" ? res.stderr : "",
+        res?.exitCode ?? null,
+        Boolean(res?.timedOut),
+        maxPayloadBytes,
+      );
+    }
+
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      ...(source.headers ?? {}),
+    };
+    const authHeader = this.resolveHttpAuthHeader(source.auth, literalSecrets);
+    if (authHeader) {
+      headers[authHeader.headerName] = authHeader.headerValue;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await this.fetchImpl(safeUrl, {
+        method: source.method ?? "GET",
+        headers,
+        ...(source.method === "POST" && source.body !== undefined ? { body: source.body } : {}),
+        redirect: "error",
+        signal: controller.signal,
+      });
+      const { text } = await readResponseWithByteLimit(response, maxPayloadBytes);
+      if (!response.ok) {
+        throw new Error(
+          `HTTP ${response.status} ${response.statusText}: ${text.slice(0, 300)}`,
+        );
+      }
+      return JSON.parse(text) as unknown;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // ---------- Helpers ----------
+
+  private isSourceTargetNodeOffline(source: PluginDataSource): boolean {
+    if (source.kind === "nous_query") return false;
+    if (source.target.scope !== "node") return false;
+    const nodeId = source.target.nodeId;
+    if (!nodeId) return true;
+    return !this.ctx.nodeBridge.isNodeConnected(nodeId);
+  }
+
+  private buildOfflineFallbackResponse(
+    pluginId: string,
+    sourceId: string,
+    scopeKey: string,
+    source: PluginDataSource,
+    now: number,
+  ): PluginSnapshotResponse {
+    const nodeId = source.kind !== "nous_query" ? source.target.nodeId : undefined;
+    return {
+      pluginId,
+      sourceId,
+      scopeKey,
+      status: "error",
+      payload: null,
+      summary: null,
+      error: `Target node "${nodeId ?? "unknown"}" is offline`,
+      fetchedAt: now,
+      expiresAt: null,
+      durationMs: 0,
+      stale: true,
+      staleReason: "node_offline",
+      refreshing: false,
+    };
+  }
+
+  private requireValidPlugin(pluginId: string): DiscoveredValidPlugin {
+    const entry = this.discovered.get(pluginId);
+    if (!entry) {
+      throw new GuardrailError("PLUGIN_NOT_FOUND", `Unknown plugin: ${pluginId}`);
+    }
+    if (!entry.valid) {
+      throw new GuardrailError("PLUGIN_INVALID", `Plugin "${pluginId}" is invalid: ${entry.error}`);
+    }
+    return entry;
+  }
+
+  private assertPluginApproved(entry: DiscoveredValidPlugin): void {
+    const state = this.ctx.orchestrator.getPluginState(entry.id);
+    if (!state || state.approvedPermissionsHash !== entry.permissionsHash) {
+      throw new GuardrailError(
+        "PLUGIN_NOT_APPROVED",
+        `Plugin "${entry.id}" requires owner approval before executing data sources (status: pending_approval)`,
+      );
+    }
+  }
+
+  private requireDataSource(entry: DiscoveredValidPlugin, sourceId: string): PluginDataSource {
+    const source = entry.manifest.dataSources.find((ds) => ds.id === sourceId);
+    if (!source) {
+      throw new GuardrailError(
+        "PLUGIN_SOURCE_NOT_FOUND",
+        `Unknown dataSource "${sourceId}" on plugin "${entry.id}"`,
+      );
+    }
+    return source;
+  }
+
+  private safeGetState(pluginId: string): PluginStateRecord | null {
+    if (!PluginIdSchema.safeParse(pluginId).success) return null;
+    try {
+      return this.ctx.orchestrator.getPluginState(pluginId);
+    } catch {
+      return null;
+    }
+  }
+
+  private safeListSnapshots(pluginId: string): PluginSnapshotRecord[] {
+    if (!PluginIdSchema.safeParse(pluginId).success) return [];
+    try {
+      return this.ctx.orchestrator.listPluginSnapshots(pluginId);
+    } catch {
+      return [];
+    }
+  }
+
+  private buildPluginSummaryList(): PluginSummaryItem[] {
+    const statesById = new Map(
+      this.ctx.orchestrator.listPluginStates().map((s) => [s.pluginId, s]),
+    );
+    const snapshotsByPlugin = new Map<string, PluginSnapshotRecord[]>();
+    for (const snap of this.ctx.orchestrator.listPluginSnapshots()) {
+      const list = snapshotsByPlugin.get(snap.pluginId) ?? [];
+      list.push(snap);
+      snapshotsByPlugin.set(snap.pluginId, list);
+    }
+
+    const out: PluginSummaryItem[] = [];
+    for (const id of [...this.discovered.keys()].sort()) {
+      const entry = this.discovered.get(id)!;
+      out.push(
+        this.buildPluginSummaryItem(
+          entry,
+          statesById.get(id) ?? null,
+          snapshotsByPlugin.get(id) ?? [],
+        ),
+      );
+    }
+    return out;
+  }
+
+  private buildPluginSummaryItem(
+    entry: DiscoveredPlugin,
+    state: PluginStateRecord | null,
+    snapshots: PluginSnapshotRecord[],
+  ): PluginSummaryItem {
+    if (!entry.valid) {
+      return {
+        id: entry.id,
+        name: entry.id,
+        version: null,
+        description: null,
+        icon: null,
+        status: "invalid",
+        error: entry.error,
+        enabled: false,
+        approved: false,
+        permissionsHash: null,
+        approvedPermissionsHash: state?.approvedPermissionsHash ?? null,
+        permissions: null,
+        surfaces: [],
+        dataSources: [],
+        actions: [],
+        config: state?.config ?? {},
+        slotDefaults: state?.slotDefaults ?? {},
+        summaryBadges: [],
+        configSchema: null,
+        installedAt: state?.installedAt ?? null,
+        updatedAt: state?.updatedAt ?? null,
+      };
+    }
+
+    const approved = Boolean(
+      state?.approvedPermissionsHash && state.approvedPermissionsHash === entry.permissionsHash,
+    );
+    const enabled = Boolean(approved && state?.enabled);
+    const status: PluginStatus = !approved
+      ? "pending_approval"
+      : enabled
+        ? "enabled"
+        : "disabled";
+
+    const summaryBadges: PluginSummaryBadge[] = [];
+    for (const snap of snapshots) {
+      if (snap.status === "ok" && snap.summary && snap.summary.length > 0) {
+        summaryBadges.push(...snap.summary);
+      }
+    }
+
+    return {
+      id: entry.manifest.id,
+      name: entry.manifest.name,
+      version: entry.manifest.version,
+      description: entry.manifest.description ?? null,
+      icon: entry.manifest.icon ?? null,
+      status,
+      error: null,
+      enabled,
+      approved,
+      permissionsHash: entry.permissionsHash,
+      approvedPermissionsHash: state?.approvedPermissionsHash ?? null,
+      permissions: entry.manifest.permissions,
+      surfaces: entry.manifest.surfaces,
+      dataSources: entry.manifest.dataSources,
+      actions: entry.manifest.actions ?? [],
+      config: state?.config ?? {},
+      slotDefaults: state?.slotDefaults ?? {},
+      summaryBadges,
+      configSchema: entry.manifest.configSchema ?? null,
+      installedAt: state?.installedAt ?? null,
+      updatedAt: state?.updatedAt ?? null,
+    };
+  }
+}
