@@ -651,12 +651,14 @@ describe("Full Workspace Anchor Strip & Craft 3.0 CSS/Security Invariants", () =
 
   it("enforces Craft 3.0 CSS tokens, copyTextToClipboard invariant, and WorkstreamView < 400 lines", () => {
     const dir = dirname(fileURLToPath(import.meta.url));
-    const viewSrc = readFileSync(join(dir, "..", "WorkstreamView.tsx"), "utf8");
-    const stripSrc = readFileSync(join(dir, "WorkstreamAnchorStrip.tsx"), "utf8");
-    const drawerSrc = readFileSync(join(dir, "WorkstreamQuickPeekDrawer.tsx"), "utf8");
-    const listSrc = readFileSync(join(dir, "WorkstreamListView.tsx"), "utf8");
-    const viewsCss = readFileSync(join(dir, "..", "..", "styles", "views-v2.css"), "utf8");
-    const mobileCss = readFileSync(join(dir, "..", "..", "styles", "mobile-pwa-craft3.css"), "utf8");
+    const readNormalized = (...parts: string[]) =>
+      readFileSync(join(dir, ...parts), "utf8").replace(/\r\n/g, "\n");
+    const viewSrc = readNormalized("..", "WorkstreamView.tsx");
+    const stripSrc = readNormalized("WorkstreamAnchorStrip.tsx");
+    const drawerSrc = readNormalized("WorkstreamQuickPeekDrawer.tsx");
+    const listSrc = readNormalized("WorkstreamListView.tsx");
+    const viewsCss = readNormalized("..", "..", "styles", "views-v2.css");
+    const mobileCss = readNormalized("..", "..", "styles", "mobile-pwa-craft3.css");
 
     expect(viewSrc.split("\n").length).toBeLessThan(400);
     expect(viewSrc).toContain("<WorkstreamAnchorStrip");

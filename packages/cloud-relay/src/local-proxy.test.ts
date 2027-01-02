@@ -275,13 +275,23 @@ describe("@nous/cloud-relay local relay proxy reliability & token isolation", ()
     });
   }
 
-  async function waitForCloudPortConnected(port: E2eeRelayCloudPort, timeoutMs = 5_000): Promise<void> {
+  async function waitForCloudPortConnected(
+    port: E2eeRelayCloudPort,
+    relayServer?: BlindRelayServerHandle,
+    timeoutMs = 5_000,
+  ): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (port.getStatus().state === "connected") return;
+      const portReady = port.getStatus().state === "connected";
+      const stats = relayServer?.getStats();
+      const relayReady =
+        !stats || (stats.activeRooms >= 1 && stats.activeConnections >= 1);
+      if (portReady && relayReady) return;
       await new Promise((r) => setTimeout(r, 25));
     }
-    throw new Error(`CloudPort did not reconnect in time: ${JSON.stringify(port.getStatus())}`);
+    throw new Error(
+      `CloudPort did not reconnect in time: port=${JSON.stringify(port.getStatus())}, relay=${JSON.stringify(relayServer?.getStats() ?? null)}`,
+    );
   }
 
   it("strips local ?token= query parameter before forwarding HTTP requests over E2EE tunnel", async () => {
@@ -553,7 +563,7 @@ describe("@nous/cloud-relay local relay proxy reliability & token isolation", ()
     relay = createBlindRelayServer({ host: "127.0.0.1", port: relayInfo.port });
     activeRelays.push(relay);
     await relay.start();
-    await waitForCloudPortConnected(cloudPort);
+    await waitForCloudPortConnected(cloudPort, relay);
 
     const afterRestartRes = await fetch(`${proxyInfo.listenUrl}/api/v1/after-relay-restart`);
     expect(afterRestartRes.status).toBe(200);
