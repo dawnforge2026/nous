@@ -653,3 +653,113 @@
   box-sizing: border-box;
   flex-wrap: wrap;
 }
+
+/* ============================================================================
+ * 10. Inline @Mention Chips inside User Message Bubbles (Light + Dark AA)
+ * ============================================================================ */
+
+.nous-mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0.5px 6.5px;
+  margin: 0 1px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elevated) 78%, var(--bg-subtle));
+  color: var(--text-primary);
+  font-size: 0.885em;
+  font-weight: 500;
+  line-height: 1.35;
+  vertical-align: -0.14em;
+  box-sizing: border-box;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.nous-mention-chip--bot {
+  padding: 0.5px 7px 0.5px 2.5px;
+  gap: 4px;
+  border-color: color-mix(in srgb, var(--accent-primary) 28%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent-primary) 11%, var(--bg-elevated));
+  color: var(--accent-primary);
+  font-weight: 560;
+}
+
+.nous-mention-bot-avatar {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-primary) 18%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 26%, transparent);
+  color: var(--accent-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.nous-mention-chip--workstream {
+  border-color: color-mix(in srgb, var(--accent-teal) 30%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent-teal) 10%, var(--bg-elevated));
+  color: var(--accent-teal);
+}
+
+.nous-mention-chip--node {
+  border-color: color-mix(in srgb, var(--text-secondary) 22%, var(--border-hairline));
+  background: color-mix(in srgb, var(--bg-elevated) 78%, var(--bg-subtle));
+  color: var(--text-secondary);
+}
+
+.nous-mention-chip--file {
+  border-color: color-mix(in srgb, var(--accent-info) 28%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent-info) 9%, var(--bg-elevated));
+  color: var(--text-primary);
+}
+
+button.nous-mention-chip--interactive {
+  appearance: none;
+  font-family: inherit;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+button.nous-mention-chip--interactive:hover {
+  border-color: color-mix(in srgb, var(--accent-info) 52%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent-info) 16%, var(--bg-elevated));
+  color: var(--accent-primary);
+}
+
+button.nous-mention-chip--interactive:active {
+  background: color-mix(in srgb, var(--accent-info) 22%, var(--bg-elevated));
+}
+
+.nous-mention-icon {
+  flex-shrink: 0;
+  opacity: 0.88;
+}
+
+.nous-mention-prefix {
+  opacity: 0.72;
+  font-weight: 450;
+  flex-shrink: 0;
+}
+
+.nous-mention-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.nous-mention-chip--file .nous-mention-label {
+  font-size: 0.94em;
+}

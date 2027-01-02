@@ -108,6 +108,7 @@ import { sanitizeInternalIds, SubagentSwimlanes } from "./SubagentSwimlanes.js";
 import { RaceSwimlaneCard } from "../race/RaceSwimlaneCard.js";
 import { dispatchOpenBroadcastModal } from "../../lib/broadcast-modal-events.js";
 import type { SessionRaceRecord } from "../../lib/api.js";
+import { UserMentionText, type UserMentionRenderContext } from "./UserMentionText.js";
 import "../../styles/stage-composer-craft3.css";
 
 export function CollapsibleUserMessageBody({
@@ -116,6 +117,8 @@ export function CollapsibleUserMessageBody({
   theme,
   renderAsMarkdown,
   defaultCollapsedIfLong,
+  bots,
+  nodeById,
   onOpenFile,
   onOpenWebPreview,
   linkContext,
@@ -125,6 +128,8 @@ export function CollapsibleUserMessageBody({
   theme: "light" | "dark";
   renderAsMarkdown: boolean;
   defaultCollapsedIfLong: boolean;
+  bots?: readonly BotSummary[];
+  nodeById?: ReadonlyMap<string, NodeSummary>;
   onOpenFile?: (filePath: string) => void;
   onOpenWebPreview?: (url: string) => void;
   linkContext?: ActiveLinkContext;
@@ -137,6 +142,15 @@ export function CollapsibleUserMessageBody({
     }
     return visualLines;
   }, [body]);
+
+  const userMentionContext = useMemo<UserMentionRenderContext>(
+    () => ({
+      bots,
+      nodeById,
+      onOpenFile,
+    }),
+    [bots, nodeById, onOpenFile],
+  );
 
   const isLong = lineCount > 8;
   const [expanded, setExpanded] = useState(!defaultCollapsedIfLong || !isLong);
@@ -165,11 +179,17 @@ export function CollapsibleUserMessageBody({
               onFileClick={onOpenFile}
               onWebPreviewClick={onOpenWebPreview}
               linkContext={linkContext}
+              userMentionContext={userMentionContext}
             />
           </div>
         ) : (
           <div className="nous-user-message-text">
-            {body}
+            <UserMentionText
+              text={body}
+              bots={bots}
+              nodeById={nodeById}
+              onOpenFile={onOpenFile}
+            />
           </div>
         )}
         {shouldCollapse && (
@@ -382,6 +402,8 @@ export interface TurnUserMessageBlockProps {
   isEditingInComposer?: boolean;
   defaultCollapsedIfLong?: boolean;
   skipSystemEnvelope?: boolean;
+  bots?: readonly BotSummary[];
+  nodeById?: ReadonlyMap<string, NodeSummary>;
   copyKey: string;
   copiedKey: string | null;
   onCopyText: (key: string, text: string) => Promise<void>;
@@ -413,6 +435,8 @@ export function TurnUserMessageBlock({
   isEditingInComposer = false,
   defaultCollapsedIfLong = false,
   skipSystemEnvelope = false,
+  bots,
+  nodeById,
   copyKey,
   copiedKey,
   onCopyText,
@@ -526,6 +550,8 @@ export function TurnUserMessageBlock({
               theme={theme}
               renderAsMarkdown={renderAsMarkdown}
               defaultCollapsedIfLong={defaultCollapsedIfLong}
+              bots={bots}
+              nodeById={nodeById}
               onOpenFile={onOpenFile}
               onOpenWebPreview={onOpenWebPreview}
               linkContext={linkContext}
@@ -778,7 +804,9 @@ export function areConversationTurnBlockPropsEqual(
   if (prevCopied !== nextCopied) return false;
 
   const hasNodeRefs =
-    prev.turn.delegations.length > 0 || (prev.turn.takeovers?.length ?? 0) > 0;
+    prev.turn.delegations.length > 0 ||
+    (prev.turn.takeovers?.length ?? 0) > 0 ||
+    Boolean(prev.turn.userEvent?.text?.includes("@"));
   if (hasNodeRefs && prev.nodeById !== next.nodeById) {
     return false;
   }
@@ -1115,6 +1143,8 @@ function ConversationTurnBlockInner({
           badgeKind={bubbleSource?.kind ?? "human"}
           isEditingInComposer={isEditingThisTurn}
           defaultCollapsedIfLong={shouldCollapseUserBubble}
+          bots={bots}
+          nodeById={nodeById}
           copyKey={`${copyPrefix}u_${turn.turnIndex}`}
           copiedKey={copiedKey}
           onCopyText={onCopyText}
