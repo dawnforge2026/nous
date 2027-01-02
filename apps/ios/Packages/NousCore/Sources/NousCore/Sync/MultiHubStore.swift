@@ -295,9 +295,17 @@ public final class MultiHubStore: SyncEngineDelegate {
     internal var pairingRelayTransportFactory: (@Sendable (PairingQrRelayInfo, NousIdentity, Bool) throws -> any HubTransport)? = nil
     internal var transientTransportFactory: (@Sendable (HubProfile, String, NousIdentity?) async throws -> (transport: any HubTransport, cleanup: @Sendable () async -> Void))? = nil
     internal var activeEngine: SyncEngine?
+    private struct InFlightOpenSession: Equatable {
+        let hubId: String?
+        let sessionId: String
+        let epoch: Int
+    }
+
     private var connectTask: Task<Void, Never>?
     private var connectEpoch: Int = 0
     private var openSessionEpoch: Int = 0
+    @ObservationIgnored private var inFlightOpenSession: InFlightOpenSession? = nil
+    @ObservationIgnored private var inFlightOpenSessionTask: Task<Void, Never>? = nil
     private var outboxFlushTask: Task<Void, Never>?
     private var lastOutboxFlushConnectEpoch: Int = -1
     private var backgroundEnteredAt: Date?
@@ -314,6 +322,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     #if DEBUG
     private var showcaseEventsBySessionId: [String: [SessionEvent]] = [:]
     private var showcaseEarlierPagesBySessionId: [String: [[SessionEvent]]] = [:]
+    private var showcaseSnapshotsByHubId: [String: CachedHubSnapshot] = [:]
+    private var showcaseDefaultSessionIdByHubId: [String: String] = [:]
     private var showcaseWorkstreamDetailsById: [String: WorkstreamDetail] = [:]
     private var showcaseWorkstreamDocsByKey: [String: WorkstreamDoc] = [:]
     private var showcaseFilePreviewsByPath: [String: FilePreviewResponse] = [:]
@@ -567,6 +577,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         snapshot: CachedHubSnapshot,
         eventsBySessionId: [String: [SessionEvent]],
         earlierPagesBySessionId: [String: [[SessionEvent]]] = [:],
+        snapshotsByHubId: [String: CachedHubSnapshot] = [:],
+        defaultSessionIdByHubId: [String: String] = [:],
         cronJobs: [CronJobRecord] = [],
         providerCatalog: [ProviderCatalogEntry] = [],
         pairedDevices: [ClientDeviceRecord] = [],
@@ -596,6 +608,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.liveStream.resetAll()
         self.showcaseEventsBySessionId = eventsBySessionId
         self.showcaseEarlierPagesBySessionId = earlierPagesBySessionId
+        self.showcaseSnapshotsByHubId = snapshotsByHubId
+        self.showcaseDefaultSessionIdByHubId = defaultSessionIdByHubId
         self.showcaseWorkstreamDetailsById = workstreamDetailsById
         self.showcaseWorkstreamDocsByKey = workstreamDocsByKey
         self.showcaseFilePreviewsByPath = filePreviewsByPath
@@ -830,9 +844,17 @@ public final class MultiHubStore: SyncEngineDelegate {
 
             selectedSessionId = resolved.id
             activeTurnStartedAtMs = resolved.isActiveTurn ? resolved.activeTurnStartedAt : nil
+            let restoredHubId = hub.id
+            let restoredEpoch = openSessionEpoch
             if activeEngine != nil {
-                Task { [weak self] in
-                    await self?.openSession(resolved.id)
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.activeHubId == restoredHubId,
+                          self.selectedSessionId == resolved.id,
+                          self.openSessionEpoch == restoredEpoch else {
+                        return
+                    }
+                    await self.openSession(resolved.id)
                 }
             }
             return
@@ -1054,6 +1076,16 @@ public final class MultiHubStore: SyncEngineDelegate {
     // MARK: - Hub Switching, Lifecycle & Policies
 
     private func resetActiveHubRuntimeState(for nextHubId: String?) {
+        // Fence any in-flight openSession / history-pagination tasks from the previous Hub
+        // so stale async completions can NEVER mutate the newly active Hub's session state.
+        openSessionEpoch &+= 1
+        inFlightOpenSession = nil
+        inFlightOpenSessionTask?.cancel()
+        inFlightOpenSessionTask = nil
+        isLoadingEarlierEvents = false
+        isLoadingPreviousChapter = false
+        isLoadingEarlierChapterEvents = false
+
         withSuppressedNavigationPersistence {
             selectedSessionId = nil
         }
@@ -1103,7 +1135,17 @@ public final class MultiHubStore: SyncEngineDelegate {
         prepareNavigationRestoreForActiveHub()
         savePersistedHubs()
         #if DEBUG
-        guard !isShowcaseMode else { return }
+        if isShowcaseMode {
+            if let hubSnapshot = showcaseSnapshotsByHubId[hubId] {
+                snapshot = hubSnapshot
+                snapshotRevision &+= 1
+                if let restoredSid = showcaseDefaultSessionIdByHubId[hubId],
+                   hubSnapshot.sessions.contains(where: { $0.id == restoredSid && !$0.archived }) {
+                    await openSession(restoredSid)
+                }
+            }
+            return
+        }
         #endif
         await reloadPendingOfflineMutations()
         await connectActiveHub(force: true)
@@ -1696,11 +1738,31 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func openSession(_ sessionId: String, forceFullReload: Bool = false) async {
+        let currentHubId = activeHubId
+
+        // Coalesce concurrent overlapping `openSession` calls for the same `(activeHubId, sessionId)`
+        // (e.g. 0ms cache auto-restore racing against `ConversationDetailView.task(id:)`) so we never
+        // abort/restart an in-flight hydration or emit back-to-back List mutation bursts.
+        if !forceFullReload,
+           let inFlight = inFlightOpenSession,
+           inFlight.hubId == currentHubId,
+           inFlight.sessionId == sessionId,
+           inFlight.epoch == openSessionEpoch,
+           let existingTask = inFlightOpenSessionTask {
+            selectedCollabRoomId = nil
+            selectedSessionId = sessionId
+            await existingTask.value
+            return
+        }
+
         let isSwitchingSession = (loadedSessionId != sessionId)
         selectedCollabRoomId = nil
         selectedSessionId = sessionId
         openSessionEpoch &+= 1
         let myEpoch = openSessionEpoch
+        inFlightOpenSessionTask?.cancel()
+        inFlightOpenSessionTask = nil
+        inFlightOpenSession = nil
 
         if isSwitchingSession || forceFullReload {
             if !isShowcaseMode {
@@ -1721,7 +1783,10 @@ public final class MultiHubStore: SyncEngineDelegate {
         if isShowcaseMode {
             isLoadingSessionId = nil
             let events = showcaseEventsBySessionId[sessionId] ?? []
-            activeSessionEvents = Self.mergeSessionEvents(existing: [], incoming: events)
+            let nextEvents = Self.mergeSessionEvents(existing: [], incoming: events)
+            if activeSessionEvents != nextEvents {
+                activeSessionEvents = nextEvents
+            }
             earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
             activeTurnStartedAtMs = snapshot.sessions.first(where: { $0.id == sessionId })?.activeTurnStartedAt
             hasMoreSessionEvents = !activeSessionEvents.isEmpty
@@ -1735,6 +1800,35 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             return
         }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performOpenSession(
+                sessionId: sessionId,
+                hubId: currentHubId,
+                engine: engine,
+                epoch: myEpoch,
+                isSwitchingSession: isSwitchingSession,
+                forceFullReload: forceFullReload
+            )
+        }
+        inFlightOpenSession = InFlightOpenSession(hubId: currentHubId, sessionId: sessionId, epoch: myEpoch)
+        inFlightOpenSessionTask = task
+        await task.value
+        if inFlightOpenSession?.epoch == myEpoch {
+            inFlightOpenSession = nil
+            inFlightOpenSessionTask = nil
+        }
+    }
+
+    private func performOpenSession(
+        sessionId: String,
+        hubId: String?,
+        engine: SyncEngine,
+        epoch myEpoch: Int,
+        isSwitchingSession: Bool,
+        forceFullReload: Bool
+    ) async {
         defer {
             if openSessionEpoch == myEpoch && isLoadingSessionId == sessionId {
                 isLoadingSessionId = nil
@@ -1743,12 +1837,18 @@ public final class MultiHubStore: SyncEngineDelegate {
         await engine.setActiveSession(sessionId)
 
         let cached = forceFullReload ? [] : await engine.loadCachedEvents(sessionId: sessionId)
-        guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
+        guard openSessionEpoch == myEpoch && activeHubId == hubId && selectedSessionId == sessionId else { return }
 
         if isSwitchingSession || forceFullReload {
-            activeSessionEvents = Self.mergeSessionEvents(existing: [], incoming: cached)
+            let nextEvents = Self.mergeSessionEvents(existing: [], incoming: cached)
+            if activeSessionEvents != nextEvents {
+                activeSessionEvents = nextEvents
+            }
         } else if !cached.isEmpty && activeSessionEvents.isEmpty {
-            activeSessionEvents = Self.mergeSessionEvents(existing: [], incoming: cached)
+            let nextEvents = Self.mergeSessionEvents(existing: [], incoming: cached)
+            if activeSessionEvents != nextEvents {
+                activeSessionEvents = nextEvents
+            }
         }
         if !activeSessionEvents.isEmpty && isLoadingSessionId == sessionId {
             isLoadingSessionId = nil
@@ -1771,17 +1871,23 @@ public final class MultiHubStore: SyncEngineDelegate {
                 limit: Self.initialHistoryEventLimit,
                 turnsLimit: Self.initialHistoryTurnsLimit
             )
-            guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
+            guard openSessionEpoch == myEpoch && activeHubId == hubId && selectedSessionId == sessionId else { return }
 
             if afterSeq != nil {
-                activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: res.events)
+                let nextEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: res.events)
+                if activeSessionEvents != nextEvents {
+                    activeSessionEvents = nextEvents
+                }
                 earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
                 // NEVER overwrite `hasMoreSessionEvents = false` from an `afterSeq` incremental sync
                 if let earliest = earliestLoadedSeq, earliest > 1 {
                     hasMoreSessionEvents = true
                 }
             } else {
-                activeSessionEvents = Self.mergeSessionEvents(existing: [], incoming: res.events)
+                let nextEvents = Self.mergeSessionEvents(existing: [], incoming: res.events)
+                if activeSessionEvents != nextEvents {
+                    activeSessionEvents = nextEvents
+                }
                 earliestLoadedSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).min()
                 hasMoreSessionEvents = res.hasMore
             }
@@ -1816,9 +1922,12 @@ public final class MultiHubStore: SyncEngineDelegate {
                     limit: Self.earlierHistoryEventLimit,
                     turnsLimit: Self.earlierHistoryTurnsLimit
                 )
-                guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
+                guard openSessionEpoch == myEpoch && activeHubId == hubId && selectedSessionId == sessionId else { return }
                 let prevEarliest = earliestLoadedSeq
-                activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: olderRes.events)
+                let nextEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: olderRes.events)
+                if activeSessionEvents != nextEvents {
+                    activeSessionEvents = nextEvents
+                }
                 if let olderSummaries = olderRes.subagentSummaries, !olderSummaries.isEmpty {
                     activeSessionSubagentSummaries = Self.mergeSubagentSummaries(
                         existing: activeSessionSubagentSummaries,
@@ -1837,7 +1946,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             // when the active rolled-over session has < 6 conversational messages.
             Task { [weak self] in
                 guard let self, let chain = try? await engine.fetchRolloverChain(sessionId: sessionId) else { return }
-                guard self.openSessionEpoch == myEpoch && self.selectedSessionId == sessionId else { return }
+                guard self.openSessionEpoch == myEpoch && self.activeHubId == hubId && self.selectedSessionId == sessionId else { return }
                 self.activeRolloverChain = chain
                 if Self.countConversationalVisible(self.activeSessionEvents) < Self.minMessagesBeforeAutoPreloadChapter,
                    self.nextPreviousChapterGeneration != nil {
@@ -1845,7 +1954,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 }
             }
         } catch {
-            guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
+            guard openSessionEpoch == myEpoch && activeHubId == hubId && selectedSessionId == sessionId else { return }
             lastErrorMessage = error.localizedDescription
         }
     }
@@ -1910,7 +2019,11 @@ public final class MultiHubStore: SyncEngineDelegate {
             return
         }
         isLoadingEarlierEvents = true
-        defer { isLoadingEarlierEvents = false }
+        defer {
+            if openSessionEpoch == myEpoch {
+                isLoadingEarlierEvents = false
+            }
+        }
         let initialVisibleCount = Self.countConversationalVisible(activeSessionEvents)
         do {
             var cursor = startEarliest
@@ -1962,7 +2075,11 @@ public final class MultiHubStore: SyncEngineDelegate {
         let myEpoch = openSessionEpoch
         lastHistoryLoadError = nil
         isLoadingPreviousChapter = true
-        defer { isLoadingPreviousChapter = false }
+        defer {
+            if openSessionEpoch == myEpoch {
+                isLoadingPreviousChapter = false
+            }
+        }
         do {
             let res = try await engine.fetchSessionEvents(
                 sessionId: prevGen.sessionId,
@@ -2002,7 +2119,11 @@ public final class MultiHubStore: SyncEngineDelegate {
         let targetSessionId = selectedSessionId
         lastHistoryLoadError = nil
         isLoadingEarlierChapterEvents = true
-        defer { isLoadingEarlierChapterEvents = false }
+        defer {
+            if openSessionEpoch == myEpoch {
+                isLoadingEarlierChapterEvents = false
+            }
+        }
         let initialVisibleCount = Self.countConversationalVisible(priorChapters[chapterIdx].events)
         do {
             var cursor = startEarliest

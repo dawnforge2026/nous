@@ -27,6 +27,7 @@ enum ShowcaseRoute: String {
     case voice
     case raceArena
     case hubMaintenance
+    case hubSwitchStress
 }
 
 struct DebugLaunchConfig {
@@ -972,7 +973,7 @@ enum DemoShowcaseFixtures {
             targetTab = .needsYou
         case .sessions, .raceArena, .hubMaintenance:
             targetTab = .sessions
-        case .conversation, .conversationTop, .conversationLong, .conversationError, .mermaidShowcase, .visualsShowcase, .sessionInspector, .filePreview, .filePreviewCode:
+        case .conversation, .conversationTop, .conversationLong, .conversationError, .mermaidShowcase, .visualsShowcase, .sessionInspector, .filePreview, .filePreviewCode, .hubSwitchStress:
             targetTab = .sessions
             targetSessionId = showcaseSessionId
         case .fleet:
@@ -1868,13 +1869,108 @@ enum DemoShowcaseFixtures {
             ),
         ]
 
+        let labSessionId = "sess_lab_intranet_main"
+        let labBot = BotSummary(
+            id: "bot_lab_ops",
+            name: "Lab Maintainer",
+            slug: "lab-ops",
+            description: "Intranet cluster diagnostics & verification agent.",
+            defaultProjectId: "proj_lab",
+            defaultNodeId: "node_lab_linux",
+            defaultProvider: "claude-acp",
+            defaultModel: "claude-sonnet-4-5",
+            defaultEffort: "medium"
+        )
+        let labNode = NodeSummary(
+            id: "node_lab_linux",
+            name: "Lab Linux Box",
+            platform: "linux",
+            arch: "x86_64",
+            status: "online",
+            capabilities: NodeCapabilities(acpProviders: ["claude-acp"]),
+            lastHeartbeat: nowMs - 4_000,
+            cpuLoadPct: 14,
+            memoryUsedMb: 4_096,
+            agentVersion: "0.9.4"
+        )
+        let labSession = SessionSummary(
+            id: labSessionId,
+            botId: labBot.id,
+            nodeId: labNode.id,
+            title: "Lab Intranet Diagnostics",
+            provider: "claude-acp",
+            model: "claude-sonnet-4-5",
+            status: "idle",
+            derivedState: .idle,
+            turnCount: 3,
+            stepCount: 6,
+            pinned: true,
+            lastMessagePreview: "Lab Intranet conversation hydrated cleanly.",
+            createdAt: nowMs - 300_000,
+            updatedAt: nowMs - 5_000
+        )
+        let hubWorkSnapshot = CachedHubSnapshot(
+            latestSyncSeq: 91,
+            bots: [labBot],
+            nodes: [labNode],
+            projects: [],
+            workstreams: [],
+            sessions: [labSession],
+            inbox: .empty,
+            savedAtMs: nowMs
+        )
+        let hubWorkEvents: [SessionEvent] = (1...6).flatMap { turn -> [SessionEvent] in
+            let baseSeq = (turn - 1) * 2 + 1
+            return [
+                SessionEvent(
+                    seq: baseSeq,
+                    eventId: "lab_u_\(turn)",
+                    sessionId: labSessionId,
+                    turnIndex: turn,
+                    generation: 1,
+                    kind: "user_msg",
+                    payload: .object(["text": .string("Check intranet service health round \(turn).")]),
+                    createdAt: nowMs - Int64((7 - turn) * 15_000)
+                ),
+                SessionEvent(
+                    seq: baseSeq + 1,
+                    eventId: "lab_a_\(turn)",
+                    sessionId: labSessionId,
+                    turnIndex: turn,
+                    generation: 1,
+                    kind: "assistant_final",
+                    payload: .object([
+                        "finalText": .string(
+                            turn == 6
+                                ? "Lab Intranet conversation hydrated cleanly."
+                                : "Round \(turn) passed with zero transport errors."
+                        ),
+                    ]),
+                    createdAt: nowMs - Int64((7 - turn) * 15_000 - 3_000)
+                ),
+            ]
+        }
+
+        let showcaseSnapshotsByHubId: [String: CachedHubSnapshot] = (route == .hubSwitchStress)
+            ? [hubHome.id: snapshot, hubWork.id: hubWorkSnapshot]
+            : [:]
+        let showcaseDefaultSessionIdByHubId: [String: String] = (route == .hubSwitchStress)
+            ? [hubHome.id: showcaseSessionId, hubWork.id: labSessionId]
+            : [:]
+        var showcaseEventsBySessionId: [String: [SessionEvent]] = [showcaseSessionId: finalEvents]
+        if route == .hubSwitchStress {
+            showcaseEventsBySessionId[labSessionId] = hubWorkEvents
+        }
+
         store.loadShowcaseState(
             hubs: [hubHome, hubWork],
             activeHubId: hubHome.id,
             connectionStatus: initialConnection,
             snapshot: snapshot,
-            eventsBySessionId: [showcaseSessionId: finalEvents],
+            eventsBySessionId: showcaseEventsBySessionId,
             earlierPagesBySessionId: earlierPagesBySessionId,
+            snapshotsByHubId: showcaseSnapshotsByHubId,
+            defaultSessionIdByHubId: showcaseDefaultSessionIdByHubId,
             cronJobs: cronJobs,
             providerCatalog: catalog,
             pairedDevices: pairedDevices,

@@ -37,6 +37,8 @@ struct CollabRoomView: View {
     @State private var activeSheet: CollabRoomSheetRoute? = nil
     @State private var statusBanner: (text: String, isError: Bool)? = nil
     @State private var showArchiveConfirm = false
+    @State private var isBoardListAttached = false
+    @State private var boardScrollTask: Task<Void, Never>? = nil
 
     private var detail: CollabRoomDetailResponse? {
         store.collabRoomDetailsById[roomId]
@@ -626,6 +628,19 @@ struct CollabRoomView: View {
     private func boardStreamList(_ room: CollabRoomRecord) -> some View {
         ScrollViewReader { proxy in
             List {
+                ForEach(filteredPosts) { post in
+                    boardPostCard(post)
+                        .id(post.id)
+                        .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(NousTheme.canvas)
+            .scrollDismissesKeyboard(.interactively)
+            .overlay {
                 if filteredPosts.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "bubble.left.and.bubble.right.fill")
@@ -643,28 +658,50 @@ struct CollabRoomView: View {
                         .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24)
                     .padding(.vertical, 40)
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                } else {
-                    ForEach(filteredPosts) { post in
-                        boardPostCard(post)
-                            .id(post.id)
-                            .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                    }
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(NousTheme.canvas)
-            .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 await refreshRoom()
             }
+            .onAppear {
+                isBoardListAttached = true
+            }
+            .onDisappear {
+                isBoardListAttached = false
+                boardScrollTask?.cancel()
+                boardScrollTask = nil
+            }
+            .onChange(of: roomId) { _, _ in
+                boardScrollTask?.cancel()
+                boardScrollTask = nil
+            }
+            .onChange(of: store.activeHubId) { _, _ in
+                boardScrollTask?.cancel()
+                boardScrollTask = nil
+            }
+            .onChange(of: selectedChannel) { _, _ in
+                boardScrollTask?.cancel()
+                boardScrollTask = nil
+            }
             .onChange(of: filteredPosts.last?.seq) { _, _ in
-                if let lastId = filteredPosts.last?.id {
+                boardScrollTask?.cancel()
+                boardScrollTask = nil
+                guard isBoardListAttached, let lastId = filteredPosts.last?.id else { return }
+                let targetRoomId = roomId
+                let targetHubId = store.activeHubId
+                let targetChannel = selectedChannel
+                boardScrollTask = Task { @MainActor in
+                    await Task.yield()
+                    guard !Task.isCancelled,
+                          isBoardListAttached,
+                          roomId == targetRoomId,
+                          store.activeHubId == targetHubId,
+                          selectedChannel == targetChannel,
+                          filteredPosts.contains(where: { $0.id == lastId }) else {
+                        return
+                    }
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo(lastId, anchor: .bottom)
                     }

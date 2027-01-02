@@ -264,3 +264,128 @@ public enum ConversationScrollPolicy {
         )
     }
 }
+
+// MARK: - Pure Deferred Scroll Attachment & Generation Guard
+
+/// Pure, unit-testable attachment & generation guard for deferred UIKit `List` (`UICollectionView`)
+/// `ScrollViewProxy.scrollTo(...)` execution.
+///
+/// Structurally prevents `UICollectionView._validateScrollingTargetIndexPath:` `NSInternalInconsistencyException`
+/// crashes on Hub switch / session teardown by ensuring:
+/// - Only an attached container can issue or execute deferred scroll tickets.
+/// - Every `attach(sessionKey:)`, `detach()`, and `invalidatePending()` monotonically increments `generation`.
+/// - Every newly issued scroll ticket increments `requestToken`, superseding older pending deferred scrolls or settles.
+/// - A container that has transitioned to `.detached` (`onDisappear`) never queues or executes late scroll requests.
+public struct ConversationScrollDispatchGuard: Equatable, Sendable {
+    public enum LifecycleState: Equatable, Sendable {
+        case unattached
+        case attached(sessionKey: String)
+        case detached
+    }
+
+    public struct Ticket: Equatable, Sendable {
+        public let sessionKey: String
+        public let generation: UInt64
+        public let requestToken: UInt64
+
+        public init(sessionKey: String, generation: UInt64, requestToken: UInt64) {
+            self.sessionKey = sessionKey
+            self.generation = generation
+            self.requestToken = requestToken
+        }
+    }
+
+    public private(set) var state: LifecycleState = .unattached
+    public private(set) var generation: UInt64 = 0
+    public private(set) var requestToken: UInt64 = 0
+
+    public init() {}
+
+    public var isAttached: Bool {
+        if case .attached = state { return true }
+        return false
+    }
+
+    public var isDetached: Bool {
+        state == .detached
+    }
+
+    public var activeSessionKey: String? {
+        if case .attached(let key) = state { return key }
+        return nil
+    }
+
+    /// True only before the container's first `attach` (so an early initial-hydration request
+    /// arriving before `onAppear` can be replayed once mounted, while a `.detached` disappearing
+    /// container always drops late scroll requests).
+    public var shouldDeferUntilInitialAttach: Bool {
+        state == .unattached
+    }
+
+    /// Marks the scroll container as attached for `sessionKey` and invalidates prior generation tickets.
+    @discardableResult
+    public mutating func attach(sessionKey: String) -> UInt64 {
+        state = .attached(sessionKey: sessionKey)
+        generation &+= 1
+        return generation
+    }
+
+    /// Marks the scroll container as detached (e.g. `onDisappear`) and invalidates all pending tickets.
+    @discardableResult
+    public mutating func detach() -> UInt64 {
+        state = .detached
+        generation &+= 1
+        return generation
+    }
+
+    /// Invalidates all pending tickets (e.g. `resetForSession` or Hub switch) while preserving
+    /// current attachment state so a mounted container can accept fresh requests after reset.
+    @discardableResult
+    public mutating func invalidatePending() -> UInt64 {
+        generation &+= 1
+        return generation
+    }
+
+    /// Issues a new coalesced scroll ticket when attached (and optionally matching `expectedSessionKey`).
+    /// Calling `issueTicket` invalidates any earlier in-flight scroll ticket via `requestToken`.
+    public mutating func issueTicket(expectedSessionKey: String? = nil) -> Ticket? {
+        guard case .attached(let currentKey) = state else { return nil }
+        if let expectedSessionKey, expectedSessionKey != currentKey {
+            return nil
+        }
+        requestToken &+= 1
+        return Ticket(
+            sessionKey: currentKey,
+            generation: generation,
+            requestToken: requestToken
+        )
+    }
+
+    /// Validates whether a previously issued ticket is still safe to execute after `await Task.yield()`
+    /// or a settle delay.
+    public func canExecute(_ ticket: Ticket, expectedSessionKey: String? = nil) -> Bool {
+        guard case .attached(let currentKey) = state,
+              currentKey == ticket.sessionKey,
+              generation == ticket.generation,
+              requestToken == ticket.requestToken else {
+            return false
+        }
+        if let expectedSessionKey, expectedSessionKey != currentKey {
+            return false
+        }
+        return true
+    }
+
+    /// Validates whether a generation-scoped non-bottom scroll (e.g. prepend anchor restore,
+    /// highlight jump, or find match) is still safe to execute after yielding.
+    public func canExecuteInGeneration(_ expectedGeneration: UInt64, expectedSessionKey: String? = nil) -> Bool {
+        guard case .attached(let currentKey) = state,
+              generation == expectedGeneration else {
+            return false
+        }
+        if let expectedSessionKey, expectedSessionKey != currentKey {
+            return false
+        }
+        return true
+    }
+}

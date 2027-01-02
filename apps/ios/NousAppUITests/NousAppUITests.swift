@@ -1821,4 +1821,83 @@ final class NousAppUITests: XCTestCase {
             "Dismissing Clipboard Smart-Catch Pill must hide the floating pill"
         )
     }
+
+    // MARK: - Rapid Repeated Hub Switching With Open Conversation (iPad 3-Column & iPhone Regression)
+
+    func testRapidHubSwitchingWithOpenConversationDoesNotCrash() {
+        let app = launchShowcase(route: "hubSwitchStress", theme: "light", locale: "en")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(
+            ensureExists(scrollView, timeout: 8),
+            "Initial conversation scroll view must mount cleanly on hubSwitchStress route"
+        )
+
+        let isPadLayout = app.buttons["ipad-toggle-full-width-button"].waitForExistence(timeout: 2)
+        if isPadLayout {
+            // iPad 3-column cockpit: switch directly between Studio Hub <-> Lab Intranet while live conversation stays mounted
+            let sidebarSwitcher = app.buttons["ipad-sidebar-hub-switcher"]
+            let fullWidthBtn = app.buttons["ipad-toggle-full-width-button"]
+            if !sidebarSwitcher.exists && fullWidthBtn.exists {
+                fullWidthBtn.tap()
+            }
+            XCTAssertTrue(ensureExists(sidebarSwitcher, timeout: 5), "iPad sidebar Hub switcher should be visible")
+
+            let switchSequence: [(hubId: String, label: String)] = [
+                ("hub_lab_intranet", "Lab Intranet"),
+                ("hub_studio_main", "Studio Hub"),
+                ("hub_lab_intranet", "Lab Intranet"),
+                ("hub_studio_main", "Studio Hub"),
+                ("hub_lab_intranet", "Lab Intranet"),
+                ("hub_studio_main", "Studio Hub"),
+            ]
+
+            for target in switchSequence {
+                sidebarSwitcher.tap()
+                let menuItem = app.buttons["hub-switcher-menu-hub-\(target.hubId)"].waitForExistence(timeout: 2)
+                    ? app.buttons["hub-switcher-menu-hub-\(target.hubId)"]
+                    : app.buttons.containing(NSPredicate(format: "label CONTAINS %@", target.label)).firstMatch
+                XCTAssertTrue(ensureExists(menuItem, timeout: 4), "Hub switcher menu should list \(target.label)")
+                menuItem.tap()
+
+                XCTAssertEqual(app.state, .runningForeground, "App must stay alive (zero SIGABRT List scroll crash) after switching to \(target.label)")
+                XCTAssertTrue(
+                    ensureExists(scrollView, timeout: 6),
+                    "Conversation List should cleanly hydrate after switching to \(target.label)"
+                )
+            }
+        } else {
+            // iPhone NavigationStack: pop from open conversation -> switch Hub (auto-pushes target Hub conversation) -> repeat rapidly
+            let switchSequence: [(hubId: String, label: String)] = [
+                ("hub_lab_intranet", "Lab Intranet"),
+                ("hub_studio_main", "Studio Hub"),
+                ("hub_lab_intranet", "Lab Intranet"),
+                ("hub_studio_main", "Studio Hub"),
+            ]
+
+            for target in switchSequence {
+                // Pop back to SessionsListView where hub-switcher-capsule lives
+                let backButton = app.navigationBars.buttons.element(boundBy: 0)
+                if backButton.exists && backButton.isHittable {
+                    backButton.tap()
+                }
+
+                let hubCapsule = app.buttons["hub-switcher-capsule"]
+                XCTAssertTrue(ensureExists(hubCapsule, timeout: 5), "iPhone Hub switcher capsule should appear on SessionsListView")
+                hubCapsule.tap()
+
+                let menuItem = app.buttons["hub-switcher-menu-hub-\(target.hubId)"].waitForExistence(timeout: 2)
+                    ? app.buttons["hub-switcher-menu-hub-\(target.hubId)"]
+                    : app.buttons.containing(NSPredicate(format: "label CONTAINS %@", target.label)).firstMatch
+                XCTAssertTrue(ensureExists(menuItem, timeout: 4), "Hub switcher menu should list \(target.label)")
+                menuItem.tap()
+
+                XCTAssertEqual(app.state, .runningForeground, "App must stay alive (zero SIGABRT List scroll crash) after switching to \(target.label)")
+                XCTAssertTrue(
+                    ensureExists(scrollView, timeout: 6),
+                    "Target Hub conversation must cleanly auto-push and render after switching to \(target.label)"
+                )
+            }
+        }
+    }
 }

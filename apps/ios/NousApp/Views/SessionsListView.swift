@@ -1913,9 +1913,11 @@ private struct ConditionalSessionNavigationDestination: ViewModifier {
                         startAtTop: startConversationAtTop,
                         highlightTurnIndex: highlightTurnIndex
                     )
+                    .id("\(store.activeHubId ?? ""):\(sessionId)")
                 }
                 .navigationDestination(item: $selectedCollabRoomId) { roomId in
                     CollabRoomView(store: store, roomId: roomId)
+                        .id("\(store.activeHubId ?? ""):\(roomId)")
                 }
         } else {
             content
