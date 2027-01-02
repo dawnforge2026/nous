@@ -34,7 +34,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; media-src 'self' http: https: blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost; object-src 'self' blob:;"
+      "csp": "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; media-src 'self' http: https: blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost nous-plugin: http://nous-plugin.localhost https://nous-plugin.localhost; object-src 'self' blob:;"
     }
   },
   "bundle": {
