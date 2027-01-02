@@ -617,7 +617,19 @@ export class ControlledToolGateway {
             this.sessionAllowedL2.has(`${sessionId}:${impliedRule}:${scopeKey}`),
           ),
         );
-      const hasCachedGrant = !effectiveDenyAllowSession && hasInMemoryGrant;
+      const hasPersistedGrant =
+        !effectiveDenyAllowSession &&
+        (this.orchestrator.hasMatchingApprovalGrant(sessionId, matchedRule, scopeKey) ||
+          (Boolean(approvalScopeKey) &&
+            baseToolRule !== matchedRule &&
+            !isNonCacheableHubRedline(baseToolRule) &&
+            this.orchestrator.hasMatchingApprovalGrant(sessionId, baseToolRule, scopeKey)) ||
+          Boolean(
+            resolvedImpliedByRules?.some((impliedRule) =>
+              this.orchestrator.hasMatchingApprovalGrant(sessionId, impliedRule, scopeKey),
+            ),
+          ));
+      const hasCachedGrant = !effectiveDenyAllowSession && (hasInMemoryGrant || hasPersistedGrant);
 
       if (!hasCachedGrant) {
         const safeSummary = redactSecrets(details.summary);

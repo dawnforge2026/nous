@@ -182,6 +182,7 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
           },
           coordinatorBotId: { type: ["string", "null"] },
           bindCurrentSession: { type: "boolean" },
+          bindCallerSession: { type: "boolean" },
           includeSubtree: { type: "boolean" },
         },
         required: ["title"],
@@ -216,7 +217,12 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
         assertNoSecrets(tag);
       }
 
-      const bindCurrentSession = args.bindCurrentSession !== false;
+      const bindCurrentSession =
+        typeof args.bindCurrentSession === "boolean"
+          ? args.bindCurrentSession
+          : typeof args.bindCallerSession === "boolean"
+            ? args.bindCallerSession
+            : true;
       const includeSubtree = args.includeSubtree !== false;
       if (bindCurrentSession && ctx.services.workstream.isReadOnlyOrNonOwnerSession(caller.id)) {
         throw new Error(
@@ -224,7 +230,10 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
         );
       }
 
-      const workstream = ctx.orchestrator.createWorkstream(parsed);
+      const workstream = ctx.orchestrator.createWorkstream(parsed, {
+        creatorSessionId: caller.id,
+        creatorBotId: caller.botId,
+      });
       let boundSessionIds: string[] = [];
       if (bindCurrentSession) {
         const bindRes = ctx.orchestrator.bindSessionToWorkstream(caller.id, workstream.id, {
@@ -285,9 +294,11 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
 
       // 1. Target Workstream authorization:
       // Allow ONLY when caller is the coordinator Bot, caller is already bound to `ws`,
-      // or `ws.coordinatorBotId === null` AND caller's active session tree is already bound to `ws`.
+      // caller is the L1+ creator session of `ws`, or `ws.coordinatorBotId === null`
+      // AND caller's active session tree is already bound to `ws`.
       const isCoordinator = Boolean(ws.coordinatorBotId && caller.botId === ws.coordinatorBotId);
       const isCallerBound = caller.workstreamId === ws.id;
+      const isCreator = ctx.services.workstream.isWorkstreamCreatorSession(ws, caller);
       const isSameActiveTreeInUnassignedWs =
         ws.coordinatorBotId === null &&
         target.rootSessionId === caller.rootSessionId &&
@@ -297,7 +308,7 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
             (s) =>
               s.rootSessionId === caller.rootSessionId && !s.archived && s.status !== "closed",
           );
-      if (!isCoordinator && !isCallerBound && !isSameActiveTreeInUnassignedWs) {
+      if (!isCoordinator && !isCallerBound && !isCreator && !isSameActiveTreeInUnassignedWs) {
         throw new Error(
           `FORBIDDEN_WORKSTREAM_ACCESS: Caller session "${caller.id}" is not authorized to bind sessions into workstream "${ws.title}" (${ws.id}).`,
         );

@@ -593,6 +593,7 @@ export interface WorkstreamServiceFacade {
     requestedWorkstreamId?: string,
   ): { callerSess: SessionRecord; ws: WorkstreamRecord; existingDoc: WorkstreamDoc | null };
   isReadOnlyOrNonOwnerSession(sessionId: string): boolean;
+  isWorkstreamCreatorSession(ws: WorkstreamRecord, caller: SessionRecord): boolean;
   isSessionSelfOrDescendant(ancestorId: string, target: SessionRecord): boolean;
   resolveAllowedRepoFilesRoots(
     node: NodeRecord,
@@ -739,6 +740,10 @@ export interface DecisionServiceFacade {
   validateOptionGrantBundles(
     options: ReadonlyArray<Pick<DecisionOptionInput, "label" | "grantBundle">>,
   ): void;
+  mintDecisionGrantBundle(
+    decision: DecisionRequestRecord,
+    opts?: { skipGrantBundle?: boolean; now?: number },
+  ): ApprovalGrantRecord[];
   answerDecisionWithGrantBundle(
     decisionId: string,
     input: {
