@@ -279,6 +279,7 @@ export type FederationPeerConfigInput = z.input<typeof FederationPeerConfigSchem
 
 export const KnowledgeConfigSchema = z.object({
   externalSkillDirs: z.array(z.string().min(1)).default([]),
+  includeDefaultExternalSkills: z.boolean().default(true),
   memory: MemoryConfigSchema.default(() => ({
     enabled: true,
     quotas: { ...DEFAULT_MEMORY_QUOTAS },
@@ -362,6 +363,7 @@ export const NousProfileConfigSchema = z.object({
   }),
   knowledge: KnowledgeConfigSchema.default(() => ({
     externalSkillDirs: [],
+    includeDefaultExternalSkills: true,
     memory: {
       enabled: true,
       quotas: { ...DEFAULT_MEMORY_QUOTAS },

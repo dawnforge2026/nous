@@ -84,6 +84,7 @@ import {
   BrowserNavigateParamsSchema,
   BrowserPauseLeaseParamsSchema,
   BrowserReleaseParamsSchema,
+  buildNousHubMcpServerName,
   isNousHubMcpServerName,
   isReservedMcpServerName,
   BrowserResumeLeaseParamsSchema,
@@ -200,6 +201,13 @@ import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { openFileExternally, readFilePreview } from "./file-preview.js";
 import { executeLocalHttpProxy } from "./http-proxy.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
+import {
+  DEFAULT_MCP_SCHEMA_GC_INTERVAL_MS,
+  DEFAULT_MCP_SCHEMA_GC_TTL_MS,
+  deriveProviderMcpSchemaDirs,
+  pruneStaleMcpSchemaDirs,
+  type PruneStaleMcpSchemaDirsResult,
+} from "./mcp-schema-gc.js";
 import { ThinkingTimer } from "./thinking-timer.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
@@ -297,6 +305,10 @@ export interface NodeAgentOptions {
   handoverTakeover?: boolean;
   /** Optional callback invoked after `stop()` finishes when a graceful handover drain completes. */
   onHandoverDrainComplete?: () => void | Promise<void>;
+  /** Periodic interval (ms) for best-effort GC of stale session-scoped `nous-hub_<hex>` MCP schema directories (default 1h; 0 disables periodic timer). */
+  mcpSchemaGcIntervalMs?: number;
+  /** TTL (ms) before an inactive session-scoped `nous-hub_<hex>` MCP schema directory is pruned (default 24h). */
+  mcpSchemaGcTtlMs?: number;
 }
 
 export const DEFAULT_PROVIDER_PROBE_TIMEOUT_MS = 30_000;
@@ -339,6 +351,7 @@ interface ActiveRunState {
   generation: number;
   abort: AbortController;
   lastEventSeq: number;
+  mcpServerNames: string[];
   completion?: Promise<unknown>;
 }
 
@@ -731,6 +744,9 @@ export class NodeAgent {
   private readonly offlineBufferTtlMs: number;
   private readonly maxPolicyRecoveriesPerTurn: number;
   private readonly onHandoverDrainComplete?: () => void | Promise<void>;
+  private readonly mcpSchemaGcIntervalMs: number;
+  private readonly mcpSchemaGcTtlMs: number;
+  private mcpSchemaGcTimer: NodeJS.Timeout | null = null;
   private pendingHandoverTakeover: boolean;
   private drainingForHandover = false;
   private handoverDrainCompleting = false;
@@ -795,6 +811,18 @@ export class NodeAgent {
         : 2;
     this.pendingHandoverTakeover = Boolean(opts.handoverTakeover);
     this.onHandoverDrainComplete = opts.onHandoverDrainComplete;
+    this.mcpSchemaGcIntervalMs =
+      typeof opts.mcpSchemaGcIntervalMs === "number" &&
+      Number.isFinite(opts.mcpSchemaGcIntervalMs) &&
+      opts.mcpSchemaGcIntervalMs >= 0
+        ? Math.trunc(opts.mcpSchemaGcIntervalMs)
+        : DEFAULT_MCP_SCHEMA_GC_INTERVAL_MS;
+    this.mcpSchemaGcTtlMs =
+      typeof opts.mcpSchemaGcTtlMs === "number" &&
+      Number.isFinite(opts.mcpSchemaGcTtlMs) &&
+      opts.mcpSchemaGcTtlMs >= 0
+        ? Math.trunc(opts.mcpSchemaGcTtlMs)
+        : DEFAULT_MCP_SCHEMA_GC_TTL_MS;
     this.cliVersionsOptions = opts.cliVersionsOptions;
     this.cliUpdateOptions = opts.cliUpdateOptions;
     this.providerQuotaOptions = opts.providerQuotaOptions;
@@ -1403,11 +1431,67 @@ export class NodeAgent {
     return emitted;
   }
 
+  public pruneStaleMcpSchemaDirs(opts?: {
+    ttlMs?: number;
+    nowMs?: number;
+    logger?: (message: string) => void;
+  }): PruneStaleMcpSchemaDirsResult {
+    const mcpDirs = deriveProviderMcpSchemaDirs(this.providerConfigs.values());
+    const activeServerNames = new Set<string>();
+    for (const run of this.activeRuns.values()) {
+      activeServerNames.add(buildNousHubMcpServerName(run.sessionId));
+      for (const name of run.mcpServerNames) {
+        if (name) activeServerNames.add(name);
+      }
+    }
+    for (const srv of this.staticMcpServers) {
+      if (srv.name) activeServerNames.add(srv.name);
+    }
+    return pruneStaleMcpSchemaDirs({
+      mcpDirs,
+      activeServerNames,
+      ttlMs: opts?.ttlMs ?? this.mcpSchemaGcTtlMs,
+      nowMs: opts?.nowMs,
+      logger: opts?.logger,
+    });
+  }
+
+  private runMcpSchemaGcSafe(): void {
+    try {
+      this.pruneStaleMcpSchemaDirs();
+    } catch {
+      // Best-effort GC must never disrupt startup, periodic ticks, or provider turns.
+    }
+  }
+
+  private startMcpSchemaGc(): void {
+    this.runMcpSchemaGcSafe();
+    if (this.mcpSchemaGcTimer) {
+      clearInterval(this.mcpSchemaGcTimer);
+      this.mcpSchemaGcTimer = null;
+    }
+    if (this.mcpSchemaGcIntervalMs > 0) {
+      this.mcpSchemaGcTimer = setInterval(() => {
+        if (this.stopped) return;
+        this.runMcpSchemaGcSafe();
+      }, this.mcpSchemaGcIntervalMs);
+      this.mcpSchemaGcTimer.unref?.();
+    }
+  }
+
+  private stopMcpSchemaGc(): void {
+    if (this.mcpSchemaGcTimer) {
+      clearInterval(this.mcpSchemaGcTimer);
+      this.mcpSchemaGcTimer = null;
+    }
+  }
+
   public async start(waitForConnectedMs = 10_000): Promise<void> {
     this.stopped = false;
     if (this.shutdownAbort.signal.aborted) {
       this.shutdownAbort = new AbortController();
     }
+    this.startMcpSchemaGc();
     this.browser.startIdleReaper();
     this.connectSocket();
     await this.waitUntilConnected(waitForConnectedMs);
@@ -1604,6 +1688,7 @@ export class NodeAgent {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
     }
     this.stopHeartbeatAndPing();
+    this.stopMcpSchemaGc();
     this.herdrStatusWatcher?.stop();
     this.unsubscribeInteractivePtyStatus();
     this.browser.stopIdleReaper();
@@ -2461,6 +2546,7 @@ export class NodeAgent {
             return;
           }
 
+          const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
           const abort = new AbortController();
           const runState: ActiveRunState = {
             runId: parsed.runId,
@@ -2469,6 +2555,7 @@ export class NodeAgent {
             generation: parsed.generation,
             abort,
             lastEventSeq: 0,
+            mcpServerNames: mergedMcpServers.map((s) => s.name),
           };
           this.activeRuns.set(parsed.runId, runState);
 
@@ -2483,7 +2570,6 @@ export class NodeAgent {
             permissionLevel: parsed.permissionLevel,
             acpPermissionPolicy: parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy,
           });
-          const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
           const thinkingTimer = new ThinkingTimer();
           const mutatingToolCallIds = new Set<string>();
           const policyRejections: PolicyRejectionRecord[] = [];

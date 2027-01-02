@@ -178,6 +178,7 @@ describe("@nous/protocol bounded state memory schemas", () => {
     legacyRaw.knowledge = { externalSkillDirs: ["/opt/ext-skills"] };
     const parsedLegacy = NousProfileConfigSchema.parse(legacyRaw);
     expect(parsedLegacy.knowledge.externalSkillDirs).toEqual(["/opt/ext-skills"]);
+    expect(parsedLegacy.knowledge.includeDefaultExternalSkills).toBe(true);
     expect(parsedLegacy.knowledge.memory.enabled).toBe(true);
     expect(parsedLegacy.knowledge.memory.quotas.global).toBe(30);
 
@@ -185,12 +186,14 @@ describe("@nous/protocol bounded state memory schemas", () => {
     const partialRaw = structuredClone(baseCfg) as Record<string, unknown>;
     partialRaw.knowledge = {
       externalSkillDirs: [],
+      includeDefaultExternalSkills: false,
       memory: {
         quotas: { global: 40 },
         consolidator: { enabled: true, model: "fast-model" },
       },
     };
     const parsedPartial = NousProfileConfigSchema.parse(partialRaw);
+    expect(parsedPartial.knowledge.includeDefaultExternalSkills).toBe(false);
     expect(parsedPartial.knowledge.memory.quotas).toEqual({
       global: 40,
       project: 30,

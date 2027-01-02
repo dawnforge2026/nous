@@ -720,6 +720,9 @@ export class HubServer {
     }
     this.knowledge = new KnowledgeRegistry(resolvedKnowledgeDir, {
       externalSkillDirs: opts.externalSkillDirs,
+      ...(opts.includeDefaultExternalSkills !== undefined
+        ? { includeDefaultExternalSkills: opts.includeDefaultExternalSkills }
+        : {}),
       ...(opts.memoryQuotas ? { memoryQuotas: opts.memoryQuotas } : {}),
       ...(opts.memoryEnabled !== undefined ? { memoryEnabled: opts.memoryEnabled } : {}),
     });
