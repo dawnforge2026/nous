@@ -1,5 +1,8 @@
+import AVFoundation
+import AVKit
 import ImageIO
 import NousCore
+import Observation
 import SwiftUI
 #if canImport(PDFKit)
 import PDFKit
@@ -204,6 +207,10 @@ struct FilePreviewDocumentScreen: View {
     @State private var svgSourceText: String? = nil
     @State private var svgShowSource = false
     @State private var svgBackdrop: SvgBackdropMode = .checkerboard
+
+    // Video & Audio dual-track playback state (Direct Range streaming + E2EE Relay 2 MiB chunked download)
+    @State private var mediaController = FileMediaPlaybackController()
+    @State private var isPreparingMediaShare = false
 
     private var readerFontScale: CGFloat {
         CGFloat(max(0.85, min(1.3, storedFontScale)))
@@ -417,6 +424,10 @@ struct FilePreviewDocumentScreen: View {
             #endif
         case .pdf:
             parts.append("PDF")
+        case .video:
+            parts.append(p.mediaFileExtension.uppercased())
+        case .audio:
+            parts.append(p.mediaFileExtension.uppercased())
         case .binary:
             parts.append(L10n.t("Binary", "二进制"))
         }
@@ -477,6 +488,7 @@ struct FilePreviewDocumentScreen: View {
     private var shouldShowFloatingBottomPill: Bool {
         guard !isLoading, loadError == nil, let p = preview else { return false }
         if p.kind == .binary { return false }
+        if p.kind == .video { return false }
         if p.kind == .image && !svgShowSource && isImageChromeHidden { return false }
         return true
     }
@@ -561,6 +573,23 @@ struct FilePreviewDocumentScreen: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if preview?.kind == .video && canShareCurrentFile {
+                    Button {
+                        Haptics.light()
+                        prepareShare()
+                    } label: {
+                        if isPreparingMediaShare {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.subheadline.weight(.medium))
+                        }
+                    }
+                    .disabled(isPreparingMediaShare)
+                    .accessibilityLabel(L10n.t("Share Video", "分享视频"))
+                    .accessibilityIdentifier("file-preview-share-button")
+                }
                 moreToolbarMenu
             }
         }
@@ -600,6 +629,7 @@ struct FilePreviewDocumentScreen: View {
             }
         }
         .onDisappear {
+            mediaController.teardown()
             cleanupAllShareTempDirs()
         }
         .task(id: "\(resolvedPath)|\(reloadToken)") {
@@ -927,6 +957,39 @@ struct FilePreviewDocumentScreen: View {
                         prepareShare()
                     }
                 }
+            } else if let p = preview, p.kind == .audio {
+                Text(p.mediaFileExtension.uppercased())
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(NousTheme.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.accentSoft, in: Capsule())
+
+                if p.size > 0 {
+                    Text(Self.formattedBytes(p.size))
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .padding(.horizontal, 4)
+                }
+
+                if canShareCurrentFile {
+                    pillDivider
+                    if isPreparingMediaShare {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 36, height: 32)
+                    } else {
+                        pillIconButton(
+                            icon: "square.and.arrow.up",
+                            label: L10n.t("Share", "分享"),
+                            isActive: false,
+                            identifier: "file-preview-share-button"
+                        ) {
+                            Haptics.light()
+                            prepareShare()
+                        }
+                    }
+                }
             }
         }
         .padding(.horizontal, 8)
@@ -1247,7 +1310,8 @@ struct FilePreviewDocumentScreen: View {
         } else if let error = loadError {
             friendlyErrorCard(error: error)
         } else if let p = preview {
-            if p.tooLarge && (p.content == nil || p.content?.isEmpty == true) && p.kind != .image && p.kind != .pdf {
+            let isStreamableMedia = (p.kind == .video || p.kind == .audio) && p.streamable
+            if p.tooLarge && (p.content == nil || p.content?.isEmpty == true) && p.kind != .image && p.kind != .pdf && !isStreamableMedia {
                 friendlyErrorCard(
                     error: FilePreviewError(
                         code: .fileTooLarge,
@@ -1272,6 +1336,10 @@ struct FilePreviewDocumentScreen: View {
                     imageReaderView(preview: p)
                 case .pdf:
                     pdfReaderView(preview: p)
+                case .video:
+                    videoReaderView(preview: p)
+                case .audio:
+                    audioReaderView(preview: p)
                 case .binary:
                     binaryUnsupportedCard(preview: p)
                 }
@@ -1628,6 +1696,329 @@ struct FilePreviewDocumentScreen: View {
         .accessibilityIdentifier("file-preview-pdf-reader")
     }
 
+    // MARK: - 4b. Native Video Reader (Direct Range Streaming + E2EE Relay Chunked Fallback)
+
+    private func videoReaderView(preview: FilePreviewResponse) -> some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let player = mediaController.player {
+                VideoPlayer(player: player)
+                    .ignoresSafeArea(edges: .bottom)
+                    .accessibilityIdentifier("file-preview-video-player")
+            } else if mediaController.isLoading {
+                VStack(spacing: 14) {
+                    if let progress = mediaController.downloadProgress {
+                        ProgressView(value: progress, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .tint(.white)
+                            .frame(maxWidth: 240)
+                        Text("\(Int(round(progress * 100)))%")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white)
+                        if preview.size > 0 {
+                            let downloadedBytes = Int(Double(preview.size) * progress)
+                            Text("\(Self.formattedBytes(downloadedBytes)) / \(Self.formattedBytes(preview.size))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+                    } else {
+                        ProgressView()
+                            .tint(.white)
+                            .controlSize(.large)
+                    }
+                    if !mediaController.statusMessage.isEmpty {
+                        Text(mediaController.statusMessage)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .multilineTextAlignment(.center)
+                    }
+                    if mediaController.downloadProgress == nil && preview.size > 0 {
+                        Text(Self.formattedBytes(preview.size))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                }
+                .padding(24)
+            } else {
+                VStack(spacing: 14) {
+                    Image(systemName: "video.slash.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(.white.opacity(0.75))
+                    Text(L10n.t("Unable to play video", "无法播放视频"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text(mediaController.errorMessage ?? L10n.t("Playback failed.", "播放失败。"))
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.74))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    HStack(spacing: 12) {
+                        Button {
+                            Haptics.light()
+                            Task {
+                                guard let store else { return }
+                                await mediaController.loadMedia(preview: preview, target: target, store: store)
+                            }
+                        } label: {
+                            Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9)
+                                .background(Color.white.opacity(0.18), in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("file-preview-media-retry-button")
+
+                        if canShareCurrentFile {
+                            Button {
+                                Haptics.light()
+                                prepareShare()
+                            } label: {
+                                Label(L10n.t("Share", "分享"), systemImage: "square.and.arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+                                    .background(NousTheme.accent.opacity(0.85), in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isPreparingMediaShare)
+                        }
+                    }
+                }
+                .padding(24)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("file-preview-video-reader")
+    }
+
+    // MARK: - 4c. Native Audio Reader (Direct Range Streaming + E2EE Relay Chunked Fallback)
+
+    private func audioReaderView(preview: FilePreviewResponse) -> some View {
+        let scrubBinding = Binding<Double>(
+            get: { mediaController.currentTimeSeconds },
+            set: { newValue in
+                mediaController.currentTimeSeconds = newValue
+            }
+        )
+
+        return ScrollView {
+            VStack(spacing: 18) {
+                VStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(NousTheme.accentSoft)
+                            .frame(width: 76, height: 76)
+                        Image(systemName: mediaController.isPlaying ? "waveform" : "music.note")
+                            .font(.system(size: 32, weight: .semibold))
+                            .foregroundStyle(NousTheme.accent)
+                    }
+
+                    Text(preview.name)
+                        .font(.headline)
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+
+                    HStack(spacing: 8) {
+                        Text(preview.mediaFileExtension.uppercased())
+                            .font(.caption2.monospaced().weight(.bold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(NousTheme.accentSoft, in: Capsule())
+
+                        if preview.size > 0 {
+                            Text(Self.formattedBytes(preview.size))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(NousTheme.surfaceElevated, in: Capsule())
+                        }
+                    }
+                }
+
+                if mediaController.player != nil {
+                    VStack(spacing: 6) {
+                        Slider(
+                            value: scrubBinding,
+                            in: 0...max(mediaController.durationSeconds, 1.0),
+                            onEditingChanged: { editing in
+                                mediaController.isScrubbing = editing
+                                if !editing {
+                                    mediaController.seek(to: mediaController.currentTimeSeconds)
+                                }
+                            }
+                        )
+                        .tint(NousTheme.accent)
+                        .disabled(mediaController.durationSeconds <= 0)
+                        .accessibilityIdentifier("file-preview-audio-scrubber")
+
+                        HStack {
+                            Text(Self.formatMediaTime(mediaController.currentTimeSeconds))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .accessibilityIdentifier("file-preview-audio-current-time")
+                            Spacer()
+                            Text(
+                                mediaController.durationSeconds > 0
+                                    ? Self.formatMediaTime(mediaController.durationSeconds)
+                                    : "--:--"
+                            )
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .accessibilityIdentifier("file-preview-audio-duration")
+                        }
+                    }
+
+                    HStack(spacing: 14) {
+                        Button {
+                            Haptics.selection()
+                            mediaController.cyclePlaybackRate()
+                        } label: {
+                            Text(mediaController.formattedPlaybackRate)
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(NousTheme.accent)
+                                .frame(minWidth: 46, minHeight: 32)
+                                .padding(.horizontal, 6)
+                                .background(NousTheme.accentSoft, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.t("Playback speed \(mediaController.formattedPlaybackRate)", "播放倍速 \(mediaController.formattedPlaybackRate)"))
+                        .accessibilityIdentifier("file-preview-audio-rate-button")
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            Haptics.light()
+                            mediaController.skip(by: -15)
+                        } label: {
+                            Image(systemName: "gobackward.15")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .frame(width: 44, height: 44)
+                                .background(NousTheme.surfaceElevated, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.t("Back 15 seconds", "后退 15 秒"))
+                        .accessibilityIdentifier("file-preview-audio-skip-back")
+
+                        Button {
+                            Haptics.light()
+                            mediaController.togglePlayPause()
+                        } label: {
+                            Image(systemName: mediaController.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.title2.weight(.bold))
+                                .foregroundStyle(NousTheme.primaryButtonFg)
+                                .offset(x: mediaController.isPlaying ? 0 : 1.5)
+                                .frame(width: 58, height: 58)
+                                .background(NousTheme.primaryButtonBg, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(mediaController.isPlaying ? L10n.t("Pause", "暂停") : L10n.t("Play", "播放"))
+                        .accessibilityIdentifier("file-preview-audio-play-pause")
+
+                        Button {
+                            Haptics.light()
+                            mediaController.skip(by: 15)
+                        } label: {
+                            Image(systemName: "goforward.15")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .frame(width: 44, height: 44)
+                                .background(NousTheme.surfaceElevated, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.t("Forward 15 seconds", "前进 15 秒"))
+                        .accessibilityIdentifier("file-preview-audio-skip-forward")
+
+                        Spacer(minLength: 4)
+
+                        Color.clear
+                            .frame(width: 52, height: 32)
+                    }
+                    .padding(.top, 4)
+                } else if mediaController.isLoading {
+                    VStack(spacing: 10) {
+                        if let progress = mediaController.downloadProgress {
+                            ProgressView(value: progress, total: 1.0)
+                                .progressViewStyle(.linear)
+                                .tint(NousTheme.accent)
+                            HStack {
+                                Text("\(Int(round(progress * 100)))%")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                Spacer()
+                                if preview.size > 0 {
+                                    let downloadedBytes = Int(Double(preview.size) * progress)
+                                    Text("\(Self.formattedBytes(downloadedBytes)) / \(Self.formattedBytes(preview.size))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(NousTheme.inkSecondary)
+                                }
+                            }
+                        } else {
+                            ProgressView()
+                        }
+                        if !mediaController.statusMessage.isEmpty {
+                            Text(mediaController.statusMessage)
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .padding(.top, 4)
+                } else {
+                    VStack(spacing: 12) {
+                        Text(mediaController.errorMessage ?? L10n.t("Unable to play audio", "无法播放音频"))
+                            .font(.subheadline)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .multilineTextAlignment(.center)
+
+                        Button {
+                            Haptics.light()
+                            Task {
+                                guard let store else { return }
+                                await mediaController.loadMedia(preview: preview, target: target, store: store)
+                            }
+                        } label: {
+                            Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NousTheme.primaryButtonFg)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9)
+                                .background(NousTheme.primaryButtonBg, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("file-preview-media-retry-button")
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: 440)
+            .calmCard()
+            .padding(.horizontal, 20)
+            .padding(.top, 32)
+            .padding(.bottom, 96)
+            .frame(maxWidth: .infinity)
+        }
+        .background(NousTheme.surface)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("file-preview-audio-reader")
+    }
+
     // MARK: - 5. Binary / Empty / Loading / Error States
 
     private var loadingSkeletonView: some View {
@@ -1836,6 +2227,8 @@ struct FilePreviewDocumentScreen: View {
     // MARK: - Networking & Actions
 
     private func loadPreview() async {
+        mediaController.teardown()
+        isPreparingMediaShare = false
         isLoading = true
         loadError = nil
         hasLoadedBinaryPayload = false
@@ -1882,6 +2275,8 @@ struct FilePreviewDocumentScreen: View {
             self.isLoading = false
             if fetched.kind == .image || fetched.kind == .pdf {
                 await loadRawBinary(for: fetched, bypassCache: reloadToken > 0)
+            } else if (fetched.kind == .video || fetched.kind == .audio) && (fetched.streamable || !fetched.tooLarge) {
+                await mediaController.loadMedia(preview: fetched, target: target, store: store)
             }
         } catch let err as FilePreviewError {
             self.loadError = err
@@ -2014,6 +2409,9 @@ struct FilePreviewDocumentScreen: View {
         if isSvgPreview, let svgText = svgSourceText, !svgText.isEmpty { return true }
         if let content = preview?.content, !content.isEmpty { return true }
         if hasLoadedBinaryPayload { return true }
+        if let p = preview, (p.kind == .video || p.kind == .audio) {
+            return mediaController.tempFileURL != nil || mediaController.player != nil || p.streamable
+        }
         return false
     }
 
@@ -2024,6 +2422,72 @@ struct FilePreviewDocumentScreen: View {
         let finalName = safeName.isEmpty ? "document.txt" : safeName
         let isMemoryOnly = (store?.activeHub?.storagePolicy == .memoryOnly)
         let mime = preview?.mimeType
+
+        if let p = preview, (p.kind == .video || p.kind == .audio) {
+            guard !isPreparingMediaShare else { return }
+            if let existingURL = mediaController.tempFileURL,
+               FileManager.default.fileExists(atPath: existingURL.path) {
+                #if canImport(UIKit)
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    mimeType: p.mimeType,
+                    tempFileURL: existingURL,
+                    tempDirURL: nil,
+                    fallbackText: nil,
+                    fallbackData: nil,
+                    fallbackImage: nil
+                )
+                #else
+                shareItem = ShareableFileItem(
+                    subject: finalName,
+                    mimeType: p.mimeType,
+                    tempFileURL: existingURL,
+                    tempDirURL: nil,
+                    fallbackText: nil,
+                    fallbackData: nil
+                )
+                #endif
+                return
+            }
+            guard let store else { return }
+            isPreparingMediaShare = true
+            let controller = mediaController
+            let currentTarget = target
+            Task { @MainActor in
+                defer { isPreparingMediaShare = false }
+                do {
+                    let downloadedURL = try await store.downloadFilePreviewToTempURL(
+                        target: currentTarget,
+                        preview: p,
+                        directory: FileMediaPlaybackController.playbackTempDirectory()
+                    )
+                    guard controller.registerDownloadedTempFile(downloadedURL) else { return }
+                    #if canImport(UIKit)
+                    shareItem = ShareableFileItem(
+                        subject: finalName,
+                        mimeType: p.mimeType,
+                        tempFileURL: downloadedURL,
+                        tempDirURL: nil,
+                        fallbackText: nil,
+                        fallbackData: nil,
+                        fallbackImage: nil
+                    )
+                    #else
+                    shareItem = ShareableFileItem(
+                        subject: finalName,
+                        mimeType: p.mimeType,
+                        tempFileURL: downloadedURL,
+                        tempDirURL: nil,
+                        fallbackText: nil,
+                        fallbackData: nil
+                    )
+                    #endif
+                } catch {
+                    Haptics.error()
+                }
+            }
+            return
+        }
 
         if let content = (isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content),
            preview?.kind != .image || isSvgPreview {
@@ -2182,6 +2646,18 @@ struct FilePreviewDocumentScreen: View {
         return "\(bytes) B"
     }
 
+    private static func formatMediaTime(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds > 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
+        return String(format: "%d:%02d", mins, secs)
+    }
+
     private static func blockPlainText(_ block: MarkdownBlock) -> String {
         switch block.kind {
         case .heading(_, let text), .paragraph(let text), .blockquote(let text):
@@ -2273,6 +2749,346 @@ struct FilePreviewDocumentScreen: View {
                 L10n.t("Unable to Preview File", "无法预览文件"),
                 error.message
             )
+        }
+    }
+}
+
+// MARK: - Dual-Track Media Playback Controller (Direct Range Streaming + E2EE Relay 2 MiB Chunked Fallback)
+
+@MainActor
+@Observable
+private final class FileMediaPlaybackController {
+    var player: AVPlayer? = nil
+    var isLoading = false
+    var statusMessage: String = ""
+    var downloadProgress: Double? = nil
+    var errorMessage: String? = nil
+    var tempFileURL: URL? = nil
+
+    var isPlaying = false
+    var currentTimeSeconds: Double = 0
+    var durationSeconds: Double = 0
+    var isScrubbing = false
+    var playbackRate: Float = 1.0
+
+    @ObservationIgnored private var timeObserver: Any? = nil
+    @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol? = nil
+    @ObservationIgnored private var loadGeneration: Int = 0
+    @ObservationIgnored private var isTornDown: Bool = false
+
+    static let supportedPlaybackRates: [Float] = [1.0, 1.25, 1.5, 2.0]
+
+    deinit {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+    }
+
+    var formattedPlaybackRate: String {
+        if abs(playbackRate - 1.0) < 0.01 { return "1x" }
+        if abs(playbackRate - 1.25) < 0.01 { return "1.25x" }
+        if abs(playbackRate - 1.5) < 0.01 { return "1.5x" }
+        if abs(playbackRate - 2.0) < 0.01 { return "2x" }
+        return String(format: "%.2gx", playbackRate)
+    }
+
+    static func playbackTempDirectory() -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nous-file-media-playback", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @discardableResult
+    func registerDownloadedTempFile(_ url: URL) -> Bool {
+        if isTornDown {
+            cleanupTempFile(url)
+            return false
+        }
+        if let previous = tempFileURL, previous != url {
+            cleanupTempFile(previous)
+        }
+        tempFileURL = url
+        return true
+    }
+
+    func cleanupTempFile(_ url: URL) {
+        let root = Self.playbackTempDirectory().standardizedFileURL.path
+        guard url.standardizedFileURL.path.hasPrefix(root) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func teardown() {
+        loadGeneration &+= 1
+        isTornDown = true
+        if let player {
+            player.pause()
+            if let timeObserver {
+                player.removeTimeObserver(timeObserver)
+                self.timeObserver = nil
+            }
+        } else {
+            self.timeObserver = nil
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        player = nil
+        isPlaying = false
+        currentTimeSeconds = 0
+        durationSeconds = 0
+        isScrubbing = false
+        playbackRate = 1.0
+        downloadProgress = nil
+        errorMessage = nil
+        statusMessage = ""
+        isLoading = false
+        if let url = tempFileURL {
+            cleanupTempFile(url)
+            tempFileURL = nil
+        }
+    }
+
+    func loadMedia(
+        preview: FilePreviewResponse,
+        target: FilePreviewTarget,
+        store: MultiHubStore
+    ) async {
+        teardown()
+        isTornDown = false
+        let generation = loadGeneration
+        isLoading = true
+        errorMessage = nil
+        downloadProgress = nil
+
+        let isAudio = (preview.kind == .audio)
+        let isRelay = (store.connectionStatus.badge == .e2eeRelay)
+
+        // Track 1: Direct LAN/VPN fast path via short-lived mediaToken URL + AVURLAsset byte-range streaming.
+        if !isRelay && preview.streamable {
+            statusMessage = isAudio
+                ? L10n.t("Loading audio stream…", "正在加载音频流…")
+                : L10n.t("Loading video stream…", "正在加载视频流…")
+
+            var playableAsset = await loadDirectPlayableAsset(for: preview, store: store)
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            if playableAsset == nil {
+                // Refresh preview metadata once to mint a fresh mediaToken before falling back.
+                if let refreshed = try? await store.fetchFilePreview(target: target, path: preview.path),
+                   !Task.isCancelled, loadGeneration == generation {
+                    playableAsset = await loadDirectPlayableAsset(for: refreshed, store: store)
+                }
+            }
+
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            if let remoteAsset = playableAsset {
+                let loadedDuration = (try? await remoteAsset.load(.duration))?.seconds ?? 0
+                guard !Task.isCancelled, loadGeneration == generation else { return }
+                attachPlayer(asset: remoteAsset, knownDuration: loadedDuration, autoPlay: true)
+                return
+            }
+        }
+
+        guard !Task.isCancelled, loadGeneration == generation else { return }
+
+        // Track 2: E2EE Relay (or Direct fallback) — 2 MiB Range-chunked download into scoped temp file.
+        statusMessage = isRelay
+            ? (isAudio
+                ? L10n.t("Downloading audio over E2EE Relay…", "正在通过加密中继下载音频…")
+                : L10n.t("Downloading video over E2EE Relay…", "正在通过加密中继下载视频…"))
+            : (isAudio
+                ? L10n.t("Downloading audio…", "正在下载音频…")
+                : L10n.t("Downloading video…", "正在下载视频…"))
+        downloadProgress = 0.0
+
+        do {
+            let progressCallback = Self.makeProgressCallback(controller: self, generation: generation)
+            let fileURL = try await store.downloadFilePreviewToTempURL(
+                target: target,
+                preview: preview,
+                directory: Self.playbackTempDirectory(),
+                onProgress: progressCallback
+            )
+            guard !Task.isCancelled, loadGeneration == generation else {
+                cleanupTempFile(fileURL)
+                return
+            }
+            guard registerDownloadedTempFile(fileURL) else { return }
+
+            let localAsset = AVURLAsset(url: fileURL)
+            let isPlayable = (try? await localAsset.load(.isPlayable)) ?? true
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            guard isPlayable else {
+                isLoading = false
+                downloadProgress = nil
+                errorMessage = L10n.t(
+                    "This media format (\(preview.mediaFileExtension.uppercased())) cannot be played natively on iOS. You can share or open it in another app.",
+                    "iOS 原生播放器暂不支持此媒体格式（\(preview.mediaFileExtension.uppercased())），你可以分享或使用其他应用打开。"
+                )
+                return
+            }
+            let loadedDuration = (try? await localAsset.load(.duration))?.seconds ?? 0
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            attachPlayer(asset: localAsset, knownDuration: loadedDuration, autoPlay: true)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard loadGeneration == generation else { return }
+            isLoading = false
+            downloadProgress = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadDirectPlayableAsset(
+        for candidate: FilePreviewResponse,
+        store: MultiHubStore
+    ) async -> AVURLAsset? {
+        guard let directURL = await store.resolveDirectFileStreamUrl(for: candidate) else {
+            return nil
+        }
+        if Task.isCancelled { return nil }
+        let remoteAsset = AVURLAsset(url: directURL)
+        if let playable = try? await remoteAsset.load(.isPlayable), playable {
+            return remoteAsset
+        }
+        return nil
+    }
+
+    private func attachPlayer(asset: AVURLAsset, knownDuration: Double, autoPlay: Bool) {
+        #if os(iOS)
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(.playback, mode: .default)
+        try? audioSession.setActive(true)
+        #endif
+
+        let item = AVPlayerItem(asset: asset)
+        let avPlayer = AVPlayer(playerItem: item)
+        self.player = avPlayer
+        self.currentTimeSeconds = 0
+        self.durationSeconds = (knownDuration.isFinite && knownDuration > 0) ? knownDuration : 0
+        self.playbackRate = 1.0
+
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        self.timeObserver = Self.addPeriodicTimeObserver(
+            to: avPlayer,
+            interval: interval,
+            controller: self
+        )
+
+        self.endObserver = Self.addPlaybackEndedObserver(
+            for: item,
+            controller: self
+        )
+
+        self.isLoading = false
+        self.downloadProgress = nil
+        if autoPlay {
+            avPlayer.playImmediately(atRate: playbackRate)
+            self.isPlaying = true
+        } else {
+            self.isPlaying = false
+        }
+    }
+
+    private func handlePeriodicTimeUpdate(_ seconds: Double) {
+        guard let player else { return }
+        if !isScrubbing, seconds.isFinite, seconds >= 0 {
+            currentTimeSeconds = seconds
+        }
+        if let itemDuration = player.currentItem?.duration.seconds,
+           itemDuration.isFinite, itemDuration > 0 {
+            durationSeconds = itemDuration
+        }
+        isPlaying = (player.timeControlStatus == .playing || player.rate > 0)
+    }
+
+    private func handlePlaybackEnded() {
+        isPlaying = false
+        if durationSeconds > 0 {
+            currentTimeSeconds = durationSeconds
+        }
+    }
+
+    private nonisolated static func makeProgressCallback(
+        controller: FileMediaPlaybackController,
+        generation: Int
+    ) -> @Sendable (Double) -> Void {
+        return { [weak controller] progress in
+            Task { @MainActor [weak controller] in
+                guard let controller, controller.loadGeneration == generation else { return }
+                controller.downloadProgress = progress
+            }
+        }
+    }
+
+    private nonisolated static func addPeriodicTimeObserver(
+        to player: AVPlayer,
+        interval: CMTime,
+        controller: FileMediaPlaybackController
+    ) -> Any {
+        player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak controller] time in
+            let seconds = time.seconds
+            Task { @MainActor [weak controller] in
+                controller?.handlePeriodicTimeUpdate(seconds)
+            }
+        }
+    }
+
+    private nonisolated static func addPlaybackEndedObserver(
+        for item: AVPlayerItem,
+        controller: FileMediaPlaybackController
+    ) -> NSObjectProtocol {
+        NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification,
+            object: item,
+            queue: .main
+        ) { [weak controller] _ in
+            Task { @MainActor [weak controller] in
+                controller?.handlePlaybackEnded()
+            }
+        }
+    }
+
+    func togglePlayPause() {
+        guard let player else { return }
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            if durationSeconds > 0, currentTimeSeconds >= durationSeconds - 0.15 {
+                player.seek(to: .zero)
+                currentTimeSeconds = 0
+            }
+            player.playImmediately(atRate: playbackRate)
+            isPlaying = true
+        }
+    }
+
+    func skip(by deltaSeconds: Double) {
+        let maxDuration = durationSeconds > 0 ? durationSeconds : max(currentTimeSeconds + deltaSeconds, 0)
+        let targetSeconds = min(max(0, currentTimeSeconds + deltaSeconds), maxDuration)
+        seek(to: targetSeconds)
+    }
+
+    func seek(to seconds: Double) {
+        guard let player else { return }
+        let clamped = max(0, durationSeconds > 0 ? min(seconds, durationSeconds) : seconds)
+        currentTimeSeconds = clamped
+        let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func cyclePlaybackRate() {
+        let rates = Self.supportedPlaybackRates
+        if let idx = rates.firstIndex(where: { abs($0 - playbackRate) < 0.01 }) {
+            playbackRate = rates[(idx + 1) % rates.count]
+        } else {
+            playbackRate = 1.0
+        }
+        if isPlaying, let player {
+            player.rate = playbackRate
         }
     }
 }

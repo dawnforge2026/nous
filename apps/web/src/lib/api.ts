@@ -3690,7 +3690,14 @@ export async function fetchRepoFile(
 // Wave B1: Universal Node-Wide / Session-Scoped File Preview & External Open
 // ============================================================================
 
-export type FilePreviewKind = "markdown" | "text" | "image" | "pdf" | "binary";
+export type FilePreviewKind =
+  | "markdown"
+  | "text"
+  | "image"
+  | "pdf"
+  | "video"
+  | "audio"
+  | "binary";
 
 export interface FilePreviewResponse {
   nodeId?: string;
@@ -3708,6 +3715,37 @@ export interface FilePreviewResponse {
   lineCount?: number;
   content?: string;
   rawUrl?: string;
+  streamable?: boolean;
+  streamUrl?: string;
+}
+
+/**
+ * Resolves a relative or absolute file preview media URL against `hubUrl`.
+ * Optionally appends `#t=0.001` for `<video>` elements when no hash fragment exists
+ * so WKWebView / Safari / Chromium paint the actual first video frame instead of black.
+ */
+export function buildFilePreviewMediaUrl(
+  hubUrl: string,
+  mediaUrl?: string | null,
+  opts?: { appendVideoPosterFragment?: boolean },
+): string | null {
+  const trimmed = mediaUrl?.trim();
+  if (!trimmed) return null;
+  let resolved: string;
+  if (/^(?:https?:|blob:|data:)/i.test(trimmed)) {
+    resolved = trimmed;
+  } else {
+    const base = hubUrl.trim().replace(/\/+$/, "");
+    if (trimmed.startsWith("/")) {
+      resolved = base ? `${base}${trimmed}` : trimmed;
+    } else {
+      resolved = base ? `${base}/${trimmed}` : trimmed;
+    }
+  }
+  if (opts?.appendVideoPosterFragment && !resolved.includes("#")) {
+    return `${resolved}#t=0.001`;
+  }
+  return resolved;
 }
 
 export interface FileOpenExternalResult {

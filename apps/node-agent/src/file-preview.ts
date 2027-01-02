@@ -17,9 +17,18 @@ import { assertPathWithinAllowedRoots, resolveCanonicalPath } from "./allowed-ro
 
 export const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_RAW_PREVIEW_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_MEDIA_STREAM_BYTES = 512 * 1024 * 1024; // 512 MiB
+export const MAX_FILE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB (Base64 ~2.67 MiB << 16 MiB nodeWss limit)
 const BINARY_PROBE_BYTES = 8 * 1024; // 8 KiB
 
-export type FilePreviewKind = "markdown" | "text" | "image" | "pdf" | "binary";
+export type FilePreviewKind =
+  | "markdown"
+  | "text"
+  | "image"
+  | "pdf"
+  | "video"
+  | "audio"
+  | "binary";
 export type FilePreviewMode = "preview" | "raw";
 export type FileExternalApp = "vscode" | "default";
 
@@ -29,7 +38,8 @@ export type FilePreviewErrorCode =
   | "FILE_NOT_FOUND"
   | "FILE_TOO_LARGE"
   | "NOT_A_FILE"
-  | "INVALID_PATH";
+  | "INVALID_PATH"
+  | "INVALID_RANGE";
 
 export class FilePreviewError extends Error {
   constructor(
@@ -63,9 +73,32 @@ export interface FilePreviewResult {
   truncated: boolean;
   tooLarge: boolean;
   maxBytes: number;
+  streamable?: boolean;
   lineCount?: number;
   content?: string;
   rawBase64?: string;
+}
+
+export interface FileChunkReadParams {
+  path: string;
+  cwd?: string;
+  allowedBaseRoots?: string[];
+  offset: number;
+  length: number;
+}
+
+export interface FileChunkReadResult {
+  /** Canonical realpath of the file on the node. */
+  path: string;
+  name: string;
+  ext: string;
+  kind: FilePreviewKind;
+  mimeType: string;
+  size: number;
+  mtimeMs: number;
+  offset: number;
+  length: number;
+  chunkBase64: string;
 }
 
 export interface FileOpenExternalParams {
@@ -113,6 +146,24 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".bmp": "image/bmp",
   ".ico": "image/x-icon",
   ".avif": "image/avif",
+};
+
+const VIDEO_MIME_BY_EXT: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+};
+
+const AUDIO_MIME_BY_EXT: Record<string, string> = {
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
 };
 
 const TEXT_MIME_BY_EXT: Record<string, string> = {
@@ -227,20 +278,68 @@ function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
 }
 
 function readBoundedBytes(realPath: string, byteCount: number): Buffer {
+  return readBoundedChunkAtOffset(realPath, 0, byteCount);
+}
+
+function readBoundedChunkAtOffset(realPath: string, offset: number, byteCount: number): Buffer {
   if (byteCount <= 0) return Buffer.alloc(0);
   const fd = openSync(realPath, "r");
   try {
     const buf = Buffer.allocUnsafe(byteCount);
-    let offset = 0;
-    while (offset < byteCount) {
-      const read = readSync(fd, buf, offset, byteCount - offset, offset);
+    let totalRead = 0;
+    while (totalRead < byteCount) {
+      const read = readSync(fd, buf, totalRead, byteCount - totalRead, offset + totalRead);
       if (read <= 0) break;
-      offset += read;
+      totalRead += read;
     }
-    return offset === byteCount ? buf : buf.subarray(0, offset);
+    return totalRead === byteCount ? buf : buf.subarray(0, totalRead);
   } finally {
     closeSync(fd);
   }
+}
+
+export function parseFileChunkReadParams(raw: unknown): FileChunkReadParams {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new FilePreviewError("INVALID_PATH", "Invalid fs.read_chunk params: expected an object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.path !== "string" || !obj.path.trim()) {
+    throw new FilePreviewError("INVALID_PATH", "path must be a non-empty string");
+  }
+  const cwd =
+    typeof obj.cwd === "string" && obj.cwd.trim() ? obj.cwd.trim() : undefined;
+  let allowedBaseRoots: string[] | undefined;
+  if (obj.allowedBaseRoots !== undefined) {
+    if (
+      !Array.isArray(obj.allowedBaseRoots) ||
+      obj.allowedBaseRoots.some((item) => typeof item !== "string")
+    ) {
+      throw new FilePreviewError("INVALID_PATH", "allowedBaseRoots must be an array of strings");
+    }
+    allowedBaseRoots = obj.allowedBaseRoots.map((s) => s.trim()).filter(Boolean);
+  }
+  if (
+    typeof obj.offset !== "number" ||
+    !Number.isSafeInteger(obj.offset) ||
+    obj.offset < 0
+  ) {
+    throw new FilePreviewError("INVALID_RANGE", "offset must be a non-negative safe integer");
+  }
+  if (
+    typeof obj.length !== "number" ||
+    !Number.isSafeInteger(obj.length) ||
+    obj.length < 0
+  ) {
+    throw new FilePreviewError("INVALID_RANGE", "length must be a non-negative safe integer");
+  }
+  const clampedLength = Math.min(obj.length, MAX_FILE_CHUNK_BYTES);
+  return {
+    path: obj.path.trim(),
+    ...(cwd ? { cwd } : {}),
+    ...(allowedBaseRoots !== undefined ? { allowedBaseRoots } : {}),
+    offset: obj.offset,
+    length: clampedLength,
+  };
 }
 
 export function parseFilePreviewReadParams(raw: unknown): FilePreviewReadParams {
@@ -584,6 +683,14 @@ export function detectFilePreviewKind(
   if (ext === ".pdf") {
     return { kind: "pdf", mimeType: "application/pdf" };
   }
+  const videoMime = VIDEO_MIME_BY_EXT[ext];
+  if (videoMime) {
+    return { kind: "video", mimeType: videoMime };
+  }
+  const audioMime = AUDIO_MIME_BY_EXT[ext];
+  if (audioMime) {
+    return { kind: "audio", mimeType: audioMime };
+  }
 
   const probeLen = Math.min(probeBuf.length, BINARY_PROBE_BYTES);
   for (let i = 0; i < probeLen; i += 1) {
@@ -667,6 +774,23 @@ export function readFilePreview(
     };
   }
 
+  if (detected.kind === "video" || detected.kind === "audio") {
+    const tooLarge = size > MAX_MEDIA_STREAM_BYTES;
+    return {
+      path: realPath,
+      name,
+      ext,
+      kind: detected.kind,
+      mimeType: detected.mimeType,
+      size,
+      mtimeMs,
+      truncated: false,
+      tooLarge,
+      maxBytes: MAX_MEDIA_STREAM_BYTES,
+      streamable: !tooLarge,
+    };
+  }
+
   if (detected.kind === "image" || detected.kind === "pdf" || detected.kind === "binary") {
     return {
       path: realPath,
@@ -703,6 +827,72 @@ export function readFilePreview(
     maxBytes: maxTextBytes,
     lineCount,
     content,
+  };
+}
+
+/**
+ * Safely reads a single bounded byte chunk at `offset` (hard-capped at `MAX_FILE_CHUNK_BYTES`)
+ * using `openSync` + `readSync` without loading the entire file into memory.
+ * Strictly enforces `resolveSafePreviewTarget` (`allowedRoots`, `realpathSync`, `.git`,
+ * and sensitive file denylists) on every invocation.
+ */
+export function readFileChunk(
+  rawParams: FileChunkReadParams | unknown,
+  opts: Pick<
+    FilePreviewRuntimeOptions,
+    "allowedRoots" | "browserProfilesDir" | "profileRootDir" | "homeDir" | "platform"
+  >,
+): FileChunkReadResult {
+  const params = parseFileChunkReadParams(rawParams);
+  const { realPath, size, mtimeMs } = resolveSafePreviewTarget(
+    params.path,
+    params.cwd,
+    opts.allowedRoots,
+    params.allowedBaseRoots,
+    {
+      browserProfilesDir: opts.browserProfilesDir,
+      profileRootDir: opts.profileRootDir,
+      homeDir: opts.homeDir,
+      platform: opts.platform,
+    },
+  );
+
+  if (size === 0 ? params.offset > 0 : params.offset >= size) {
+    throw new FilePreviewError(
+      "INVALID_RANGE",
+      `Requested offset ${params.offset} is out of bounds for file size ${size}`,
+    );
+  }
+
+  const name = basename(realPath);
+  const ext = extname(name).toLowerCase();
+  const readLen = Math.min(params.length, MAX_FILE_CHUNK_BYTES, Math.max(0, size - params.offset));
+  const chunkBuf = readBoundedChunkAtOffset(realPath, params.offset, readLen);
+
+  const hasKnownNonBinaryExt =
+    MARKDOWN_EXTENSIONS.has(ext) ||
+    ext in IMAGE_MIME_BY_EXT ||
+    ext === ".pdf" ||
+    ext in VIDEO_MIME_BY_EXT ||
+    ext in AUDIO_MIME_BY_EXT;
+  const probeBuf = hasKnownNonBinaryExt
+    ? Buffer.alloc(0)
+    : params.offset === 0
+      ? chunkBuf
+      : readBoundedBytes(realPath, Math.min(size, BINARY_PROBE_BYTES));
+  const detected = detectFilePreviewKind(realPath, probeBuf);
+
+  return {
+    path: realPath,
+    name,
+    ext,
+    kind: detected.kind,
+    mimeType: detected.mimeType,
+    size,
+    mtimeMs,
+    offset: params.offset,
+    length: chunkBuf.byteLength,
+    chunkBase64: chunkBuf.toString("base64"),
   };
 }
 

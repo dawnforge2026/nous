@@ -1399,6 +1399,48 @@ public actor SyncEngine {
         }
     }
 
+    public nonisolated static let fileMediaChunkSizeBytes = 2 * 1024 * 1024
+
+    public nonisolated static func resolveDirectUrl(baseUrl: URL, relativeOrAbsolute: String) -> URL? {
+        let trimmed = relativeOrAbsolute.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        if !trimmed.hasPrefix("/") {
+            let prefixEnd = trimmed.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? trimmed.endIndex
+            if trimmed[..<prefixEnd].contains(":") {
+                return nil
+            }
+        }
+        let baseStr = baseUrl.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !baseStr.isEmpty else { return nil }
+        let relNoLeadingSlash = trimmed.drop(while: { $0 == "/" })
+        return URL(string: "\(baseStr)/\(relNoLeadingSlash)")
+    }
+
+    public func resolveDirectFileStreamUrl(preview: FilePreviewResponse) async -> URL? {
+        guard let streamUrl = preview.streamUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !streamUrl.isEmpty else {
+            return nil
+        }
+        guard let transport = await router.currentTransport() else {
+            return nil
+        }
+        guard transport.transportKind != .e2eeRelay else {
+            return nil
+        }
+        if let direct = transport as? DirectTransport {
+            return Self.resolveDirectUrl(baseUrl: direct.baseUrl, relativeOrAbsolute: streamUrl)
+        }
+        let lower = streamUrl.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return URL(string: streamUrl)
+        }
+        return nil
+    }
+
     public func fetchFileRawData(
         target: FilePreviewTarget,
         path: String
@@ -1419,6 +1461,136 @@ public actor SyncEngine {
                 throw FilePreviewError.fromHttpResponse(status: res.status, body: res.text)
             }
             return res.body
+        }
+    }
+
+    public func downloadFileChunkedToURL(
+        target: FilePreviewTarget,
+        path: String,
+        expectedByteSize: Int? = nil,
+        destinationURL: URL,
+        chunkSizeBytes: Int = SyncEngine.fileMediaChunkSizeBytes,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> URL {
+        let requestPath = try Self.fileRawPath(target: target, path: path)
+        let clampedChunkSize = max(64 * 1024, min(chunkSizeBytes, 4 * 1024 * 1024))
+        let fm = FileManager.default
+        let parentDir = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw FilePreviewError(
+                code: .unknown,
+                message: "Unable to create temporary file for media download."
+            )
+        }
+
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forWritingTo: destinationURL)
+        } catch {
+            try? fm.removeItem(at: destinationURL)
+            throw error
+        }
+
+        var handleClosed = false
+        do {
+            var offset = 0
+            var totalBytes: Int? = (expectedByteSize ?? 0) > 0 ? expectedByteSize : nil
+            let maxChunks = 16_384
+            var chunkIndex = 0
+
+            while chunkIndex < maxChunks {
+                try Task.checkCancellation()
+                chunkIndex += 1
+
+                let endByte: Int
+                if let totalBytes, totalBytes > 0 {
+                    endByte = min(offset + clampedChunkSize - 1, totalBytes - 1)
+                } else {
+                    endByte = offset + clampedChunkSize - 1
+                }
+                if endByte < offset {
+                    break
+                }
+
+                let requestedLen = endByte - offset + 1
+                let currentOffset = offset
+                let rangeHeader = "bytes=\(currentOffset)-\(endByte)"
+                let res = try await withTransportRetry { transport in
+                    let response = try await transport.request(
+                        method: "GET",
+                        path: requestPath,
+                        headers: ["range": rangeHeader],
+                        body: nil,
+                        timeoutSeconds: 30
+                    )
+                    if response.status == 401 {
+                        throw HubTransportError.unauthorized
+                    }
+                    if response.status == 416 && currentOffset > 0 {
+                        return response
+                    }
+                    guard response.status == 200 || response.status == 206 else {
+                        throw FilePreviewError.fromHttpResponse(status: response.status, body: response.text)
+                    }
+                    return response
+                }
+
+                if res.status == 416 && offset > 0 {
+                    onProgress?(1.0)
+                    break
+                }
+
+                let contentRangeHeader = res.headers.first { $0.key.lowercased() == "content-range" }?.value
+                if let parsedTotal = FilePreviewResponse.parseContentRangeTotalBytes(contentRangeHeader) {
+                    totalBytes = parsedTotal
+                }
+
+                if res.status == 200 {
+                    if offset > 0 {
+                        try handle.truncate(atOffset: 0)
+                        try handle.seek(toOffset: 0)
+                    }
+                    if !res.body.isEmpty {
+                        try handle.write(contentsOf: res.body)
+                    }
+                    offset = res.body.count
+                    onProgress?(1.0)
+                    break
+                }
+
+                if res.body.isEmpty {
+                    onProgress?(1.0)
+                    break
+                }
+
+                try handle.write(contentsOf: res.body)
+                offset += res.body.count
+
+                if let totalBytes, totalBytes > 0 {
+                    let progress = min(1.0, max(0.0, Double(offset) / Double(totalBytes)))
+                    onProgress?(progress)
+                    if offset >= totalBytes {
+                        break
+                    }
+                } else if res.body.count < requestedLen {
+                    onProgress?(1.0)
+                    break
+                }
+            }
+
+            try handle.close()
+            handleClosed = true
+            return destinationURL
+        } catch {
+            if !handleClosed {
+                try? handle.close()
+            }
+            try? fm.removeItem(at: destinationURL)
+            throw error
         }
     }
 

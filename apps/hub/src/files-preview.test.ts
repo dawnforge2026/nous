@@ -5,6 +5,11 @@ import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
+import {
+  FILE_RAW_STREAM_CHUNK_BYTES,
+  signFilePreviewMediaToken,
+  verifyFilePreviewMediaToken,
+} from "./routes/files-preview.js";
 
 const HOST_PLATFORM =
   process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
@@ -754,5 +759,211 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
     });
     expect(nodeScopedWinOpen.status).toBe(403);
     expect(linuxNode.calls).toHaveLength(0);
+  });
+
+  it("verifies mediaToken signing/expiry/binding and serves HEAD/GET Range 206, 2 MiB window capping, 416, inline audio/video whitelist, and ?download=1 attachment", async () => {
+    // 1. Pure unit assertions for signFilePreviewMediaToken / verifyFilePreviewMediaToken
+    const secret = "test-media-token-secret";
+    const now = 1_700_000_000_000;
+    const validTok = signFilePreviewMediaToken(secret, "node_m1", "/allowed/demo.mp4", 600_000, now);
+    expect(verifyFilePreviewMediaToken(secret, validTok, "node_m1", "/allowed/demo.mp4", now + 1000)).toBe(true);
+    expect(verifyFilePreviewMediaToken(secret, validTok, "node_other", "/allowed/demo.mp4", now + 1000)).toBe(false);
+    expect(verifyFilePreviewMediaToken(secret, validTok, "node_m1", "/allowed/other.mp4", now + 1000)).toBe(false);
+    expect(verifyFilePreviewMediaToken(secret, validTok, "node_m1", "/allowed/demo.mp4", now + 600_001)).toBe(false);
+    expect(verifyFilePreviewMediaToken("wrong-secret", validTok, "node_m1", "/allowed/demo.mp4", now + 1000)).toBe(false);
+    expect(verifyFilePreviewMediaToken(secret, "v1.notanumber.deadbeef", "node_m1", "/allowed/demo.mp4", now)).toBe(false);
+
+    // 2. Live Hub HTTP Range 206, HEAD, open-ended 2 MiB cap, 416, and mediaToken enforcement
+    const { info, headers } = await startHub();
+    const rootDir = makeDir("media-hub-test");
+    const mp4Path = join(rootDir, "movie.mp4");
+    const mkvPath = join(rootDir, "movie.mkv");
+    const mp3Path = join(rootDir, "podcast.mp3");
+
+    const mp4Size = FILE_RAW_STREAM_CHUNK_BYTES + 128 * 1024; // 2.125 MiB (> 2 MiB single-chunk cap)
+    const mp4Bytes = Buffer.alloc(mp4Size, 0x41);
+    mp4Bytes.write("START_00", 0, "ascii");
+    mp4Bytes.write("TAIL_END", mp4Size - 8, "ascii");
+    const mkvBytes = Buffer.from("MKV-CONTAINER-DATA", "ascii");
+    const mp3Bytes = Buffer.from("ID3-AUDIO-STREAM-DATA-1234567890", "ascii");
+
+    const fileMap: Record<string, { kind: "video" | "audio"; mimeType: string; bytes: Buffer; ext: string; name: string }> = {
+      [mp4Path]: { kind: "video", mimeType: "video/mp4", bytes: mp4Bytes, ext: ".mp4", name: "movie.mp4" },
+      [mkvPath]: { kind: "video", mimeType: "video/x-matroska", bytes: mkvBytes, ext: ".mkv", name: "movie.mkv" },
+      [mp3Path]: { kind: "audio", mimeType: "audio/mpeg", bytes: mp3Bytes, ext: ".mp3", name: "podcast.mp3" },
+    };
+
+    const { calls } = await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node_media",
+      allowedRoots: [rootDir],
+      onRpc: (method, params) => {
+        const p = String(params.path ?? "");
+        const entry = fileMap[p];
+        if (!entry) throw new Error(`FILE_NOT_FOUND: ${p}`);
+        if (method === "fs.read_preview") {
+          const isRaw = params.mode === "raw";
+          return {
+            path: p,
+            name: entry.name,
+            ext: entry.ext,
+            kind: entry.kind,
+            mimeType: entry.mimeType,
+            size: entry.bytes.byteLength,
+            mtimeMs: Date.now(),
+            truncated: false,
+            tooLarge: false,
+            maxBytes: 512 * 1024 * 1024,
+            streamable: true,
+            ...(isRaw ? { rawBase64: entry.bytes.toString("base64") } : {}),
+          };
+        }
+        if (method === "fs.read_chunk") {
+          const offset = Number(params.offset ?? 0);
+          const length = Math.min(Number(params.length ?? 0), FILE_RAW_STREAM_CHUNK_BYTES);
+          if (offset < 0 || offset >= entry.bytes.byteLength) {
+            throw new Error(`INVALID_RANGE: offset ${offset} out of bounds`);
+          }
+          const slice = entry.bytes.subarray(offset, Math.min(entry.bytes.byteLength, offset + length));
+          return {
+            path: p,
+            name: entry.name,
+            ext: entry.ext,
+            kind: entry.kind,
+            mimeType: entry.mimeType,
+            size: entry.bytes.byteLength,
+            mtimeMs: Date.now(),
+            offset,
+            length: slice.byteLength,
+            chunkBase64: slice.toString("base64"),
+          };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    });
+
+    // Fetch preview to obtain signed streamUrl
+    const previewRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_media/files/preview?path=${encodeURIComponent(mp4Path)}`,
+      { headers },
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      kind: string;
+      streamable?: boolean;
+      streamUrl?: string;
+    };
+    expect(previewJson.kind).toBe("video");
+    expect(previewJson.streamable).toBe(true);
+    expect(previewJson.streamUrl).toBeTruthy();
+
+    const streamUrl = `${info.baseUrl}${previewJson.streamUrl}`;
+    const parsedStream = new URL(streamUrl);
+    const validMediaToken = parsedStream.searchParams.get("mediaToken")!;
+
+    // HEAD with mediaToken (no Bearer) -> 200 + Accept-Ranges + full Content-Length + inline
+    const headRes = await fetch(streamUrl, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("accept-ranges")).toBe("bytes");
+    expect(headRes.headers.get("content-length")).toBe(String(mp4Size));
+    expect(headRes.headers.get("content-type")).toBe("video/mp4");
+    expect(headRes.headers.get("content-disposition")).toBe('inline; filename="movie.mp4"');
+    expect(headRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(headRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    expect(headRes.headers.get("cache-control")).toBe("private, no-store");
+
+    // Explicit small Range: bytes=0-7 -> 206 exact 8 bytes
+    const explicitRes = await fetch(streamUrl, { headers: { range: "bytes=0-7" } });
+    expect(explicitRes.status).toBe(206);
+    expect(explicitRes.headers.get("content-range")).toBe(`bytes 0-7/${mp4Size}`);
+    expect(explicitRes.headers.get("content-length")).toBe("8");
+    expect(Buffer.from(await explicitRes.arrayBuffer()).toString("ascii")).toBe("START_00");
+
+    // Open-ended Range: bytes=0- -> capped at FILE_RAW_STREAM_CHUNK_BYTES (2 MiB)
+    const openEndedRes = await fetch(streamUrl, { headers: { range: "bytes=0-" } });
+    expect(openEndedRes.status).toBe(206);
+    expect(openEndedRes.headers.get("content-range")).toBe(
+      `bytes 0-${FILE_RAW_STREAM_CHUNK_BYTES - 1}/${mp4Size}`,
+    );
+    expect(openEndedRes.headers.get("content-length")).toBe(String(FILE_RAW_STREAM_CHUNK_BYTES));
+    expect((await openEndedRes.arrayBuffer()).byteLength).toBe(FILE_RAW_STREAM_CHUNK_BYTES);
+
+    // Unranged GET on >2 MiB video (without download=1) -> capped 2 MiB 206 Partial Content
+    const unrangedVideoRes = await fetch(streamUrl);
+    expect(unrangedVideoRes.status).toBe(206);
+    expect(unrangedVideoRes.headers.get("content-range")).toBe(
+      `bytes 0-${FILE_RAW_STREAM_CHUNK_BYTES - 1}/${mp4Size}`,
+    );
+    expect((await unrangedVideoRes.arrayBuffer()).byteLength).toBe(FILE_RAW_STREAM_CHUNK_BYTES);
+
+    // Suffix Range: bytes=-8 -> 206 exact last 8 bytes
+    const suffixRes = await fetch(streamUrl, { headers: { range: "bytes=-8" } });
+    expect(suffixRes.status).toBe(206);
+    expect(suffixRes.headers.get("content-range")).toBe(`bytes ${mp4Size - 8}-${mp4Size - 1}/${mp4Size}`);
+    expect(Buffer.from(await suffixRes.arrayBuffer()).toString("ascii")).toBe("TAIL_END");
+
+    // Unsatisfiable Ranges -> 416 + Content-Range: bytes */<size>
+    for (const badRange of [`bytes=${mp4Size}-`, "bytes=99999999-", "bytes=100-50"]) {
+      const badRes = await fetch(streamUrl, { headers: { range: badRange } });
+      expect(badRes.status).toBe(416);
+      expect(badRes.headers.get("content-range")).toBe(`bytes */${mp4Size}`);
+      expect(badRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(badRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    }
+
+    // ?download=1 forces attachment + application/octet-stream even for safe video/mp4
+    const downloadRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_media/files/raw?path=${encodeURIComponent(mp4Path)}&download=1`,
+      { headers },
+    );
+    expect(downloadRes.status).toBe(200);
+    expect(downloadRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(downloadRes.headers.get("content-disposition")).toBe('attachment; filename="movie.mp4"');
+
+    // Audio whitelist (audio/mpeg) is served inline with Range support
+    const mp3PreviewRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_media/files/preview?path=${encodeURIComponent(mp3Path)}`,
+      { headers },
+    );
+    expect(mp3PreviewRes.status).toBe(200);
+    const mp3Preview = (await mp3PreviewRes.json()) as { kind: string; streamUrl?: string };
+    expect(mp3Preview.kind).toBe("audio");
+    expect(mp3Preview.streamUrl).toContain("mediaToken=");
+
+    const mp3RawRes = await fetch(`${info.baseUrl}${mp3Preview.streamUrl}`, {
+      headers: { range: "bytes=0-8" },
+    });
+    expect(mp3RawRes.status).toBe(206);
+    expect(mp3RawRes.headers.get("content-type")).toBe("audio/mpeg");
+    expect(mp3RawRes.headers.get("content-disposition")).toBe('inline; filename="podcast.mp3"');
+    expect(Buffer.from(await mp3RawRes.arrayBuffer()).toString("ascii")).toBe("ID3-AUDIO");
+
+    // Non-inline video format (.mkv) is forced to attachment + application/octet-stream
+    const mkvRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_media/files/raw?path=${encodeURIComponent(mkvPath)}`,
+      { headers },
+    );
+    expect(mkvRes.status).toBe(200);
+    expect(mkvRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(mkvRes.headers.get("content-disposition")).toBe('attachment; filename="movie.mkv"');
+
+    // Security: tampered path, expired token, or malformed token returns 401 without calling node RPC
+    const callsBeforeTamper = calls.length;
+    const tamperedPathRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_media/files/raw?path=${encodeURIComponent(mp3Path)}&mediaToken=${encodeURIComponent(validMediaToken)}`,
+    );
+    expect(tamperedPathRes.status).toBe(401);
+
+    const expiredTok = signFilePreviewMediaToken("any", "node_media", mp4Path, -5_000);
+    const expiredRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_media/files/raw?path=${encodeURIComponent(mp4Path)}&mediaToken=${encodeURIComponent(expiredTok)}`,
+    );
+    expect(expiredRes.status).toBe(401);
+
+    const malformedRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_media/files/raw?path=${encodeURIComponent(mp4Path)}&mediaToken=invalid-token`,
+    );
+    expect(malformedRes.status).toBe(401);
+    expect(calls.length).toBe(callsBeforeTamper);
   });
 });

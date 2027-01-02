@@ -450,6 +450,16 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
       await next();
       return;
     }
+    // Signed file preview raw media URLs carry their own short-lived HMAC query token
+    // (validated against target nodeId + canonicalPath + exp + allowedRoots inside files-preview route)
+    if (
+      (c.req.method === "GET" || c.req.method === "HEAD") &&
+      /^\/api\/v1\/(?:nodes|sessions)\/[^/]+\/files\/raw$/.test(reqPath) &&
+      Boolean(c.req.query("mediaToken"))
+    ) {
+      await next();
+      return;
+    }
     // Pre-auth device pairing endpoint is strictly authenticated by one-time ticket + Ed25519 signature
     if (c.req.method === "POST" && reqPath === "/api/v1/devices/pair") {
       await next();

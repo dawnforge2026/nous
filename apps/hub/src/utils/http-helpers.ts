@@ -40,6 +40,15 @@ export const INLINE_SAFE_VIDEO_ARTIFACT_MIMES = new Set([
   "video/quicktime",
 ]);
 
+export const INLINE_SAFE_AUDIO_MIMES = new Set([
+  "audio/mpeg",
+  "audio/wav",
+  "audio/mp4",
+  "audio/ogg",
+  "audio/aac",
+  "audio/flac",
+]);
+
 export type ParsedSingleByteRange =
   | { kind: "none" }
   | { kind: "unsatisfiable" }
