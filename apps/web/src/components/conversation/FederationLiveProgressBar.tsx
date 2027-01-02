@@ -55,7 +55,6 @@ export const FederationLiveProgressBar = memo(function FederationLiveProgressBar
   onOpenCollaborationInspector,
 }: FederationLiveProgressBarProps) {
   const effectiveSessionId = activeStreamSessionId || session.id;
-  const effectiveRootId = session.rootSessionId || session.id;
   const effectiveContinuation = pendingAsyncContinuation ?? session.pendingAsyncContinuation ?? null;
   const hasContinuationHint =
     Boolean(effectiveContinuation?.waiting) &&
@@ -99,7 +98,7 @@ export const FederationLiveProgressBar = memo(function FederationLiveProgressBar
       if (!hubUrl || !effectiveSessionId) return;
       try {
         const res = await fetchSessionExternalDelegations(hubUrl, effectiveSessionId, {
-          scope: "root",
+          scope: "subtree",
           ...(signal ? { signal } : {}),
         });
         if (signal?.aborted) return;
@@ -137,7 +136,7 @@ export const FederationLiveProgressBar = memo(function FederationLiveProgressBar
     const onExternalDelegationUpdated = (evt: Event) => {
       const detail = (evt as CustomEvent<ExternalDelegationUpdatedEventDetail>).detail;
       if (!detail) return;
-      if (!doesExternalDelegationEventMatchSession(detail, sessionIdSet, effectiveRootId)) {
+      if (!doesExternalDelegationEventMatchSession(detail, sessionIdSet)) {
         return;
       }
 
@@ -156,7 +155,11 @@ export const FederationLiveProgressBar = memo(function FederationLiveProgressBar
         return;
       }
 
-      if (detail.parentActiveDelegationsCount === 0) {
+      const isDirectParentEvent =
+        (typeof detail.activeParentSessionId === "string" &&
+          sessionIdSet.has(detail.activeParentSessionId)) ||
+        (typeof detail.parentSessionId === "string" && sessionIdSet.has(detail.parentSessionId));
+      if (detail.parentActiveDelegationsCount === 0 && isDirectParentEvent) {
         setContinuationClearedByLiveEvent(true);
       }
       void loadExternalDelegations();
@@ -166,7 +169,7 @@ export const FederationLiveProgressBar = memo(function FederationLiveProgressBar
     return () => {
       window.removeEventListener(EXTERNAL_DELEGATION_UPDATED_EVENT, onExternalDelegationUpdated);
     };
-  }, [sessionIdSet, effectiveRootId, loadExternalDelegations]);
+  }, [sessionIdSet, loadExternalDelegations]);
 
   const activeDelegations = useMemo(
     () =>

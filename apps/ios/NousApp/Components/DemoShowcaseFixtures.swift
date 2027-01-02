@@ -21,6 +21,8 @@ enum ShowcaseRoute: String {
     case fleet
     case workstreamDetail
     case settings
+    case quickForwardSettings
+    case shareHandoff
     case pairing
     case voice
     case raceArena
@@ -34,7 +36,7 @@ struct DebugLaunchConfig {
 
     var modalRoute: String? {
         switch route {
-        case .settings, .pairing, .voice, .sessionInspector, .filePreview, .filePreviewCode, .raceArena: return route.rawValue
+        case .settings, .quickForwardSettings, .shareHandoff, .pairing, .voice, .sessionInspector, .filePreview, .filePreviewCode, .raceArena: return route.rawValue
         default: return nil
         }
     }
@@ -958,7 +960,7 @@ enum DemoShowcaseFixtures {
         var targetSessionId: String? = nil
         var targetWorkstreamId: String? = nil
         switch route {
-        case .needsYou, .needsYouDecision, .settings, .pairing, .voice, .onboarding, .offline:
+        case .needsYou, .needsYouDecision, .settings, .quickForwardSettings, .shareHandoff, .pairing, .voice, .onboarding, .offline:
             targetTab = .needsYou
         case .sessions, .raceArena, .hubMaintenance:
             targetTab = .sessions

@@ -1,10 +1,13 @@
+import http from "node:http";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
+import { createBlindRelayServer } from "@nous/cloud-relay";
 import { TaskTraceResponseSchema } from "@nous/protocol";
 import { HubServer } from "./hub-server.js";
+import { isCallbackUrlUnreachableAcrossRelay } from "./services/federation.js";
 
 describe("@nous/hub Wave B4: Cross-Hub Federation REST API, Scoped Callback Wakeup & MCP Tool", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -720,5 +723,568 @@ describe("@nous/hub Wave B4: Cross-Hub Federation REST API, Scoped Callback Wake
     expect(createdEvt?.event?.payload?.parentActiveDelegationsCount).toBe(1);
     expect(createdEvt?.event?.payload?.parentActiveDelegationTargets).toEqual(["MaintainerBot"]);
     expect(callbackEvt?.event?.payload?.parentActiveDelegationsCount).toBe(0);
+  });
+
+  it("classifies non-public LAN/CGNAT/ULA/.local/single-label callback URLs as unreachable across relay while allowing public FQDNs and IPs", () => {
+    const unreachableUrls = [
+      "http://127.0.0.1:8791/api/v1/federation/callbacks/extdel_1",
+      "http://127.0.1.1:8791/api/v1/federation/callbacks/extdel_1",
+      "http://localhost:8791/api/v1/federation/callbacks/extdel_1",
+      "http://sub.localhost:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[::1]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[::]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://0.0.0.0:8791/api/v1/federation/callbacks/extdel_1",
+      "http://10.0.0.5:8791/api/v1/federation/callbacks/extdel_1",
+      "http://172.16.0.1:8791/api/v1/federation/callbacks/extdel_1",
+      "http://172.31.255.254:8791/api/v1/federation/callbacks/extdel_1",
+      "http://192.168.1.50:8791/api/v1/federation/callbacks/extdel_1",
+      "http://100.64.0.12:8791/api/v1/federation/callbacks/extdel_1",
+      "http://100.127.255.254:8791/api/v1/federation/callbacks/extdel_1",
+      "http://169.254.169.254:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[fc00::1]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[fd12:3456:789a::1]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[fe80::1]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[::ffff:192.168.1.10]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[::ffff:10.0.0.5]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[::ffff:100.64.0.1]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://[::ffff:127.0.0.1]:8791/api/v1/federation/callbacks/extdel_1",
+      "http://mac-studio.local:8791/api/v1/federation/callbacks/extdel_1",
+      "http://mac-studio.local.:8791/api/v1/federation/callbacks/extdel_1",
+      "http://hub.internal:8791/api/v1/federation/callbacks/extdel_1",
+      "http://intranet-hub:8791/api/v1/federation/callbacks/extdel_1",
+      "ws://hub.example.com/api/v1/federation/callbacks/extdel_1",
+      "not-a-valid-url",
+    ];
+    for (const url of unreachableUrls) {
+      expect(isCallbackUrlUnreachableAcrossRelay(url), `expected unreachable: ${url}`).toBe(true);
+    }
+
+    const reachableUrls = [
+      "https://hub.example.com/api/v1/federation/callbacks/extdel_1",
+      "http://api.nous.dev:8791/api/v1/federation/callbacks/extdel_1",
+      "https://203.0.113.10:8791/api/v1/federation/callbacks/extdel_1",
+      "https://172.15.255.255:8791/api/v1/federation/callbacks/extdel_1",
+      "https://172.32.0.1:8791/api/v1/federation/callbacks/extdel_1",
+      "https://100.63.255.255:8791/api/v1/federation/callbacks/extdel_1",
+      "https://100.128.0.1:8791/api/v1/federation/callbacks/extdel_1",
+      "https://[2606:4700::1111]:8791/api/v1/federation/callbacks/extdel_1",
+      "https://[::ffff:203.0.113.10]:8791/api/v1/federation/callbacks/extdel_1",
+    ];
+    for (const url of reachableUrls) {
+      expect(isCallbackUrlUnreachableAcrossRelay(url), `expected reachable: ${url}`).toBe(false);
+    }
+  });
+
+  it("omits completionCallback for relay peers with non-public callback URLs, sends it for relay peers with public HTTPS FQDN, and always sends it for direct LAN peers", async () => {
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0 });
+    const relayInfo = await relay.start();
+    cleanups.push(() => relay.stop());
+
+    const remoteDir = makeTempDir("nous-fed-cb-remote");
+    const callerDir = makeTempDir("nous-fed-cb-caller");
+    const remoteKeysDir = join(remoteDir, "keys");
+    const callerKeysDir = join(callerDir, "keys");
+    mkdirSync(remoteKeysDir, { recursive: true });
+    mkdirSync(callerKeysDir, { recursive: true });
+
+    const remoteHub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: "remote-cb-test-token",
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      keysDir: remoteKeysDir,
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        reconnectIntervalMs: 200,
+      },
+      outboxPollMs: 60_000,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    cleanups.push(() => remoteHub.stop());
+    const remoteInfo = await remoteHub.start();
+
+    // Wait for remoteHub relay registration
+    const waitDeadline = Date.now() + 8_000;
+    while (remoteHub.cloudPort.getStatus().state !== "connected") {
+      if (Date.now() > waitDeadline) throw new Error("Timed out waiting for remoteHub relay");
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const remotePubKey = remoteHub.cloudPort.getStatus().hubPublicKeyPem!;
+
+    remoteHub.orchestrator.upsertNode({
+      id: "node-remote-cb",
+      name: "Remote Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pub-remote-cb",
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        herdrCore: false,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+      },
+      allowedRoots: [remoteDir],
+      status: "online",
+    });
+    remoteHub.orchestrator.createBot({
+      name: "RemoteWorkerA",
+      defaultNodeId: "node-remote-cb",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      permissionPolicy: "L1",
+      homeDir: remoteDir,
+      tokenBudgetPerRoot: 0,
+    });
+    remoteHub.orchestrator.createBot({
+      name: "RemoteWorkerB",
+      defaultNodeId: "node-remote-cb",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      permissionPolicy: "L1",
+      homeDir: remoteDir,
+      tokenBudgetPerRoot: 0,
+    });
+
+    // Direct non-relay mock HTTP peer to capture exact request bodies
+    const directReceivedRequests: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const directMockServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        const parsedBody = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+        const urlPath = req.url ?? "";
+        directReceivedRequests.push({ path: urlPath, body: parsedBody });
+        res.setHeader("content-type", "application/json");
+        if (req.method === "GET" && urlPath === "/api/v1/bots") {
+          res.statusCode = 200;
+          res.end(
+            JSON.stringify({
+              bots: [
+                { id: "bot_direct_a", name: "DirectWorkerA", homeDir: remoteDir },
+                { id: "bot_direct_b", name: "DirectWorkerB", homeDir: remoteDir },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.method === "POST" && urlPath === "/api/v1/sessions") {
+          res.statusCode = 201;
+          res.end(JSON.stringify({ session: { id: `sess_direct_${directReceivedRequests.length}` } }));
+          return;
+        }
+        if (req.method === "POST" && urlPath.includes("/turns")) {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ sessionId: "sess_direct_1", runId: "run_direct_1" }));
+          return;
+        }
+        if (req.method === "POST" && urlPath === "/api/v1/races") {
+          res.statusCode = 201;
+          res.end(
+            JSON.stringify({
+              raceId: "race_direct_1",
+              created: [
+                { sessionId: "sess_direct_race_1", runId: "run_race_1" },
+                { sessionId: "sess_direct_race_2", runId: "run_race_2" },
+              ],
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "NOT_FOUND" }));
+      });
+    });
+    await new Promise<void>((resolve) => directMockServer.listen(0, "127.0.0.1", () => resolve()));
+    cleanups.push(
+      () => new Promise<void>((resolve) => directMockServer.close(() => resolve())),
+    );
+    const directAddr = directMockServer.address();
+    if (!directAddr || typeof directAddr === "string") {
+      throw new Error("Expected TCP address for directMockServer");
+    }
+    const directPeerUrl = `http://127.0.0.1:${directAddr.port}`;
+
+    // Caller Hub bound on 0.0.0.0 so Host / X-Forwarded-Proto headers determine callbackUrl per request
+    const callerToken = "caller-cb-test-token";
+    const callerHub = new HubServer({
+      host: "0.0.0.0",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: callerToken,
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      keysDir: callerKeysDir,
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        reconnectIntervalMs: 200,
+      },
+      federationRelayPollIntervalMs: 0,
+      federationPeers: [
+        {
+          id: "relay-peer",
+          label: "Relay Peer",
+          relay: {
+            relayUrl: relayInfo.url,
+            hubPublicKeyPem: remotePubKey,
+            allowLocalInsecureWs: true,
+          },
+          allowedBots: ["RemoteWorkerA", "RemoteWorkerB"],
+        },
+        {
+          id: "direct-lan-peer",
+          label: "Direct LAN Peer",
+          hubUrl: directPeerUrl,
+          resolvedToken: "direct-peer-token",
+          allowedBots: ["DirectWorkerA", "DirectWorkerB"],
+        },
+      ],
+      outboxPollMs: 60_000,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    cleanups.push(() => callerHub.stop());
+    await callerHub.start();
+
+    const callerDeadline = Date.now() + 8_000;
+    while (callerHub.cloudPort.getStatus().state !== "connected") {
+      if (Date.now() > callerDeadline) throw new Error("Timed out waiting for callerHub relay");
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const callerPubKey = callerHub.cloudPort.getStatus().hubPublicKeyPem!;
+
+    // Pair caller Hub on remote Hub
+    const pairRes = await fetch(`${remoteInfo.baseUrl}/api/v1/relay/peers`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer remote-cb-test-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        peerId: "caller-cb-test",
+        label: "Caller CB Test Hub",
+        publicKeyPem: callerPubKey,
+      }),
+    });
+    expect(pairRes.status).toBe(201);
+
+    callerHub.orchestrator.upsertNode({
+      id: "node-caller-cb",
+      name: "Caller Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pub-caller-cb",
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        herdrCore: false,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+      },
+      status: "online",
+    });
+    const callerBot = callerHub.orchestrator.createBot({
+      name: "CallerCoord",
+      defaultNodeId: "node-caller-cb",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      permissionPolicy: "L1",
+      homeDir: callerDir,
+      tokenBudgetPerRoot: 0,
+    });
+    const parentSess = callerHub.orchestrator.createSession({
+      botId: callerBot.id,
+      title: "Callback Routing Test",
+    });
+
+    async function dispatchViaApp(
+      host: string,
+      proto: "http" | "https",
+      payload: Record<string, unknown>,
+    ): Promise<{ remoteSessionId: string; remoteRaceId?: string; callbackUrl: string }> {
+      const req = new Request(
+        `http://localhost/api/v1/sessions/${encodeURIComponent(parentSess.id)}/federation/delegate`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${callerToken}`,
+            "content-type": "application/json",
+            host,
+            "x-forwarded-proto": proto,
+          },
+          body: JSON.stringify(payload),
+        },
+      );
+      const res = await callerHub.app.fetch(req);
+      expect(res.status).toBe(201);
+      return (await res.json()) as {
+        remoteSessionId: string;
+        remoteRaceId?: string;
+        callbackUrl: string;
+      };
+    }
+
+    // Observe every decrypted HTTP request dispatched into remoteHub via the E2EE Blind Relay
+    const relayReceivedRequests: Array<{
+      method: string;
+      path: string;
+      body: Record<string, unknown>;
+    }> = [];
+    const origRemoteFetch = remoteHub.app.fetch.bind(remoteHub.app);
+    remoteHub.app.fetch = async (request: Request, ...rest: unknown[]) => {
+      const parsedUrl = new URL(request.url);
+      if (request.method === "POST") {
+        try {
+          const text = await request.clone().text();
+          relayReceivedRequests.push({
+            method: request.method,
+            path: parsedUrl.pathname,
+            body: text ? (JSON.parse(text) as Record<string, unknown>) : {},
+          });
+        } catch {
+          // ignore non-json bodies
+        }
+      }
+      return (origRemoteFetch as (...args: unknown[]) => Response | Promise<Response>)(
+        request,
+        ...rest,
+      );
+    };
+
+    const listRemoteCallbacks = (sessionId: string): Array<{ callback_url: string }> =>
+      remoteHub.coreDb.db
+        .prepare("SELECT callback_url FROM session_completion_callbacks WHERE session_id = ?")
+        .all(sessionId) as Array<{ callback_url: string }>;
+
+    // 1. Relay peer + non-public callback URLs (RFC1918 LAN, CGNAT, IPv6 ULA, .local) -> completionCallback OMITTED
+    const nonPublicHosts = [
+      "192.168.1.50:8791",
+      "100.64.0.12:8791",
+      "[fd12:3456::1]:8791",
+      "mac-studio.local:8791",
+    ];
+    for (const host of nonPublicHosts) {
+      relayReceivedRequests.length = 0;
+      const single = await dispatchViaApp(host, "http", {
+        peerId: "relay-peer",
+        targetBot: "RemoteWorkerA",
+        prompt: `Single turn test from ${host}`,
+        title: `Non-public single (${host})`,
+      });
+      expect(single.callbackUrl).toContain(host);
+      const relayTurnReq = relayReceivedRequests.find((r) => r.path.includes("/turns"));
+      expect(relayTurnReq, `relay turn request for ${host}`).toBeDefined();
+      expect(relayTurnReq?.body.completionCallback, `single turn callback for ${host}`).toBeUndefined();
+      expect(listRemoteCallbacks(single.remoteSessionId), `single DB callback for ${host}`).toHaveLength(
+        0,
+      );
+
+      relayReceivedRequests.length = 0;
+      const race = await dispatchViaApp(host, "http", {
+        peerId: "relay-peer",
+        prompt: `Race test from ${host}`,
+        title: `Non-public race (${host})`,
+        race: {
+          targets: [{ botId: "RemoteWorkerA" }, { botId: "RemoteWorkerB" }],
+          isolationMode: "shared_readonly",
+        },
+      });
+      expect(race.remoteRaceId).toBeTruthy();
+      const relayRaceReq = relayReceivedRequests.find((r) => r.path === "/api/v1/races");
+      expect(relayRaceReq, `relay race request for ${host}`).toBeDefined();
+      expect(relayRaceReq?.body.completionCallback, `race callback for ${host}`).toBeUndefined();
+    }
+
+    // 2. Relay peer + public HTTPS FQDN callbackUrl -> completionCallback IS sent for both single-turn & race
+    relayReceivedRequests.length = 0;
+    const publicSingle = await dispatchViaApp("hub.example.com", "https", {
+      peerId: "relay-peer",
+      targetBot: "RemoteWorkerA",
+      prompt: "Public single turn test",
+      title: "Public relay single",
+    });
+    expect(publicSingle.callbackUrl).toMatch(/^https:\/\/hub\.example\.com\/api\/v1\/federation\/callbacks\//);
+    const publicTurnReq = relayReceivedRequests.find((r) => r.path.includes("/turns"));
+    expect(publicTurnReq?.body.completionCallback).toMatchObject({
+      url: publicSingle.callbackUrl,
+    });
+    const publicSingleCbs = listRemoteCallbacks(publicSingle.remoteSessionId);
+    expect(publicSingleCbs).toHaveLength(1);
+    expect(publicSingleCbs[0]!.callback_url).toBe(publicSingle.callbackUrl);
+
+    relayReceivedRequests.length = 0;
+    const publicRace = await dispatchViaApp("hub.example.com", "https", {
+      peerId: "relay-peer",
+      prompt: "Public race test",
+      title: "Public relay race",
+      race: {
+        targets: [{ botId: "RemoteWorkerA" }, { botId: "RemoteWorkerB" }],
+        isolationMode: "shared_readonly",
+      },
+    });
+    expect(publicRace.remoteRaceId).toBeTruthy();
+    const publicRaceReq = relayReceivedRequests.find((r) => r.path === "/api/v1/races");
+    expect(publicRaceReq?.body.completionCallback).toMatchObject({
+      url: publicRace.callbackUrl,
+    });
+
+    // 3. Direct non-relay peer + private LAN IPv4 callbackUrl -> completionCallback IS still sent!
+    directReceivedRequests.length = 0;
+    const directSingle = await dispatchViaApp("192.168.1.50:8791", "http", {
+      peerId: "direct-lan-peer",
+      targetBot: "DirectWorkerA",
+      prompt: "Direct LAN single turn",
+      title: "Direct LAN single",
+    });
+    const directTurnReq = directReceivedRequests.find((r) => r.path.includes("/turns"));
+    expect(directTurnReq).toBeDefined();
+    expect(directTurnReq?.body.completionCallback).toMatchObject({
+      url: directSingle.callbackUrl,
+    });
+    expect(directSingle.callbackUrl).toMatch(/^http:\/\/192\.168\.1\.50:8791\/api\/v1\/federation\/callbacks\//);
+
+    directReceivedRequests.length = 0;
+    const directRace = await dispatchViaApp("192.168.1.50:8791", "http", {
+      peerId: "direct-lan-peer",
+      prompt: "Direct LAN race",
+      title: "Direct LAN race",
+      race: {
+        targets: [{ botId: "DirectWorkerA" }, { botId: "DirectWorkerB" }],
+        isolationMode: "shared_readonly",
+      },
+    });
+    const directRaceReq = directReceivedRequests.find((r) => r.path === "/api/v1/races");
+    expect(directRaceReq).toBeDefined();
+    expect(directRaceReq?.body.completionCallback).toMatchObject({
+      url: directRace.callbackUrl,
+    });
+  });
+
+  it("isolates GET /api/v1/sessions/:id/external-delegations?scope=subtree and WS delegationAncestorSessionIds across fork and sidechat boundaries", async () => {
+    const { hub, baseUrl, token, bot } = await startHub();
+    const root = hub.orchestrator.createSession({ botId: bot.id, title: "Original Root" });
+    const forkB = hub.orchestrator.forkSession({
+      sourceSessionId: root.id,
+      atTurn: 0,
+      title: "Forked Branch B",
+    }).session;
+    const sidechatS = hub.orchestrator.createSidechatSession({
+      parentSessionId: root.id,
+      firstQuestion: "Check deployment logs",
+    });
+    const childC = hub.orchestrator.createSession({
+      botId: bot.id,
+      parentSessionId: forkB.id,
+      title: "Child C under Fork B",
+    });
+    const childD = hub.orchestrator.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Child D under Root",
+    });
+
+    // Attach WS listener BEFORE awaiting open to avoid immediate-frame race
+    const wsUrl = `${baseUrl.replace(/^http/, "ws")}/ws/ui?token=${encodeURIComponent(token)}`;
+    const receivedEvents: Array<{
+      scope?: string;
+      event?: { kind?: string; payload?: Record<string, unknown> };
+    }> = [];
+    const ws = new WebSocket(wsUrl);
+    ws.on("message", (raw) => {
+      try {
+        receivedEvents.push(JSON.parse(raw.toString("utf8")));
+      } catch {
+        // ignore non-json frames
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", (err) => reject(err));
+    });
+    cleanups.push(() => {
+      ws.close();
+    });
+
+    const registerExt = async (parentSessionId: string, remoteSessionId: string, title: string) => {
+      const res = await fetch(
+        `${baseUrl}/api/v1/sessions/${encodeURIComponent(parentSessionId)}/external-delegations`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            targetHubLabel: "Peer Hub",
+            targetBotName: "RemoteWorker",
+            remoteSessionId,
+            title,
+          }),
+        },
+      );
+      expect(res.status).toBe(201);
+      return (await res.json()) as { externalDelegationId: string };
+    };
+
+    const extB = await registerExt(forkB.id, "rem_b", "Fork B task");
+    const extS = await registerExt(sidechatS.id, "rem_s", "SideChat S task");
+    const extC = await registerExt(childC.id, "rem_c", "Child C task");
+    const extD = await registerExt(childD.id, "rem_d", "Child D task");
+
+    const fetchScoped = async (sessionId: string, scope?: string) => {
+      const qs = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+      const res = await fetch(
+        `${baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/external-delegations${qs}`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { externalDelegations: Array<{ id: string }> };
+      return body.externalDelegations.map((d) => d.id);
+    };
+
+    // scope=subtree strictly excludes fork & sidechat branches while including genuine delegation descendants
+    expect(await fetchScoped(root.id, "subtree")).toEqual([extD.externalDelegationId]);
+    expect(await fetchScoped(forkB.id, "subtree")).toEqual([
+      extB.externalDelegationId,
+      extC.externalDelegationId,
+    ]);
+    expect(await fetchScoped(sidechatS.id, "subtree")).toEqual([extS.externalDelegationId]);
+    expect(await fetchScoped(childC.id, "subtree")).toEqual([extC.externalDelegationId]);
+
+    // default scope=session returns only the session's own lane
+    expect(await fetchScoped(root.id)).toEqual([]);
+    expect(await fetchScoped(forkB.id)).toEqual([extB.externalDelegationId]);
+
+    // explicit scope=root remains backward-compatible
+    expect(await fetchScoped(root.id, "root")).toEqual([
+      extB.externalDelegationId,
+      extS.externalDelegationId,
+      extC.externalDelegationId,
+      extD.externalDelegationId,
+    ]);
+
+    // Verify WS broadcasts carry strictly scoped delegationAncestorSessionIds
+    await new Promise((r) => setTimeout(r, 80));
+    const extEvents = receivedEvents.filter(
+      (m) => m.scope === "durable" && m.event?.kind === "external_delegation_updated",
+    );
+    const findAncestors = (extId: string) =>
+      extEvents.find((m) => m.event?.payload?.externalDelegationId === extId)?.event?.payload
+        ?.delegationAncestorSessionIds as string[] | undefined;
+
+    expect(findAncestors(extB.externalDelegationId)).toEqual([forkB.id]);
+    expect(findAncestors(extS.externalDelegationId)).toEqual([sidechatS.id]);
+    expect(findAncestors(extC.externalDelegationId)).toEqual([childC.id, forkB.id]);
+    expect(findAncestors(extD.externalDelegationId)).toEqual([childD.id, root.id]);
   });
 });

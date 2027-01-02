@@ -11,6 +11,7 @@ import {
   CoreOrchestrator,
   SCHEMA_VERSION,
 } from "./index.js";
+import { extractToolTargetSignature } from "./orchestrator/anomaly-engine.js";
 
 describe("@nous/core-engine Wave 2C: SQLite v16 Migration & Native AgentOps Anomaly Engine", () => {
   const dirs: string[] = [];
@@ -818,6 +819,115 @@ describe("@nous/core-engine Wave 2C: SQLite v16 Migration & Native AgentOps Anom
     const scanIdleAgain = orch.scanAgentAnomalies({ sessionId: sIdle.id, now: tTurn3 + 220_000 });
     expect(scanIdleAgain.autoResolved).toHaveLength(0);
     expect(orch.getAgentAnomaly(completedSlow!.id)?.status).toBe("open");
+
+    coreDb.close();
+  });
+
+  it("extracts capitalized/normalized tool target keys and distinguishes long shared-prefix targets without false TOOL_THRASHING", () => {
+    const sharedPrefix =
+      "/workspace/organizations/platform-monorepo/packages/schemas/generated/v2/mcp-provider/definitions/tools/";
+    expect(sharedPrefix.length).toBeGreaterThan(100);
+
+    // 1. Direct signature unit assertions: case-insensitive keys & non-collapsing long targets
+    const sigPath1 = extractToolTargetSignature("read_file", {
+      Path: `${sharedPrefix}schema_01.json`,
+    });
+    const sigPath2 = extractToolTargetSignature("read_file", {
+      Path: `${sharedPrefix}schema_02.json`,
+    });
+    const sigPath1Repeat = extractToolTargetSignature("read_file", {
+      path: `${sharedPrefix}schema_01.json`,
+    });
+    expect(sigPath1).toBe(sigPath1Repeat);
+    expect(sigPath1).not.toBe(sigPath2);
+    expect(sigPath1.length).toBeLessThanOrEqual(96);
+    expect(sigPath1).toContain("schema_01.json#");
+    expect(sigPath2).toContain("schema_02.json#");
+
+    // Middle-only differences on >150 char targets also produce distinct hashes
+    const longMidA = `${sharedPrefix}${"a".repeat(60)}/segment_alpha/${"z".repeat(50)}/tail.json`;
+    const longMidB = `${sharedPrefix}${"a".repeat(60)}/segment_bravo/${"z".repeat(50)}/tail.json`;
+    expect(extractToolTargetSignature("read_file", { Path: longMidA })).not.toBe(
+      extractToolTargetSignature("read_file", { Path: longMidB }),
+    );
+
+    // Capitalized CommandLine / Url / Query keys extract cleanly instead of JSON fallback
+    const cmdSig1 = extractToolTargetSignature("run_command", {
+      CommandLine: `pnpm --filter @nous/core-engine exec vitest run ${sharedPrefix}suite_01.test.ts`,
+      WaitMsBeforeAsync: 5000,
+    });
+    const cmdSig2 = extractToolTargetSignature("run_command", {
+      CommandLine: `pnpm --filter @nous/core-engine exec vitest run ${sharedPrefix}suite_02.test.ts`,
+      WaitMsBeforeAsync: 5000,
+    });
+    expect(cmdSig1).not.toContain("waitmsbeforeasync");
+    expect(cmdSig1).not.toBe(cmdSig2);
+    expect(extractToolTargetSignature("fetch", { Url: "https://example.com/a" })).toBe(
+      "https://example.com/a",
+    );
+    expect(extractToolTargetSignature("search", { Query: "anomaly detector" })).toBe(
+      "anomaly detector",
+    );
+
+    // 2. End-to-end anomaly scan: 12 parallel file-reads with capitalized `Path` (>110 chars,
+    //    sharing first 100+ chars) must NOT trigger TOOL_THRASHING
+    const { coreDb, orch, bot } = createFixture();
+    const now = Date.now();
+    const sParallelLongReads = orch.createSession({
+      botId: bot.id,
+      title: "Parallel Deep Schema Reads",
+    });
+    for (let i = 1; i <= 12; i++) {
+      const idx = String(i).padStart(2, "0");
+      const fullPath = `${sharedPrefix}schema_${idx}.json`;
+      expect(fullPath.length).toBeGreaterThan(110);
+      insertRawEvent(coreDb, {
+        eventId: `pl_read_${idx}`,
+        sessionId: sParallelLongReads.id,
+        turnIndex: 1,
+        kind: "tool_call",
+        payload: {
+          type: "tool_start",
+          callId: `pl_call_${idx}`,
+          name: "read_file",
+          input: { Path: fullPath },
+        },
+        createdAt: now - 30_000 + i * 200,
+      });
+    }
+
+    const cleanScan = orch.scanAgentAnomalies({ sessionId: sParallelLongReads.id, now });
+    expect(cleanScan.anomalies.filter((a) => a.kind === "TOOL_THRASHING")).toHaveLength(0);
+
+    // 3. Genuine oscillating repeated calls on the exact same long path (>110 chars) MUST still trigger TOOL_THRASHING
+    const sLongThrash = orch.createSession({
+      botId: bot.id,
+      title: "Genuine Long-Path Thrashing",
+    });
+    const repeatedLongPathA = `${sharedPrefix}stuck_target_alpha.json`;
+    const repeatedLongPathB = `${sharedPrefix}stuck_target_bravo.json`;
+    expect(repeatedLongPathA.length).toBeGreaterThan(110);
+    for (let i = 0; i < 12; i++) {
+      insertRawEvent(coreDb, {
+        eventId: `lt_call_${i}`,
+        sessionId: sLongThrash.id,
+        turnIndex: 1,
+        kind: "tool_call",
+        payload: {
+          type: "tool_start",
+          callId: `lt_${i}`,
+          name: "read_file",
+          input: { Path: i % 2 === 0 ? repeatedLongPathA : repeatedLongPathB },
+        },
+        createdAt: now - 20_000 + i * 200,
+      });
+    }
+
+    const thrashScan = orch.scanAgentAnomalies({ sessionId: sLongThrash.id, now });
+    const thrashAnoms = thrashScan.anomalies.filter((a) => a.kind === "TOOL_THRASHING");
+    expect(thrashAnoms).toHaveLength(1);
+    expect(thrashAnoms[0]!.evidence.totalCalls).toBe(12);
+    expect(thrashAnoms[0]!.evidence.uniqueSignatures).toBe(2);
 
     coreDb.close();
   });

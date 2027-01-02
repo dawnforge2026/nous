@@ -1636,11 +1636,23 @@ export class E2eeRelayPeerClient {
         if (this.ws !== ws) return;
       });
       ws.on("close", () => {
+        const wasEstablished = settled && this.cipher !== null;
         finishErr(new Error("RELAY_SOCKET_CLOSED"));
         if (this.ws !== ws) return;
         this.ws = null;
         this.stopKeepalive();
+        this.cipher?.destroy();
+        this.cipher = null;
         this.failAllPendingRequests("RELAY_SOCKET_CLOSED");
+        if (wasEstablished) {
+          for (const h of this.disconnectHandlers) {
+            try {
+              h("RELAY_SOCKET_CLOSED");
+            } catch {
+              // Isolate handler errors
+            }
+          }
+        }
       });
     });
   }

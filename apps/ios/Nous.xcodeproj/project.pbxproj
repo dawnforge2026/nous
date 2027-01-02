@@ -70,6 +70,7 @@
 		A13A000B2C00000100000001 /* NousShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A23A000B2C00000100000001 /* NousShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A14B00012C00000100000001 /* VideoAttachmentProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A24B00012C00000100000001 /* VideoAttachmentProcessor.swift */; };
 		A14B00022C00000100000001 /* VideoLightboxSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A24B00022C00000100000001 /* VideoLightboxSheet.swift */; };
+		A15C00012C00000100000001 /* QuickForwardSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A25C00012C00000100000001 /* QuickForwardSettingsView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -178,6 +179,7 @@
 		A23A000B2C00000100000001 /* NousShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NousShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A24B00012C00000100000001 /* VideoAttachmentProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoAttachmentProcessor.swift; sourceTree = "<group>"; };
 		A24B00022C00000100000001 /* VideoLightboxSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoLightboxSheet.swift; sourceTree = "<group>"; };
+		A25C00012C00000100000001 /* QuickForwardSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickForwardSettingsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -300,6 +302,7 @@
 				A22800012C00000100000001 /* SelectableTextSheetView.swift */,
 				A23A00032C00000100000001 /* ShareHandoffSheetView.swift */,
 				A24B00022C00000100000001 /* VideoLightboxSheet.swift */,
+				A25C00012C00000100000001 /* QuickForwardSettingsView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -579,6 +582,7 @@
 				A1000F032C00000100000001 /* HubMaintenanceSectionView.swift in Sources */,
 				A14B00012C00000100000001 /* VideoAttachmentProcessor.swift in Sources */,
 				A14B00022C00000100000001 /* VideoLightboxSheet.swift in Sources */,
+				A15C00012C00000100000001 /* QuickForwardSettingsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -272,17 +272,12 @@ struct ConversationComposerView: View {
             activeNativeCommand = nil
             cancelActiveVoiceHold()
             restoreDraftState(for: newId)
-            consumePendingShareHandoffIfNeeded()
         }
         .onChange(of: composerText) { _, newValue in
             store.setComposerDraft(newValue, for: sessionId)
         }
         .onAppear {
             restoreDraftState(for: sessionId)
-            consumePendingShareHandoffIfNeeded()
-        }
-        .onChange(of: store.pendingShareHandoff) { _, _ in
-            consumePendingShareHandoffIfNeeded()
         }
         .onChange(of: isComposerFocused) { _, focused in
             bridge.isFocused = focused
@@ -2409,30 +2404,6 @@ struct ConversationComposerView: View {
         }
     }
     #endif
-
-    private func consumePendingShareHandoffIfNeeded() {
-        guard !isSessionReadOnly, let handoff = store.pendingShareHandoff else { return }
-        store.pendingShareHandoff = nil
-        let cleanText = handoff.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanText.isEmpty {
-            if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                composerText = cleanText
-            } else {
-                composerText = composerText.trimmingCharacters(in: .newlines) + "\n\n" + cleanText
-            }
-        }
-        if let imageData = handoff.imageData, !imageData.isEmpty {
-            let targetSessionId = sessionId
-            Task {
-                await uploadRawImageData(
-                    imageData,
-                    filename: handoff.imageFilename,
-                    targetSessionId: targetSessionId
-                )
-            }
-        }
-        isComposerFocused = true
-    }
 
     private func uploadRawImageData(
         _ rawData: Data,

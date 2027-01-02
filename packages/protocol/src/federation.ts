@@ -45,6 +45,9 @@ export function isExternalDelegationTerminalStatus(
 export const ExternalDelegationWakePolicySchema = z.enum(["immediate", "wait_all"]);
 export type ExternalDelegationWakePolicy = z.infer<typeof ExternalDelegationWakePolicySchema>;
 
+export const ExternalDelegationScopeSchema = z.enum(["session", "subtree", "root"]);
+export type ExternalDelegationScope = z.infer<typeof ExternalDelegationScopeSchema>;
+
 /**
  * Strictly validates an `http://` or `https://` URL without embedded userinfo
  * (`user:pass@`), used for UI jump links (`remoteHubUrl`, `prUrl`).

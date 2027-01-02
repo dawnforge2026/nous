@@ -139,26 +139,39 @@ public struct NeedsYouDeepLinkRoute: Sendable, Equatable {
     }
 }
 
-/// Deep link route parsed from `nous://share?text=...&url=...&note=...&handoffId=...&hub=...`.
+/// Deep link route parsed from
+/// `nous://share?text=...&url=...&note=...&handoffId=...&hub=...&bot=...&action=...&autosend=1&source=clipboard`.
 public struct ShareDeepLinkRoute: Sendable, Equatable {
     public let text: String?
     public let url: String?
     public let note: String?
     public let handoffId: String?
     public let hubId: String?
+    public let botId: String?
+    public let action: QuickForwardAction?
+    public let autoSend: Bool?
+    public let source: String?
 
     public init(
         text: String? = nil,
         url: String? = nil,
         note: String? = nil,
         handoffId: String? = nil,
-        hubId: String? = nil
+        hubId: String? = nil,
+        botId: String? = nil,
+        action: QuickForwardAction? = nil,
+        autoSend: Bool? = nil,
+        source: String? = nil
     ) {
         self.text = text
         self.url = url
         self.note = note
         self.handoffId = handoffId
         self.hubId = hubId
+        self.botId = botId
+        self.action = action
+        self.autoSend = autoSend
+        self.source = source
     }
 
     public var composedDraftText: String {
@@ -187,12 +200,26 @@ public struct ShareDeepLinkRoute: Sendable, Equatable {
             let v = items.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
             return (v?.isEmpty == false) ? v : nil
         }
+        let autoSendValue: Bool?
+        if let rawAuto = value("autosend")?.lowercased() {
+            switch rawAuto {
+            case "1", "true", "yes": autoSendValue = true
+            case "0", "false", "no": autoSendValue = false
+            default: autoSendValue = nil
+            }
+        } else {
+            autoSendValue = nil
+        }
         return ShareDeepLinkRoute(
             text: value("text"),
             url: value("url"),
             note: value("note"),
             handoffId: value("handoffId"),
-            hubId: value("hub")
+            hubId: value("hub"),
+            botId: value("bot"),
+            action: QuickForwardAction.parse(value("action")),
+            autoSend: autoSendValue,
+            source: value("source")
         )
     }
 }
@@ -284,7 +311,11 @@ public enum NousDeepLink: Sendable, Equatable {
         url: String? = nil,
         note: String? = nil,
         handoffId: String? = nil,
-        hubId: String? = nil
+        hubId: String? = nil,
+        botId: String? = nil,
+        action: QuickForwardAction? = nil,
+        autoSend: Bool? = nil,
+        source: String? = nil
     ) -> URL {
         var components = URLComponents()
         components.scheme = "nous"
@@ -304,6 +335,18 @@ public enum NousDeepLink: Sendable, Equatable {
         }
         if let hubId = hubId?.trimmingCharacters(in: .whitespacesAndNewlines), !hubId.isEmpty {
             items.append(URLQueryItem(name: "hub", value: hubId))
+        }
+        if let botId = botId?.trimmingCharacters(in: .whitespacesAndNewlines), !botId.isEmpty {
+            items.append(URLQueryItem(name: "bot", value: botId))
+        }
+        if let action {
+            items.append(URLQueryItem(name: "action", value: action.rawValue))
+        }
+        if let autoSend {
+            items.append(URLQueryItem(name: "autosend", value: autoSend ? "1" : "0"))
+        }
+        if let source = source?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
+            items.append(URLQueryItem(name: "source", value: source))
         }
         if !items.isEmpty {
             components.queryItems = items

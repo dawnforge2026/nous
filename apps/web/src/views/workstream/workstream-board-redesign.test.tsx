@@ -391,6 +391,11 @@ describe("WorkstreamListView Board, Dense List, Mobile & Quick Peek Drawer", () 
       );
     });
 
+    // Post-dispatch inline shortcut jumps directly into the newly created session
+    const openDispatchedBtn = await screen.findByTestId("workstream-quick-dispatch-open-session");
+    fireEvent.click(openDispatchedBtn);
+    expect(onOpenSession).toHaveBeenCalledWith("sess_dispatched_99");
+
     // Primary footer CTA navigates to full workspace
     fireEvent.click(screen.getByTestId("workstream-quick-peek-open-full"));
     expect(onOpenWorkstream).toHaveBeenCalledTimes(3);
@@ -404,6 +409,185 @@ describe("WorkstreamListView Board, Dense List, Mobile & Quick Peek Drawer", () 
     expect(screen.getByTestId("workstream-quick-peek-drawer")).toBeTruthy();
     fireEvent.click(screen.getByTestId("workstream-quick-peek-backdrop"));
     expect(screen.queryByTestId("workstream-quick-peek-drawer")).toBeNull();
+  });
+
+  it("smartly defaults Quick Dispatch target Bot (coordinator -> recent session -> bots[0]), switches Bot, keeps selection after dispatch, and resets on workstream switch", async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/api/v1/workstreams/") && url.endsWith("/sessions") && init?.method === "POST") {
+        const payload = JSON.parse(String(init.body ?? "{}")) as { botId?: string };
+        return new Response(
+          JSON.stringify({
+            session: makeSession({
+              id: "sess_dispatched_specialist",
+              botId: payload.botId ?? "bot_alpha",
+              workstreamId: "ws_no_coord_no_sess",
+            }),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/sessions/sess_dispatched_specialist/turns") && init?.method === "POST") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const botAlpha = makeBot({
+      id: "bot_alpha",
+      name: "Alpha Builder",
+      homeDir: "/workspace/alpha",
+      permissionPolicy: "L1",
+    });
+    const botCoord = makeBot({
+      id: "bot_coord",
+      name: "Lead Maintainer",
+      homeDir: "/workspace/coord",
+      permissionPolicy: "L2",
+    });
+    const botBeta = makeBot({
+      id: "bot_beta",
+      name: "Beta QA Specialist",
+      homeDir: "/workspace/beta",
+      permissionPolicy: "L0",
+    });
+
+    const wsWithCoord = makeWorkstream({
+      id: "ws_with_coord",
+      title: "Has Coordinator",
+      coordinatorBotId: "bot_coord",
+    });
+    const wsRecentFallback = makeWorkstream({
+      id: "ws_recent_fallback",
+      title: "No Coordinator With Sessions",
+      coordinatorBotId: null,
+    });
+    const wsFirstBotFallback = makeWorkstream({
+      id: "ws_no_coord_no_sess",
+      title: "No Coordinator No Sessions",
+      coordinatorBotId: null,
+    });
+
+    const now = Date.now();
+    const sessions = [
+      makeSession({
+        id: "sess_recent_older",
+        workstreamId: "ws_recent_fallback",
+        botId: "bot_alpha",
+        updatedAt: now - 600_000,
+      }),
+      makeSession({
+        id: "sess_recent_latest",
+        workstreamId: "ws_recent_fallback",
+        botId: "bot_beta",
+        updatedAt: now - 10_000,
+      }),
+    ];
+
+    const onOpenSession = vi.fn();
+
+    render(
+      <WorkstreamListView
+        hubUrl="http://127.0.0.1:4317"
+        workstreams={[wsWithCoord, wsRecentFallback, wsFirstBotFallback]}
+        sessions={sessions}
+        bots={[botAlpha, botCoord, botBeta]}
+        onOpenWorkstream={() => undefined}
+        onOpenSession={onOpenSession}
+      />,
+    );
+
+    // 1. Workstream with coordinatorBotId -> selects coordinator and labels it "(负责人)"
+    fireEvent.click(screen.getByTestId("workstream-card-ws_with_coord"));
+    const select1 = screen.getByTestId("workstream-quick-dispatch-bot-select") as HTMLSelectElement;
+    expect(select1.value).toBe("bot_coord");
+    const optionTexts = Array.from(select1.options).map((o) => o.text);
+    expect(optionTexts).toEqual([
+      "Alpha Builder",
+      "Lead Maintainer (负责人)",
+      "Beta QA Specialist",
+    ]);
+    expect(
+      (screen.getByTestId("workstream-quick-dispatch-input") as HTMLInputElement).placeholder,
+    ).toContain("Lead Maintainer");
+
+    // 2. Workstream without coordinatorBotId -> falls back to most recently active session's Bot
+    fireEvent.click(screen.getByTestId("workstream-quick-peek-close"));
+    fireEvent.click(screen.getByTestId("workstream-card-ws_recent_fallback"));
+    const select2 = screen.getByTestId("workstream-quick-dispatch-bot-select") as HTMLSelectElement;
+    expect(select2.value).toBe("bot_beta");
+    expect(
+      (screen.getByTestId("workstream-quick-dispatch-input") as HTMLInputElement).placeholder,
+    ).toContain("Beta QA Specialist");
+
+    // 3. Workstream without coordinatorBotId or linked sessions -> falls back to bots[0]
+    fireEvent.click(screen.getByTestId("workstream-quick-peek-close"));
+    fireEvent.click(screen.getByTestId("workstream-card-ws_no_coord_no_sess"));
+    const select3 = screen.getByTestId("workstream-quick-dispatch-bot-select") as HTMLSelectElement;
+    expect(select3.value).toBe("bot_alpha");
+    expect(
+      (screen.getByTestId("workstream-quick-dispatch-input") as HTMLInputElement).placeholder,
+    ).toContain("Alpha Builder");
+
+    // 4. Switching target Bot updates placeholder and dispatches to exact chosen Bot
+    fireEvent.change(select3, { target: { value: "bot_beta" } });
+    expect(select3.value).toBe("bot_beta");
+    const dispatchInput = screen.getByTestId("workstream-quick-dispatch-input") as HTMLInputElement;
+    expect(dispatchInput.placeholder).toContain("Beta QA Specialist");
+
+    fireEvent.change(dispatchInput, { target: { value: "Verify mobile drawer layout" } });
+    fireEvent.submit(screen.getByTestId("workstream-quick-dispatch-form"));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:4317/api/v1/workstreams/ws_no_coord_no_sess/sessions",
+        expect.objectContaining({ method: "POST" }),
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:4317/api/v1/sessions/sess_dispatched_specialist/turns",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    const createSessionCall = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        String(url).endsWith("/api/v1/workstreams/ws_no_coord_no_sess/sessions") &&
+        init?.method === "POST",
+    );
+    expect(JSON.parse(String(createSessionCall?.[1]?.body ?? "{}"))).toMatchObject({
+      botId: "bot_beta",
+      title: "Verify mobile drawer layout",
+    });
+
+    const createTurnCall = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        String(url).endsWith("/api/v1/sessions/sess_dispatched_specialist/turns") &&
+        init?.method === "POST",
+    );
+    expect(JSON.parse(String(createTurnCall?.[1]?.body ?? "{}"))).toMatchObject({
+      userPrompt: "Verify mobile drawer layout",
+      cwd: "/workspace/beta",
+      permissionLevel: "L0",
+    });
+
+    // Selected Bot persists after dispatch and inline jump button opens newly created session
+    expect((screen.getByTestId("workstream-quick-dispatch-bot-select") as HTMLSelectElement).value).toBe(
+      "bot_beta",
+    );
+    const jumpBtn = await screen.findByTestId("workstream-quick-dispatch-open-session");
+    fireEvent.click(jumpBtn);
+    expect(onOpenSession).toHaveBeenCalledWith("sess_dispatched_specialist");
+
+    // 5. Switching to another workstream resets selection & clears lastDispatchedSessionId shortcut
+    fireEvent.click(screen.getByTestId("workstream-quick-peek-close"));
+    fireEvent.click(screen.getByTestId("workstream-card-ws_with_coord"));
+    expect((screen.getByTestId("workstream-quick-dispatch-bot-select") as HTMLSelectElement).value).toBe(
+      "bot_coord",
+    );
+    expect(screen.queryByTestId("workstream-quick-dispatch-open-session")).toBeNull();
   });
 
   it("adapts cleanly to mobile (<= 768px) with horizontal phase filter pills and single-column card list", () => {
@@ -467,12 +651,14 @@ describe("Full Workspace Anchor Strip & Craft 3.0 CSS/Security Invariants", () =
 
   it("enforces Craft 3.0 CSS tokens, copyTextToClipboard invariant, and WorkstreamView < 400 lines", () => {
     const dir = dirname(fileURLToPath(import.meta.url));
-    const viewSrc = readFileSync(join(dir, "..", "WorkstreamView.tsx"), "utf8");
-    const stripSrc = readFileSync(join(dir, "WorkstreamAnchorStrip.tsx"), "utf8");
-    const drawerSrc = readFileSync(join(dir, "WorkstreamQuickPeekDrawer.tsx"), "utf8");
-    const listSrc = readFileSync(join(dir, "WorkstreamListView.tsx"), "utf8");
-    const viewsCss = readFileSync(join(dir, "..", "..", "styles", "views-v2.css"), "utf8");
-    const mobileCss = readFileSync(join(dir, "..", "..", "styles", "mobile-pwa-craft3.css"), "utf8");
+    const readNormalized = (...parts: string[]) =>
+      readFileSync(join(dir, ...parts), "utf8").replace(/\r\n/g, "\n");
+    const viewSrc = readNormalized("..", "WorkstreamView.tsx");
+    const stripSrc = readNormalized("WorkstreamAnchorStrip.tsx");
+    const drawerSrc = readNormalized("WorkstreamQuickPeekDrawer.tsx");
+    const listSrc = readNormalized("WorkstreamListView.tsx");
+    const viewsCss = readNormalized("..", "..", "styles", "views-v2.css");
+    const mobileCss = readNormalized("..", "..", "styles", "mobile-pwa-craft3.css");
 
     expect(viewSrc.split("\n").length).toBeLessThan(400);
     expect(viewSrc).toContain("<WorkstreamAnchorStrip");

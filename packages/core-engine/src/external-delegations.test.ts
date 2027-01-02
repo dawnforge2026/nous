@@ -616,4 +616,197 @@ describe("@nous/core-engine Wave B4: SQLite v21 external_delegations & federatio
       coreDb.close();
     }
   });
+
+  it("isolates subtree queries, delegationAncestorSessionIds, derivedState, and traces across fork and sidechat boundaries while preserving genuine delegation & rollover traversal", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    try {
+      const { bot, rootSession } = seedBase(orch);
+      const ws = orch.createWorkstream({ title: "Subtree Isolation WS" });
+      orch.bindSessionToWorkstream(rootSession.id, ws.id, { includeSubtree: true });
+
+      // Unrelated second root in the same workstream (must not leak into rootSession's task trace)
+      const unrelatedRoot = orch.createSession({
+        botId: bot.id,
+        workstreamId: ws.id,
+        title: "Unrelated Root in Same WS",
+      });
+      const extUnrelated = orch.createExternalDelegation({
+        parentSessionId: unrelatedRoot.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "OtherBot",
+        remoteSessionId: "rem_unrelated_ws",
+        title: "Unrelated WS task",
+        status: "running",
+        stepCount: 1,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+
+      // root -> A (delegation) -> B (fork, same root_session_id) -> C (delegation)
+      //                        -> S (sidechat, same root_session_id)
+      const sessionA = orch.createSession({
+        botId: bot.id,
+        parentSessionId: rootSession.id,
+        title: "Session A",
+      });
+      const forkB = orch.forkSession({
+        sourceSessionId: sessionA.id,
+        atTurn: 0,
+        title: "Fork B",
+      }).session;
+      const sidechatS = orch.createSidechatSession({
+        parentSessionId: sessionA.id,
+        firstQuestion: "Inspect logs in sidechat",
+      });
+      const childC = orch.createSession({
+        botId: bot.id,
+        parentSessionId: forkB.id,
+        title: "Delegated Child C of Fork B",
+      });
+
+      expect(forkB.rootSessionId).toBe(rootSession.id);
+      expect(sidechatS.rootSessionId).toBe(rootSession.id);
+      expect(childC.rootSessionId).toBe(rootSession.id);
+
+      const extB = orch.createExternalDelegation({
+        parentSessionId: forkB.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "ForkWorker",
+        remoteSessionId: "rem_fork_b",
+        title: "Fork B external task",
+        status: "running",
+        stepCount: 12,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+      const extS = orch.createExternalDelegation({
+        parentSessionId: sidechatS.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "SidechatWorker",
+        remoteSessionId: "rem_sidechat_s",
+        title: "Sidechat S external task",
+        status: "running",
+        stepCount: 8,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+      const extC = orch.createExternalDelegation({
+        parentSessionId: childC.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "ChildCWorker",
+        remoteSessionId: "rem_child_c",
+        title: "Child C external task",
+        status: "running",
+        stepCount: 5,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+
+      // 1. Fork & SideChat isolation on subtree scope
+      expect(orch.listExternalDelegationsForSession(sessionA.id, { scope: "subtree" })).toEqual([]);
+      expect(orch.listExternalDelegationsForSession(rootSession.id, { scope: "subtree" })).toEqual([]);
+      expect(
+        orch.listExternalDelegationsForSession(sidechatS.id, { scope: "subtree" }).map((d) => d.id),
+      ).toEqual([extS.record.id]);
+      expect(
+        orch.listExternalDelegationsForSession(forkB.id, { scope: "subtree" }).map((d) => d.id),
+      ).toEqual([extB.record.id, extC.record.id]);
+
+      // Backward compat: explicit scope="root" still queries by root_session_id
+      expect(
+        orch.listExternalDelegationsForSession(rootSession.id, { scope: "root" }).map((d) => d.id),
+      ).toEqual([extB.record.id, extS.record.id, extC.record.id]);
+
+      // 2. Delegation-only ancestor walks stop strictly at fork & sidechat boundaries
+      expect(orch.getDelegationAncestorSessionIds(forkB.id)).toEqual([forkB.id]);
+      expect(orch.getDelegationAncestorSessionIds(sidechatS.id)).toEqual([sidechatS.id]);
+      expect(orch.getDelegationAncestorSessionIds(childC.id)).toEqual([childC.id, forkB.id]);
+      expect(orch.getDelegationAncestorSessionIds(childC.id)).not.toContain(sessionA.id);
+      expect(orch.getDelegationAncestorSessionIds(childC.id)).not.toContain(rootSession.id);
+
+      // 3. Rollover successor B2 of Fork B still sees [extB, extC] via logical_lane_id & does NOT cross fork into A/root
+      coreDb.db
+        .prepare("UPDATE sessions SET peak_context_tokens = context_window_tokens WHERE id = ?")
+        .run(forkB.id);
+      const rollTurn = orch.submitTurn({
+        callerId: "test",
+        requestId: "fork-b-rollover-1",
+        sessionId: forkB.id,
+        userPrompt: "Continue fork B after rollover",
+      });
+      expect(rollTurn.rolledOverFrom).toBe(forkB.id);
+      const forkB2Id = rollTurn.sessionId;
+
+      expect(
+        orch.listExternalDelegationsForSession(forkB2Id, { scope: "subtree" }).map((d) => d.id),
+      ).toEqual([extB.record.id, extC.record.id]);
+      expect(orch.listExternalDelegationsForSession(sessionA.id, { scope: "subtree" })).toEqual([]);
+      expect(orch.listExternalDelegationsForSession(rootSession.id, { scope: "subtree" })).toEqual([]);
+
+      const ancestorsOfC = orch.getDelegationAncestorSessionIds(childC.id);
+      expect(ancestorsOfC).toContain(childC.id);
+      expect(ancestorsOfC).toContain(forkB.id);
+      expect(ancestorsOfC).toContain(forkB2Id);
+      expect(ancestorsOfC).not.toContain(sessionA.id);
+      expect(ancestorsOfC).not.toContain(rootSession.id);
+
+      const ancestorsOfB2 = orch.getDelegationAncestorSessionIds(forkB2Id);
+      expect(ancestorsOfB2).toContain(forkB2Id);
+      expect(ancestorsOfB2).toContain(forkB.id);
+      expect(ancestorsOfB2).not.toContain(sessionA.id);
+      expect(ancestorsOfB2).not.toContain(rootSession.id);
+
+      // 4. Genuine delegation child under sessionA DOES propagate upward to sessionA & rootSession (but NOT into forkB/sidechatS)
+      const childD = orch.createSession({
+        botId: bot.id,
+        parentSessionId: sessionA.id,
+        title: "Delegated Child D of A",
+      });
+      const extD = orch.createExternalDelegation({
+        parentSessionId: childD.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "ChildDWorker",
+        remoteSessionId: "rem_child_d",
+        title: "Child D external task",
+        status: "running",
+        stepCount: 3,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+      });
+
+      expect(
+        orch.listExternalDelegationsForSession(sessionA.id, { scope: "subtree" }).map((d) => d.id),
+      ).toEqual([extD.record.id]);
+      expect(
+        orch.listExternalDelegationsForSession(rootSession.id, { scope: "subtree" }).map((d) => d.id),
+      ).toEqual([extD.record.id]);
+      expect(
+        orch.listExternalDelegationsForSession(forkB2Id, { scope: "subtree" }).map((d) => d.id),
+      ).toEqual([extB.record.id, extC.record.id]);
+      expect(orch.getDelegationAncestorSessionIds(childD.id)).toEqual([
+        childD.id,
+        sessionA.id,
+        rootSession.id,
+      ]);
+
+      // 5. Session derivedState stays completely isolated from fork & sidechat external delegations
+      const stateA = orch.getSessionWithDerivedState(sessionA.id)!;
+      expect(stateA.derivedState).toBe("idle");
+      expect(stateA.activeDelegationsCount).toBe(0);
+      expect(stateA.activeDelegationTargets).toBeUndefined();
+
+      // 6. getTaskTrace excludes hidden sidechat external delegations and unrelated workstream roots
+      const traceA = TaskTraceResponseSchema.parse(orch.getTaskTrace(sessionA.id));
+      const traceExtIds = traceA.externalDelegations.map((d) => d.id);
+      expect(traceExtIds).not.toContain(extS.record.id);
+      expect(traceExtIds).not.toContain(extUnrelated.record.id);
+      expect(traceExtIds).toContain(extD.record.id);
+
+      const traceSidechat = TaskTraceResponseSchema.parse(orch.getTaskTrace(sidechatS.id));
+      expect(traceSidechat.externalDelegations.map((d) => d.id)).toEqual([extS.record.id]);
+    } finally {
+      coreDb.close();
+    }
+  });
 });

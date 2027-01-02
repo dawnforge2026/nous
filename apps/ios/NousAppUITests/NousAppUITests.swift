@@ -1736,4 +1736,55 @@ final class NousAppUITests: XCTestCase {
             "Short tap on composer microphone button must immediately show dictation HUD or a visible permission/audio error banner"
         )
     }
+
+    // MARK: - Quick Forward Settings & Share Handoff Sheet
+
+    func testQuickForwardSettingsAndShareHandoffSheet() {
+        // 1. Verify Settings -> Quick Forward drill-down, controls & Zero-Switch guide
+        let settingsApp = launchShowcase(route: "settings", theme: "light", locale: "en")
+        let qfRow = settingsApp.buttons["settings-quick-forward-row"]
+        XCTAssertTrue(ensureExists(qfRow, timeout: 8), "Settings must show Quick Forward row")
+        qfRow.tap()
+
+        XCTAssertTrue(
+            ensureExists(settingsApp.descendants(matching: .any)["qf-default-hub-picker"], timeout: 5),
+            "Quick Forward settings must display Default Hub picker"
+        )
+        XCTAssertTrue(
+            ensureExists(settingsApp.descendants(matching: .any)["qf-default-action-picker"], timeout: 3),
+            "Quick Forward settings must display Default Action picker"
+        )
+        XCTAssertTrue(
+            ensureExists(settingsApp.switches["qf-autosend-toggle"], timeout: 3),
+            "Quick Forward settings must display Auto-Send from Share Sheet toggle"
+        )
+        settingsApp.terminate()
+
+        // 2. Verify upgraded ShareHandoffSheetView (Hub/Bot pickers, 4 action chips, Save as Default)
+        let shareApp = launchShowcase(route: "shareHandoff", theme: "light", locale: "en")
+        XCTAssertTrue(
+            ensureExists(shareApp.descendants(matching: .any)["share-handoff-sheet"], timeout: 8),
+            "Share Handoff sheet should present"
+        )
+        XCTAssertTrue(
+            ensureExists(shareApp.buttons["share-handoff-action-quick_summary"], timeout: 4),
+            "Quick Summary action chip must exist"
+        )
+        XCTAssertTrue(
+            ensureExists(shareApp.buttons["share-handoff-action-deep_dive"], timeout: 3),
+            "Deep Dive action chip must exist"
+        )
+        XCTAssertTrue(
+            ensureExists(shareApp.buttons["share-handoff-action-devils_advocate"], timeout: 3),
+            "Devil's Advocate action chip must exist"
+        )
+        XCTAssertTrue(
+            ensureExists(shareApp.buttons["share-handoff-action-save_only"], timeout: 3),
+            "Save Only action chip must exist"
+        )
+        XCTAssertTrue(
+            ensureExists(shareApp.switches["share-handoff-save-default-toggle"], timeout: 3),
+            "Save as Default toggle must exist"
+        )
+    }
 }

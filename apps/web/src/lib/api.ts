@@ -6065,9 +6065,12 @@ export async function fetchWorkstreamBlueprints(
 export async function fetchSessionExternalDelegations(
   hubUrl: string,
   sessionId: string,
-  opts?: { scope?: "session" | "root"; signal?: AbortSignal },
+  opts?: { scope?: "session" | "subtree" | "root"; signal?: AbortSignal },
 ): Promise<{ externalDelegations: ExternalDelegationRecord[] }> {
-  const qs = opts?.scope === "root" ? "?scope=root" : "";
+  const qs =
+    opts?.scope === "root" || opts?.scope === "subtree" || opts?.scope === "session"
+      ? `?scope=${encodeURIComponent(opts.scope)}`
+      : "";
   return await hubFetch<{ externalDelegations: ExternalDelegationRecord[] }>(
     hubUrl,
     `/api/v1/sessions/${encodeURIComponent(sessionId)}/external-delegations${qs}`,

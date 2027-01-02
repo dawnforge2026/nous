@@ -26,23 +26,42 @@ afterEach(async () => {
 
 describe("AGY parent transcript invoke_subagent discovery & bounded heartbeat", () => {
   it("parses AGY parent transcript subagent creation entries and rejects malformed or self-referential IDs", () => {
+    const sampleLogUri = pathToFileURL(
+      join(
+        tmpdir(),
+        "brain",
+        "54f93516-c96b-4843-b836-06ea914fb240",
+        ".system_generated",
+        "logs",
+        "transcript.jsonl",
+      ),
+    ).href;
+    const sampleWorkspaceUri = pathToFileURL(join(tmpdir(), "workspace", "app")).href;
     const validLine = JSON.stringify({
       step_index: 26,
       source: "MODEL",
       type: "GENERIC",
       status: "DONE",
       created_at: "2027-01-01T07:12:05Z",
-      content:
-        'Created At: 2027-01-01T15:12:05+08:00\nCompleted At: 2027-01-01T15:12:14+08:00\nCreated the following subagent:\n{\n  "conversationId": "54f93516-c96b-4843-b836-06ea914fb240",\n  "logAbsoluteUri": "file:///tmp/brain/54f93516-c96b-4843-b836-06ea914fb240/.system_generated/logs/transcript.jsonl",\n  "workspaceUris": ["file:///workspace/app"]\n}\nThe subagent will send you a message when it has completed its task.',
+      content: `Created At: 2027-01-01T15:12:05+08:00\nCompleted At: 2027-01-01T15:12:14+08:00\nCreated the following subagent:\n{\n  "conversationId": "54f93516-c96b-4843-b836-06ea914fb240",\n  "logAbsoluteUri": ${JSON.stringify(sampleLogUri)},\n  "workspaceUris": [${JSON.stringify(sampleWorkspaceUri)}]\n}\nThe subagent will send you a message when it has completed its task.`,
     });
 
     const parsed = parseAgyParentSubagentSpawnLine(validLine, "parent-session-1");
     expect(parsed).toEqual({
       subagentId: "54f93516-c96b-4843-b836-06ea914fb240",
-      logAbsoluteUri:
-        "file:///tmp/brain/54f93516-c96b-4843-b836-06ea914fb240/.system_generated/logs/transcript.jsonl",
-      workspaceUris: ["file:///workspace/app"],
+      logAbsoluteUri: sampleLogUri,
+      workspaceUris: [sampleWorkspaceUri],
       createdAtMs: Date.parse("2027-01-01T07:12:05Z"),
+    });
+
+    // Drop invalid/non-file logAbsoluteUri while retaining valid subagentId
+    const nonFileLogLine = JSON.stringify({
+      type: "GENERIC",
+      content:
+        'Created the following subagent:\n{"conversationId": "54f93516-c96b-4843-b836-06ea914fb240", "logAbsoluteUri": "https://example.com/transcript.jsonl"}',
+    });
+    expect(parseAgyParentSubagentSpawnLine(nonFileLogLine, "parent-session-1")).toEqual({
+      subagentId: "54f93516-c96b-4843-b836-06ea914fb240",
     });
 
     // Reject self-reference

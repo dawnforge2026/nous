@@ -258,6 +258,7 @@ export class TraceService {
     workstreamId?: string;
     rootSessionIds?: string[];
     sessions: SessionRecord[];
+    includeWorkstreamScope?: boolean;
     now?: number;
   }): TaskTraceResponse {
     const now = params.now ?? Date.now();
@@ -271,9 +272,13 @@ export class TraceService {
 
     const traceExternalDelegations =
       this.deps.listExternalDelegationsForTrace?.({
-        rootSessionIds: [params.rootSessionId, ...(params.rootSessionIds ?? [])],
+        rootSessionIds: params.includeWorkstreamScope
+          ? [params.rootSessionId, ...(params.rootSessionIds ?? [])]
+          : [],
         sessionIds: params.sessions.map((s) => s.id),
-        ...(params.workstreamId ? { workstreamId: params.workstreamId } : {}),
+        ...(params.includeWorkstreamScope && params.workstreamId
+          ? { workstreamId: params.workstreamId }
+          : {}),
       }) ?? [];
 
     if (params.sessions.length === 0) {
@@ -1104,15 +1109,39 @@ export class TraceService {
     if (!seed) {
       throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${rootSessionId}`);
     }
+    if (seed.edgeKind === "sidechat") {
+      const laneId = seed.logicalLaneId || seed.id;
+      const rows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE id = ? OR logical_lane_id = ? OR parent_session_id = ?
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(seed.id, laneId, seed.id) as Array<Record<string, unknown>>;
+      const sessions = rows
+        .map((r) => this.ctx.mapSessionRow(r))
+        .filter((s) => s.id === seed.id || s.edgeKind === "rollover" || s.edgeKind === "delegation");
+      return this.buildTraceForSessions({
+        rootSessionId: seed.id,
+        workstreamId: seed.workstreamId ?? undefined,
+        sessions,
+        includeWorkstreamScope: false,
+      });
+    }
     const resolvedRootId = seed.rootSessionId;
     const rows = this.ctx.coreDb.db
-      .prepare("SELECT * FROM sessions WHERE root_session_id = ? ORDER BY created_at ASC, id ASC")
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE root_session_id = ? AND edge_kind != 'sidechat'
+         ORDER BY created_at ASC, id ASC`,
+      )
       .all(resolvedRootId) as Array<Record<string, unknown>>;
     const sessions = rows.map((r) => this.ctx.mapSessionRow(r));
     return this.buildTraceForSessions({
       rootSessionId: resolvedRootId,
       workstreamId: seed.workstreamId ?? undefined,
       sessions,
+      includeWorkstreamScope: false,
     });
   }
 
@@ -1129,7 +1158,7 @@ export class TraceService {
       .prepare(
         `SELECT DISTINCT root_session_id
          FROM sessions
-         WHERE workstream_id = ?
+         WHERE workstream_id = ? AND edge_kind != 'sidechat'
          ORDER BY created_at ASC`,
       )
       .all(ws.id) as Array<{ root_session_id: string }>;
@@ -1141,7 +1170,8 @@ export class TraceService {
       const rows = this.ctx.coreDb.db
         .prepare(
           `SELECT * FROM sessions
-           WHERE workstream_id = ? OR root_session_id IN (${placeholders})
+           WHERE (workstream_id = ? OR root_session_id IN (${placeholders}))
+             AND edge_kind != 'sidechat'
            ORDER BY created_at ASC, id ASC`,
         )
         .all(ws.id, ...rootIds) as Array<Record<string, unknown>>;
@@ -1158,6 +1188,7 @@ export class TraceService {
       workstreamId: ws.id,
       rootSessionIds: rootIds,
       sessions,
+      includeWorkstreamScope: true,
     });
   }
 }

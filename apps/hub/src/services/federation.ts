@@ -499,10 +499,182 @@ interface CachedRelayPeerConnection {
   connected: boolean;
 }
 
-function isCallbackUrlLoopback(rawUrl: string): boolean {
+const NON_PUBLIC_CALLBACK_HOST_SUFFIXES = [
+  ".local",
+  ".internal",
+  ".localhost",
+  ".localdomain",
+  ".home.arpa",
+  ".lan",
+] as const;
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as const;
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return [octets[0], octets[1], octets[2], octets[3]];
+}
+
+function isNonPublicIpv4Octets(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 ("this host on this network")
+  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918 private)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (RFC 6598 CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918 private)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918 private)
+  if (a >= 224) return true; // multicast (224.0.0.0/4) & reserved/broadcast (240.0.0.0/4)
+  return false;
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  let working = host;
+  // Support embedded dotted-quad IPv4 suffix (e.g. ::ffff:192.168.1.1)
+  const lastColon = working.lastIndexOf(":");
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes(".")) {
+    const octets = parseIpv4Octets(working.slice(lastColon + 1));
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const doubleColonIdx = working.indexOf("::");
+  if (doubleColonIdx !== -1 && working.indexOf("::", doubleColonIdx + 2) !== -1) {
+    return null;
+  }
+
+  const parseSegment = (seg: string): number | null => {
+    if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+    return Number.parseInt(seg, 16);
+  };
+
+  if (doubleColonIdx === -1) {
+    const parts = working.split(":");
+    if (parts.length !== 8) return null;
+    const groups: number[] = [];
+    for (const part of parts) {
+      const n = parseSegment(part);
+      if (n === null) return null;
+      groups.push(n);
+    }
+    return groups;
+  }
+
+  const leftStr = working.slice(0, doubleColonIdx);
+  const rightStr = working.slice(doubleColonIdx + 2);
+  const leftParts = leftStr.length > 0 ? leftStr.split(":") : [];
+  const rightParts = rightStr.length > 0 ? rightStr.split(":") : [];
+  const missing = 8 - (leftParts.length + rightParts.length);
+  if (missing < 1) return null;
+
+  const groups: number[] = [];
+  for (const part of leftParts) {
+    const n = parseSegment(part);
+    if (n === null) return null;
+    groups.push(n);
+  }
+  for (let i = 0; i < missing; i++) {
+    groups.push(0);
+  }
+  for (const part of rightParts) {
+    const n = parseSegment(part);
+    if (n === null) return null;
+    groups.push(n);
+  }
+  return groups;
+}
+
+function isNonPublicIpv6Groups(g: readonly number[]): boolean {
+  const firstSevenZero =
+    g[0] === 0 &&
+    g[1] === 0 &&
+    g[2] === 0 &&
+    g[3] === 0 &&
+    g[4] === 0 &&
+    g[5] === 0 &&
+    g[6] === 0;
+  // Unspecified (::) and loopback (::1)
+  if (firstSevenZero && (g[7] === 0 || g[7] === 1)) return true;
+
+  // IPv4-mapped IPv6 (::ffff:0:0/96)
+  if (
+    g[0] === 0 &&
+    g[1] === 0 &&
+    g[2] === 0 &&
+    g[3] === 0 &&
+    g[4] === 0 &&
+    g[5] === 0xffff
+  ) {
+    return isNonPublicIpv4Octets([
+      (g[6]! >> 8) & 0xff,
+      g[6]! & 0xff,
+      (g[7]! >> 8) & 0xff,
+      g[7]! & 0xff,
+    ]);
+  }
+
+  // Unique Local Addresses (fc00::/7)
+  if ((g[0]! & 0xfe00) === 0xfc00) return true;
+  // Link-Local Unicast (fe80::/10)
+  if ((g[0]! & 0xffc0) === 0xfe80) return true;
+  // Deprecated Site-Local (fec0::/10)
+  if ((g[0]! & 0xffc0) === 0xfec0) return true;
+  // Multicast (ff00::/8)
+  if ((g[0]! & 0xff00) === 0xff00) return true;
+
+  return false;
+}
+
+/**
+ * Returns `true` when `rawUrl` points to a loopback, RFC 1918 LAN, CGNAT,
+ * link-local, IPv6 ULA/link-local, `.local`/`.internal`, single-label intranet,
+ * or invalid callback endpoint that a remote Hub reached across an E2EE Blind
+ * Relay on another network cannot dial back.
+ */
+export function isCallbackUrlUnreachableAcrossRelay(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return isLoopbackHostname(parsed.hostname);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return true;
+    }
+    const rawHost = parsed.hostname.trim().toLowerCase();
+    if (!rawHost) return true;
+
+    const host = rawHost
+      .replace(/^\[|\]$/g, "")
+      .replace(/%.*$/, "")
+      .replace(/\.+$/, "");
+    if (!host) return true;
+
+    if (isLoopbackHostname(host)) {
+      return true;
+    }
+
+    const ipv4 = parseIpv4Octets(host);
+    if (ipv4) {
+      return isNonPublicIpv4Octets(ipv4);
+    }
+
+    if (host.includes(":")) {
+      const ipv6 = parseIpv6Groups(host);
+      return ipv6 ? isNonPublicIpv6Groups(ipv6) : true;
+    }
+
+    // Single-label intranet hostnames without a public TLD
+    if (!host.includes(".")) {
+      return true;
+    }
+
+    if (NON_PUBLIC_CALLBACK_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+      return true;
+    }
+
+    return false;
   } catch {
     return true;
   }
@@ -1102,7 +1274,7 @@ export class FederationService implements FederationServiceFacade {
         created.record.id,
         params.requestHeaders,
       );
-      const sendCompletionCallback = !(peer.relay && isCallbackUrlLoopback(callbackUrl));
+      const sendCompletionCallback = !(peer.relay && isCallbackUrlUnreachableAcrossRelay(callbackUrl));
 
       try {
         const raceResp = await this.peerJsonRequest<{
@@ -1257,7 +1429,7 @@ export class FederationService implements FederationServiceFacade {
       created.record.id,
       params.requestHeaders,
     );
-    const sendCompletionCallback = !(peer.relay && isCallbackUrlLoopback(callbackUrl));
+    const sendCompletionCallback = !(peer.relay && isCallbackUrlUnreachableAcrossRelay(callbackUrl));
 
     // Broadcast immediately so caller Hub UI renders the cross-Hub node live
     broadcastExternalDelegationUpdated(this.ctx, created.record, "created");
