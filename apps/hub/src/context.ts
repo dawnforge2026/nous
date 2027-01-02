@@ -269,6 +269,8 @@ export interface HubServerOptions {
   knowledgeDir?: string;
   /** Optional read-only external skill directories mounted into KnowledgeRegistry. */
   externalSkillDirs?: string[];
+  /** Whether KnowledgeRegistry auto-scans the default host external skills directory (`~/.agents/skills`). Defaults to `true`. */
+  includeDefaultExternalSkills?: boolean;
   /** Optional L4 bounded state memory quotas override. */
   memoryQuotas?: Partial<MemoryQuotasConfig>;
   /** Enable L4 active memory index injection into Turn 1 context (default true). */

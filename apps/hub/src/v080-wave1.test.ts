@@ -660,15 +660,33 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
     expect(blockedLifecycle.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
 
     // 3. Legacy frozen `effective_tool_groups_json` (e.g. `["core","git"]`) is ignored for the 10 standard groups
-    //    so existing sessions immediately see all 10 standard groups in ASCII order
+    //    on bots without explicit `bot.toolGroups`, while bots WITH explicit `bot.toolGroups` enforce their static allowlist (+ `core`).
     hub.coreDb.db
       .prepare("UPDATE sessions SET effective_tool_groups_json = ? WHERE id = ?")
-      .run(JSON.stringify(["core", "git"]), gitSess.id);
+      .run(JSON.stringify(["core", "git"]), defaultSess.id);
+    const defaultListWithLegacyFrozen = await mcpRequest(baseUrl, hub, defaultSess.id, "tools/list");
+    const defaultNamesWithLegacyFrozen = (
+      defaultListWithLegacyFrozen.json.result as { tools: Array<{ name: string }> }
+    ).tools.map((t) => t.name);
+    expect(defaultNamesWithLegacyFrozen).toEqual(defaultNamesBefore);
+
+    // `gitCoderBot` explicitly configured `toolGroups: ["git"]` -> exposes ONLY `core` + `git` (KV-cache safe static allowlist)
     const gitListBefore = await mcpRequest(baseUrl, hub, gitSess.id, "tools/list");
     const gitNamesBefore = (
       gitListBefore.json.result as { tools: Array<{ name: string }> }
     ).tools.map((t) => t.name);
-    expect(gitNamesBefore).toEqual(defaultNamesBefore);
+    expect(gitNamesBefore).toContain("nous_knowledge_search");
+    expect(gitNamesBefore).toContain("nous_worktree_list");
+    expect(gitNamesBefore).not.toContain("nous_browser_open");
+    expect(gitNamesBefore).not.toContain("nous_schedule_wakeup");
+    expect(gitNamesBefore.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(0);
+    expect(gitNamesBefore.filter((n) => n.startsWith("nous_mobile_"))).toHaveLength(0);
+    const blockedByBotGroup = await callMcpTool(baseUrl, hub, gitSess.id, "nous_browser_open", {
+      profileId: "work",
+      url: "https://example.com",
+    });
+    expect(blockedByBotGroup.isError).toBe(true);
+    expect(blockedByBotGroup.text).toContain("TOOL_GROUP_DISABLED");
 
     // 4. Owner switching between full_access <-> read_only keeps byte-for-byte IDENTICAL tools/list
     //    (KV cache stability!), while invokeTool enforces read_only live; ONLY non-owner-locked guest sessions filter tools/list!
@@ -716,25 +734,52 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
     const defaultListAfterFa = await mcpRequest(baseUrl, hub, defaultSess.id, "tools/list");
     expect(defaultListAfterFa.rawText).toBe(defaultListBefore.rawText);
 
-    // Enabling allowLifecycleTools on a bot exposes nous_lifecycle_manage on sessions for that bot
-    const patchBotRes = await fetch(`${baseUrl}/api/v1/bots/${encodeURIComponent(gitCoderBot.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ allowLifecycleTools: true }),
-    });
-    expect(patchBotRes.status).toBe(200);
+    // Enabling allowLifecycleTools on a bot exposes nous_lifecycle_manage while still honoring static bot.toolGroups
+    const patchGitBotRes = await fetch(
+      `${baseUrl}/api/v1/bots/${encodeURIComponent(gitCoderBot.id)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ allowLifecycleTools: true }),
+      },
+    );
+    expect(patchGitBotRes.status).toBe(200);
 
-    const freshSess = hub.orchestrator.createSession({ botId: gitCoderBot.id });
-    const freshList = await mcpRequest(baseUrl, hub, freshSess.id, "tools/list");
-    const freshNames = (
-      freshList.json.result as { tools: Array<{ name: string }> }
+    const freshGitSess = hub.orchestrator.createSession({ botId: gitCoderBot.id });
+    const freshGitList = await mcpRequest(baseUrl, hub, freshGitSess.id, "tools/list");
+    const freshGitNames = (
+      freshGitList.json.result as { tools: Array<{ name: string }> }
     ).tools.map((t) => t.name);
-    expect(freshNames.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(14);
-    expect(freshNames.filter((n) => n.startsWith("nous_mobile_"))).toHaveLength(7);
-    expect(freshNames).toContain("nous_lifecycle_manage");
-    expect(freshNames).toContain("nous_browser_open");
-    expect(freshNames).toContain("nous_ask_decision");
-    expect(freshNames).toContain("nous_schedule_wakeup");
-    expect(freshNames).toEqual([...freshNames].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+    expect(freshGitNames).toContain("nous_lifecycle_manage");
+    expect(freshGitNames).toContain("nous_worktree_list");
+    expect(freshGitNames).toContain("nous_knowledge_search");
+    expect(freshGitNames).not.toContain("nous_browser_open");
+    expect(freshGitNames.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(0);
+    expect(freshGitNames).toEqual([...freshGitNames].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+
+    const patchDefaultBotRes = await fetch(
+      `${baseUrl}/api/v1/bots/${encodeURIComponent(defaultBot.id)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ allowLifecycleTools: true }),
+      },
+    );
+    expect(patchDefaultBotRes.status).toBe(200);
+
+    const freshDefaultSess = hub.orchestrator.createSession({ botId: defaultBot.id });
+    const freshDefaultList = await mcpRequest(baseUrl, hub, freshDefaultSess.id, "tools/list");
+    const freshDefaultNames = (
+      freshDefaultList.json.result as { tools: Array<{ name: string }> }
+    ).tools.map((t) => t.name);
+    expect(freshDefaultNames.filter((n) => n.startsWith("nous_computer_"))).toHaveLength(14);
+    expect(freshDefaultNames.filter((n) => n.startsWith("nous_mobile_"))).toHaveLength(7);
+    expect(freshDefaultNames).toContain("nous_lifecycle_manage");
+    expect(freshDefaultNames).toContain("nous_browser_open");
+    expect(freshDefaultNames).toContain("nous_ask_decision");
+    expect(freshDefaultNames).toContain("nous_schedule_wakeup");
+    expect(freshDefaultNames).toEqual(
+      [...freshDefaultNames].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    );
   });
 });

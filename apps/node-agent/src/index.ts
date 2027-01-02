@@ -3,6 +3,7 @@ export * from "./allowed-roots.js";
 export * from "./browser-upload-guard.js";
 export * from "./http-proxy.js";
 export * from "./identity.js";
+export * from "./mcp-schema-gc.js";
 export * from "./node-agent.js";
 export * from "./thinking-timer.js";
 export {

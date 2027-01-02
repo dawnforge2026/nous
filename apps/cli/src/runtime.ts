@@ -34,6 +34,7 @@ export interface StartHubRuntimeOptions {
   webDistDir?: string;
   apiToken?: string;
   hmacSecret?: string;
+  includeDefaultExternalSkills?: boolean;
 }
 
 export function parseOptionalBooleanEnv(raw: string | undefined): boolean | undefined {
@@ -117,6 +118,8 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
     externalSkillDirs: profileCfg?.knowledge.externalSkillDirs,
+    includeDefaultExternalSkills:
+      opts.includeDefaultExternalSkills ?? profileCfg?.knowledge.includeDefaultExternalSkills,
     memoryQuotas: profileCfg?.knowledge.memory?.quotas,
     memoryEnabled: profileCfg?.knowledge.memory?.enabled,
     memoryConsolidator: profileCfg?.knowledge.memory?.consolidator,

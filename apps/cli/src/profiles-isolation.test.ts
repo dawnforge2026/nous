@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildDefaultProfileConfig } from "@nous/protocol";
-import { resolveNodeProviders } from "./profiles.js";
+import { initProfile, resolveNodeProviders } from "./profiles.js";
+import { startHubRuntime } from "./runtime.js";
 
 describe("resolveNodeProviders dual-profile Claude/Codex isolation (Phase 3)", () => {
   const tempDirs: string[] = [];
@@ -94,5 +95,46 @@ describe("resolveNodeProviders dual-profile Claude/Codex isolation (Phase 3)", (
     const codex = providers.find((p) => p.id === "codex-acp");
     expect(claude?.extraEnv?.CLAUDE_CONFIG_DIR).toBe(customClaudeDir);
     expect(codex?.extraEnv?.CODEX_HOME).toBe(customCodexDir);
+  });
+
+  it("propagates knowledge.includeDefaultExternalSkills=false from profile.json through startHubRuntime to KnowledgeRegistry", async () => {
+    const baseDir = makeTempBase();
+    const { profile: config, configPath: profileFile } = initProfile({
+      profile: "isolated-skills",
+      baseDir,
+      host: "127.0.0.1",
+      port: 18799,
+    });
+    const customExtDir = join(baseDir, "custom-profile-skills");
+    mkdirSync(customExtDir, { recursive: true });
+    writeFileSync(
+      profileFile,
+      `${JSON.stringify(
+        {
+          ...config,
+          knowledge: {
+            ...config.knowledge,
+            externalSkillDirs: [customExtDir],
+            includeDefaultExternalSkills: false,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    const started = await startHubRuntime({
+      profile: "isolated-skills",
+      profilesRoot: baseDir,
+      port: 0,
+    });
+    try {
+      const resolvedDirs = started.hub.knowledge.resolveExternalSkillDirs();
+      expect(resolvedDirs).toEqual([resolve(customExtDir)]);
+      expect(resolvedDirs).not.toContain(resolve(join(homedir(), ".agents", "skills")));
+    } finally {
+      await started.hub.stop();
+    }
   });
 });

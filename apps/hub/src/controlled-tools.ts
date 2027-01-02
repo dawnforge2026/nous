@@ -1,5 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import type { CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
+import type { BotRecord, CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
 import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
   isNonCacheableHubRedline,
@@ -290,20 +290,47 @@ export class ControlledToolGateway {
   }
 
   /**
+   * Resolves the static standard-group allowlist for a Bot:
+   * - When `bot.toolGroups` is non-empty, returns the configured non-opt-in groups plus `"core"`
+   *   (always retained so knowledge/memory/session status tools never break).
+   * - When `bot.toolGroups` is empty or undefined, returns `null` (backward-compatible default:
+   *   all 10 standard groups enabled).
+   */
+  private resolveBotAllowedStandardGroups(
+    bot: BotRecord | null | undefined,
+  ): Set<McpToolGroup> | null {
+    const configured = bot?.toolGroups;
+    if (!Array.isArray(configured) || configured.length === 0) {
+      return null;
+    }
+    const allowed = new Set<McpToolGroup>(["core"]);
+    for (const grp of configured) {
+      if (!isOptInMcpToolGroup(grp)) {
+        allowed.add(grp);
+      }
+    }
+    return allowed;
+  }
+
+  /**
    * Returns the cache-safe, deterministically ASCII-sorted MCP tool list for `sessionId`:
-   * - All 10 standard MCP groups are ALWAYS exposed for Owner sessions (even if the Owner
-   *   temporarily toggles `read_only`, keeping LLM Prompt Prefix KV Cache 100% stable!).
+   * - When `bot.toolGroups` is explicitly configured (non-empty), restricts standard groups to
+   *   `bot.toolGroups` plus `"core"` (always retained). Because `bot.toolGroups` is static per Bot,
+   *   this preserves 100% LLM Prompt Prefix KV Cache stability across turns.
+   * - When `bot.toolGroups` is empty or undefined, all 10 standard MCP groups are exposed by default.
+   * - Toggling `read_only` on an Owner session NEVER mutates `listToolsForSession()` (and legacy
+   *   `sessions.effective_tool_groups_json` is still ignored for the 10 standard groups).
    * - Write tools (`L1`/`L2`) are filtered out ONLY for permanently-locked non-owner guest
    *   sessions (`isNonOwnerLockedSession`).
    * - Opt-in privileged groups (`lifecycle`) require `bot.allowLifecycleTools === true`
    *   (or backward-compat `bot.toolGroups?.includes("lifecycle")`).
-   * - Ignores legacy frozen `sessions.effective_tool_groups_json` for the 10 standard groups.
    */
   public listToolsForSession(sessionId: string): ControlledToolSpec[] {
     const sess = this.orchestrator.getSession(sessionId);
     if (!sess) return [];
     const isNonOwnerLocked = this.orchestrator.isNonOwnerLockedSession(sessionId);
     const bot = this.orchestrator.getBot(sess.botId);
+    const allowedStandardGroups = this.resolveBotAllowedStandardGroups(bot);
     const allowLifecycle = Boolean(
       bot?.allowLifecycleTools === true ||
         bot?.toolGroups?.includes("lifecycle") ||
@@ -313,7 +340,9 @@ export class ControlledToolGateway {
     const visible: ControlledToolSpec[] = [];
     for (const { spec } of this.tools.values()) {
       const toolGroup: McpToolGroup = spec.group ?? "core";
-      if (isOptInMcpToolGroup(toolGroup) && !allowLifecycle) {
+      if (isOptInMcpToolGroup(toolGroup)) {
+        if (!allowLifecycle) continue;
+      } else if (allowedStandardGroups && !allowedStandardGroups.has(toolGroup)) {
         continue;
       }
       if (isNonOwnerLocked && PERM_RANK[spec.level] > 0) {
@@ -409,10 +438,11 @@ export class ControlledToolGateway {
     }
 
     // Opt-in privileged groups (`lifecycle`) require explicit `allowLifecycleTools` opt-in;
-    // all 10 standard MCP groups are enabled by default regardless of legacy frozen `effective_tool_groups_json`.
+    // standard groups honor static per-Bot `bot.toolGroups` (always retaining `"core"`), while
+    // ignoring legacy frozen `effective_tool_groups_json` for the 10 standard groups.
+    const bot = this.orchestrator.getBot(sess.botId);
     const toolGroup: McpToolGroup = registered.spec.group ?? "core";
     if (isOptInMcpToolGroup(toolGroup)) {
-      const bot = this.orchestrator.getBot(sess.botId);
       const allowLifecycle = Boolean(
         bot?.allowLifecycleTools === true ||
           bot?.toolGroups?.includes("lifecycle") ||
@@ -422,6 +452,14 @@ export class ControlledToolGateway {
         return {
           ok: false,
           error: `TOOL_NOT_ENABLED_FOR_SESSION: Tool "${toolName}" (group "${toolGroup}") is not enabled for session "${sessionId}"`,
+        };
+      }
+    } else {
+      const allowedStandardGroups = this.resolveBotAllowedStandardGroups(bot);
+      if (allowedStandardGroups && !allowedStandardGroups.has(toolGroup)) {
+        return {
+          ok: false,
+          error: `TOOL_GROUP_DISABLED: Tool "${toolName}" (group "${toolGroup}") is disabled for bot "${sess.botId}"`,
         };
       }
     }
