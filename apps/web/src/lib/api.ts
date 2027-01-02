@@ -388,6 +388,29 @@ export type {
 
 import { classifyHubNetwork } from "./platform.js";
 import { formatRelativeTime as formatRelativeTimeCore, sanitizeSessionTitle } from "./rollover-chains.js";
+import {
+  bookmarkMatchesHubUrl,
+  isDualEndpointBookmark,
+  normalizeComparableHubUrl,
+  normalizeOptionalHubUrl,
+  parseProxyTransportHeader,
+  probeLanHubEndpoint,
+  resolveBestHubEndpoint,
+  type HubTransportKind,
+  type LanProbeResult,
+  type ResolvedHubEndpoint,
+} from "./hub-endpoint-resolver.js";
+
+export {
+  bookmarkMatchesHubUrl,
+  isDualEndpointBookmark,
+  parseProxyTransportHeader,
+  probeLanHubEndpoint,
+  resolveBestHubEndpoint,
+  type HubTransportKind,
+  type LanProbeResult,
+  type ResolvedHubEndpoint,
+};
 
 export type ThemePreference = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
@@ -2525,6 +2548,9 @@ export interface SavedHubBookmark {
   id: string;
   name: string;
   hubUrl: string;
+  lanUrl?: string;
+  fallbackUrl?: string;
+  hubFingerprint?: string;
   profile?: string;
   lastConnectedAt?: number;
 }
@@ -2610,10 +2636,21 @@ export function loadSavedHubs(): SavedHubBookmark[] {
           typeof (item as SavedHubBookmark).hubUrl === "string" &&
           typeof (item as SavedHubBookmark).name === "string",
       )
-      .map((item) => ({
-        ...item,
-        hubUrl: item.hubUrl.trim().replace(/\/$/, ""),
-      }));
+      .map((item) => {
+        const lanUrl = normalizeOptionalHubUrl(item.lanUrl);
+        const fallbackUrl = normalizeOptionalHubUrl(item.fallbackUrl);
+        const hubFingerprint =
+          typeof item.hubFingerprint === "string" && item.hubFingerprint.trim()
+            ? item.hubFingerprint.trim()
+            : undefined;
+        return {
+          ...item,
+          hubUrl: item.hubUrl.trim().replace(/\/$/, ""),
+          ...(lanUrl ? { lanUrl } : {}),
+          ...(fallbackUrl ? { fallbackUrl } : {}),
+          ...(hubFingerprint ? { hubFingerprint } : {}),
+        };
+      });
   } catch {
     return [];
   }
@@ -2626,18 +2663,40 @@ export function saveSavedHub(
   if (!cleanUrl) return loadSavedHubs();
   const existing = loadSavedHubs();
   const idx = existing.findIndex(
-    (h) => (bookmark.id && h.id === bookmark.id) || h.hubUrl === cleanUrl,
+    (h) =>
+      (bookmark.id && h.id === bookmark.id) ||
+      h.hubUrl === cleanUrl ||
+      bookmarkMatchesHubUrl(h, cleanUrl),
   );
+  const prev = idx >= 0 ? existing[idx]! : undefined;
+  const resolvedLanUrl =
+    "lanUrl" in bookmark ? normalizeOptionalHubUrl(bookmark.lanUrl) : prev?.lanUrl;
+  const resolvedFallbackUrl =
+    "fallbackUrl" in bookmark ? normalizeOptionalHubUrl(bookmark.fallbackUrl) : prev?.fallbackUrl;
+  const resolvedFingerprint =
+    "hubFingerprint" in bookmark
+      ? typeof bookmark.hubFingerprint === "string" && bookmark.hubFingerprint.trim()
+        ? bookmark.hubFingerprint.trim()
+        : undefined
+      : prev?.hubFingerprint;
+
   const entry: SavedHubBookmark = {
-    id: bookmark.id || (idx >= 0 ? existing[idx]!.id : `hub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
-    name: bookmark.name.trim() || deriveHubDisplayName(cleanUrl),
-    hubUrl: cleanUrl,
-    ...(bookmark.profile ? { profile: bookmark.profile } : {}),
+    id:
+      bookmark.id ||
+      (prev
+        ? prev.id
+        : `hub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
+    name: bookmark.name.trim() || prev?.name || deriveHubDisplayName(cleanUrl),
+    hubUrl: prev && prev.lanUrl && prev.fallbackUrl && !bookmark.id ? prev.hubUrl : cleanUrl,
+    ...(resolvedLanUrl ? { lanUrl: resolvedLanUrl } : {}),
+    ...(resolvedFallbackUrl ? { fallbackUrl: resolvedFallbackUrl } : {}),
+    ...(resolvedFingerprint ? { hubFingerprint: resolvedFingerprint } : {}),
+    ...(bookmark.profile || prev?.profile ? { profile: bookmark.profile ?? prev?.profile } : {}),
     lastConnectedAt: bookmark.lastConnectedAt ?? Date.now(),
   };
   const next =
     idx >= 0
-      ? existing.map((item, i) => (i === idx ? { ...item, ...entry } : item))
+      ? existing.map((item, i) => (i === idx ? entry : item))
       : [entry, ...existing].slice(0, 12);
   if (typeof window !== "undefined") {
     try {
@@ -3167,6 +3226,33 @@ export interface HubFetchInit extends RequestInit {
    * - `string`: sends this exact token verbatim without mutating global token state.
    */
   explicitToken?: string | null;
+  /** Optional observer invoked with the raw HTTP response `Headers` when available. */
+  onResponseHeaders?: (headers: Headers) => void;
+}
+
+const lastObservedProxyTransportByHub = new Map<string, HubTransportKind>();
+
+export function recordObservedProxyTransport(
+  baseUrl: string,
+  headerValue: string | null | undefined,
+): HubTransportKind | null {
+  const key = normalizeComparableHubUrl(baseUrl);
+  const parsed = parseProxyTransportHeader(headerValue);
+  if (!key) return parsed;
+  if (parsed) {
+    lastObservedProxyTransportByHub.set(key, parsed);
+  }
+  return parsed;
+}
+
+export function getLastObservedProxyTransport(baseUrl: string): HubTransportKind | null {
+  const key = normalizeComparableHubUrl(baseUrl);
+  if (!key) return null;
+  return lastObservedProxyTransportByHub.get(key) ?? null;
+}
+
+export function clearObservedProxyTransports(): void {
+  lastObservedProxyTransportByHub.clear();
 }
 
 export async function hubFetch<T>(
@@ -3174,7 +3260,7 @@ export async function hubFetch<T>(
   path: string,
   init?: HubFetchInit,
 ): Promise<T> {
-  const { explicitToken, ...fetchInit } = init ?? {};
+  const { explicitToken, onResponseHeaders, ...fetchInit } = init ?? {};
   const token =
     explicitToken !== undefined ? explicitToken?.trim() || null : getHubApiToken();
   const hasBody = fetchInit.body !== undefined && fetchInit.body !== null;
@@ -3187,6 +3273,10 @@ export async function hubFetch<T>(
       ...(fetchInit.headers ?? {}),
     },
   });
+  if (res.headers && typeof res.headers.get === "function") {
+    recordObservedProxyTransport(baseUrl, res.headers.get("x-nous-proxy-transport"));
+    onResponseHeaders?.(res.headers);
+  }
   const text = await res.text();
   let json: unknown;
   try {
@@ -3877,6 +3967,8 @@ export interface HubBootstrapPayload {
   authenticated: boolean;
   hubName?: string;
   profileName?: string;
+  hubInstanceId?: string;
+  hubFingerprint?: string | null;
   networkBoundary?: string;
   webBundleId?: string | null;
   latestSyncSeq?: number;

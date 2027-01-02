@@ -865,4 +865,152 @@ describe("@nous/hub + @nous/cloud-relay LocalRelayProxy E2E (HTTP + /ws/ui + Ant
     expect(pongMsg.type).toBe("pong");
     await Promise.all([r1.arrayBuffer(), r2.arrayBuffer()]);
   });
+
+  it("uses LAN-direct streaming against real Hub when hubFingerprint matches, and rejects spoofed second Hub falling back to E2EE Relay", async () => {
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0 });
+    activeRelays.push(relay);
+    const relayInfo = await relay.start();
+
+    const tempRoot = makeTempKeysDir("nous-local-proxy-lan-e2e");
+    const realHub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      artifactDir: join(tempRoot, "artifacts-real"),
+      apiToken: "real-hub-lan-token",
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      keysDir: join(tempRoot, "keys-real"),
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        reconnectIntervalMs: 250,
+      },
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    activeHubs.push(realHub);
+    const realHubInfo = await realHub.start();
+    await waitForRelayConnected(realHub);
+
+    // Second Hub with a different Ed25519 identity keypair simulating an untrusted LAN IP collision
+    const spoofHub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      artifactDir: join(tempRoot, "artifacts-spoof"),
+      apiToken: "real-hub-lan-token",
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      keysDir: join(tempRoot, "keys-spoof"),
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        reconnectIntervalMs: 250,
+      },
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    activeHubs.push(spoofHub);
+    const spoofHubInfo = await spoofHub.start();
+    await waitForRelayConnected(spoofHub);
+
+    const peerIdentity = generateIdentityKeyPair();
+    const pairRes = await fetch(`${realHubInfo.baseUrl}/api/v1/relay/peers`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer real-hub-lan-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        peerId: "peer_lan_e2e",
+        label: "LAN+Relay Desktop Proxy",
+        publicKeyPem: peerIdentity.publicKeyPem,
+      }),
+    });
+    expect(pairRes.status).toBe(201);
+
+    // Seed a 4 MiB video artifact on realHub
+    const videoSize = 4 * 1024 * 1024;
+    const videoBuf = Buffer.alloc(videoSize, 0x52);
+    videoBuf.write("REAL_VID", 0, "ascii");
+    const artifact = realHub.artifacts.put({ data: videoBuf, mimeType: "video/mp4" });
+    const artifactToken = realHub.artifacts.signToken(artifact.id);
+    const artifactPath = `/api/v1/artifacts/${encodeURIComponent(artifact.id)}?token=${encodeURIComponent(artifactToken)}`;
+
+    // 1. Proxy pointed at realHub directUrl passes cryptographic hubFingerprint pinning -> uses LAN direct
+    const directProxy = createLocalRelayProxyServer({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      peerIdentity,
+      hubPublicKeyPem: realHub.cloudPort.getStatus().hubPublicKeyPem!,
+      directUrl: realHubInfo.baseUrl,
+      directToken: "real-hub-lan-token",
+      directProbeTimeoutMs: 1_000,
+      directProbeIntervalMs: 0,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    activeProxies.push(directProxy);
+    const directProxyInfo = await directProxy.start();
+    expect(directProxyInfo.transport).toBe("direct");
+
+    const statusJson = (await (await fetch(`${directProxyInfo.listenUrl}/_nous/proxy-status`)).json()) as {
+      ok: boolean;
+      transport: string;
+      directHealthy: boolean;
+      hubFingerprint: string;
+    };
+    expect(statusJson).toMatchObject({
+      ok: true,
+      transport: "direct",
+      directHealthy: true,
+      hubFingerprint: realHub.cloudPort.getStatus().hubFingerprint,
+    });
+
+    // Direct LAN artifact Range gets full 2 MiB direct window (vs 512 KiB relay cap!)
+    const directRangeRes = await fetch(`${directProxyInfo.listenUrl}${artifactPath}`, {
+      headers: { range: "bytes=0-" },
+    });
+    expect(directRangeRes.status).toBe(206);
+    expect(directRangeRes.headers.get("x-nous-proxy-transport")).toBe("direct");
+    expect(directRangeRes.headers.get("content-length")).toBe(String(FILE_RAW_STREAM_CHUNK_BYTES));
+    const directChunk = Buffer.from(await directRangeRes.arrayBuffer());
+    expect(directChunk.subarray(0, 8).toString("ascii")).toBe("REAL_VID");
+
+    // Live /ws/ui works directly against realHub
+    const directWs = await connectWsAndCollect(directProxyInfo.wsUiUrl);
+    const helloDirect = await directWs.waitForMessage(
+      (m) => m.scope === "system" && (m.event as { type?: string } | undefined)?.type === "hello",
+    );
+    expect((helloDirect.event as { type?: string }).type).toBe("hello");
+
+    // 2. Proxy pointed at spoofHub (different Ed25519 fingerprint) MUST reject LAN direct and stay on E2EE Relay
+    const spoofGuardProxy = createLocalRelayProxyServer({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      peerIdentity,
+      hubPublicKeyPem: realHub.cloudPort.getStatus().hubPublicKeyPem!,
+      directUrl: spoofHubInfo.baseUrl,
+      directToken: "real-hub-lan-token",
+      directProbeTimeoutMs: 1_000,
+      directProbeIntervalMs: 0,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    activeProxies.push(spoofGuardProxy);
+    const spoofGuardInfo = await spoofGuardProxy.start();
+    expect(spoofGuardInfo.transport).toBe("relay");
+
+    const relayRangeRes = await fetch(`${spoofGuardInfo.listenUrl}${artifactPath}`, {
+      headers: { range: "bytes=0-" },
+    });
+    expect(relayRangeRes.status).toBe(206);
+    expect(relayRangeRes.headers.get("x-nous-proxy-transport")).toBe("relay");
+    expect(relayRangeRes.headers.get("content-length")).toBe(String(FILE_RAW_RELAY_STREAM_CHUNK_BYTES));
+  });
 });

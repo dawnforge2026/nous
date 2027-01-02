@@ -995,4 +995,35 @@ describe("useHubConnection: Cross-Hub Isolation, Unsaved Draft Guard, Auth & War
     expect(harness.state.sessions.map((s) => s.id)).toEqual(["sess_main_1"]);
     expect(harness.state.sessions[0]?.activeSidechatsCount).toBe(2);
   });
+
+  it("tracks x-nous-proxy-transport headers from bootstrap responses to expose LAN vs Relay transport state", async () => {
+    apiMocks.fetchHubBootstrap.mockImplementationOnce(
+      async (_base: string, init?: { onResponseHeaders?: (h: Headers) => void }) => {
+        init?.onResponseHeaders?.(new Headers({ "x-nous-proxy-transport": "direct" }));
+        return makeBootstrap("A", 1);
+      },
+    );
+    apiMocks.hubFetch.mockImplementation(async (_base: string, path: string) => {
+      const sec = makeSecondary("A");
+      if (path === "/api/v1/observatory?range=7d") return sec.overview;
+      if (path === "/api/v1/drafts") return { drafts: sec.drafts };
+      if (path === "/api/v1/cron") return { jobs: sec.jobs };
+      throw new Error(`Unexpected hubFetch ${path}`);
+    });
+
+    const harness = mountUseHubConnection();
+    await harness.flush();
+    expect(harness.state.hubTransport).toBe("lan");
+
+    apiMocks.fetchHubBootstrap.mockImplementationOnce(
+      async (_base: string, init?: { onResponseHeaders?: (h: Headers) => void }) => {
+        init?.onResponseHeaders?.(new Headers({ "x-nous-proxy-transport": "relay" }));
+        return makeBootstrap("A", 2);
+      },
+    );
+    await harness.state.refreshAll();
+    await harness.flush();
+    expect(harness.state.hubTransport).toBe("relay");
+    expect(harness.state.canReprobeLan).toBe(true);
+  });
 });

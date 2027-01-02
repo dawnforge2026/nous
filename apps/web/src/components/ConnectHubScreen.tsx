@@ -42,8 +42,15 @@ export interface ConnectHubScreenProps {
   savedHubs: SavedHubBookmark[];
   onToggleTheme: () => void;
   onChangeHubUrl: (url: string) => void;
-  onSubmitAuth: (hubUrl: string, token: string, opts: { rememberCredential: boolean; label?: string }) => Promise<void>;
-  onRetryConnection: (hubUrl: string, opts?: { label?: string }) => Promise<void>;
+  onSubmitAuth: (
+    hubUrl: string,
+    token: string,
+    opts: { rememberCredential: boolean; label?: string; lanUrl?: string; fallbackUrl?: string },
+  ) => Promise<void>;
+  onRetryConnection: (
+    hubUrl: string,
+    opts?: { label?: string; lanUrl?: string; fallbackUrl?: string },
+  ) => Promise<void>;
   onConnectLocalProfile: (profile: LocalProfileSummary) => Promise<void>;
   onConnectSavedHub: (bookmark: SavedHubBookmark) => Promise<void>;
   onRemoveSavedHub: (idOrUrl: string) => void;
@@ -121,6 +128,13 @@ export function ConnectHubScreen({
 
   const [urlDraft, setUrlDraft] = useState(hubUrl);
   const [labelDraft, setLabelDraft] = useState(() => findBookmarkByUrl(hubUrl)?.name ?? "");
+  const [lanUrlDraft, setLanUrlDraft] = useState(() => findBookmarkByUrl(hubUrl)?.lanUrl ?? "");
+  const [fallbackUrlDraft, setFallbackUrlDraft] = useState(
+    () => findBookmarkByUrl(hubUrl)?.fallbackUrl ?? "",
+  );
+  const [showDualEndpoints, setShowDualEndpoints] = useState(() =>
+    Boolean(findBookmarkByUrl(hubUrl)?.lanUrl || findBookmarkByUrl(hubUrl)?.fallbackUrl),
+  );
   const [tokenDraft, setTokenDraft] = useState("");
   const [showToken, setShowToken] = useState(false);
   const [rememberCredential, setRememberCredential] = useState(isDesktop);
@@ -139,6 +153,11 @@ export function ConnectHubScreen({
     if (userEditedLabelRef.current) return;
     const matched = findBookmarkByUrl(urlDraft);
     setLabelDraft(matched ? matched.name : "");
+    setLanUrlDraft(matched?.lanUrl ?? "");
+    setFallbackUrlDraft(matched?.fallbackUrl ?? "");
+    if (matched?.lanUrl || matched?.fallbackUrl) {
+      setShowDualEndpoints(true);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlDraft, savedHubs]);
 
@@ -162,13 +181,35 @@ export function ConnectHubScreen({
       setLocalError("当前 Hub 需要 API Token，请输入后再连接");
       return;
     }
+    const cleanLanUrl = lanUrlDraft.trim().replace(/\/+$/, "");
+    if (cleanLanUrl && !cleanLanUrl.startsWith("http://") && !cleanLanUrl.startsWith("https://")) {
+      setLocalError("LAN 直连地址需以 http:// 或 https:// 开头");
+      return;
+    }
+    const cleanFallbackUrl = fallbackUrlDraft.trim().replace(/\/+$/, "");
+    if (
+      cleanFallbackUrl &&
+      !cleanFallbackUrl.startsWith("http://") &&
+      !cleanFallbackUrl.startsWith("https://")
+    ) {
+      setLocalError("Relay / 备用地址需以 http:// 或 https:// 开头");
+      return;
+    }
     setLocalError(null);
     onChangeHubUrl(cleanUrl);
     const label = labelDraft.trim() || undefined;
+    const extraEndpoints = {
+      ...(cleanLanUrl ? { lanUrl: cleanLanUrl } : {}),
+      ...(cleanFallbackUrl ? { fallbackUrl: cleanFallbackUrl } : {}),
+    };
     if (tokenDraft.trim()) {
-      await onSubmitAuth(cleanUrl, tokenDraft.trim(), { rememberCredential, label });
+      await onSubmitAuth(cleanUrl, tokenDraft.trim(), {
+        rememberCredential,
+        label,
+        ...extraEndpoints,
+      });
     } else {
-      await onRetryConnection(cleanUrl, { label });
+      await onRetryConnection(cleanUrl, { label, ...extraEndpoints });
     }
   }
 
@@ -354,11 +395,18 @@ export function ConnectHubScreen({
                       color: "var(--text-primary)",
                     }}
                   >
-                    <div style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {bm.name}
+                    <div style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", display: "flex", alignItems: "center", gap: 6 }}>
+                      <span>{bm.name}</span>
+                      {(bm.lanUrl || bm.fallbackUrl) && (
+                        <span className="ui-badge mono" style={{ fontSize: 10 }}>
+                          LAN/Relay
+                        </span>
+                      )}
                     </div>
                     <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {bm.hubUrl}
+                      {bm.lanUrl && bm.fallbackUrl
+                        ? `LAN: ${bm.lanUrl} · Relay: ${bm.fallbackUrl}`
+                        : bm.hubUrl}
                     </div>
                   </button>
                   <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
@@ -576,6 +624,73 @@ export function ConnectHubScreen({
                 placeholder="例如：研发机 Hub / 家庭主机"
                 autoComplete="off"
               />
+            </div>
+
+            <div style={{ gridColumn: "1 / -1" }}>
+              <button
+                type="button"
+                data-testid="toggle-dual-endpoint-fields"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ padding: "2px 4px", fontSize: 11.5, color: "var(--text-secondary)" }}
+                onClick={() => setShowDualEndpoints((v) => !v)}
+              >
+                {showDualEndpoints
+                  ? "收起双地址配置（LAN 直连 / Relay 备用）"
+                  : "可选：配置 LAN 直连优先 & Relay 备用地址"}
+              </button>
+              {showDualEndpoints && (
+                <div
+                  style={{
+                    marginTop: 8,
+                    padding: 10,
+                    borderRadius: "var(--radius-md)",
+                    background: "var(--bg-subtle)",
+                    border: "1px solid var(--border-hairline)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <label
+                      htmlFor="connect-hub-lan-url"
+                      style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}
+                    >
+                      LAN Direct URL（局域网直连优先）
+                    </label>
+                    <input
+                      id="connect-hub-lan-url"
+                      data-testid="connect-hub-lan-url"
+                      className="ui-input mono"
+                      value={lanUrlDraft}
+                      {...connectIme.compositionProps}
+                      onKeyDown={(e) => connectIme.blockPostCompositionFormEnter(e)}
+                      onChange={(e) => setLanUrlDraft(e.target.value)}
+                      placeholder="http://192.168.1.50:8787"
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="connect-hub-fallback-url"
+                      style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 4 }}
+                    >
+                      Relay / Fallback URL（离开局域网自动切换）
+                    </label>
+                    <input
+                      id="connect-hub-fallback-url"
+                      data-testid="connect-hub-fallback-url"
+                      className="ui-input mono"
+                      value={fallbackUrlDraft}
+                      {...connectIme.compositionProps}
+                      onKeyDown={(e) => connectIme.blockPostCompositionFormEnter(e)}
+                      onChange={(e) => setFallbackUrlDraft(e.target.value)}
+                      placeholder="http://127.0.0.1:18787 或 https://relay.example.com"
+                      autoComplete="off"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

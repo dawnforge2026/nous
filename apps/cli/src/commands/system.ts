@@ -305,6 +305,54 @@ async function probeHubForDoctor(
   };
 }
 
+export function parseDirectTokenFromFileContent(raw: string): string | null {
+  const clean = stripUtf8Bom(raw);
+  const envMatch = /^\s*(?:export\s+)?NOUS_API_TOKEN\s*=\s*(.+)$/m.exec(clean);
+  if (envMatch?.[1]) {
+    let val = envMatch[1].trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1).trim();
+    } else {
+      val = val.replace(/\s+#.*$/, "").trim();
+    }
+    return val || null;
+  }
+  for (const line of clean.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    let val = trimmed;
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1).trim();
+    }
+    return val || null;
+  }
+  return null;
+}
+
+export function readDirectTokenFromFile(filePath: string): string {
+  const resolved = resolve(filePath.trim());
+  if (!existsSync(resolved)) {
+    throw new CliError(`Direct token file not found: ${resolved}`, {
+      code: "CLI_USAGE_ERROR",
+      exitCode: 2,
+    });
+  }
+  const token = parseDirectTokenFromFileContent(readFileSync(resolved, "utf-8"));
+  if (!token) {
+    throw new CliError(
+      `Direct token file "${resolved}" did not contain a valid NOUS_API_TOKEN or raw token line.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
+  }
+  return token;
+}
+
 export function registerSystemCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
 
@@ -1218,7 +1266,7 @@ export function registerSystemCommands(ctx: CliContext): void {
   relayCmd
     .command("proxy")
     .description(
-      "Start a local loopback HTTP + /ws/ui bridge forwarding Web/Desktop/CLI traffic to a remote NAT/intranet Hub over an E2EE Blind Relay",
+      "Start a local loopback HTTP + /ws/ui bridge forwarding Web/Desktop/CLI traffic to a remote NAT/intranet Hub over an E2EE Blind Relay (with optional LAN-direct-first auto-failover)",
     )
     .requiredOption("--relay-url <url>", "Blind relay WebSocket URL (wss://... or loopback ws:// with --allow-local-insecure-ws)")
     .option("--hub-pubkey-pem <pem>", "Pinned remote Hub Ed25519 public key PEM")
@@ -1228,6 +1276,11 @@ export function registerSystemCommands(ctx: CliContext): void {
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
     .option("--key-path <path>", "Explicit 0600 Ed25519 caller identity private key PEM path")
     .option("--proxy-url <url>", "Optional outbound HTTP CONNECT proxy URL for dialing the relay")
+    .option("--direct-url <url>", "Optional direct LAN Hub HTTP(S) base URL for LAN-first auto-failover (verified via Hub fingerprint)")
+    .option("--direct-token-file <path>", "Path to a 0600 .env file (NOUS_API_TOKEN=...) or raw single-line token file for direct LAN auth (never logged)")
+    .option("--direct-token-env <envName>", "Environment variable name holding the Hub API token for direct LAN auth (never logged)")
+    .option("--direct-probe-timeout-ms <ms>", "LAN direct health/identity probe timeout in ms", "800")
+    .option("--direct-probe-interval-ms <ms>", "Background LAN direct re-probe interval in ms (0 disables)", "10000")
     .option("--host <host>", "Local HTTP listen host (loopback enforced by default)", "127.0.0.1")
     .option("--port <port>", "Local HTTP listen port (0 for ephemeral)", "18787")
     .option("--timeout-ms <ms>", "Per-request tunnel HTTP/WS timeout in ms", "30000")
@@ -1267,6 +1320,39 @@ export function registerSystemCommands(ctx: CliContext): void {
 
       const port = parseBoundedIntOption(opts.port, "--port", 0, 65535);
       const timeoutMs = parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1000, 300_000);
+      const directProbeTimeoutMs = parseBoundedIntOption(
+        opts.directProbeTimeoutMs,
+        "--direct-probe-timeout-ms",
+        100,
+        30_000,
+      );
+      const directProbeIntervalMs = parseBoundedIntOption(
+        opts.directProbeIntervalMs,
+        "--direct-probe-interval-ms",
+        0,
+        3_600_000,
+      );
+      if (opts.directTokenFile && opts.directTokenEnv) {
+        throw new CliError(
+          "Provide at most one of --direct-token-file <path> or --direct-token-env <envName>.",
+          { code: "CLI_USAGE_ERROR", exitCode: 2 },
+        );
+      }
+      let directToken: string | undefined;
+      if (typeof opts.directTokenFile === "string" && opts.directTokenFile.trim()) {
+        directToken = readDirectTokenFromFile(opts.directTokenFile);
+      } else if (typeof opts.directTokenEnv === "string" && opts.directTokenEnv.trim()) {
+        const envName = opts.directTokenEnv.trim();
+        const envVal = process.env[envName]?.trim();
+        if (!envVal) {
+          throw new CliError(
+            `Direct token environment variable "${envName}" is not set or empty.`,
+            { code: "CLI_USAGE_ERROR", exitCode: 2 },
+          );
+        }
+        directToken = envVal;
+      }
+
       let hubPublicKeyPem = typeof opts.hubPubkeyPem === "string" ? opts.hubPubkeyPem.trim() : "";
       if (!hubPublicKeyPem && typeof opts.hubPubkeyFile === "string" && opts.hubPubkeyFile.trim()) {
         const pubPath = resolve(opts.hubPubkeyFile.trim());
@@ -1317,6 +1403,10 @@ export function registerSystemCommands(ctx: CliContext): void {
         hubPublicKeyPem,
         ...(opts.roomId ? { roomId: String(opts.roomId).trim() } : {}),
         ...(opts.proxyUrl ? { proxyUrl: String(opts.proxyUrl).trim() } : {}),
+        ...(opts.directUrl ? { directUrl: String(opts.directUrl).trim() } : {}),
+        ...(directToken ? { directToken } : {}),
+        directProbeTimeoutMs,
+        directProbeIntervalMs,
         allowLocalInsecureWs: Boolean(opts.allowLocalInsecureWs),
         host: String(opts.host).trim() || "127.0.0.1",
         port,
@@ -1336,6 +1426,9 @@ export function registerSystemCommands(ctx: CliContext): void {
           wsUiUrl: info.wsUiUrl,
           relayUrl: info.relayUrl,
           peerFingerprint: info.peerFingerprint,
+          hubFingerprint: info.hubFingerprint,
+          transport: info.transport,
+          directConfigured: info.directConfigured,
           localAuthEnabled: info.localAuthEnabled,
           ...(generatedToken ? { localToken: generatedToken } : {}),
         }),

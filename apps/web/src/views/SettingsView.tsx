@@ -16,6 +16,7 @@ import {
   type SavedHubBookmark,
   type ThemePreference,
 } from "../lib/api.js";
+import type { HubTransportKind } from "../lib/hub-endpoint-resolver.js";
 import {
   formatSendShortcutLabels,
   loadComposerSendShortcut,
@@ -90,6 +91,10 @@ export {
 export interface SettingsViewProps {
   hubUrl: string;
   activeProfile: string;
+  hubTransport?: HubTransportKind | null;
+  reprobingLan?: boolean;
+  canReprobeLan?: boolean;
+  onReprobeLan?: () => Promise<unknown> | void;
   themePreference: ThemePreference;
   resolvedTheme: ResolvedTheme;
   isDesktop: boolean;
@@ -106,7 +111,11 @@ export interface SettingsViewProps {
   onUpdateHubUrl?: (url: string) => void | boolean | Promise<void | boolean>;
   onConnectLocalProfile: (profile: LocalProfileSummary) => Promise<void>;
   onConnectSavedHub: (bookmark: SavedHubBookmark) => Promise<void>;
-  onSaveHubBookmark: (name: string, hubUrl: string) => void;
+  onSaveHubBookmark: (
+    name: string,
+    hubUrl: string,
+    extra?: { lanUrl?: string; fallbackUrl?: string },
+  ) => void;
   onRemoveHubBookmark: (idOrUrl: string) => void;
   onDisconnect: () => Promise<void>;
   onCheckUpdates: () => void;
@@ -127,6 +136,10 @@ export interface SettingsViewProps {
 export function SettingsView({
   hubUrl,
   activeProfile,
+  hubTransport = null,
+  reprobingLan = false,
+  canReprobeLan = false,
+  onReprobeLan,
   themePreference,
   resolvedTheme,
   isDesktop,
@@ -185,6 +198,8 @@ export function SettingsView({
   const [probingHubUrl, setProbingHubUrl] = useState(false);
   const [bookmarkNameDraft, setBookmarkNameDraft] = useState("");
   const [bookmarkUrlDraft, setBookmarkUrlDraft] = useState("");
+  const [bookmarkLanUrlDraft, setBookmarkLanUrlDraft] = useState("");
+  const [bookmarkFallbackUrlDraft, setBookmarkFallbackUrlDraft] = useState("");
   const [addingBookmark, setAddingBookmark] = useState(false);
 
   // Intranet / mirror updater endpoint (`nous.updaterEndpoint`)
@@ -405,10 +420,37 @@ export function SettingsView({
       toast.error("请输入以 http:// 或 https:// 开头的 Hub 地址");
       return;
     }
+    const cleanLanUrl = bookmarkLanUrlDraft.trim().replace(/\/$/, "");
+    if (cleanLanUrl && !cleanLanUrl.startsWith("http://") && !cleanLanUrl.startsWith("https://")) {
+      toast.error("LAN 直连地址必须以 http:// 或 https:// 开头");
+      return;
+    }
+    const cleanFallbackUrl = bookmarkFallbackUrlDraft.trim().replace(/\/$/, "");
+    if (
+      cleanFallbackUrl &&
+      !cleanFallbackUrl.startsWith("http://") &&
+      !cleanFallbackUrl.startsWith("https://")
+    ) {
+      toast.error("Relay / 备用地址必须以 http:// 或 https:// 开头");
+      return;
+    }
     const label = bookmarkNameDraft.trim() || deriveHubDisplayName(cleanUrl);
-    onSaveHubBookmark(label, cleanUrl);
+    const extra =
+      cleanLanUrl || cleanFallbackUrl
+        ? {
+            ...(cleanLanUrl ? { lanUrl: cleanLanUrl } : {}),
+            ...(cleanFallbackUrl ? { fallbackUrl: cleanFallbackUrl } : {}),
+          }
+        : undefined;
+    if (extra) {
+      onSaveHubBookmark(label, cleanUrl, extra);
+    } else {
+      onSaveHubBookmark(label, cleanUrl);
+    }
     setBookmarkNameDraft("");
     setBookmarkUrlDraft("");
+    setBookmarkLanUrlDraft("");
+    setBookmarkFallbackUrlDraft("");
     setAddingBookmark(false);
     toast.success(`已保存 Hub 书签 "${label}"`);
   }
@@ -440,22 +482,40 @@ export function SettingsView({
   }
 
   const bookmarkFormSlot = (
-    <form onSubmit={handleAddBookmark} className="nous-form-grid-bookmark">
-      <input
-        className="ui-input"
-        placeholder="环境名称（如 研发机 Hub）"
-        value={bookmarkNameDraft}
-        onChange={(e) => setBookmarkNameDraft(e.target.value)}
-      />
-      <input
-        className="ui-input mono"
-        placeholder="http://127.0.0.1:8787"
-        value={bookmarkUrlDraft}
-        onChange={(e) => setBookmarkUrlDraft(e.target.value)}
-      />
-      <button type="submit" className="ui-btn ui-btn-primary ui-btn-sm">
-        保存
-      </button>
+    <form onSubmit={handleAddBookmark} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div className="nous-form-grid-bookmark">
+        <input
+          className="ui-input"
+          placeholder="环境名称（如 研发机 Hub）"
+          value={bookmarkNameDraft}
+          onChange={(e) => setBookmarkNameDraft(e.target.value)}
+        />
+        <input
+          className="ui-input mono"
+          placeholder="主 Hub 地址（http://127.0.0.1:8787）"
+          value={bookmarkUrlDraft}
+          onChange={(e) => setBookmarkUrlDraft(e.target.value)}
+        />
+        <button type="submit" className="ui-btn ui-btn-primary ui-btn-sm">
+          保存
+        </button>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+        <input
+          data-testid="settings-bookmark-lan-url"
+          className="ui-input mono"
+          placeholder="可选：LAN Direct URL（http://192.168.x.x:8787）"
+          value={bookmarkLanUrlDraft}
+          onChange={(e) => setBookmarkLanUrlDraft(e.target.value)}
+        />
+        <input
+          data-testid="settings-bookmark-fallback-url"
+          className="ui-input mono"
+          placeholder="可选：Relay / Fallback URL（http://127.0.0.1:18787）"
+          value={bookmarkFallbackUrlDraft}
+          onChange={(e) => setBookmarkFallbackUrlDraft(e.target.value)}
+        />
+      </div>
     </form>
   );
 
@@ -585,6 +645,10 @@ export function SettingsView({
             <HubAndFederationSettingsSection
               hubUrl={hubUrl}
               activeProfile={activeProfile}
+              hubTransport={hubTransport}
+              reprobingLan={reprobingLan}
+              canReprobeLan={canReprobeLan}
+              onReprobeLan={onReprobeLan}
               networkKind={networkKind}
               urlDraft={urlDraft}
               normalizedCurrentHub={normalizedCurrentHub}

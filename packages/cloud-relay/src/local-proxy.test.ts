@@ -1,6 +1,6 @@
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import type { RelayPeerRecord } from "@nous/protocol";
 import {
   createBlindRelayServer,
@@ -864,5 +864,612 @@ describe("@nous/cloud-relay local relay proxy reliability & token isolation", ()
     } finally {
       for (const t of activeTimers) clearTimeout(t);
     }
+  });
+});
+
+describe("@nous/cloud-relay LAN-direct-first auto-failover & anti-spoofing", () => {
+  const activeRelays: BlindRelayServerHandle[] = [];
+  const activePorts: E2eeRelayCloudPort[] = [];
+  const activeProxies: LocalRelayProxyServer[] = [];
+  const activeSockets: WebSocket[] = [];
+  const activeLanServers: Array<{ close: () => Promise<void> }> = [];
+
+  afterEach(async () => {
+    for (const ws of activeSockets.splice(0)) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    for (const proxy of activeProxies.splice(0)) {
+      await proxy.stop();
+    }
+    for (const port of activePorts.splice(0)) {
+      await port.stop();
+    }
+    for (const relay of activeRelays.splice(0)) {
+      await relay.stop();
+    }
+    for (const lan of activeLanServers.splice(0)) {
+      await lan.close();
+    }
+  });
+
+  function makePeerRecord(peerId: string, identity: ReturnType<typeof generateIdentityKeyPair>): RelayPeerRecord {
+    const now = Date.now();
+    return {
+      peerId,
+      label: "LAN Test Peer",
+      publicKeyPem: identity.publicKeyPem,
+      fingerprint: identity.fingerprint,
+      scopes: ["full"],
+      status: "active",
+      pairedAt: now,
+      lastSeenAt: null,
+      revokedAt: null,
+    };
+  }
+
+  async function startMockLanHub(opts: {
+    port?: number;
+    hubFingerprint: string | null;
+    requiredToken?: string;
+    exposeViaBootstrapOnly?: boolean;
+    onAbortObserved?: () => void;
+    onAuthHeader?: (auth: string | undefined, path: string) => void;
+  }): Promise<{
+    port: number;
+    baseUrl: string;
+    wsConnections: WebSocket[];
+    close: () => Promise<void>;
+  }> {
+    const wsConnections: WebSocket[] = [];
+    const wss = new WebSocketServer({ noServer: true });
+    const mediaPayload = Buffer.alloc(128 * 1024, 0x41);
+    mediaPayload.write("LAN_MEDIA", 0, "ascii");
+
+    const srv: Server = createServer((req, res) => {
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+      opts.onAuthHeader?.(auth, url.pathname);
+
+      if (opts.requiredToken && auth !== `Bearer ${opts.requiredToken}`) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "UNAUTHORIZED" }));
+        return;
+      }
+
+      if (url.pathname === "/api/v1/relay/status") {
+        if (opts.exposeViaBootstrapOnly) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "NOT_FOUND" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, hubFingerprint: opts.hubFingerprint }));
+        return;
+      }
+
+      if (url.pathname === "/api/v1/bootstrap") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ authenticated: true, hubFingerprint: opts.hubFingerprint }));
+        return;
+      }
+
+      if (url.pathname === "/api/v1/echo") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ via: "lan", auth: Boolean(auth) }));
+        return;
+      }
+
+      if (url.pathname === "/api/v1/media/clip.mp4") {
+        const range = typeof req.headers.range === "string" ? req.headers.range : undefined;
+        if (req.method === "HEAD") {
+          res.writeHead(200, {
+            "content-type": "video/mp4",
+            "accept-ranges": "bytes",
+            "content-length": String(mediaPayload.byteLength),
+          });
+          res.end();
+          return;
+        }
+        if (range === "bytes=0-1023") {
+          const slice = mediaPayload.subarray(0, 1024);
+          res.writeHead(206, {
+            "content-type": "video/mp4",
+            "accept-ranges": "bytes",
+            "content-range": `bytes 0-1023/${mediaPayload.byteLength}`,
+            "content-length": String(slice.byteLength),
+          });
+          res.end(slice);
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "video/mp4",
+          "content-length": String(mediaPayload.byteLength),
+        });
+        res.end(mediaPayload);
+        return;
+      }
+
+      if (url.pathname === "/api/v1/media/stall") {
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.write(Buffer.alloc(16 * 1024, 0x5a));
+        req.once("close", () => {
+          opts.onAbortObserved?.();
+        });
+        res.once("close", () => {
+          if (!res.writableFinished) {
+            opts.onAbortObserved?.();
+          }
+        });
+        return;
+      }
+
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "NOT_FOUND" }));
+    });
+
+    srv.on("upgrade", (req, socket, head) => {
+      const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+      if (opts.requiredToken && auth !== `Bearer ${opts.requiredToken}`) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wsConnections.push(ws);
+        ws.send(JSON.stringify({ type: "hello", via: "lan" }));
+        ws.on("message", (raw) => {
+          try {
+            const msg = JSON.parse(raw.toString("utf8")) as { type?: string; seq?: number };
+            if (msg.type === "ping") {
+              ws.send(JSON.stringify({ type: "pong", via: "lan", seq: msg.seq }));
+            }
+          } catch {
+            // ignore
+          }
+        });
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      srv.once("error", reject);
+      srv.listen(opts.port ?? 0, "127.0.0.1", () => {
+        srv.off("error", reject);
+        resolve();
+      });
+    });
+    const addr = srv.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const handle = {
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      wsConnections,
+      close: async () => {
+        for (const ws of wsConnections.splice(0)) {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        await new Promise<void>((r) => wss.close(() => r()));
+        srv.closeAllConnections?.();
+        await new Promise<void>((r) => srv.close(() => r()));
+      },
+    };
+    activeLanServers.push(handle);
+    return handle;
+  }
+
+  function connectWs(url: string): Promise<{
+    ws: WebSocket;
+    waitForMessage: (predicate: (msg: Record<string, unknown>) => boolean, timeoutMs?: number) => Promise<Record<string, unknown>>;
+    waitForClose: (timeoutMs?: number) => Promise<{ code: number; reason: string }>;
+  }> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(url);
+      activeSockets.push(ws);
+      const messages: Array<Record<string, unknown>> = [];
+      const waiters: Array<{
+        predicate: (msg: Record<string, unknown>) => boolean;
+        resolve: (msg: Record<string, unknown>) => void;
+      }> = [];
+      let closedInfo: { code: number; reason: string } | null = null;
+      const closeWaiters: Array<(info: { code: number; reason: string }) => void> = [];
+
+      ws.on("message", (raw) => {
+        try {
+          const parsed = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+          messages.push(parsed);
+          for (let i = waiters.length - 1; i >= 0; i -= 1) {
+            if (waiters[i]!.predicate(parsed)) {
+              const w = waiters.splice(i, 1)[0]!;
+              w.resolve(parsed);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      });
+      ws.on("close", (code, reasonBuf) => {
+        closedInfo = { code, reason: reasonBuf.toString("utf8") };
+        for (const w of closeWaiters.splice(0)) w(closedInfo);
+      });
+
+      const openTimer = setTimeout(() => reject(new Error(`WS open timeout: ${url}`)), 5_000);
+      ws.once("open", () => {
+        clearTimeout(openTimer);
+        resolve({
+          ws,
+          waitForMessage: (predicate, timeoutMs = 5_000) => {
+            const hit = messages.find(predicate);
+            if (hit) return Promise.resolve(hit);
+            return new Promise((resMsg, rejMsg) => {
+              const t = setTimeout(
+                () => rejMsg(new Error(`WS msg timeout; got=${JSON.stringify(messages)}`)),
+                timeoutMs,
+              );
+              waiters.push({
+                predicate,
+                resolve: (m) => {
+                  clearTimeout(t);
+                  resMsg(m);
+                },
+              });
+            });
+          },
+          waitForClose: (timeoutMs = 5_000) => {
+            if (closedInfo) return Promise.resolve(closedInfo);
+            return new Promise((resClose, rejClose) => {
+              const t = setTimeout(() => rejClose(new Error("WS close timeout")), timeoutMs);
+              closeWaiters.push((info) => {
+                clearTimeout(t);
+                resClose(info);
+              });
+            });
+          },
+        });
+      });
+      ws.once("error", (err) => {
+        clearTimeout(openTimer);
+        reject(err);
+      });
+    });
+  }
+
+  it("streams direct LAN HTTP (HEAD, Range 206, client abort) & /ws/ui when fingerprint matches, and bypasses proxyUrl", async () => {
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0 });
+    activeRelays.push(relay);
+    const relayInfo = await relay.start();
+
+    const hubIdentity = generateIdentityKeyPair();
+    const peerIdentity = generateIdentityKeyPair();
+    const peerRecord = makePeerRecord("peer_lan_direct", peerIdentity);
+
+    const cloudPort = new E2eeRelayCloudPort({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      identity: hubIdentity,
+      resolvePeer: (id) => (id === peerRecord.peerId || id === peerRecord.fingerprint ? peerRecord : null),
+      listPeers: () => [peerRecord],
+    });
+    activePorts.push(cloudPort);
+    await cloudPort.start();
+
+    let abortObserved = false;
+    const seenAuths: Array<{ auth: string | undefined; path: string }> = [];
+    const lanHub = await startMockLanHub({
+      hubFingerprint: hubIdentity.fingerprint,
+      requiredToken: "lan-secret-token",
+      exposeViaBootstrapOnly: true,
+      onAbortObserved: () => {
+        abortObserved = true;
+      },
+      onAuthHeader: (auth, path) => {
+        seenAuths.push({ auth, path });
+      },
+    });
+
+    const proxy = createLocalRelayProxyServer({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      peerIdentity,
+      hubPublicKeyPem: hubIdentity.publicKeyPem,
+      // Deliberately point outbound relay proxyUrl at an unreachable port to prove LAN traffic never uses proxyUrl
+      proxyUrl: "http://127.0.0.1:1",
+      directUrl: lanHub.baseUrl,
+      directToken: "lan-secret-token",
+      directProbeTimeoutMs: 800,
+      directProbeIntervalMs: 0,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    activeProxies.push(proxy);
+    const proxyInfo = await proxy.start();
+
+    expect(proxyInfo.transport).toBe("direct");
+    expect(proxyInfo.directConfigured).toBe(true);
+    expect(proxyInfo.hubFingerprint).toBe(hubIdentity.fingerprint);
+
+    // /_nous/proxy-status reports direct mode with CORS expose header
+    const statusRes = await fetch(`${proxyInfo.listenUrl}/_nous/proxy-status`, {
+      headers: { origin: "http://tauri.localhost" },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.headers.get("x-nous-proxy-transport")).toBe("direct");
+    expect(statusRes.headers.get("access-control-expose-headers")).toContain("x-nous-proxy-transport");
+    expect(await statusRes.json()).toMatchObject({
+      ok: true,
+      transport: "direct",
+      directConfigured: true,
+      directHealthy: true,
+      hubFingerprint: hubIdentity.fingerprint,
+    });
+
+    // Direct HTTP GET injects directToken Bearer auth and sets x-nous-proxy-transport: direct
+    const echoRes = await fetch(`${proxyInfo.listenUrl}/api/v1/echo`, {
+      headers: { origin: "http://tauri.localhost" },
+    });
+    expect(echoRes.status).toBe(200);
+    expect(echoRes.headers.get("x-nous-proxy-transport")).toBe("direct");
+    expect(echoRes.headers.get("access-control-expose-headers")).toContain("x-nous-proxy-transport");
+    expect(await echoRes.json()).toEqual({ via: "lan", auth: true });
+    expect(seenAuths.some((s) => s.path === "/api/v1/echo" && s.auth === "Bearer lan-secret-token")).toBe(true);
+
+    // HEAD preserves upstream Content-Length
+    const headRes = await fetch(`${proxyInfo.listenUrl}/api/v1/media/clip.mp4`, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("x-nous-proxy-transport")).toBe("direct");
+    expect(headRes.headers.get("content-length")).toBe(String(128 * 1024));
+
+    // Range request preserves 206 Partial Content & Content-Range
+    const rangeRes = await fetch(`${proxyInfo.listenUrl}/api/v1/media/clip.mp4`, {
+      headers: { range: "bytes=0-1023" },
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("x-nous-proxy-transport")).toBe("direct");
+    expect(rangeRes.headers.get("content-range")).toBe(`bytes 0-1023/${128 * 1024}`);
+    const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+    expect(rangeBuf.byteLength).toBe(1024);
+    expect(rangeBuf.subarray(0, 9).toString("ascii")).toBe("LAN_MEDIA");
+
+    // Client abort propagates immediately to upstream LAN request
+    await new Promise<void>((resolve, reject) => {
+      const req = httpRequest(
+        { host: "127.0.0.1", port: proxyInfo.port, method: "GET", path: "/api/v1/media/stall" },
+        (res) => {
+          res.once("data", () => {
+            req.destroy();
+            resolve();
+          });
+        },
+      );
+      req.on("error", () => {
+        // expected
+      });
+      req.end();
+      setTimeout(() => reject(new Error("Timed out waiting for stall stream chunk")), 3_000);
+    });
+    const abortDeadline = Date.now() + 2_000;
+    while (!abortObserved && Date.now() < abortDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(abortObserved).toBe(true);
+
+    // Direct /ws/ui bridge forwards frames bidirectionally
+    const uiWs = await connectWs(proxyInfo.wsUiUrl);
+    expect(await uiWs.waitForMessage((m) => m.type === "hello")).toMatchObject({
+      type: "hello",
+      via: "lan",
+    });
+    expect(proxy.getActiveVirtualWsCount()).toBe(1);
+    uiWs.ws.send(JSON.stringify({ type: "ping", seq: 7 }));
+    expect(await uiWs.waitForMessage((m) => m.type === "pong" && m.seq === 7)).toMatchObject({
+      type: "pong",
+      via: "lan",
+      seq: 7,
+    });
+  });
+
+  it("rejects spoofed LAN servers with mismatched hubFingerprint and stays safely on E2EE Relay", async () => {
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0 });
+    activeRelays.push(relay);
+    const relayInfo = await relay.start();
+
+    const hubIdentity = generateIdentityKeyPair();
+    const attackerIdentity = generateIdentityKeyPair();
+    const peerIdentity = generateIdentityKeyPair();
+    const peerRecord = makePeerRecord("peer_anti_spoof", peerIdentity);
+
+    const cloudPort = new E2eeRelayCloudPort({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      identity: hubIdentity,
+      resolvePeer: (id) => (id === peerRecord.peerId || id === peerRecord.fingerprint ? peerRecord : null),
+      listPeers: () => [peerRecord],
+    });
+    activePorts.push(cloudPort);
+    cloudPort.onPeerMessage((peerId, envelope) => {
+      if (envelope.type !== "http_req") return;
+      void cloudPort.sendToPeer(peerId, {
+        type: "http_res",
+        id: envelope.id,
+        payload: {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          bodyB64: Buffer.from(JSON.stringify({ via: "relay-safe" }), "utf8").toString("base64"),
+        },
+        timestamp: Date.now(),
+      });
+    });
+    await cloudPort.start();
+
+    const spoofedLan = await startMockLanHub({
+      hubFingerprint: attackerIdentity.fingerprint,
+    });
+
+    const proxy = createLocalRelayProxyServer({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      peerIdentity,
+      hubPublicKeyPem: hubIdentity.publicKeyPem,
+      directUrl: spoofedLan.baseUrl,
+      directProbeTimeoutMs: 500,
+      directProbeIntervalMs: 0,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    activeProxies.push(proxy);
+    const proxyInfo = await proxy.start();
+
+    expect(proxyInfo.transport).toBe("relay");
+    const statusRes = await fetch(`${proxyInfo.listenUrl}/_nous/proxy-status`);
+    expect(statusRes.headers.get("x-nous-proxy-transport")).toBe("relay");
+    expect(await statusRes.json()).toMatchObject({
+      ok: true,
+      transport: "relay",
+      directConfigured: true,
+      directHealthy: false,
+      hubFingerprint: hubIdentity.fingerprint,
+    });
+
+    const echoRes = await fetch(`${proxyInfo.listenUrl}/api/v1/echo`);
+    expect(echoRes.status).toBe(200);
+    expect(echoRes.headers.get("x-nous-proxy-transport")).toBe("relay");
+    expect(await echoRes.json()).toEqual({ via: "relay-safe" });
+  });
+
+  it("auto-fails over direct -> relay on LAN outage and switches back relay -> direct with WS 1012 TRANSPORT_SWITCHED", async () => {
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0 });
+    activeRelays.push(relay);
+    const relayInfo = await relay.start();
+
+    const hubIdentity = generateIdentityKeyPair();
+    const peerIdentity = generateIdentityKeyPair();
+    const peerRecord = makePeerRecord("peer_failover_cycle", peerIdentity);
+
+    const cloudPort = new E2eeRelayCloudPort({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      identity: hubIdentity,
+      resolvePeer: (id) => (id === peerRecord.peerId || id === peerRecord.fingerprint ? peerRecord : null),
+      listPeers: () => [peerRecord],
+    });
+    activePorts.push(cloudPort);
+    cloudPort.onPeerMessage((peerId, envelope) => {
+      if (envelope.type === "ws_open") {
+        void cloudPort.sendToPeer(peerId, {
+          type: "ws_opened",
+          id: envelope.id,
+          payload: { ok: true },
+          timestamp: Date.now(),
+        });
+        void cloudPort.sendToPeer(peerId, {
+          type: "ws_frame",
+          id: envelope.id,
+          payload: { data: JSON.stringify({ type: "hello", via: "relay" }) },
+          timestamp: Date.now(),
+        });
+        return;
+      }
+      if (envelope.type === "http_req") {
+        void cloudPort.sendToPeer(peerId, {
+          type: "http_res",
+          id: envelope.id,
+          payload: {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyB64: Buffer.from(JSON.stringify({ via: "relay" }), "utf8").toString("base64"),
+          },
+          timestamp: Date.now(),
+        });
+      }
+    });
+    await cloudPort.start();
+
+    let lanHub = await startMockLanHub({
+      hubFingerprint: hubIdentity.fingerprint,
+    });
+    const lanPort = lanHub.port;
+
+    const proxy = createLocalRelayProxyServer({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      peerIdentity,
+      hubPublicKeyPem: hubIdentity.publicKeyPem,
+      directUrl: lanHub.baseUrl,
+      directProbeTimeoutMs: 400,
+      directProbeIntervalMs: 120,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    activeProxies.push(proxy);
+    const proxyInfo = await proxy.start();
+    expect(proxyInfo.transport).toBe("direct");
+
+    // 1. Direct LAN WS + HTTP active
+    const directWs = await connectWs(proxyInfo.wsUiUrl);
+    expect(await directWs.waitForMessage((m) => m.type === "hello")).toMatchObject({
+      type: "hello",
+      via: "lan",
+    });
+    const r1 = await fetch(`${proxyInfo.listenUrl}/api/v1/echo`);
+    expect(r1.headers.get("x-nous-proxy-transport")).toBe("direct");
+    expect(await r1.json()).toMatchObject({ via: "lan" });
+
+    // 2. LAN goes down -> idempotent GET fails over seamlessly to Relay AND direct WS closes with 1012
+    const directClosePromise = directWs.waitForClose(4_000);
+    await lanHub.close();
+    activeLanServers.pop();
+
+    const r2 = await fetch(`${proxyInfo.listenUrl}/api/v1/echo`);
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get("x-nous-proxy-transport")).toBe("relay");
+    expect(await r2.json()).toEqual({ via: "relay" });
+
+    const directClosed = await directClosePromise;
+    expect(directClosed.code).toBe(1012);
+    expect(directClosed.reason).toBe("TRANSPORT_SWITCHED");
+
+    const relayStatus = (await (await fetch(`${proxyInfo.listenUrl}/_nous/proxy-status`)).json()) as {
+      transport: string;
+      directHealthy: boolean;
+      lastSwitchAt: number | null;
+    };
+    expect(relayStatus.transport).toBe("relay");
+    expect(relayStatus.directHealthy).toBe(false);
+    expect(typeof relayStatus.lastSwitchAt).toBe("number");
+
+    // 3. Reconnect WS over Relay, then bring LAN back -> periodic probe switches back to direct & closes Relay WS with 1012
+    const relayWs = await connectWs(proxyInfo.wsUiUrl);
+    expect(await relayWs.waitForMessage((m) => m.type === "hello")).toMatchObject({
+      type: "hello",
+      via: "relay",
+    });
+    const relayClosePromise = relayWs.waitForClose(5_000);
+
+    lanHub = await startMockLanHub({
+      port: lanPort,
+      hubFingerprint: hubIdentity.fingerprint,
+    });
+
+    const relayClosed = await relayClosePromise;
+    expect(relayClosed.code).toBe(1012);
+    expect(relayClosed.reason).toBe("TRANSPORT_SWITCHED");
+
+    const r3 = await fetch(`${proxyInfo.listenUrl}/api/v1/echo`);
+    expect(r3.status).toBe(200);
+    expect(r3.headers.get("x-nous-proxy-transport")).toBe("direct");
+    expect(await r3.json()).toMatchObject({ via: "lan" });
+
+    const finalStatus = (await (await fetch(`${proxyInfo.listenUrl}/_nous/proxy-status`)).json()) as {
+      transport: string;
+      directHealthy: boolean;
+    };
+    expect(finalStatus.transport).toBe("direct");
+    expect(finalStatus.directHealthy).toBe(true);
   });
 });
