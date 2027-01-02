@@ -290,8 +290,14 @@ struct iPadCockpitView: View {
         .onChange(of: store.selectedSessionId) { _, nextSessionId in
             if nextSessionId != nil {
                 store.selectedWorkstreamId = nil
+                store.selectedPluginTarget = nil
             } else {
                 store.pendingHighlightTurnIndex = nil
+            }
+        }
+        .onChange(of: store.selectedWorkstreamId) { _, nextWorkstreamId in
+            if nextWorkstreamId != nil {
+                store.selectedPluginTarget = nil
             }
         }
     }
@@ -413,6 +419,7 @@ struct iPadCockpitView: View {
                             Haptics.selection()
                             store.pendingHighlightTurnIndex = nil
                             store.selectedWorkstreamId = nil
+                            store.selectedPluginTarget = nil
                             Task { await store.openSession(session.id) }
                         } label: {
                             HStack(spacing: 9) {
@@ -582,12 +589,19 @@ struct iPadCockpitView: View {
                 onSelectSession: { sessionId in
                     store.pendingHighlightTurnIndex = nil
                     store.selectedWorkstreamId = nil
+                    store.selectedPluginTarget = nil
                     Task { await store.openSession(sessionId) }
                 },
                 useInlineWorkstreamNavigation: false,
                 onSelectWorkstream: { wsId in
                     store.selectedSessionId = nil
+                    store.selectedPluginTarget = nil
                     store.selectedWorkstreamId = wsId
+                },
+                onSelectPlugin: { target in
+                    store.selectedSessionId = nil
+                    store.selectedWorkstreamId = nil
+                    store.selectedPluginTarget = target
                 },
                 showSettingsButton: false
             )
@@ -598,12 +612,32 @@ struct iPadCockpitView: View {
 
     @ViewBuilder
     private var detailColumn: some View {
-        if let wsId = store.selectedWorkstreamId, store.selectedSessionId == nil {
+        if let pluginTarget = store.selectedPluginTarget, store.selectedSessionId == nil, store.selectedWorkstreamId == nil {
+            PluginCanvasView(
+                store: store,
+                pluginId: pluginTarget.pluginId,
+                surfaceId: pluginTarget.surfaceId,
+                slot: pluginTarget.slot,
+                workstreamId: pluginTarget.workstreamId,
+                onOpenWorkstream: { wsId in
+                    store.selectedPluginTarget = nil
+                    store.selectedSessionId = nil
+                    store.selectedWorkstreamId = wsId
+                },
+                onOpenSession: { sessionId in
+                    store.selectedPluginTarget = nil
+                    store.selectedWorkstreamId = nil
+                    Task { await store.openSession(sessionId) }
+                }
+            )
+            .id(pluginTarget.id)
+        } else if let wsId = store.selectedWorkstreamId, store.selectedSessionId == nil {
             WorkstreamDetailView(
                 store: store,
                 workstreamId: wsId,
                 onSelectSession: { sessionId in
                     store.selectedWorkstreamId = nil
+                    store.selectedPluginTarget = nil
                     Task { await store.openSession(sessionId) }
                 }
             )

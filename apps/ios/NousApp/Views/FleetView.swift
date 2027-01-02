@@ -23,12 +23,14 @@ struct FleetView: View {
     var onSelectSession: ((String) -> Void)? = nil
     var useInlineWorkstreamNavigation: Bool = true
     var onSelectWorkstream: ((String) -> Void)? = nil
+    var onSelectPlugin: ((PluginNavigationTarget) -> Void)? = nil
     var showSettingsButton: Bool = true
 
     @State private var cronSheetMode: FleetCronSheetMode? = nil
     @State private var confirmDeleteCronJob: CronJobRecord? = nil
     @State private var showArchivedWorkstreams = false
     @State private var inspectedNode: NodeSummary? = nil
+    @State private var approvalSheetPlugin: PluginSummaryItem? = nil
     @State private var startingBotId: String? = nil
     @State private var runningCronJobId: String? = nil
     @State private var cronFeedbackMessage: String? = nil
@@ -110,6 +112,23 @@ struct FleetView: View {
                 Text(L10n.t("Bots (\(store.snapshot.bots.count))", "智能体 (\(store.snapshot.bots.count))"))
                     .font(.caption.weight(.semibold))
             }
+
+            // 2.5. Plugin Canvases (`workstreams.tab`) — hidden cleanly when 0 plugins exist
+            PluginWorkstreamsEntrySection(
+                store: store,
+                selectedTargetId: useInlineWorkstreamNavigation ? nil : store.selectedPluginTarget?.id,
+                onOpenCanvas: { target in
+                    if let onSelectPlugin {
+                        onSelectPlugin(target)
+                    } else {
+                        store.selectedWorkstreamId = nil
+                        store.selectedPluginTarget = target
+                    }
+                },
+                onInspectApproval: { plugin in
+                    approvalSheetPlugin = plugin
+                }
+            )
 
             // 3. Workstreams Section (with Archived filter toggle)
             if !store.snapshot.workstreams.isEmpty {
@@ -321,9 +340,17 @@ struct FleetView: View {
         .modifier(ConditionalWorkstreamNavigationDestination(
             enabled: useInlineWorkstreamNavigation,
             selectedWorkstreamId: $store.selectedWorkstreamId,
+            selectedPluginTarget: $store.selectedPluginTarget,
             store: store,
             onSelectSession: onSelectSession
         ))
+        .sheet(item: $approvalSheetPlugin) { plugin in
+            PluginApprovalSheetView(
+                store: store,
+                pluginId: plugin.id,
+                initialPlugin: plugin
+            )
+        }
         .sheet(item: $cronSheetMode) { mode in
             switch mode {
             case .create:
@@ -357,7 +384,8 @@ struct FleetView: View {
                 async let obsTask: ObservatoryOverview? = store.fetchObservatoryOverview(range: store.observatoryRange)
                 async let anomTask: [AgentAnomalyRecord] = store.fetchAnomalies(status: "open")
                 async let memTask: [MemoryCardSummary] = store.fetchMemoryCards()
-                _ = await (obsTask, anomTask, memTask)
+                async let pluginsTask: [PluginSummaryItem] = store.fetchPlugins()
+                _ = await (obsTask, anomTask, memTask, pluginsTask)
             }
         }
         .alert(
@@ -1527,22 +1555,44 @@ private struct SoftBottomScrollEdgeModifier: ViewModifier {
 private struct ConditionalWorkstreamNavigationDestination: ViewModifier {
     let enabled: Bool
     @Binding var selectedWorkstreamId: String?
+    @Binding var selectedPluginTarget: PluginNavigationTarget?
     let store: MultiHubStore
     let onSelectSession: ((String) -> Void)?
 
     func body(content: Content) -> some View {
         if enabled {
-            content.navigationDestination(item: $selectedWorkstreamId) { wsId in
-                WorkstreamDetailView(
-                    store: store,
-                    workstreamId: wsId,
-                    onSelectSession: onSelectSession ?? { sessionId in
-                        store.selectedWorkstreamId = nil
-                        store.selectedTab = .sessions
-                        store.selectedSessionId = sessionId
-                    }
-                )
-            }
+            content
+                .navigationDestination(item: $selectedWorkstreamId) { wsId in
+                    WorkstreamDetailView(
+                        store: store,
+                        workstreamId: wsId,
+                        onSelectSession: onSelectSession ?? { sessionId in
+                            store.selectedWorkstreamId = nil
+                            store.selectedTab = .sessions
+                            store.selectedSessionId = sessionId
+                        }
+                    )
+                }
+                .navigationDestination(item: $selectedPluginTarget) { target in
+                    PluginCanvasView(
+                        store: store,
+                        pluginId: target.pluginId,
+                        surfaceId: target.surfaceId,
+                        slot: target.slot,
+                        workstreamId: target.workstreamId,
+                        onOpenWorkstream: { wsId in
+                            store.selectedPluginTarget = nil
+                            store.selectedWorkstreamId = wsId
+                        },
+                        onOpenSession: onSelectSession ?? { sessionId in
+                            store.selectedPluginTarget = nil
+                            store.selectedWorkstreamId = nil
+                            store.selectedTab = .sessions
+                            store.selectedSessionId = sessionId
+                            Task { await store.openSession(sessionId) }
+                        }
+                    )
+                }
         } else {
             content
         }

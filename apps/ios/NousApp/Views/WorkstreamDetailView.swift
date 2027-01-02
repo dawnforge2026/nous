@@ -47,6 +47,11 @@ struct WorkstreamDetailView: View {
     @State private var showArchiveToggleAlert = false
     @State private var isTogglingArchive = false
     @State private var isHeaderExpanded = false
+    @State private var selectedPluginSubtab: PluginSlotSurfaceEntry? = nil
+
+    private var pluginSubtabEntries: [PluginSlotSurfaceEntry] {
+        PluginCatalogHelper.workstreamSubtabSurfaces(from: store.plugins)
+    }
 
     private var workstream: WorkstreamSummary? {
         detail?.workstream ?? store.snapshot.workstreams.first(where: { $0.id == workstreamId })
@@ -139,56 +144,53 @@ struct WorkstreamDetailView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let ws = workstream {
-                        headerCard(ws)
-                    }
-
-                    // Segmented Switcher: Brief & Docs vs Linked Sessions
-                    Picker(L10n.t("Section", "视图"), selection: $activeTab) {
-                        Text(L10n.t("Brief & Docs", "概览与文档"))
-                            .tag(WorkstreamDetailTab.docs)
-                        Text(L10n.t("Sessions (\(linkedSessions.count))", "关联会话 (\(linkedSessions.count))"))
-                            .tag(WorkstreamDetailTab.sessions)
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("workstream-segment-picker")
-
-                    if let loadError {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(NousTheme.warn)
-                            Text(loadError)
-                                .font(.caption)
-                                .foregroundStyle(NousTheme.inkSecondary)
-                            Spacer()
-                            Button(L10n.t("Retry", "重试")) {
-                                Task { await loadWorkstreamDetail() }
+        Group {
+            if let activePluginSubtab = selectedPluginSubtab,
+               pluginSubtabEntries.contains(where: { $0.id == activePluginSubtab.id }) {
+                VStack(alignment: .leading, spacing: 0) {
+                    workstreamTopControls(showBackToNativeButton: true)
+                    Divider().overlay(NousTheme.hairline)
+                    PluginCanvasView(
+                        store: store,
+                        pluginId: activePluginSubtab.plugin.id,
+                        surfaceId: activePluginSubtab.surface.id,
+                        slot: .workstreamSubtab,
+                        workstreamId: workstreamId,
+                        compactChrome: true,
+                        onOpenWorkstream: { targetWsId in
+                            if targetWsId == workstreamId {
+                                selectedPluginSubtab = nil
+                            } else {
+                                store.selectedWorkstreamId = targetWsId
                             }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                        }
-                        .padding(12)
-                        .calmCard(cornerRadius: NousTheme.radiusMedium, fill: NousTheme.cardBackground, border: NousTheme.warn.opacity(0.35))
-                    }
+                        },
+                        onOpenSession: onSelectSession
+                    )
+                    .id("\(activePluginSubtab.id)::\(workstreamId)")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 12)
-                .background(NousTheme.surface)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        workstreamTopControls(showBackToNativeButton: false)
 
-                if activeTab == .docs {
-                    docsReaderSection
-                } else {
-                    linkedSessionsSection
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                        if activeTab == .docs {
+                            docsReaderSection
+                        } else {
+                            linkedSessionsSection
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                        }
+                    }
                 }
             }
         }
-        .background((activeTab == .docs ? NousTheme.canvas : NousTheme.surface).ignoresSafeArea())
+        .background((selectedPluginSubtab == nil && activeTab == .docs ? NousTheme.canvas : NousTheme.surface).ignoresSafeArea())
+        .onChange(of: activeTab) { _, _ in
+            if selectedPluginSubtab != nil {
+                selectedPluginSubtab = nil
+            }
+        }
         .environment(\.nousFilePreviewContext, filePreviewContext)
         .navigationTitle(workstream?.title ?? L10n.t("Workstream", "工作流"))
         .navigationBarTitleDisplayMode(.inline)
@@ -240,6 +242,7 @@ struct WorkstreamDetailView: View {
         }
         .task(id: workstreamId) {
             selectedDocSlug = initialDocSlug
+            selectedPluginSubtab = nil
             loadedDocsBySlug = [:]
             await loadWorkstreamDetail()
             if let slug = initialDocSlug, !slug.isEmpty {
@@ -303,6 +306,84 @@ struct WorkstreamDetailView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workstream-detail-view")
+    }
+
+    // MARK: - Top Header, Segmented Switcher & Optional Plugin Subtabs
+
+    private func workstreamTopControls(showBackToNativeButton: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let ws = workstream {
+                headerCard(ws)
+            }
+
+            // Segmented Switcher: Brief & Docs vs Linked Sessions
+            Picker(L10n.t("Section", "视图"), selection: $activeTab) {
+                Text(L10n.t("Brief & Docs", "概览与文档"))
+                    .tag(WorkstreamDetailTab.docs)
+                Text(L10n.t("Sessions (\(linkedSessions.count))", "关联会话 (\(linkedSessions.count))"))
+                    .tag(WorkstreamDetailTab.sessions)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("workstream-segment-picker")
+
+            // Compact `workstream.subtab` plugin access strip (only visible when enabled subtab plugins exist)
+            if !pluginSubtabEntries.isEmpty {
+                HStack(spacing: 8) {
+                    if showBackToNativeButton {
+                        Button {
+                            Haptics.selection()
+                            selectedPluginSubtab = nil
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.text")
+                                    .font(.caption2.weight(.semibold))
+                                Text(L10n.t("Native", "概览"))
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("workstream-plugin-subtab-back-native")
+                    }
+
+                    WorkstreamPluginSubtabsStrip(
+                        entries: pluginSubtabEntries,
+                        selectedEntryId: selectedPluginSubtab?.id
+                    ) { entry in
+                        if selectedPluginSubtab?.id == entry.id {
+                            selectedPluginSubtab = nil
+                        } else {
+                            selectedPluginSubtab = entry
+                        }
+                    }
+                }
+            }
+
+            if let loadError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(NousTheme.warn)
+                    Text(loadError)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                    Spacer()
+                    Button(L10n.t("Retry", "重试")) {
+                        Task { await loadWorkstreamDetail() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+                }
+                .padding(12)
+                .calmCard(cornerRadius: NousTheme.radiusMedium, fill: NousTheme.cardBackground, border: NousTheme.warn.opacity(0.35))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 12)
+        .background(NousTheme.surface)
     }
 
     // MARK: - Concise Collapsible 2-Line Header Summary
