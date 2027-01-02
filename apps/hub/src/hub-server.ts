@@ -1210,6 +1210,8 @@ export class HubServer {
       mergeLiveSessionUsage: (s) => rawTurnLifecycle.mergeLiveSessionUsage(s),
       redactToolOutputString: (r) => rawTurnLifecycle.redactToolOutputString(r),
       enrichIncomingTurnEvent: (sid, e) => rawTurnLifecycle.enrichIncomingTurnEvent(sid, e),
+      projectExternalCollabRoomEvent: (sid, e) =>
+        rawTurnLifecycle.projectExternalCollabRoomEvent(sid, e),
       computeWorkstreamBriefRefresh: (s, u, o) =>
         rawTurnLifecycle.computeWorkstreamBriefRefresh(s, u, o),
       computeKnowledgeContextRefresh: (s, k, u, o) =>

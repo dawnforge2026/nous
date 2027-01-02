@@ -18,6 +18,8 @@ import {
   reconcileEffortAgainstChoices,
   type ArtifactRef,
   type CanonicalTurnEvent,
+  type CollabRoomEvent,
+  type CollabRoomTurnEvent,
   type EffortLevel,
   type McpServerConfig,
   type ProviderCatalogEntry,
@@ -630,6 +632,14 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       };
     }
 
+    if (event.type === "collab_room_event") {
+      return {
+        type: "collab_room_event",
+        roomId: event.roomId,
+        event: redactUnknownPayload(event.event) as CollabRoomEvent,
+      };
+    }
+
     if (event.type === "done" || event.type === "error") {
       this.ctx.toolCallCategoriesBySession.delete(sessionId);
       this.toolCallNamesBySession.delete(sessionId);
@@ -644,6 +654,22 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       }
     }
     return event;
+  }
+
+  public projectExternalCollabRoomEvent(
+    sessionId: string,
+    event: CollabRoomTurnEvent,
+  ): { roomId: string; event: CollabRoomEvent } | null {
+    try {
+      const safeEvent = redactUnknownPayload(event.event) as CollabRoomEvent;
+      return this.ctx.services.collabRooms.ingestExternalRoomEvent(sessionId, {
+        version: 1,
+        roomId: event.roomId,
+        event: safeEvent,
+      });
+    } catch {
+      return null;
+    }
   }
 
   public computeWorkstreamBriefRefresh(

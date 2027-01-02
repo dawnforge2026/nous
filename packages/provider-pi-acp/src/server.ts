@@ -32,6 +32,13 @@ import {
   createSubagentsExtension,
   SubagentManager,
 } from "./extensions/subagents.js";
+import {
+  buildSwarmCoordinatorActivationPrompt,
+  createSwarmExtension,
+  parseLeadingSwarmSlashCommand,
+  PiSwarmCoordinator,
+  SWARM_TOOL_NAMES,
+} from "./extensions/swarm.js";
 import { createWebAndDocsExtension } from "./extensions/web-and-docs.js";
 import { convertAcpMcpServerToPiConfig, wrapMcpExtensionFactory } from "./mcp-bridge.js";
 import {
@@ -43,6 +50,7 @@ import {
   isReadOnlyPlanShellCommand,
   isReadOnlyTaskManageAction,
   isSubagentOrWorkflowTool,
+  isSwarmTool,
   isVerifiedHubMcpServer,
   normalizeMcpServerNamespace,
   PI_EDIT_TOOLS,
@@ -235,6 +243,16 @@ export const PI_ACP_AVAILABLE_COMMANDS: readonly acp.AvailableCommand[] = [
     name: "mcp",
     description: "List connected MCP servers and tools",
   },
+  {
+    name: "swarm",
+    description: "Coordinate a multi-agent swarm on a shared board",
+    input: { hint: "<goal>" },
+  },
+  {
+    name: "teamwork",
+    description: "Launch a team of autonomous agents on a large task",
+    input: { hint: "<goal>" },
+  },
 ];
 
 function buildSessionModes(currentModeId: PiSessionModeId): acp.SessionModeState {
@@ -321,6 +339,12 @@ export interface PiAcpServerOptions {
   subagentTurnMaxTokens?: number;
   /** Optional per-turn subagent wall-clock cap in ms. */
   subagentTurnMaxWallClockMs?: number;
+  /** Optional Swarm worker concurrency semaphore cap (default 6). */
+  swarmMaxConcurrent?: number;
+  /** Optional Swarm 0-LLM stall watchdog threshold in ms (default 180000). */
+  swarmStallThresholdMs?: number;
+  /** Optional Swarm 0-LLM stall watchdog check interval in ms. */
+  swarmWatchdogIntervalMs?: number;
 }
 
 interface ManagedPiSession {
@@ -335,6 +359,8 @@ interface ManagedPiSession {
   modelRuntime: ModelRuntime;
   backgroundTasks: BackgroundTaskRegistry;
   subagents: SubagentManager;
+  swarm: PiSwarmCoordinator;
+  restingActiveTools: string[];
   workflowBudgets: WorkflowBudgetManager;
   mcpExtensionApi: ExtensionAPI | null;
   registeredMcpSignature: string;
@@ -1000,6 +1026,26 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     let capturedMcpApi: ExtensionAPI | null = null;
     const backgroundTasks = new BackgroundTaskRegistry();
     const workflowBudgets = new WorkflowBudgetManager();
+    const getSharedParentContext = () => {
+      const m = managedRef;
+      return {
+        sessionId: m?.sessionId ?? params.sessionManager.getSessionId(),
+        cwd: m?.cwd ?? cwd,
+        readOnly,
+        planMode: m?.planMode ?? false,
+        currentModeId: m?.currentModeId ?? (readOnly ? "read_only" : "default"),
+        permissionMode: m?.permissionMode ?? (readOnly ? "read_only" : "ask"),
+        permissionModeExplicit: m?.permissionModeExplicit ?? (readOnly || bypassPermissions),
+        bypassPermissions,
+        verifiedHubMcpServerNames: m?.verifiedHubMcpServerNames ?? new Set<string>(),
+        activeClient: m?.activeClient ?? null,
+        lastClient: m?.lastClient ?? null,
+        model: m?.session.model,
+        thinkingLevel: m?.session.thinkingLevel,
+        modelRuntime,
+        settingsManager,
+      };
+    };
     const subagents = new SubagentManager({
       agentDir,
       roleProfiles: options.roleProfiles,
@@ -1011,26 +1057,30 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       resolveModelById: resolvePiModelById,
       orderToolNames: computeDeterministicToolOrder,
       formatToolResultText,
-      getParentContext: () => {
-        const m = managedRef;
-        return {
-          sessionId: m?.sessionId ?? params.sessionManager.getSessionId(),
-          cwd: m?.cwd ?? cwd,
-          readOnly,
-          planMode: m?.planMode ?? false,
-          currentModeId: m?.currentModeId ?? (readOnly ? "read_only" : "default"),
-          permissionMode: m?.permissionMode ?? (readOnly ? "read_only" : "ask"),
-          permissionModeExplicit: m?.permissionModeExplicit ?? (readOnly || bypassPermissions),
-          bypassPermissions,
-          verifiedHubMcpServerNames: m?.verifiedHubMcpServerNames ?? new Set<string>(),
-          activeClient: m?.activeClient ?? null,
-          lastClient: m?.lastClient ?? null,
-          model: m?.session.model,
-          thinkingLevel: m?.session.thinkingLevel,
-          modelRuntime,
-          settingsManager,
-        };
-      },
+      getParentContext: getSharedParentContext,
+    });
+    const swarm = new PiSwarmCoordinator({
+      agentDir,
+      sessionDir,
+      roleProfiles: options.roleProfiles,
+      maxConcurrent: options.swarmMaxConcurrent,
+      stallThresholdMs: options.swarmStallThresholdMs,
+      watchdogIntervalMs: options.swarmWatchdogIntervalMs,
+      resolveModelById: resolvePiModelById,
+      orderToolNames: computeDeterministicToolOrder,
+      formatToolResultText,
+      getParentContext: () => ({
+        ...getSharedParentContext(),
+        steerCoordinator: async (text: string) => {
+          const m = managedRef;
+          if (!m) return;
+          if (m.isPrompting || m.session.isStreaming) {
+            await m.session.steer(text, undefined, { source: "rpc" });
+          } else {
+            await m.session.followUp(text, undefined, { source: "rpc" });
+          }
+        },
+      }),
     });
 
     const notifySessionPlanUpdate = async (entries: acp.PlanEntry[]): Promise<void> => {
@@ -1113,7 +1163,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
             !PI_READ_ONLY_TOOLS.has(lowerTool) &&
             !isHubControlledMcpTool(event.toolName, managed.verifiedHubMcpServerNames) &&
             !isInternalDiscoveryTool(event.toolName) &&
-            !isSubagentOrWorkflowTool(event.toolName)
+            !isSubagentOrWorkflowTool(event.toolName) &&
+            !isSwarmTool(event.toolName)
           ) {
             return {
               block: true,
@@ -1180,8 +1231,12 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           // Provenance-verified Hub ControlledToolGateway already enforces L0/L1/L2 & owner approval cards.
           return undefined;
         }
-        if (isInternalDiscoveryTool(event.toolName) || isSubagentOrWorkflowTool(event.toolName)) {
-          // `tool_search`, `codemode`, `workflow_run`, `workflow_scope`, and `subagent_*` are
+        if (
+          isInternalDiscoveryTool(event.toolName) ||
+          isSubagentOrWorkflowTool(event.toolName) ||
+          isSwarmTool(event.toolName)
+        ) {
+          // `tool_search`, `codemode`, `workflow_run`, `workflow_scope`, `subagent_*`, and `swarm_*` are
           // sandboxed/orchestration wrappers; every real child tool call re-enters `permission-bridge.ts`
           // with the parent's monotonic permission ceiling enforced in code.
           return undefined;
@@ -1381,6 +1436,13 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         hidden: true,
       },
       {
+        name: "nous-swarm",
+        factory: createSwarmExtension({
+          coordinator: swarm,
+        }),
+        hidden: true,
+      },
+      {
         name: "nous-codemode-workflow",
         factory: createCodemodeWorkflowExtension({
           subagentManager: subagents,
@@ -1465,8 +1527,11 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     });
 
     // Freeze deterministic resting tool order before turn 1 to protect Prefix KV Prompt Cache hit rates.
+    // Zero Resting Tax: exclude Swarm tools at rest; they activate ONLY on `/swarm` or `/teamwork`.
+    const swarmToolSet = new Set(SWARM_TOOL_NAMES);
     const currentActiveTools = session.getActiveToolNames();
-    const deterministicActiveTools = computeDeterministicToolOrder(currentActiveTools);
+    const restingTools = currentActiveTools.filter((name) => !swarmToolSet.has(name));
+    const deterministicActiveTools = computeDeterministicToolOrder(restingTools);
     if (
       deterministicActiveTools.length !== currentActiveTools.length ||
       deterministicActiveTools.some((name, idx) => name !== currentActiveTools[idx])
@@ -1508,6 +1573,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       modelRuntime,
       backgroundTasks,
       subagents,
+      swarm,
+      restingActiveTools: deterministicActiveTools,
       workflowBudgets,
       mcpExtensionApi: capturedMcpApi,
       registeredMcpSignature: "",
@@ -1623,6 +1690,11 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       managed.workflowBudgets.disposeAll();
     } catch {
       // ignore workflow budget cleanup errors
+    }
+    try {
+      await managed.swarm.dispose();
+    } catch {
+      // ignore swarm teardown errors
     }
     try {
       await managed.subagents.dispose();
@@ -2143,6 +2215,30 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       }
 
       const { text, images } = extractPromptInput(ctx.params.prompt);
+      const swarmSlash = parseLeadingSwarmSlashCommand(ctx.params.prompt);
+      let swarmActivatedInTurn = false;
+      let preparedText = text;
+      if (swarmSlash) {
+        const { roomId } = managed.swarm.activateForTurn({
+          command: swarmSlash.command,
+          goal: swarmSlash.goal,
+        });
+        swarmActivatedInTurn = true;
+        managed.session.setActiveToolsByName([...managed.restingActiveTools, ...SWARM_TOOL_NAMES]);
+        const activationBanner = buildSwarmCoordinatorActivationPrompt({
+          command: swarmSlash.command,
+          roomId,
+          goal: swarmSlash.goal,
+        });
+        const extraBlocks = text
+          .replace(/^\/(?:swarm|teamwork)(?:\s+[^\n]*)?\n?/i, "")
+          .trim();
+        preparedText =
+          extraBlocks && extraBlocks !== swarmSlash.goal
+            ? `${activationBanner}\n\n${extraBlocks}`
+            : activationBanner;
+      }
+
       const activeModel = managed.session.model;
       const modelInputModalities = Array.isArray((activeModel as { input?: unknown } | undefined)?.input)
         ? ((activeModel as { input: unknown[] }).input)
@@ -2152,8 +2248,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       const effectiveImages = modelSupportsImage ? images : [];
       const effectiveText =
         images.length > 0 && !modelSupportsImage
-          ? `${text}${text ? "\n\n" : ""}[Image attachment${images.length > 1 ? `s (${images.length})` : ""} omitted: active model "${activeModel ? `${activeModel.provider}/${activeModel.id}` : "unknown"}" does not support image input]`
-          : text;
+          ? `${preparedText}${preparedText ? "\n\n" : ""}[Image attachment${images.length > 1 ? `s (${images.length})` : ""} omitted: active model "${activeModel ? `${activeModel.provider}/${activeModel.id}` : "unknown"}" does not support image input]`
+          : preparedText;
 
       let turnUncachedInput = 0;
       let turnCacheRead = 0;
@@ -2334,6 +2430,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         if (managed.activeTurnToken !== myTurnToken) return;
         managed.cancelRequested = true;
         managed.workflowBudgets.disposeAll();
+        void managed.swarm.cancelAll();
         void managed.subagents.cancelAllRunning();
         void managed.session.abort();
       };
@@ -2353,6 +2450,13 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       } finally {
         ctx.signal.removeEventListener("abort", onSignalAbort);
         unsubscribe();
+        if (swarmActivatedInTurn) {
+          await managed.swarm.deactivateAfterTurn({
+            cancelled: managed.cancelRequested || ctx.signal.aborted,
+          });
+          managed.session.setActiveToolsByName([]);
+          managed.session.setActiveToolsByName(managed.restingActiveTools);
+        }
         await Promise.allSettled(pendingNotifies);
         if (managed.activeTurnToken === myTurnToken) {
           managed.isPrompting = false;
@@ -2399,6 +2503,72 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       };
     })
     .onRequest(
+      "_session/collab_post",
+      (raw) => raw,
+      async (ctx) => {
+        const rec =
+          ctx.params && typeof ctx.params === "object" && !Array.isArray(ctx.params)
+            ? (ctx.params as Record<string, unknown>)
+            : {};
+        const sessionId = typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+        const content = typeof rec.content === "string" ? rec.content.trim() : "";
+        const channel = typeof rec.channel === "string" ? rec.channel.trim() : undefined;
+        const kind = typeof rec.kind === "string" ? rec.kind.trim() : undefined;
+        const mentions = Array.isArray(rec.mentions)
+          ? rec.mentions.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+          : undefined;
+        const managed = sessions.get(sessionId);
+        if (!managed) {
+          return { accepted: false, reason: "session_not_found" };
+        }
+        if (!managed.swarm.isActive()) {
+          return { accepted: false, reason: "no_active_swarm" };
+        }
+        if (!content) {
+          return { accepted: false, reason: "empty_content" };
+        }
+        const injected = managed.swarm.injectOwnerPost({
+          content,
+          ...(channel ? { channel } : {}),
+          ...(kind ? { kind: kind as never } : {}),
+          ...(mentions && mentions.length > 0 ? { mentions } : {}),
+        });
+        await managed.swarm.flushPendingNotifications();
+        return {
+          accepted: injected.accepted,
+          ...(injected.roomId ? { roomId: injected.roomId } : {}),
+          ...(injected.post ? { seq: injected.post.seq, post: injected.post } : {}),
+          wakeTargetHandles: injected.wakeTargetHandles,
+        };
+      },
+    )
+    .onNotification(
+      "session/collab_post",
+      (raw) => raw,
+      async (ctx) => {
+        const rec =
+          ctx.params && typeof ctx.params === "object" && !Array.isArray(ctx.params)
+            ? (ctx.params as Record<string, unknown>)
+            : {};
+        const sessionId = typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+        const content = typeof rec.content === "string" ? rec.content.trim() : "";
+        const channel = typeof rec.channel === "string" ? rec.channel.trim() : undefined;
+        const kind = typeof rec.kind === "string" ? rec.kind.trim() : undefined;
+        const mentions = Array.isArray(rec.mentions)
+          ? rec.mentions.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+          : undefined;
+        const managed = sessions.get(sessionId);
+        if (!managed || !managed.swarm.isActive() || !content) return;
+        managed.swarm.injectOwnerPost({
+          content,
+          ...(channel ? { channel } : {}),
+          ...(kind ? { kind: kind as never } : {}),
+          ...(mentions && mentions.length > 0 ? { mentions } : {}),
+        });
+        await managed.swarm.flushPendingNotifications();
+      },
+    )
+    .onRequest(
       "_session/steering",
       (raw) => raw,
       async (ctx) => {
@@ -2413,6 +2583,17 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         if (!managed.isPrompting && !managed.session.isStreaming) {
           return { accepted: false, delivered: false, reason: "not_running" };
         }
+        if (managed.swarm.isActive() && text.trim()) {
+          const injected = managed.swarm.injectOwnerPost({ content: text });
+          await managed.swarm.flushPendingNotifications();
+          return {
+            accepted: injected.accepted,
+            delivered: injected.accepted,
+            mode: "collab_post",
+            ...(injected.roomId ? { roomId: injected.roomId } : {}),
+            ...(injected.post ? { seq: injected.post.seq } : {}),
+          };
+        }
         await managed.session.steer(text, images.length > 0 ? images : undefined, {
           source: "rpc",
         });
@@ -2426,6 +2607,11 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         const { sessionId, text, images } = extractSteerInput(ctx.params);
         const managed = sessions.get(sessionId);
         if (!managed || (!text.trim() && images.length === 0)) return;
+        if (managed.swarm.isActive() && text.trim()) {
+          managed.swarm.injectOwnerPost({ content: text });
+          await managed.swarm.flushPendingNotifications();
+          return;
+        }
         if (managed.isPrompting || managed.session.isStreaming) {
           await managed.session.steer(text, images.length > 0 ? images : undefined, {
             source: "rpc",
@@ -2443,6 +2629,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       managed.cancelRequested = true;
       managed.workflowBudgets.disposeAll();
       await Promise.allSettled([
+        managed.swarm.cancelAll(),
         managed.subagents.cancelAllRunning(),
         managed.backgroundTasks.killAll(),
         managed.session.abort(),

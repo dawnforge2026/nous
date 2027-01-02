@@ -113,6 +113,21 @@ const SUBAGENT_OR_WORKFLOW_TOOLS: ReadonlySet<string> = new Set([
   "workflow_scope",
 ]);
 
+const SWARM_TOOLS: ReadonlySet<string> = new Set([
+  "swarm_roster",
+  "swarm_post",
+  "swarm_wait",
+  "swarm_goal",
+]);
+
+/**
+ * In-process Pi Swarm orchestration tools (`swarm_roster`, `swarm_post`, `swarm_wait`, `swarm_goal`).
+ * Real file/shell tool calls executed inside spawned workers still enforce monotonic parent permissions.
+ */
+export function isSwarmTool(toolName: string): boolean {
+  return SWARM_TOOLS.has(toolName.toLowerCase());
+}
+
 /**
  * In-process subagent and QuickJS workflow orchestration tools whose child sessions
  * strictly inherit the parent's permission ceiling and route every real child tool
@@ -754,6 +769,44 @@ export function buildStructuredToolMeta(
     return {
       kind: "execute",
       title: "workflow_run",
+      rawInput: input,
+    };
+  }
+
+  if (lower === "swarm_roster") {
+    const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+    const handle = typeof input.handle === "string" ? input.handle.trim() : "";
+    const suffix = [action, handle ? `@${handle}` : ""].filter(Boolean).join(" ");
+    return {
+      kind: action === "list" || action === "status" ? "read" : "other",
+      title: suffix ? `swarm_roster: ${suffix}` : "swarm_roster",
+      rawInput: input,
+    };
+  }
+
+  if (lower === "swarm_post") {
+    const channel = typeof input.channel === "string" ? input.channel.trim() : "main";
+    const kind = typeof input.kind === "string" ? input.kind.trim() : "chat";
+    return {
+      kind: "other",
+      title: `swarm_post (#${channel}/${kind})`,
+      rawInput: input,
+    };
+  }
+
+  if (lower === "swarm_wait") {
+    return {
+      kind: "read",
+      title: "swarm_wait",
+      rawInput: input,
+    };
+  }
+
+  if (lower === "swarm_goal") {
+    const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+    return {
+      kind: "think",
+      title: action ? `swarm_goal: ${action}` : "swarm_goal",
       rawInput: input,
     };
   }
