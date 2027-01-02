@@ -390,4 +390,109 @@ describe("Hub Side Chat REST API, Live Context Builder & CORS Matrix", () => {
       expect(err403.headers.get("access-control-allow-origin")).toBe(origin);
     }
   });
+
+  it("never leaks sidechat rows in /api/v1/sync/delta and instead upserts the active parent with live activeSidechatsCount", async () => {
+    const { baseUrl, headers, hub, botL1 } = await startTestHub();
+    const parent = hub.orchestrator.createSession({
+      botId: botL1.id,
+      title: "Delta Sync Parent",
+    });
+
+    const boot = (await (await fetch(`${baseUrl}/api/v1/bootstrap`, { headers })).json()) as {
+      latestSyncSeq: number;
+      sessions: Array<{ id: string; activeSidechatsCount?: number; edgeKind?: string }>;
+    };
+    const bootParent = boot.sessions.find((s) => s.id === parent.id);
+    expect(bootParent?.activeSidechatsCount).toBe(0);
+
+    // Create sidechat & start a running turn
+    const side = hub.orchestrator.createSidechatSession({
+      parentSessionId: parent.id,
+      firstQuestion: "Background check",
+    });
+    const turn = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "delta_side_turn_1",
+      sessionId: side.id,
+      userPrompt: "Run background check",
+    });
+
+    // Both standard and mobile delta views MUST exclude sidechat rows and emit the parent with activeSidechatsCount === 1
+    for (const suffix of ["", "&view=mobile"]) {
+      const deltaRes = await fetch(
+        `${baseUrl}/api/v1/sync/delta?afterSyncSeq=${boot.latestSyncSeq}${suffix}`,
+        { headers },
+      );
+      expect(deltaRes.status).toBe(200);
+      const delta = (await deltaRes.json()) as {
+        reset: boolean;
+        latestSyncSeq: number;
+        upserts: {
+          sessions: Array<{
+            id: string;
+            edgeKind?: string;
+            derivedState?: string;
+            activeSidechatsCount?: number;
+          }>;
+        };
+        deletes: Array<{ entityType: string; entityId: string }>;
+      };
+      expect(delta.reset).toBe(false);
+      expect(delta.upserts.sessions.some((s) => s.edgeKind === "sidechat" || s.id.startsWith("side_"))).toBe(
+        false,
+      );
+      const upsertedParents = delta.upserts.sessions.filter((s) => s.id === parent.id);
+      expect(upsertedParents).toHaveLength(1);
+      expect(upsertedParents[0]?.derivedState).toBe("idle");
+      expect(upsertedParents[0]?.activeSidechatsCount).toBe(1);
+    }
+
+    const seqWhileRunning = hub.orchestrator.getSyncWatermarks().latestSyncSeq;
+
+    // Complete the sidechat turn -> delta emits parent with activeSidechatsCount === 0 and no sidechat leak
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: side.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "done", finalText: "All checks green." },
+    });
+
+    const deltaAfterDone = (await (
+      await fetch(`${baseUrl}/api/v1/sync/delta?afterSyncSeq=${seqWhileRunning}`, { headers })
+    ).json()) as {
+      upserts: { sessions: Array<{ id: string; edgeKind?: string; activeSidechatsCount?: number }> };
+      deletes: Array<{ entityType: string; entityId: string }>;
+    };
+    expect(
+      deltaAfterDone.upserts.sessions.some(
+        (s) => s.edgeKind === "sidechat" || s.id.startsWith("side_"),
+      ),
+    ).toBe(false);
+    const parentAfterDone = deltaAfterDone.upserts.sessions.find((s) => s.id === parent.id);
+    expect(parentAfterDone?.activeSidechatsCount).toBe(0);
+
+    // Deleting a running sidechat also refreshes parent activeSidechatsCount to 0 without leaking side_* tombstones
+    hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "delta_side_turn_2",
+      sessionId: side.id,
+      userPrompt: "Second running check",
+    });
+    const seqBeforeDelete = hub.orchestrator.getSyncWatermarks().latestSyncSeq;
+    const delRes = await fetch(`${baseUrl}/api/v1/sessions/${side.id}`, {
+      method: "DELETE",
+      headers,
+    });
+    expect(delRes.status).toBe(200);
+    const deltaAfterDel = (await (
+      await fetch(`${baseUrl}/api/v1/sync/delta?afterSyncSeq=${seqBeforeDelete}`, { headers })
+    ).json()) as {
+      upserts: { sessions: Array<{ id: string; edgeKind?: string; activeSidechatsCount?: number }> };
+      deletes: Array<{ entityType: string; entityId: string }>;
+    };
+    expect(deltaAfterDel.upserts.sessions.some((s) => s.id.startsWith("side_"))).toBe(false);
+    expect(deltaAfterDel.deletes.some((d) => d.entityId.startsWith("side_"))).toBe(false);
+    const parentAfterDel = deltaAfterDel.upserts.sessions.find((s) => s.id === parent.id);
+    expect(parentAfterDel?.activeSidechatsCount).toBe(0);
+  });
 });

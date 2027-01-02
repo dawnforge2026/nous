@@ -931,6 +931,7 @@ export const SessionRecordSchema = z.object({
   nextWakeupAt: z.number().int().positive().nullable().optional(),
   activeDelegationsCount: z.number().int().nonnegative().optional(),
   activeDelegationTargets: z.array(z.string().min(1)).optional(),
+  activeSidechatsCount: z.number().int().nonnegative().optional(),
   pendingAttentionCount: z.number().int().nonnegative().optional(),
   turnCount: z.number().int().nonnegative(),
   stepCount: z.number().int().nonnegative(),

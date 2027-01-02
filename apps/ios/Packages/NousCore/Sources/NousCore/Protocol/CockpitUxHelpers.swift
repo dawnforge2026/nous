@@ -71,6 +71,11 @@ public enum HubSwitcherHelper {
 /// Platform-agnostic mirror of SwiftUI `NavigationSplitViewVisibility` so iPad collapse/expand
 /// transitions and toolbar visibility rules are deterministically unit-testable in `NousCore`.
 public enum IPadSplitVisibilityMode: Equatable, Sendable {
+    /// Default initial iPad split-view layout: folds the leftmost workspace sidebar so the
+    /// Sessions list and Conversation detail show side-by-side immediately, while the detail
+    /// toolbar surfaces the Hub Switcher Menu and Voice trigger.
+    public static let defaultInitial: IPadSplitVisibilityMode = .doubleColumn
+
     case automatic
     case all
     case doubleColumn

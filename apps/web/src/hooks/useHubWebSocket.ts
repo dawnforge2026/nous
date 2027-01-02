@@ -234,6 +234,34 @@ export function dispatchPrimaryNativeNotification(
   return true;
 }
 
+/**
+ * Immediately reconciles a parent session's live `activeSidechatsCount` from a sidechat
+ * durable WS payload, returning the original array reference when unchanged.
+ */
+export function applyParentActiveSidechatsCountUpdate(
+  prev: readonly SessionSummary[],
+  payloadObj: Record<string, unknown> | null | undefined,
+): SessionSummary[] {
+  if (
+    typeof payloadObj?.parentSessionId !== "string" ||
+    payloadObj.parentSessionId.length === 0 ||
+    typeof payloadObj?.parentActiveSidechatsCount !== "number" ||
+    !Number.isFinite(payloadObj.parentActiveSidechatsCount)
+  ) {
+    return prev as SessionSummary[];
+  }
+  const parentId = payloadObj.parentSessionId;
+  const nextCount = Math.max(0, Math.trunc(payloadObj.parentActiveSidechatsCount));
+  let changed = false;
+  const next = prev.map((s) => {
+    if (s.id !== parentId) return s;
+    if ((s.activeSidechatsCount ?? 0) === nextCount) return s;
+    changed = true;
+    return { ...s, activeSidechatsCount: nextCount };
+  });
+  return changed ? next : (prev as SessionSummary[]);
+}
+
 export interface UiWsSubscriptionTarget {
   activeSessionId: string | null;
   ephemeralMode: UiWsEphemeralMode;
@@ -798,6 +826,8 @@ export function useHubWebSocket({
                 delegation?: ExternalDelegationRecord;
                 externalDelegationId?: string;
                 parentSessionId?: string;
+                parentActiveSidechatsCount?: number;
+                edgeKind?: string;
                 activeParentSessionId?: string;
                 parentDerivedState?: SessionDerivedState;
                 parentActiveDelegationsCount?: number;
@@ -919,21 +949,36 @@ export function useHubWebSocket({
                     : null,
                 action: typeof rawPayloadObj?.action === "string" ? rawPayloadObj.action : undefined,
               });
+              if (
+                typeof rawPayloadObj?.parentSessionId === "string" &&
+                typeof rawPayloadObj?.parentActiveSidechatsCount === "number"
+              ) {
+                setSessions((prev) => applyParentActiveSidechatsCountUpdate(prev, rawPayloadObj));
+              }
+              pendingScopes.add("sessions");
+              durableRefresh.schedule();
               return;
             }
             if (
-              sid &&
-              (sid.startsWith("side_") || rawPayloadObj?.edgeKind === "sidechat") &&
+              (sid?.startsWith("side_") || rawPayloadObj?.edgeKind === "sidechat") &&
               typeof kind === "string"
             ) {
-              dispatchSidechatWsEvent({
-                kind,
-                sessionId: sid,
-                parentSessionId:
-                  typeof rawPayloadObj?.parentSessionId === "string"
-                    ? rawPayloadObj.parentSessionId
-                    : null,
-              });
+              if (sid) {
+                dispatchSidechatWsEvent({
+                  kind,
+                  sessionId: sid,
+                  parentSessionId:
+                    typeof rawPayloadObj?.parentSessionId === "string"
+                      ? rawPayloadObj.parentSessionId
+                      : null,
+                });
+              }
+              if (
+                typeof rawPayloadObj?.parentSessionId === "string" &&
+                typeof rawPayloadObj?.parentActiveSidechatsCount === "number"
+              ) {
+                setSessions((prev) => applyParentActiveSidechatsCountUpdate(prev, rawPayloadObj));
+              }
             }
             const hydratedDurable = extractHydratableDurableEvent(parsed.event);
             if (hydratedDurable) {

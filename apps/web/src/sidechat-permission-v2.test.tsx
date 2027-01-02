@@ -128,7 +128,7 @@ describe("PR 2 Web SideChat Permission Inheritance, Inline Cards, Concurrency Ba
     expect(html).toContain("Additive column");
   });
 
-  it("renders default inherit permission trigger and shared-workspace concurrency banner when parent is active", () => {
+  it("renders concrete effective permission trigger (without redundant inherit/跟随 label) and shared-workspace concurrency banner when parent is active", () => {
     const html = renderToStaticMarkup(
       createElement(InspectorSidechatPane, {
         active: true,
@@ -141,8 +141,10 @@ describe("PR 2 Web SideChat Permission Inheritance, Inline Cards, Concurrency Ba
       }),
     );
 
-    expect(html).toContain('data-permission-mode="inherit"');
+    expect(html).toContain('data-permission-mode="full_access"');
     expect(html).toContain('data-effective-permission-mode="full_access"');
+    expect(html).not.toContain('data-permission-mode="inherit"');
+    expect(html).not.toContain("跟随主会话");
     expect(html).toContain('data-testid="sidechat-shared-workspace-badge"');
     expect(html).toContain('data-testid="sidechat-shared-ws-readonly-btn"');
     expect(html).toContain('data-testid="sidechat-shared-ws-fork-btn"');

@@ -23,6 +23,7 @@ export interface SessionDerivedStateResult {
   nextWakeupAt: number | null;
   activeDelegationsCount: number;
   activeDelegationTargets?: string[];
+  activeSidechatsCount?: number;
   pendingAttentionCount: number;
 }
 
@@ -84,6 +85,7 @@ interface LightSessionNode {
   rolledOverTo: string | null;
   status: SessionStatus;
   archived: boolean;
+  sidechatClosed: boolean;
 }
 
 const ACTIVE_DELEGATED_CHILD_STATUSES = new Set<SessionStatus>([
@@ -112,7 +114,7 @@ export class SessionDerivedStateService {
   private loadGraphData() {
     const rawSessions = this.ctx.coreDb.db
       .prepare(
-        `SELECT id, bot_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, rolled_over_to, status, archived
+        `SELECT id, bot_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, rolled_over_to, status, archived, sidechat_closed
          FROM sessions`,
       )
       .all() as Array<Record<string, unknown>>;
@@ -166,6 +168,7 @@ export class SessionDerivedStateService {
             : null,
         status: r.status as SessionStatus,
         archived: Boolean(r.archived),
+        sidechatClosed: Boolean(r.sidechat_closed),
       };
       byId.set(id, node);
 
@@ -405,6 +408,7 @@ export class SessionDerivedStateService {
 
     return {
       byId,
+      childrenByParent,
       botNameById,
       getRolloverChainIds,
       getDelegatedDescendants,
@@ -491,6 +495,26 @@ export class SessionDerivedStateService {
         }
       }
 
+      // Count active (running | checkpointing | awaiting_approval), non-closed, non-archived
+      // sidechats attached to this session or any segment in its rollover chain.
+      // Orthogonally tracked so sidechat execution NEVER flips parent derivedState to waiting_delegation.
+      const activeSidechatIds = new Set<string>();
+      if (s.edgeKind !== "sidechat") {
+        for (const laneSessId of chainIds) {
+          for (const child of data.childrenByParent.get(laneSessId) ?? []) {
+            if (
+              child.edgeKind === "sidechat" &&
+              !child.archived &&
+              !child.sidechatClosed &&
+              child.status !== "closed" &&
+              RUNNING_STATUSES.has(child.status)
+            ) {
+              activeSidechatIds.add(child.id);
+            }
+          }
+        }
+      }
+
       const activeDelegationTargets = [...activeDelegationTargetSet];
       const computedState = computeSessionDerivedState({
         status: s.status,
@@ -504,6 +528,7 @@ export class SessionDerivedStateService {
       });
       out.set(s.id, {
         ...computedState,
+        activeSidechatsCount: activeSidechatIds.size,
         ...(activeDelegationTargets.length > 0 ? { activeDelegationTargets } : {}),
       });
     }
@@ -526,6 +551,7 @@ export class SessionDerivedStateService {
         ...(state.activeDelegationTargets && state.activeDelegationTargets.length > 0
           ? { activeDelegationTargets: state.activeDelegationTargets }
           : {}),
+        activeSidechatsCount: state.activeSidechatsCount ?? 0,
         pendingAttentionCount: state.pendingAttentionCount,
       };
     });

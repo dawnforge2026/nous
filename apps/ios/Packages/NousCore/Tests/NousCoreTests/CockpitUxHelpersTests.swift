@@ -137,6 +137,12 @@ final class CockpitUxHelpersTests: XCTestCase {
     // MARK: - 2. iPad Split-View Column Visibility Collapse / Expand Toggle
 
     func testIPadSplitVisibilityCollapseExpandAndToolbarHubSwitcherRules() {
+        // Default initial visibility folds the leftmost workspace sidebar for a clean 2-column layout
+        XCTAssertEqual(IPadSplitVisibilityMode.defaultInitial, .doubleColumn)
+        XCTAssertTrue(IPadSplitVisibilityMode.defaultInitial.showsDetailToolbarHubSwitcher)
+        XCTAssertFalse(IPadSplitVisibilityMode.defaultInitial.isDetailFullWidth)
+        XCTAssertEqual(IPadSplitVisibilityMode.defaultInitial.toggledFullWidth(), .detailOnly)
+
         // From .all (3-column) -> .detailOnly (full-width) -> .doubleColumn (split) -> .detailOnly
         XCTAssertEqual(IPadSplitVisibilityMode.all.toggledFullWidth(), .detailOnly)
         XCTAssertEqual(IPadSplitVisibilityMode.doubleColumn.toggledFullWidth(), .detailOnly)

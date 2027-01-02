@@ -14,7 +14,20 @@ struct iPadCockpitView: View {
     let onOpenVoice: (BotSummary?) -> Void
     var onDismissActiveModal: (() -> Void)? = nil
 
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    nonisolated private static func navigationSplitVisibility(
+        for mode: IPadSplitVisibilityMode
+    ) -> NavigationSplitViewVisibility {
+        switch mode {
+        case .all: return .all
+        case .doubleColumn: return .doubleColumn
+        case .detailOnly: return .detailOnly
+        case .automatic: return .automatic
+        }
+    }
+
+    @State private var columnVisibility: NavigationSplitViewVisibility = iPadCockpitView.navigationSplitVisibility(
+        for: IPadSplitVisibilityMode.defaultInitial
+    )
     @State private var showNewSessionSheet = false
     @State private var customNewSessionInitialBotId: String? = nil
     @State private var isCreatingQuickSession = false
@@ -29,12 +42,7 @@ struct iPadCockpitView: View {
     }
 
     private func applySplitVisibilityMode(_ mode: IPadSplitVisibilityMode) {
-        switch mode {
-        case .all: columnVisibility = .all
-        case .doubleColumn: columnVisibility = .doubleColumn
-        case .detailOnly: columnVisibility = .detailOnly
-        case .automatic: columnVisibility = .automatic
-        }
+        columnVisibility = Self.navigationSplitVisibility(for: mode)
     }
 
     private func toggleFullWidthDetail() {
@@ -104,10 +112,15 @@ struct iPadCockpitView: View {
 
     private var quickSidebarSessions: [SessionSummary] {
         let nonArchived = store.snapshot.sessions.filter {
-            !$0.archived && ($0.rolledOverTo == nil || $0.rolledOverTo?.isEmpty == true)
+            !$0.isSidechatSession
+                && !$0.archived
+                && ($0.rolledOverTo == nil || $0.rolledOverTo?.isEmpty == true)
         }
         let prioritized = nonArchived.filter {
-            $0.pinned || $0.effectiveDerivedState == .running || $0.effectiveDerivedState == .needsYou
+            $0.pinned
+                || $0.effectiveDerivedState == .running
+                || $0.effectiveDerivedState == .needsYou
+                || $0.hasActiveSidechats
         }
         return Array(
             prioritized
@@ -121,12 +134,15 @@ struct iPadCockpitView: View {
 
     private var activeSessionsCount: Int {
         store.snapshot.sessions.filter {
-            !$0.archived && (
-                $0.effectiveDerivedState == .running
-                    || $0.effectiveDerivedState == .needsYou
-                    || $0.effectiveDerivedState == .waitingWakeup
-                    || $0.effectiveDerivedState == .waitingDelegation
-            )
+            !$0.isSidechatSession
+                && !$0.archived
+                && (
+                    $0.effectiveDerivedState == .running
+                        || $0.effectiveDerivedState == .needsYou
+                        || $0.effectiveDerivedState == .waitingWakeup
+                        || $0.effectiveDerivedState == .waitingDelegation
+                        || $0.hasActiveSidechats
+                )
         }.count
     }
 
@@ -388,6 +404,11 @@ struct iPadCockpitView: View {
                     ForEach(quickSidebarSessions) { session in
                         let isSelected = store.selectedSessionId == session.id
                         let bot = store.snapshot.bots.first(where: { $0.id == session.botId })
+                        let activeSidechats = session.activeSidechatsCount ?? 0
+                        let isParentIdleWithSidechats = session.effectiveDerivedState == .idle && activeSidechats > 0
+                        let sidechatLabel = activeSidechats > 1
+                            ? L10n.t("SideChat ×\(activeSidechats)", "旁聊 ×\(activeSidechats)")
+                            : L10n.t("SideChat running", "旁聊运行中")
                         Button {
                             Haptics.selection()
                             store.pendingHighlightTurnIndex = nil
@@ -412,18 +433,35 @@ struct iPadCockpitView: View {
                                             .foregroundStyle(isSelected ? NousTheme.accent : NousTheme.inkPrimary)
                                             .lineLimit(1)
                                     }
-                                    Text(L10n.sessionState(session.effectiveDerivedState))
-                                        .font(.caption2)
-                                        .foregroundStyle(stateDotColor(session.effectiveDerivedState))
+                                    HStack(spacing: 4) {
+                                        if isParentIdleWithSidechats {
+                                            Text(sidechatLabel)
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(NousTheme.accent)
+                                                .lineLimit(1)
+                                        } else {
+                                            Text(L10n.sessionState(session.effectiveDerivedState))
+                                                .font(.caption2)
+                                                .foregroundStyle(stateDotColor(session.effectiveDerivedState))
+                                                .lineLimit(1)
+                                            if activeSidechats > 0 {
+                                                Text("· \(sidechatLabel)")
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(NousTheme.accent)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                    }
                                 }
                                 Spacer(minLength: 4)
                                 PulsingStatusDot(
-                                    color: stateDotColor(session.effectiveDerivedState),
-                                    isPulsing: session.effectiveDerivedState == .running,
+                                    color: isParentIdleWithSidechats ? NousTheme.accent : stateDotColor(session.effectiveDerivedState),
+                                    isPulsing: session.effectiveDerivedState == .running || activeSidechats > 0,
                                     size: 6
                                 )
                             }
                             .padding(.vertical, 3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -631,7 +669,7 @@ struct iPadCockpitView: View {
                 .frame(maxWidth: 420)
 
                 HStack(spacing: 12) {
-                    if let latest = store.snapshot.sessions.first(where: { !$0.archived }) {
+                    if let latest = store.snapshot.sessions.first(where: { !$0.isSidechatSession && !$0.archived }) {
                         Button {
                             Haptics.light()
                             Task { await store.openSession(latest.id) }

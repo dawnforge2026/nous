@@ -6,7 +6,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
   resolveSidechatEffectivePermissionMode,
-  SESSION_PERMISSION_INHERIT_META,
   SESSION_PERMISSION_MODE_META,
   SESSION_PERMISSION_MODES,
   type SessionPermissionMode,
@@ -31,9 +30,7 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
 
     expect(items).toHaveLength(4);
     expect(items.map((item) => item.key)).toEqual([...SESSION_PERMISSION_MODES]);
-    expect(items.every((item) => !item.disabled && !item.exceedsParent && !item.isInherit)).toBe(
-      true,
-    );
+    expect(items.every((item) => !item.disabled && !item.exceedsParent)).toBe(true);
 
     for (const item of items) {
       const mode = item.key as SessionPermissionMode;
@@ -44,8 +41,8 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
     }
   });
 
-  it("builds SideChat Follow Parent item and enforces monotonic parent-cap disabling", () => {
-    const inheritUnderAutoEdit = buildPermissionModePickerItems({
+  it("builds strictly 4 concrete SideChat items (no Follow Parent/inherit option) and enforces monotonic parent-cap disabling", () => {
+    const nullUnderAutoEdit = buildPermissionModePickerItems({
       value: null,
       effectiveMode: "auto_edit",
       allowInherit: true,
@@ -53,27 +50,18 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
       optionTestIdPrefix: "sidechat-permission-option",
     });
 
-    expect(inheritUnderAutoEdit).toHaveLength(5);
-    expect(inheritUnderAutoEdit[0]).toMatchObject({
-      key: "inherit",
-      value: null,
-      testId: "sidechat-permission-option-inherit",
-      title: `跟随主会话 · ${SESSION_PERMISSION_MODE_META.auto_edit.shortLabel}`,
-      description: SESSION_PERMISSION_INHERIT_META.description,
-      selected: true,
-      disabled: false,
-      exceedsParent: false,
-      isInherit: true,
-    });
+    expect(nullUnderAutoEdit).toHaveLength(4);
+    expect(nullUnderAutoEdit.map((item) => item.key)).toEqual([...SESSION_PERMISSION_MODES]);
+    expect(nullUnderAutoEdit.some((item) => item.testId.includes("inherit"))).toBe(false);
 
-    const byKey = new Map(inheritUnderAutoEdit.map((item) => [item.key, item]));
+    const byKey = new Map(nullUnderAutoEdit.map((item) => [item.key, item]));
     expect(byKey.get("full_access")).toMatchObject({
       selected: false,
       exceedsParent: true,
       disabled: true,
     });
     expect(byKey.get("auto_edit")).toMatchObject({
-      selected: false,
+      selected: true,
       exceedsParent: false,
       disabled: false,
     });
@@ -92,12 +80,11 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
     const explicitUnderReadOnly = buildPermissionModePickerItems({
       value: "read_only",
       effectiveMode: "read_only",
-      allowInherit: true,
       parentEffectiveMode: "read_only",
       optionTestIdPrefix: "sidechat-permission-option",
     });
+    expect(explicitUnderReadOnly).toHaveLength(4);
     const roMap = new Map(explicitUnderReadOnly.map((item) => [item.key, item]));
-    expect(roMap.get("inherit")?.selected).toBe(false);
     expect(roMap.get("full_access")?.disabled).toBe(true);
     expect(roMap.get("auto_edit")?.disabled).toBe(true);
     expect(roMap.get("ask")?.disabled).toBe(true);
@@ -107,15 +94,15 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
       exceedsParent: false,
     });
 
-    // Non-owner locked read-only disables every item including Follow Parent
+    // Non-owner locked read-only disables every concrete item
     const lockedItems = buildPermissionModePickerItems({
       value: null,
       effectiveMode: "read_only",
-      allowInherit: true,
       parentEffectiveMode: "read_only",
       lockedReadOnly: true,
       optionTestIdPrefix: "sidechat-permission-option",
     });
+    expect(lockedItems).toHaveLength(4);
     expect(lockedItems.every((item) => item.disabled)).toBe(true);
   });
 
@@ -157,7 +144,6 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
         value: null,
         effectiveMode: "ask",
         onChange: vi.fn(),
-        allowInherit: true,
         parentEffectiveMode: "ask",
         lockedBehavior: "disabled",
         triggerClassName: "sidechat-permission-pill",
@@ -172,11 +158,11 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
       }),
     );
     expect(sidechatHtml).toContain('data-testid="sidechat-permission-trigger"');
-    expect(sidechatHtml).toContain('data-permission-mode="inherit"');
+    expect(sidechatHtml).toContain('data-permission-mode="ask"');
     expect(sidechatHtml).toContain('data-effective-permission-mode="ask"');
     expect(sidechatHtml).toContain('data-permission-level="L1"');
     expect(sidechatHtml).toContain("nous-composer-pill");
-    expect(sidechatHtml).toContain("跟随");
+    expect(sidechatHtml).not.toContain("跟随");
     expect(sidechatHtml).toContain("Ask");
 
     const sidechatLockedHtml = renderToStaticMarkup(
@@ -184,7 +170,6 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
         value: null,
         effectiveMode: "read_only",
         onChange: vi.fn(),
-        allowInherit: true,
         parentEffectiveMode: "read_only",
         lockedReadOnly: true,
         lockedBehavior: "disabled",
@@ -192,6 +177,7 @@ describe("Shared PermissionModePicker & Effort-State Parity", () => {
       }),
     );
     expect(sidechatLockedHtml).toContain('data-testid="sidechat-permission-trigger"');
+    expect(sidechatLockedHtml).toContain('data-permission-mode="read_only"');
     expect(sidechatLockedHtml).toContain("disabled");
   });
 

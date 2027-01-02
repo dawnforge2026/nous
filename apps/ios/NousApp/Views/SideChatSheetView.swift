@@ -73,7 +73,7 @@ struct SideChatSheetView: View {
     @State private var polledLiveText: String = ""
     @State private var polledLiveThinking: String = ""
     @State private var draftPrompt: String = ""
-    @State private var draftPermissionMode: String? = nil // nil == Follow Parent (inherit)
+    @State private var draftPermissionMode: String? = nil // nil == stays synchronized with parent's effective mode until explicitly changed
     @State private var isUpdatingPermission = false
     @State private var isForkingWorktree = false
 
@@ -180,13 +180,6 @@ struct SideChatSheetView: View {
         return SessionPermissionMode.from(parentSession?.permissionMode, fallback: .fullAccess)
     }
 
-    private var activeExplicitPermissionMode: String? {
-        if let sc = activeSidechat {
-            return sc.permissionMode
-        }
-        return draftPermissionMode
-    }
-
     private var activeEffectivePermissionMode: SessionPermissionMode {
         if let sc = activeSidechat {
             let eff = SessionPermissionMode.from(sc.effectivePermissionMode, fallback: parentEffectivePermissionMode)
@@ -207,16 +200,12 @@ struct SideChatSheetView: View {
             && activeEffectivePermissionMode != .readOnly
     }
 
-    private func permissionModeShortLabel(_ raw: String?) -> String {
-        guard let raw else {
-            return L10n.t("Follow Parent", "跟随主会话")
-        }
-        switch SessionPermissionMode(rawValue: raw) {
+    private func permissionModeShortLabel(_ mode: SessionPermissionMode) -> String {
+        switch mode {
         case .fullAccess: return L10n.t("Full Access", "完全访问")
         case .autoEdit: return L10n.t("Auto Edit", "自动编辑")
         case .ask: return L10n.t("Ask", "每次询问")
         case .readOnly: return L10n.t("Read Only", "只读")
-        case nil: return raw
         }
     }
 
@@ -633,8 +622,8 @@ struct SideChatSheetView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(NousTheme.inkPrimary)
                             Text(L10n.t(
-                                "Defaults to inheriting parent session permissions (clamped to parent max).",
-                                "默认动态继承主会话权限，且不可高于主会话当前权限上限。"
+                                "Matches the parent session by default (cannot exceed parent permissions).",
+                                "默认与主会话权限一致，且不可高于主会话当前权限上限。"
                             ))
                             .font(.caption2)
                             .foregroundStyle(NousTheme.inkSecondary)
@@ -2117,28 +2106,14 @@ struct SideChatSheetView: View {
 
     private var permissionModeMenu: some View {
         Menu {
-            Button {
-                Task { await applyPermissionModeSelection(nil) }
-            } label: {
-                Label(
-                    L10n.t(
-                        "Follow Parent (\(permissionModeShortLabel(parentEffectivePermissionMode.rawValue)))",
-                        "跟随主会话（\(permissionModeShortLabel(parentEffectivePermissionMode.rawValue))）"
-                    ),
-                    systemImage: activeExplicitPermissionMode == nil ? "checkmark" : "arrow.turn.down.right"
-                )
-            }
-
-            Divider()
-
             ForEach(SessionPermissionMode.allCases, id: \.self) { mode in
                 let disabled = mode.rank > parentEffectivePermissionMode.rank
                 Button {
                     Task { await applyPermissionModeSelection(mode.rawValue) }
                 } label: {
                     Label(
-                        permissionModeShortLabel(mode.rawValue),
-                        systemImage: activeExplicitPermissionMode == mode.rawValue ? "checkmark" : "shield"
+                        permissionModeShortLabel(mode),
+                        systemImage: activeEffectivePermissionMode == mode ? "checkmark" : "shield"
                     )
                 }
                 .disabled(disabled)
@@ -2147,7 +2122,7 @@ struct SideChatSheetView: View {
             HStack(spacing: 4) {
                 Image(systemName: activeEffectivePermissionMode == .readOnly ? "lock.fill" : "shield.lefthalf.filled")
                     .font(.caption2.weight(.semibold))
-                Text(permissionModeShortLabel(activeExplicitPermissionMode))
+                Text(permissionModeShortLabel(activeEffectivePermissionMode))
                     .font(.caption2.weight(.semibold))
                     .lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down")

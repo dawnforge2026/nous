@@ -537,8 +537,9 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(paneHtml).toContain('data-testid="sidechat-model-picker"');
     expect(paneHtml).toContain('data-testid="sidechat-permission-trigger"');
     expect(paneHtml).toContain('data-permission-level="L1"');
-    expect(paneHtml).toContain('data-permission-mode="inherit"');
+    expect(paneHtml).toContain('data-permission-mode="full_access"');
     expect(paneHtml).toContain('data-effective-permission-mode="full_access"');
+    expect(paneHtml).not.toContain('data-permission-mode="inherit"');
     expect(paneHtml).toContain('data-testid="sidechat-composer-input"');
     expect(paneHtml).toContain('data-testid="sidechat-send-btn"');
     expect(paneHtml.indexOf('data-testid="sidechat-model-picker"')).toBeLessThan(
@@ -548,7 +549,7 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
       /<button[^>]*data-testid="sidechat-permission-trigger"[^>]*>[\s\S]*?<\/button>/.exec(
         paneHtml,
       )?.[0] ?? "";
-    expect(permTriggerMatch).toContain("跟随");
+    expect(permTriggerMatch).not.toContain("跟随");
     expect(permTriggerMatch).toContain("Full Access");
     expect(permTriggerMatch).toContain("nous-composer-pill");
 

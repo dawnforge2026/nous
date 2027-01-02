@@ -37,6 +37,7 @@ import {
 import { getInspectorPaneState, hasSavedInspectorTab } from "../lib/ui-prefs.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorDiffMode, InspectorTab } from "../components/RightInspector.js";
+import { filterMainSessions, isSidechatSession } from "./useHubConnection.js";
 
 export type AttentionItemKind =
   | "approval"
@@ -875,7 +876,8 @@ export function useCockpitSessions({
     return null;
   }, [route, projects, activeSession]);
 
-  const allFoldedChains = useMemo(() => foldRolloverChains(sessions), [sessions]);
+  const mainSessions = useMemo(() => filterMainSessions(sessions), [sessions]);
+  const allFoldedChains = useMemo(() => foldRolloverChains(mainSessions), [mainSessions]);
   const fullChainIdsBySessionId = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const chain of allFoldedChains) {
@@ -941,14 +943,15 @@ export function useCockpitSessions({
     const directNext = activeSession.rolledOverTo?.trim();
     if (directNext) chainIdSet.add(directNext);
     const activeLaneId = activeSession.logicalLaneId?.trim() || null;
-    return sessions.filter((s) => {
+    return mainSessions.filter((s) => {
+      if (isSidechatSession(s)) return false;
       if (!s.parentSessionId || !chainIdSet.has(s.parentSessionId)) return false;
       if (chainIdSet.has(s.id)) return false;
       if (s.edgeKind === "rollover") return false;
       if (activeLaneId && s.logicalLaneId?.trim() === activeLaneId) return false;
       return true;
     });
-  }, [activeSession, activeRolloverChainIds, sessions]);
+  }, [activeSession, activeRolloverChainIds, mainSessions]);
 
   // Clear stale inspectedSessionId if the secondary split session closes or disappears
   useEffect(() => {
@@ -1020,14 +1023,15 @@ export function useCockpitSessions({
     const directNext = inspectedSession.rolledOverTo?.trim();
     if (directNext) chainIdSet.add(directNext);
     const laneId = inspectedSession.logicalLaneId?.trim() || null;
-    return sessions.filter((s) => {
+    return mainSessions.filter((s) => {
+      if (isSidechatSession(s)) return false;
       if (!s.parentSessionId || !chainIdSet.has(s.parentSessionId)) return false;
       if (chainIdSet.has(s.id)) return false;
       if (s.edgeKind === "rollover") return false;
       if (laneId && s.logicalLaneId?.trim() === laneId) return false;
       return true;
     });
-  }, [isInspectingSplitSecondary, inspectedSession, childSessionsForActive, inspectedRolloverChainIds, sessions]);
+  }, [isInspectingSplitSecondary, inspectedSession, childSessionsForActive, inspectedRolloverChainIds, mainSessions]);
 
   const inspectorSplitPaneIndicator = useMemo(() => {
     if (
@@ -1092,13 +1096,13 @@ export function useCockpitSessions({
 
   const nonArchivedSessions = useMemo(
     () =>
-      sessions
-        .filter((s) => !s.archived)
+      mainSessions
+        .filter((s) => !s.archived && !isSidechatSession(s))
         .sort(
           (a, b) =>
             Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt,
         ),
-    [sessions],
+    [mainSessions],
   );
   const foldedNonArchivedChains = useMemo(
     () => filterActiveFoldedChains(foldRolloverChains(nonArchivedSessions)),

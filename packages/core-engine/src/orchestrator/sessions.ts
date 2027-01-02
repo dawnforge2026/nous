@@ -1310,6 +1310,12 @@ export class SessionService {
         botNameBySessionId.set(id, b?.name ?? s?.botId ?? "child-bot");
       }
       this.deleteSessionIdsInTx(deletedSessionIds);
+      if (existing.edgeKind === "sidechat" && existing.parentSessionId) {
+        const activeParent = this.resolveActiveParentSession(existing.parentSessionId);
+        if (activeParent && !deletedSet.has(activeParent.id)) {
+          this.ctx.recordSyncChangeInTx("session", activeParent.id, "upsert");
+        }
+      }
       for (const id of deletedSessionIds) {
         rawAffectedParents.push(
           ...this.deps.advanceOpenBatchesForDisruptedChildInTx(id, "deleted", {

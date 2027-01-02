@@ -83,7 +83,12 @@ import "../../styles/shell-craft3.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { ProviderQuotaPopover } from "../ProviderQuotaPopover.js";
-import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
+import {
+  PlanMiniBadge,
+  SidebarAttentionBadge,
+  SidebarSessionRow,
+  SidebarSidechatRunningBadge,
+} from "./SidebarSessionRow.js";
 import { SessionBulkActionBar } from "./SessionBulkActionBar.js";
 import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
 import { SidebarRaceGroup } from "../race/SidebarRaceGroup.js";
@@ -802,6 +807,13 @@ function CockpitSidebarInner({
               const hasChainApproval = chain.allIds.some((id) =>
                 pendingApprovalSessionIds.has(id),
               );
+              const activeSidechatsCount =
+                typeof ss.activeSidechatsCount === "number" && ss.activeSidechatsCount > 0
+                  ? Math.trunc(ss.activeSidechatsCount)
+                  : 0;
+              const showSidechatIdleRunning =
+                effectiveDerived === "idle" && activeSidechatsCount > 0;
+              const wsRowDotClass = showSidechatIdleRunning ? "running" : derivedMeta.dotClass;
               const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
               const wsSessTitle = getSessionDisplayTitle(ss, botName);
               const statusLabel =
@@ -809,7 +821,11 @@ function CockpitSidebarInner({
                   ? `${derivedMeta.label} (${chainAttention.breakdownText})`
                   : effectiveDerived === "closed"
                     ? getSessionStatusMeta(ss.status).label
-                    : derivedMeta.label;
+                    : showSidechatIdleRunning
+                      ? activeSidechatsCount === 1
+                        ? "有 1 个旁聊正在后台运行"
+                        : `有 ${activeSidechatsCount} 个旁聊正在后台运行`
+                      : derivedMeta.label;
               const metaParts = [ss.stageTag, botName, formatRelativeTime(ss.updatedAt)].filter(
                 (v): v is string => Boolean(v),
               );
@@ -860,7 +876,7 @@ function CockpitSidebarInner({
                     }}
                   >
                     <span
-                      className={`status-dot ${derivedMeta.dotClass}`}
+                      className={`status-dot ${wsRowDotClass}`}
                       style={{ width: 6, height: 6, flexShrink: 0 }}
                       title={statusLabel}
                     />
@@ -924,6 +940,7 @@ function CockpitSidebarInner({
                           {derivedMeta.shortLabel}
                         </span>
                       ) : null}
+                      <SidebarSidechatRunningBadge count={activeSidechatsCount} />
                       <PlanMiniBadge sess={ss} />
                       {chain.rolloverCount > 0 && (
                         <span
@@ -1709,7 +1726,10 @@ function CockpitSidebarInner({
               (c) => c.latest.botId === bot.id && matchesTagFilter(c.latest),
             );
             const runningCount = botChains.filter(
-              (c) => c.latest.status === "running" || c.latest.status === "checkpointing",
+              (c) =>
+                c.latest.status === "running" ||
+                c.latest.status === "checkpointing" ||
+                (c.latest.activeSidechatsCount ?? 0) > 0,
             ).length;
             let waitingCount = 0;
             for (const chain of botChains) {
@@ -2177,6 +2197,16 @@ function CockpitSidebarInner({
                               ? "needs_you"
                               : baseDerived;
                           const derivedMeta = getSessionDerivedStateMeta(effectiveDerived);
+                          const activeSidechatsCount =
+                            typeof ps.activeSidechatsCount === "number" &&
+                            ps.activeSidechatsCount > 0
+                              ? Math.trunc(ps.activeSidechatsCount)
+                              : 0;
+                          const showSidechatIdleRunning =
+                            effectiveDerived === "idle" && activeSidechatsCount > 0;
+                          const projRowDotClass = showSidechatIdleRunning
+                            ? "running"
+                            : derivedMeta.dotClass;
                           const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
                           const projSessLabel = ps.branchName || getSessionDisplayTitle(ps);
                           const statusLabel =
@@ -2184,7 +2214,11 @@ function CockpitSidebarInner({
                               ? `${derivedMeta.label} (${chainAttention.breakdownText})`
                               : effectiveDerived === "closed"
                                 ? getSessionStatusMeta(ps.status).label
-                                : derivedMeta.label;
+                                : showSidechatIdleRunning
+                                  ? activeSidechatsCount === 1
+                                    ? "有 1 个旁聊正在后台运行"
+                                    : `有 ${activeSidechatsCount} 个旁聊正在后台运行`
+                                  : derivedMeta.label;
                           return (
                             <button
                               key={`${proj.id}-${chain.logicalLaneId}`}
@@ -2226,7 +2260,7 @@ function CockpitSidebarInner({
                             >
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                                 <span
-                                  className={`status-dot ${derivedMeta.dotClass}`}
+                                  className={`status-dot ${projRowDotClass}`}
                                   style={{ width: 6, height: 6, flexShrink: 0 }}
                                   title={statusLabel}
                                 />
@@ -2249,6 +2283,7 @@ function CockpitSidebarInner({
                                     derivedStateAttr={effectiveDerived}
                                   />
                                 )}
+                                <SidebarSidechatRunningBadge count={activeSidechatsCount} />
                                 <PlanMiniBadge sess={ps} />
                                 {chain.rolloverCount > 0 && (
                                   <span
