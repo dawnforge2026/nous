@@ -92,6 +92,7 @@ describe("@nous/cli", () => {
       "references/cua-visual.md",
       "references/mobile.md",
       "references/ops.md",
+      "references/plugins.md",
       "references/pty.md",
       "references/timemachine.md",
     ]);

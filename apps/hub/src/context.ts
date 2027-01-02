@@ -139,6 +139,8 @@ import type {
 import type { ApnsPushProvider, MobilePushService } from "./services/mobile-push.js";
 import type { RelayTunnelService } from "./services/relay-tunnel.js";
 import type { RecipeRunnerService } from "./services/recipe-runner.js";
+import type { PluginService } from "./services/plugin-service.js";
+import type { OutboundDnsLookup } from "./utils/outbound-url.js";
 import type { BrowserLeaseRegistry } from "./utils/browser-lease-registry.js";
 import type { UpdaterManifestService } from "./utils/updates.js";
 import type { WebBundleRegistry } from "./web-bundle.js";
@@ -437,6 +439,20 @@ export interface HubServerOptions {
   quotaBackgroundRefreshIntervalMs?: number;
   /** Optional additional canonicalized directories permitted for custom quota provider auth.tokenFilePath. */
   customQuotaAllowedTokenDirs?: string[];
+  /** Optional directory for discovered local plugins (`<pluginsDir>/<id>/nous-plugin.json`). */
+  pluginsDir?: string;
+  /** Optional custom fetch implementation for plugin `http_json` dataSources (useful for tests). */
+  pluginFetch?: typeof fetch;
+  /** Optional DNS lookup resolver for plugin `http_json` outbound SSRF checks (defaults to system DNS). */
+  pluginDnsLookup?: OutboundDnsLookup | null;
+  /** Optional clock for deterministic plugin SWR TTL & backoff tests. */
+  pluginNow?: () => number;
+  /** Optional background refresh scheduler check interval in ms (0 disables timer). */
+  pluginSchedulerTickMs?: number;
+  /** Optional in-memory credentials map for plugin `http_json` `*_env` auth resolution (never includes Hub control-plane tokens). */
+  pluginCredentials?: Record<string, string>;
+  /** Optional additional canonicalized directories permitted for plugin `http_json` `*_file` auth. */
+  pluginAllowedTokenDirs?: string[];
   /** Server-side ephemeral delta coalescing window in ms for `/ws/ui` & Relay clients (default 35ms; 0 disables). */
   deltaCoalesceWindowMs?: number;
   /** Bounded in-memory TTL in ms for `GET /api/v1/search/global` knowledge & memory corpus cache (default 20_000ms; 0 disables). */
@@ -1319,6 +1335,7 @@ export interface HubServices {
   cliQuota: HubCliQuotaService;
   nativeCapabilities: HubNativeCapabilitiesService;
   recipeRunner: RecipeRunnerService;
+  plugins: PluginService;
 }
 
 /**

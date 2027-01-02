@@ -30,4 +30,5 @@ export * from "./cli-quota.js";
 export * from "./native-capabilities.js";
 export * from "./bookmarks-tags.js";
 export * from "./visual-grounding.js";
+export * from "./plugin.js";
 export * from "./rpc.js";

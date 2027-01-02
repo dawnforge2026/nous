@@ -58,6 +58,9 @@ import type {
   PendingLifecycleReportRecord,
   PermissionLevel,
   Platform,
+  PluginKvRecord,
+  PluginSnapshotRecord,
+  PluginStateRecord,
   ProjectCreateInput,
   ProjectRecord,
   ProjectUpdateInput,
@@ -325,6 +328,11 @@ import {
   type UpsertLiveStateBoardParams,
 } from "./orchestrator/knowledge-v2.js";
 import { WorkstreamService } from "./orchestrator/workstreams.js";
+import {
+  PluginStoreService,
+  type UpsertPluginSnapshotParams,
+  type UpsertPluginStateParams,
+} from "./orchestrator/plugins.js";
 
 export * from "./orchestrator/types.js";
 export { classifyTurnWakeParentCaller };
@@ -393,6 +401,11 @@ export {
   type WorkflowRunStageMatch,
   type WorkflowRunWithSnapshot,
 } from "./orchestrator/workflow-runs.js";
+export {
+  PluginStoreService,
+  type UpsertPluginSnapshotParams,
+  type UpsertPluginStateParams,
+} from "./orchestrator/plugins.js";
 export {
   DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
   type FederationCallbackDeliveryBody,
@@ -501,6 +514,7 @@ export class CoreOrchestrator {
   private readonly knowledgeV2: KnowledgeV2StoreService;
   private readonly bookmarksTags: BookmarksTagsService;
   private readonly workflowRuns: WorkflowRunService;
+  private readonly plugins: PluginStoreService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
   private get liveStepUsageBySession() {
@@ -691,6 +705,7 @@ export class CoreOrchestrator {
         this.channelsCronDrafts.cancelPendingWakeupsForSessions(sessionIds),
     });
     this.workflowRuns = new WorkflowRunService(this.ctx);
+    this.plugins = new PluginStoreService(this.ctx);
     this.backfillAutoSessionTitles();
   }
 
@@ -3178,5 +3193,64 @@ export class CoreOrchestrator {
     now?: number,
   ): HookCooldownAcquireResult {
     return this.workflowRuns.tryAcquireHookCooldown(hookId, cooldownMs, now);
+  }
+
+  // ---------- Generic Plugin System Store (v51) ----------
+
+  public getPluginState(pluginId: string): PluginStateRecord | null {
+    return this.plugins.getPluginState(pluginId);
+  }
+
+  public listPluginStates(): PluginStateRecord[] {
+    return this.plugins.listPluginStates();
+  }
+
+  public upsertPluginState(params: UpsertPluginStateParams): PluginStateRecord {
+    return this.plugins.upsertPluginState(params);
+  }
+
+  public deletePluginState(pluginId: string): boolean {
+    return this.plugins.deletePluginState(pluginId);
+  }
+
+  public getPluginSnapshot(
+    pluginId: string,
+    sourceId: string,
+    scopeKey = "",
+  ): PluginSnapshotRecord | null {
+    return this.plugins.getPluginSnapshot(pluginId, sourceId, scopeKey);
+  }
+
+  public listPluginSnapshots(pluginId?: string): PluginSnapshotRecord[] {
+    return this.plugins.listPluginSnapshots(pluginId);
+  }
+
+  public upsertPluginSnapshot(params: UpsertPluginSnapshotParams): PluginSnapshotRecord {
+    return this.plugins.upsertPluginSnapshot(params);
+  }
+
+  public deletePluginSnapshots(pluginId: string): number {
+    return this.plugins.deletePluginSnapshots(pluginId);
+  }
+
+  public getPluginKv(pluginId: string, key: string): PluginKvRecord | null {
+    return this.plugins.getPluginKv(pluginId, key);
+  }
+
+  public listPluginKv(pluginId: string): PluginKvRecord[] {
+    return this.plugins.listPluginKv(pluginId);
+  }
+
+  public setPluginKv(
+    pluginId: string,
+    key: string,
+    value: unknown,
+    now?: number,
+  ): PluginKvRecord {
+    return this.plugins.setPluginKv(pluginId, key, value, now);
+  }
+
+  public deletePluginKv(pluginId: string, key: string): boolean {
+    return this.plugins.deletePluginKv(pluginId, key);
   }
 }

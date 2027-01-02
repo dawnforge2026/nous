@@ -117,6 +117,21 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
+    pluginsDir: profileCfg?.paths.pluginsDir,
+    pluginCredentials: Object.fromEntries(
+      Object.entries(credentials).filter(
+        ([k]) =>
+          ![
+            "NOUS_API_TOKEN",
+            "NOUS_HMAC_SECRET",
+            "NOUS_NODE_ENROLL_TOKEN",
+            "NOUS_WEBHOOK_SECRET",
+            "FEISHU_APP_SECRET",
+            "FEISHU_APP_ID",
+            "TELEGRAM_BOT_TOKEN",
+          ].includes(k.toUpperCase()),
+      ),
+    ),
     externalSkillDirs: profileCfg?.knowledge.externalSkillDirs,
     includeDefaultExternalSkills:
       opts.includeDefaultExternalSkills ?? profileCfg?.knowledge.includeDefaultExternalSkills,

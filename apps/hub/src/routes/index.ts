@@ -29,6 +29,7 @@ import {
 import { registerNodeRoutes } from "./nodes.js";
 import { registerObservatoryRoutes } from "./observatory.js";
 import { registerProjectsAndWorkstreamsRoutes } from "./projects-workstreams.js";
+import { registerPluginRoutes } from "./plugins.js";
 import { registerProviderRoutes } from "./providers.js";
 import { registerRaceRoutes } from "./races.js";
 import { registerRecipeRoutes } from "./recipes.js";
@@ -91,6 +92,7 @@ export const ROUTE_REGISTRARS: readonly HubRouteRegistrarEntry[] = [
   { id: "channels", phase: "api", register: registerChannelRoutes },
   { id: "hooks", phase: "api", register: registerHookRoutes },
   { id: "recipes", phase: "api", register: registerRecipeRoutes },
+  { id: "plugins", phase: "api", register: registerPluginRoutes },
   { id: "relay", phase: "api", register: registerRelayRoutes },
   { id: "federation", phase: "api", register: registerFederationRoutes },
 

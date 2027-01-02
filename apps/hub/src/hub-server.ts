@@ -233,6 +233,18 @@ import {
   RecipeRunnerService,
   validateAndNormalizeRecipeInputs,
 } from "./services/recipe-runner.js";
+import {
+  computePluginPermissionsHash,
+  isDomainAllowedByPluginPermissions,
+  PluginService,
+  resolvePluginFileSafely,
+  sanitizePluginSurfaceHtml,
+  validatePluginDirectory,
+  type DiscoveredInvalidPlugin,
+  type DiscoveredPlugin,
+  type DiscoveredValidPlugin,
+  type PluginServiceOptions,
+} from "./services/plugin-service.js";
 import { WorkstreamService } from "./services/workstream-service.js";
 import {
   BrowserLeaseRegistry,
@@ -312,6 +324,16 @@ export {
   MAX_COALESCED_DELTA_BYTES,
   RecipeRunnerService,
   validateAndNormalizeRecipeInputs,
+  PluginService,
+  computePluginPermissionsHash,
+  isDomainAllowedByPluginPermissions,
+  resolvePluginFileSafely,
+  sanitizePluginSurfaceHtml,
+  validatePluginDirectory,
+  type DiscoveredInvalidPlugin,
+  type DiscoveredPlugin,
+  type DiscoveredValidPlugin,
+  type PluginServiceOptions,
   inspectNodeUpgradeTransport,
   isDisallowedUpdateIp,
   isHardL2ApprovalPayload,
@@ -717,6 +739,15 @@ export class HubServer {
         : `${opts.dbPath}.knowledge`);
     if (!opts.knowledgeDir && opts.dbPath === ":memory:") {
       this.ephemeralTempDirs.push(resolvedKnowledgeDir);
+    }
+
+    const resolvedPluginsDir =
+      opts.pluginsDir ??
+      (opts.dbPath === ":memory:"
+        ? join(tmpdir(), `nous-plugins-${randomUUID().slice(0, 8)}`)
+        : `${opts.dbPath}.plugins`);
+    if (!opts.pluginsDir && opts.dbPath === ":memory:") {
+      this.ephemeralTempDirs.push(resolvedPluginsDir);
     }
     this.knowledge = new KnowledgeRegistry(resolvedKnowledgeDir, {
       externalSkillDirs: opts.externalSkillDirs,
@@ -1290,6 +1321,21 @@ export class HubServer {
     });
     services.nativeCapabilities = new HubNativeCapabilitiesService(this.ctx);
     services.recipeRunner = new RecipeRunnerService(this.ctx);
+    services.plugins = new PluginService(this.ctx, {
+      pluginsDir: resolvedPluginsDir,
+      fetchImpl: opts.pluginFetch,
+      dnsLookup: opts.pluginDnsLookup,
+      now: opts.pluginNow,
+      schedulerTickMs: opts.pluginSchedulerTickMs,
+      credentials: opts.pluginCredentials,
+      allowedTokenDirs: opts.pluginAllowedTokenDirs,
+      hubInternalPaths: [
+        ...(opts.dbPath && opts.dbPath !== ":memory:" ? [resolve(opts.dbPath)] : []),
+        resolve(resolvedArtifactDir),
+        resolve(resolvedKnowledgeDir),
+        ...(opts.keysDir ? [resolve(opts.keysDir)] : []),
+      ],
+    });
 
     this.hooks.setRecipeTriggerHandler(({ hookId, recipeConfig }) =>
       services.recipeRunner.startRecipeRun({
@@ -1840,6 +1886,7 @@ export class HubServer {
     this.ctx.services.federation.startLivenessReconciler();
     this.ctx.services.memoryConsolidator.startGcScheduler();
     this.ctx.services.sleepReflection.startScheduler();
+    this.ctx.services.plugins.start();
 
     return {
       host: this.host,
@@ -1887,6 +1934,7 @@ export class HubServer {
     this.unsubscribeUiBridges();
     this.ctx.services.mobilePush.stop();
     this.ctx.services.cliQuota.stopBackgroundRefresh();
+    this.ctx.services.plugins.dispose();
     this.ctx.services.relayTunnel.dispose();
     await this.hooks.dispose();
     await this.cloudPort.stop();

@@ -38,8 +38,9 @@ import { applyMigrationV47 } from "./migrations/v47-relay-peer-scopes.js";
 import { applyMigrationV48 } from "./migrations/v48-browser-takeover-handoff.js";
 import { applyMigrationV49 } from "./migrations/v49-workstream-creator.js";
 import { applyMigrationV50 } from "./migrations/v50-delegation-parent-wakeup-control.js";
+import { applyMigrationV51 } from "./migrations/v51-plugins.js";
 
-export const SCHEMA_VERSION = 50;
+export const SCHEMA_VERSION = 51;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -979,6 +980,8 @@ export class CoreDatabase {
     if (prevSchemaVersion < 49) applyMigrationV49(this.db);
     // Idempotent v50 migration: sessions.parent_wakeup_mode & jobs.{caller_id,wake_parent}
     if (prevSchemaVersion < 50) applyMigrationV50(this.db);
+    // Idempotent v51 migration: generic plugin_states, plugin_snapshots, plugin_kv
+    if (prevSchemaVersion < 51) applyMigrationV51(this.db);
 
     if (prevSchemaVersion < SCHEMA_VERSION) {
       this.db
