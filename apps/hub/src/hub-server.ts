@@ -1245,7 +1245,14 @@ export class HubServer {
       synthesizeCandidate: opts.knowledgeReflectionSynthesizer,
     });
     services.lifecycle = new LifecycleService(this.ctx);
-    services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
+    services.outboxAndEvents = new OutboxAndEventsService(this.ctx, {
+      ...(opts.channelStreamingInitialDelayMs !== undefined
+        ? { channelStreamingInitialDelayMs: opts.channelStreamingInitialDelayMs }
+        : {}),
+      ...(opts.channelStreamingThrottleMs !== undefined
+        ? { channelStreamingThrottleMs: opts.channelStreamingThrottleMs }
+        : {}),
+    });
     services.sessionFork = new SessionForkService(this.ctx);
     services.race = new RaceService(this.ctx);
     const resolvedApnsProvider: ApnsPushProvider | undefined =
@@ -1539,6 +1546,7 @@ export class HubServer {
     this.takeoverResumeInFlight.delete(sessionId);
     this.decisionResumeInFlight.delete(sessionId);
     this.ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(sessionId);
+    this.ctx.services.outboxAndEvents.clearChannelStreamingState(sessionId);
     this.ctx.services.failover.clearSessionFailoverState(sessionId);
     this.tools.clearSessionState(sessionId);
   }

@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   buildApprovalCard,
+  buildDecisionCard,
   ChannelGateway,
   isAuthorizedOwner,
   resolveChannelRoute,
+  type ResolvedApprovalOutcome,
 } from "@nous/channel-sdk";
 import {
   buildMemoryCardStatKey,
@@ -51,6 +53,7 @@ import { NodeRpcError, sanitizeDesktopCuaToolInput } from "../desktop-cua-helper
 import { sanitizeMobileCuaToolInput } from "../mobile-cua-helpers.js";
 import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
 import { getAnomalyService } from "./anomaly-service.js";
+import { ChannelStreamingBridge } from "./channel-streaming-bridge.js";
 import {
   DEFAULT_DELTA_COALESCE_WINDOW_MS,
   EphemeralDeltaCoalescer,
@@ -673,6 +676,65 @@ export function createChannelGatewayHost(deps: {
         throw err;
       }
     },
+    resolveDecision: async ({
+      decisionId,
+      action,
+      selectedOptionIds,
+      customText,
+      reason,
+      resolvedBy,
+      envelope,
+    }) => {
+      if (!isAuthorizedOwner(envelope)) {
+        return {
+          status: "forbidden",
+          error: "FORBIDDEN: Only the owner can resolve decision requests.",
+        };
+      }
+      const ctx = deps.getCtx();
+      try {
+        if (action === "dismiss") {
+          const dismissed = ctx.orchestrator.dismissDecisionRequest(decisionId, {
+            dismissedBy: resolvedBy,
+            ...(reason ? { reason } : {}),
+          });
+          ctx.services.decisions.broadcastDecisionsUpdated("dismissed", dismissed);
+          return { status: dismissed.status };
+        }
+        const resolved = ctx.services.decisions.answerDecisionWithGrantBundle(decisionId, {
+          ...(selectedOptionIds && selectedOptionIds.length > 0 ? { selectedOptionIds } : {}),
+          ...(customText ? { customText } : {}),
+          answeredBy: resolvedBy,
+        });
+        if (resolved.supersededReason) {
+          void ctx.channels
+            .patchDecisionCardResolved({
+              decisionId,
+              status: "superseded",
+              title: resolved.decision.title,
+              question: resolved.decision.question,
+              answeredBy: resolvedBy,
+              reason: resolved.supersededReason,
+            })
+            .catch(() => undefined);
+          return {
+            status: resolved.decision.status,
+            message: `Decision \`${decisionId}\` was already superseded (${resolved.supersededReason}).`,
+          };
+        }
+        if (resolved.shouldResume) {
+          await ctx.services.decisions.dispatchPendingDecisionResumes(
+            resolved.decision.sessionId,
+          );
+        }
+        return { status: resolved.decision.status };
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return { status: "error", error: `${err.code}: ${err.message}` };
+        }
+        throw err;
+      }
+    },
     cancelSession: async (sessionId, reason) => {
       const ctx = deps.getCtx();
       const openBefore = ctx.orchestrator.listPendingBrowserTakeovers({ sessionId });
@@ -779,8 +841,32 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
   private readonly deferredWakeupsBySession = new Map<string, Set<string>>();
   private readonly wakeupDrainInFlight = new Set<string>();
   private readonly queueDrainInFlight = new Set<string>();
+  private readonly channelStreaming: ChannelStreamingBridge;
 
-  constructor(private readonly ctx: HubContext) {}
+  constructor(
+    private readonly ctx: HubContext,
+    opts?: {
+      channelStreamingInitialDelayMs?: number;
+      channelStreamingThrottleMs?: number;
+    },
+  ) {
+    this.channelStreaming = new ChannelStreamingBridge(ctx, {
+      ...(opts?.channelStreamingInitialDelayMs !== undefined
+        ? { initialDelayMs: opts.channelStreamingInitialDelayMs }
+        : {}),
+      ...(opts?.channelStreamingThrottleMs !== undefined
+        ? { throttleMs: opts.channelStreamingThrottleMs }
+        : {}),
+    });
+  }
+
+  public getChannelStreamingBridge(): ChannelStreamingBridge {
+    return this.channelStreaming;
+  }
+
+  public clearChannelStreamingState(sessionId: string): void {
+    this.channelStreaming.clearSession(sessionId);
+  }
 
   private trackDeferredWakeup(sessionId: string, wakeupId: string): void {
     let set = this.deferredWakeupsBySession.get(sessionId);
@@ -1429,8 +1515,32 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
   }
 
   public wireDurableEventListeners(): () => void {
-    return this.ctx.eventBus.onDurable((evt) => {
+    const unsubDelta = this.ctx.eventBus.onDelta((evt) => {
+      if (evt.delta.type === "text_delta" && evt.delta.text) {
+        this.channelStreaming.onTextDelta(evt.sessionId, evt.generation, evt.delta.text);
+      } else if (evt.delta.type === "thinking_delta" && evt.delta.text) {
+        this.channelStreaming.onThinkingDelta(evt.sessionId, evt.generation);
+      }
+    });
+
+    const unsubDurable = this.ctx.eventBus.onDurable((evt) => {
+      if (evt.kind === "user_msg") {
+        this.channelStreaming.onTurnStarted(evt.sessionId, evt.generation);
+        return;
+      }
+
       if (evt.kind === "tool_call") {
+        const p =
+          evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+            ? (evt.payload as Record<string, unknown>)
+            : null;
+        const toolName =
+          typeof p?.name === "string"
+            ? p.name
+            : typeof p?.toolName === "string"
+              ? p.toolName
+              : "tool";
+        this.channelStreaming.onToolCall(evt.sessionId, evt.generation, toolName);
         this.enqueueFederationProgressIfDue(evt.sessionId, evt.generation);
         return;
       }
@@ -1440,6 +1550,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
             ? (evt.payload as Record<string, unknown>)
             : null;
+        this.channelStreaming.onToolResult(evt.sessionId, evt.generation, p?.isError === true);
         if (p?.isError === true) {
           const rawOut =
             typeof p.output === "string"
@@ -1470,6 +1581,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
       if (evt.kind === "approval_req") {
         const req = evt.payload as ApprovalRequest;
+        this.channelStreaming.onWaitingExternal(evt.sessionId, `Waiting for approval (${req.toolName})...`);
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
         for (const b of bindings) {
           if (!this.ctx.channels.getAdapter(b.channelId)) continue;
@@ -1481,8 +1593,124 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           const card = enrichApprovalCardMarkdown(buildApprovalCard(convKey, req, threadKey), req);
           this.ctx.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
             ...card,
-            ...(channelMeta ? { channelMeta } : {}),
+            channelMeta: {
+              ...(channelMeta ?? {}),
+              approvalCard: {
+                approvalId: req.approvalId,
+                toolName: req.toolName,
+                summary: redactSecrets(req.summary),
+              },
+            },
           });
+        }
+        return;
+      }
+
+      if (evt.kind === "approval_res") {
+        const payload = evt.payload as {
+          approvalId?: string;
+          decision?: ResolvedApprovalOutcome;
+          resolvedBy?: string;
+          reason?: string;
+        };
+        if (payload?.approvalId) {
+          void this.ctx.channels
+            .patchApprovalCardResolved({
+              approvalId: payload.approvalId,
+              decision: payload.decision ?? "reject",
+              ...(payload.resolvedBy ? { resolvedBy: payload.resolvedBy } : {}),
+              ...(payload.reason ? { reason: payload.reason } : {}),
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
+
+      if (evt.kind === "decision_requested") {
+        const payload = evt.payload as {
+          decisionId?: string;
+          title?: string;
+          contextMd?: string;
+          question?: string;
+        };
+        const decisionId = payload?.decisionId;
+        const decision = decisionId ? this.ctx.orchestrator.getDecisionRequest(decisionId) : null;
+        if (decision) {
+          this.channelStreaming.onWaitingExternal(
+            evt.sessionId,
+            `Waiting for decision (${decision.title})...`,
+          );
+          const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
+          for (const b of bindings) {
+            if (!this.ctx.channels.getAdapter(b.channelId)) continue;
+            const convKey = String(
+              b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey,
+            );
+            const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+            const channelMeta = extractBindingChannelMeta(b.meta);
+            const safeDecision = {
+              ...decision,
+              title: redactSecrets(decision.title),
+              question: redactSecrets(decision.question),
+              contextMd: decision.contextMd ? redactSecrets(decision.contextMd) : null,
+            };
+            const card = buildDecisionCard(convKey, safeDecision, {
+              ...(threadKey ? { threadKey } : {}),
+              ...(channelMeta ? { channelMeta } : {}),
+            });
+            this.ctx.orchestrator.enqueueChannelOutbound(
+              evt.sessionId,
+              b.channelId,
+              evt.generation,
+              card,
+            );
+          }
+        }
+        return;
+      }
+
+      if (evt.kind === "decision_answered") {
+        const payload = evt.payload as {
+          decisionId?: string;
+          selectedOptionIds?: string[];
+          selectedLabels?: string[];
+          customText?: string;
+          answeredBy?: string;
+        };
+        if (payload?.decisionId) {
+          const decision = this.ctx.orchestrator.getDecisionRequest(payload.decisionId);
+          void this.ctx.channels
+            .patchDecisionCardResolved({
+              decisionId: payload.decisionId,
+              status: "answered",
+              ...(decision ? { title: decision.title, question: decision.question } : {}),
+              selectedOptionIds: payload.selectedOptionIds ?? decision?.selectedOptionIds ?? null,
+              ...(payload.selectedLabels ? { selectedLabels: payload.selectedLabels } : {}),
+              customText: payload.customText ?? decision?.customText ?? null,
+              answeredBy: payload.answeredBy ?? decision?.answeredBy ?? null,
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
+
+      if (evt.kind === "decision_dismissed") {
+        const payload = evt.payload as {
+          decisionId?: string;
+          answeredBy?: string;
+          reason?: string;
+        };
+        if (payload?.decisionId) {
+          const decision = this.ctx.orchestrator.getDecisionRequest(payload.decisionId);
+          void this.ctx.channels
+            .patchDecisionCardResolved({
+              decisionId: payload.decisionId,
+              status: "dismissed",
+              ...(decision ? { title: decision.title, question: decision.question } : {}),
+              answeredBy: payload.answeredBy ?? decision?.answeredBy ?? null,
+              reason: payload.reason ?? null,
+            })
+            .catch(() => undefined);
         }
         return;
       }
@@ -1560,6 +1788,11 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
       if (evt.kind === "cancelled") {
         const payload = evt.payload as { reason?: string } | undefined;
+        this.channelStreaming.finalizeTurn({
+          sessionId: evt.sessionId,
+          generation: evt.generation,
+          kind: "cancelled",
+        });
         this.pauseSessionQueueOnAbnormalExit(evt.sessionId, payload?.reason || "turn_cancelled");
         this.enqueueFederationTerminalCallback({
           sessionId: evt.sessionId,
@@ -1788,9 +2021,18 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // 1. Deliver final assistant reply back to bound IM channels (STRICT NO_REPLY sentinel filter!)
+        const handledStreamingBindings = !isSidechatSession
+          ? this.channelStreaming.finalizeTurn({
+              sessionId: evt.sessionId,
+              generation: evt.generation,
+              kind: "assistant_final",
+              finalText,
+            })
+          : new Set<string>();
         if (!isSidechatSession && finalText.trim() && !isSilentNoReply(finalText)) {
           for (const b of bindings) {
             if (!this.ctx.channels.getAdapter(b.channelId)) continue;
+            if (handledStreamingBindings.has(`${b.channelId}::${b.externalKey}`)) continue;
             const convKey = String(
               b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey,
             );
@@ -1800,6 +2042,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
               conversationKey: convKey,
               threadKey,
               markdown: finalText,
+              isFinal: true,
               ...(channelMeta ? { channelMeta } : {}),
             });
           }
@@ -1928,9 +2171,18 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         const erroredSess = this.ctx.orchestrator.getSession(evt.sessionId);
         const isSidechatErr = erroredSess?.edgeKind === "sidechat";
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
+        const handledErrStreaming = !isSidechatErr
+          ? this.channelStreaming.finalizeTurn({
+              sessionId: evt.sessionId,
+              generation: evt.generation,
+              kind: "error",
+              errorMessage: msg,
+            })
+          : new Set<string>();
         if (!isSidechatErr) {
           for (const b of bindings) {
             if (!this.ctx.channels.getAdapter(b.channelId)) continue;
+            if (handledErrStreaming.has(`${b.channelId}::${b.externalKey}`)) continue;
             const convKey = String(
               b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey,
             );
@@ -1940,6 +2192,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
               conversationKey: convKey,
               threadKey,
               markdown: `⚠️ Turn failed: ${msg}`,
+              isFinal: true,
               ...(channelMeta ? { channelMeta } : {}),
             });
           }
@@ -1972,6 +2225,12 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         getAnomalyService(this.ctx).scheduleTargetedScan(evt.sessionId);
       }
     });
+
+    return () => {
+      unsubDelta();
+      unsubDurable();
+      void this.channelStreaming.stop();
+    };
   }
 
   public async executeCronJob(

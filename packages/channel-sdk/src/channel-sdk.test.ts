@@ -4,6 +4,9 @@ import {
   adaptOutboundForCapabilities,
   buildApprovalCard,
   buildBrowserTakeoverCard,
+  buildDecisionCard,
+  buildResolvedApprovalCard,
+  buildResolvedDecisionCard,
   ChannelGateway,
   HttpArtifactBridge,
   isAuthorizedOwner,
@@ -985,5 +988,327 @@ describe("@nous/channel-sdk", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("builds decision cards, degrades to /decision slash commands, and enforces owner-only decision callbacks", async () => {
+    const decisionCard = buildDecisionCard(
+      "chat-dec",
+      {
+        id: "dec_42",
+        title: "Choose Deployment Strategy",
+        contextMd: "Staging passed all checks.",
+        question: "How should we roll out v1.2?",
+        options: [
+          { id: "opt_canary", label: "Canary 10%", description: "Safe staged rollout", recommended: true },
+          { id: "opt_full", label: "Full Rollout" },
+        ],
+        multiSelect: false,
+        allowCustomText: true,
+      },
+      { threadKey: "th_1" },
+    );
+
+    expect(decisionCard.markdown).toContain("Choose Deployment Strategy");
+    expect(decisionCard.markdown).toContain("Staging passed all checks.");
+    expect(decisionCard.markdown).toContain("How should we roll out v1.2?");
+    expect(decisionCard.actions).toHaveLength(3);
+    expect((decisionCard.channelMeta as Record<string, unknown>).decisionCard).toMatchObject({
+      decisionId: "dec_42",
+      multiSelect: false,
+      allowCustomText: true,
+    });
+
+    // Degrade for channels lacking interactiveButtons
+    const degraded = adaptOutboundForCapabilities(decisionCard, {
+      streamingEdit: false,
+      richCards: false,
+      interactiveButtons: false,
+      threads: false,
+      attachments: false,
+      recall: false,
+      maxMessageBytes: 4000,
+    });
+    expect(degraded[0]?.actions).toBeUndefined();
+    expect(degraded[0]?.markdown).toContain("/decision answer dec_42 opt_canary");
+    expect(degraded[0]?.markdown).toContain("/decision dismiss dec_42");
+
+    const seen = new Set<string>();
+    const resolvedCalls: Array<{
+      decisionId: string;
+      action: string;
+      selectedOptionIds?: string[];
+      customText?: string;
+      reason?: string;
+      resolvedBy: string;
+    }> = [];
+    const gateway = new ChannelGateway({
+      claimIdempotency: (ch, k) => {
+        const key = `${ch}:${k}`;
+        if (seen.has(key)) return true;
+        seen.add(key);
+        return false;
+      },
+      resolveOrCreateSession: async () => ({ sessionId: "s1", cwd: "/tmp" }),
+      submitTurn: async () => undefined,
+      resolveApproval: async () => undefined,
+      reviewSkillDraft: async () => ({ status: "applied" }),
+      resolveDecision: async (params) => {
+        resolvedCalls.push({
+          decisionId: params.decisionId,
+          action: params.action,
+          selectedOptionIds: params.selectedOptionIds,
+          customText: params.customText,
+          reason: params.reason,
+          resolvedBy: params.resolvedBy,
+        });
+        return { status: params.action === "dismiss" ? "dismissed" : "answered" };
+      },
+      cancelSession: async () => undefined,
+    });
+
+    // Non-owner callback & slash command are strictly blocked
+    const blockedCb = await gateway.handleInbound({
+      channelId: "feishu",
+      idempotencyKey: "cb_guest_dec",
+      conversationKey: "chat-dec",
+      sender: { id: "guest-1", name: "Guest", isOwner: false },
+      text: "",
+      attachments: [],
+      actionCallback: {
+        actionId: "decision_select:dec_42:opt_canary",
+        payload: { kind: "decision", action: "answer", decisionId: "dec_42", selectedOptionIds: ["opt_canary"] },
+      },
+      timestamp: Date.now(),
+    });
+    expect(blockedCb.status).toBe("non_owner_action_blocked");
+
+    const blockedSlash = await gateway.handleInbound({
+      channelId: "feishu",
+      idempotencyKey: "msg_guest_dec",
+      conversationKey: "chat-dec",
+      sender: { id: "guest-1", name: "Guest", isOwner: false },
+      text: "/decision answer dec_42 opt_canary",
+      attachments: [],
+      timestamp: Date.now(),
+    });
+    expect(blockedSlash.status).toBe("non_owner_action_blocked");
+    expect(resolvedCalls).toHaveLength(0);
+
+    // Owner form callback with multi-select + customText succeeds
+    const ownerCb = await gateway.handleInbound({
+      channelId: "feishu",
+      idempotencyKey: "cb_owner_dec",
+      conversationKey: "chat-dec",
+      sender: { id: "owner-1", name: "Owner", isOwner: true },
+      text: "",
+      attachments: [],
+      actionCallback: {
+        actionId: "decision_submit:dec_42",
+        payload: {
+          kind: "decision",
+          action: "answer",
+          decisionId: "dec_42",
+          formValue: { selected_options: ["opt_canary", "opt_full"], custom_text: "Monitor error rate" },
+        },
+      },
+      timestamp: Date.now(),
+    });
+    expect(ownerCb.status).toBe("action_handled");
+
+    // Owner slash /decision dismiss works too
+    const ownerDismiss = await gateway.handleInbound({
+      channelId: "feishu",
+      idempotencyKey: "msg_owner_dismiss",
+      conversationKey: "chat-dec",
+      sender: { id: "owner-1", name: "Owner", isOwner: true },
+      text: "/decision dismiss dec_43 not needed",
+      attachments: [],
+      timestamp: Date.now(),
+    });
+    expect(ownerDismiss.status).toBe("action_handled");
+
+    expect(resolvedCalls).toEqual([
+      {
+        decisionId: "dec_42",
+        action: "answer",
+        selectedOptionIds: ["opt_canary", "opt_full"],
+        customText: "Monitor error rate",
+        reason: undefined,
+        resolvedBy: "feishu:owner-1",
+      },
+      {
+        decisionId: "dec_43",
+        action: "dismiss",
+        selectedOptionIds: undefined,
+        customText: undefined,
+        reason: "not needed",
+        resolvedBy: "feishu:owner-1",
+      },
+    ]);
+  });
+
+  it("tracks pushed approval & decision cards and patches them in-place for all resolution outcomes (including race protection)", async () => {
+    const adapter = new InMemoryAdapter("feishu", {
+      streamingEdit: true,
+      richCards: true,
+      interactiveButtons: true,
+      threads: true,
+      attachments: true,
+      recall: true,
+      maxMessageBytes: 24_000,
+    });
+    const gateway = new ChannelGateway({
+      claimIdempotency: () => false,
+      resolveOrCreateSession: async () => ({ sessionId: "s1", cwd: "/tmp" }),
+      submitTurn: async () => undefined,
+      resolveApproval: async () => undefined,
+      reviewSkillDraft: async () => ({ status: "applied" }),
+      cancelSession: async () => undefined,
+    });
+    gateway.register(adapter);
+
+    const outcomes: Array<{
+      id: string;
+      decision: "allow_once" | "allow_session" | "allow_tree" | "reject" | "timeout";
+      reason?: string;
+      resolvedBy?: string;
+      expectedToken: string;
+    }> = [
+      { id: "appr_once", decision: "allow_once", resolvedBy: "web:owner", expectedToken: "allow_once" },
+      { id: "appr_sess", decision: "allow_session", resolvedBy: "ios:owner", expectedToken: "allow_session" },
+      { id: "appr_tree", decision: "allow_tree", resolvedBy: "desktop:owner", expectedToken: "allow_tree" },
+      { id: "appr_rej", decision: "reject", resolvedBy: "web:owner", expectedToken: "reject" },
+      {
+        id: "appr_to",
+        decision: "reject",
+        reason: "timeout",
+        resolvedBy: "system:timeout",
+        expectedToken: "timeout",
+      },
+    ];
+
+    for (const item of outcomes) {
+      const card = buildApprovalCard("conv-1", {
+        approvalId: item.id,
+        sessionId: "sess-1",
+        runId: "run-1",
+        generation: 1,
+        source: "hub_controlled_tool",
+        level: "L2",
+        toolName: "shell_exec",
+        summary: `Run ${item.id}`,
+        createdAt: Date.now(),
+      });
+      const sent = await gateway.send("feishu", {
+        ...card,
+        channelMeta: { approvalCard: { approvalId: item.id, toolName: "shell_exec", summary: `Run ${item.id}` } },
+      });
+      expect(gateway.getTrackedInteractiveCards("approval", item.id)).toHaveLength(1);
+
+      const patchedCount = await gateway.patchApprovalCardResolved({
+        approvalId: item.id,
+        decision: item.decision,
+        reason: item.reason,
+        resolvedBy: item.resolvedBy,
+      });
+      expect(patchedCount).toBe(1);
+      expect(gateway.getTrackedInteractiveCards("approval", item.id)).toHaveLength(0);
+
+      const lastSent = adapter.sent.at(-1)!;
+      expect(lastSent.editMessageId).toBe(sent[0]!.externalMessageId);
+      expect(lastSent.isFinal).toBe(true);
+      expect(lastSent.actions).toBeUndefined();
+      expect(lastSent.markdown).toContain(item.expectedToken);
+      expect(lastSent.markdown).toContain("shell_exec");
+    }
+
+    // Decision card tracking & in-place resolved patch
+    const decCard = buildDecisionCard("conv-1", {
+      id: "dec_patch_1",
+      title: "DB Engine",
+      contextMd: "Pick storage",
+      question: "Which engine?",
+      options: [
+        { id: "sqlite", label: "SQLite WAL", recommended: true },
+        { id: "pg", label: "Postgres" },
+      ],
+      multiSelect: false,
+      allowCustomText: false,
+    });
+    const sentDec = await gateway.send("feishu", decCard);
+    const patchedDec = await gateway.patchDecisionCardResolved({
+      decisionId: "dec_patch_1",
+      status: "answered",
+      selectedOptionIds: ["sqlite"],
+      answeredBy: "web:owner",
+    });
+    expect(patchedDec).toBe(1);
+    const lastDec = adapter.sent.at(-1)!;
+    expect(lastDec.editMessageId).toBe(sentDec[0]!.externalMessageId);
+    expect(lastDec.isFinal).toBe(true);
+    expect(lastDec.actions).toBeUndefined();
+    expect(lastDec.markdown).toContain("SQLite WAL");
+    expect(lastDec.markdown).toContain("web:owner");
+
+    // Race protection: resolved BEFORE send() arrives delivers already-resolved card with zero buttons
+    await gateway.patchApprovalCardResolved({
+      approvalId: "appr_raced",
+      decision: "allow_once",
+      resolvedBy: "web:fast",
+    });
+    const racedCard = buildApprovalCard("conv-1", {
+      approvalId: "appr_raced",
+      sessionId: "sess-1",
+      runId: "run-1",
+      generation: 1,
+      source: "hub_controlled_tool",
+      level: "L2",
+      toolName: "git_push",
+      summary: "Push branch",
+      createdAt: Date.now(),
+    });
+    await gateway.send("feishu", racedCard);
+    const sentRaced = adapter.sent.at(-1)!;
+    expect(sentRaced.actions).toBeUndefined();
+    expect(sentRaced.markdown).toContain("allow_once");
+
+    // Helper exports buildResolvedApprovalCard & buildResolvedDecisionCard preserve isFinal on split edit chunk 0
+    const directResolved = buildResolvedDecisionCard("conv-1", {
+      decisionId: "dec_x",
+      status: "dismissed",
+      reason: "no longer needed",
+    });
+    expect(directResolved.isFinal).toBe(true);
+    expect(directResolved.markdown).toContain("Dismissed");
+
+    const directAppr = buildResolvedApprovalCard("conv-1", {
+      approvalId: "appr_x",
+      decision: "timeout",
+    });
+    expect(directAppr.markdown).toContain("timeout");
+
+    // Chunk 0 of a split final edit carries BOTH editMessageId and isFinal: true
+    const splitFinal = adaptOutboundForCapabilities(
+      {
+        conversationKey: "conv-1",
+        editMessageId: "om_stream_1",
+        isFinal: true,
+        markdown: `${"```ts\n"}${"const x = 1;\n".repeat(25)}${"```"}`,
+      },
+      {
+        streamingEdit: true,
+        richCards: true,
+        interactiveButtons: true,
+        threads: true,
+        attachments: true,
+        recall: true,
+        maxMessageBytes: 120,
+      },
+    );
+    expect(splitFinal.length).toBeGreaterThan(1);
+    expect(splitFinal[0]?.editMessageId).toBe("om_stream_1");
+    expect(splitFinal[0]?.isFinal).toBe(true);
+    expect(splitFinal[1]?.editMessageId).toBeUndefined();
+    expect(splitFinal.at(-1)?.isFinal).toBe(true);
   });
 });
