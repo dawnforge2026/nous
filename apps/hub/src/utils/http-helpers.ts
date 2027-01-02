@@ -49,6 +49,32 @@ export const INLINE_SAFE_AUDIO_MIMES = new Set([
   "audio/flac",
 ]);
 
+export const DIRECT_MEDIA_STREAM_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB (direct LAN)
+export const RELAY_MEDIA_STREAM_CHUNK_BYTES = 512 * 1024; // 512 KiB (E2EE Relay)
+export const MIN_MEDIA_STREAM_CHUNK_BYTES = 4 * 1024; // 4 KiB lower bound
+export const MAX_MEDIA_STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap
+
+export function clampMediaStreamChunkBytes(rawBytes: number | undefined, fallback: number): number {
+  if (typeof rawBytes !== "number" || !Number.isFinite(rawBytes) || rawBytes <= 0) {
+    return fallback;
+  }
+  return Math.max(
+    MIN_MEDIA_STREAM_CHUNK_BYTES,
+    Math.min(MAX_MEDIA_STREAM_CHUNK_BYTES, Math.trunc(rawBytes)),
+  );
+}
+
+export function resolveMediaStreamChunkBytes(opts: {
+  isRelay: boolean;
+  relayOverrideBytes?: number;
+  directOverrideBytes?: number;
+}): number {
+  if (opts.isRelay) {
+    return clampMediaStreamChunkBytes(opts.relayOverrideBytes, RELAY_MEDIA_STREAM_CHUNK_BYTES);
+  }
+  return clampMediaStreamChunkBytes(opts.directOverrideBytes, DIRECT_MEDIA_STREAM_CHUNK_BYTES);
+}
+
 export type ParsedSingleByteRange =
   | { kind: "none" }
   | { kind: "unsatisfiable" }

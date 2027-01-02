@@ -11,10 +11,12 @@ import {
 } from "../services/relay-tunnel.js";
 import {
   INLINE_SAFE_ARTIFACT_MIMES,
+  INLINE_SAFE_AUDIO_MIMES,
   INLINE_SAFE_VIDEO_ARTIFACT_MIMES,
   normalizeMimeBase,
   parseJsonObjectBody,
   parseSingleByteRange,
+  resolveMediaStreamChunkBytes,
   sanitizeDownloadFilename,
   STATIC_MIME,
 } from "../utils/http-helpers.js";
@@ -551,12 +553,25 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     const baseMime = normalizeMimeBase(found.meta.mimeType);
     const isInlineSafeImage = INLINE_SAFE_ARTIFACT_MIMES.has(baseMime);
     const isInlineSafeVideo = INLINE_SAFE_VIDEO_ARTIFACT_MIMES.has(baseMime);
+    const isStreamableMedia = isInlineSafeVideo || INLINE_SAFE_AUDIO_MIMES.has(baseMime);
     const forceDownload = c.req.query("download") === "1";
     const isInlineAllowed = !forceDownload && (isInlineSafeImage || isInlineSafeVideo);
     const safeFallbackName = sanitizeDownloadFilename(found.meta.id, "artifact") + ".bin";
     const safeDownloadName = sanitizeDownloadFilename(c.req.query("filename"), safeFallbackName);
     const totalBytes = found.data.byteLength;
     const isHead = c.req.method === "HEAD";
+    const isRelayRequest = Boolean(
+      ctx.isTrustedRelayRequest?.({
+        internalRelaySecret: c.req.header(INTERNAL_RELAY_SECRET_HEADER),
+        internalRelayPeerId: c.req.header(INTERNAL_RELAY_PEER_HEADER),
+      }),
+    );
+    const maxMediaChunkWindow = resolveMediaStreamChunkBytes({
+      isRelay: isRelayRequest,
+      relayOverrideBytes: ctx.relayMediaStreamChunkBytes,
+      directOverrideBytes: ctx.directMediaStreamChunkBytes,
+    });
+    const capMediaWindow = isStreamableMedia && !forceDownload;
 
     const headers: Record<string, string> = {
       "x-content-type-options": "nosniff",
@@ -582,12 +597,30 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     }
 
     if (parsedRange.kind === "valid") {
-      const slice = found.data.subarray(parsedRange.start, parsedRange.end + 1);
+      const windowEnd = capMediaWindow
+        ? Math.min(parsedRange.end, parsedRange.start + maxMediaChunkWindow - 1)
+        : parsedRange.end;
+      const slice = found.data.subarray(parsedRange.start, windowEnd + 1);
       return new Response(isHead ? null : new Uint8Array(slice), {
         status: 206,
         headers: {
           ...headers,
-          "content-range": `bytes ${parsedRange.start}-${parsedRange.end}/${totalBytes}`,
+          "content-range": `bytes ${parsedRange.start}-${windowEnd}/${totalBytes}`,
+          "content-length": String(slice.byteLength),
+        },
+      });
+    }
+
+    // Unranged inline media GET larger than a single window: return capped 206 Partial Content
+    // so browsers / WKWebView continue with bounded Range requests and never hit 16 MiB Relay limits.
+    if (capMediaWindow && !isHead && totalBytes > maxMediaChunkWindow) {
+      const windowEnd = maxMediaChunkWindow - 1;
+      const slice = found.data.subarray(0, maxMediaChunkWindow);
+      return new Response(new Uint8Array(slice), {
+        status: 206,
+        headers: {
+          ...headers,
+          "content-range": `bytes 0-${windowEnd}/${totalBytes}`,
           "content-length": String(slice.byteLength),
         },
       });

@@ -352,6 +352,11 @@ export const RelayTunnelHttpResChunkPayloadSchema = z.object({
 });
 export type RelayTunnelHttpResChunkPayload = z.infer<typeof RelayTunnelHttpResChunkPayloadSchema>;
 
+export const RelayTunnelHttpCancelPayloadSchema = z.object({
+  reason: z.string().max(128).optional(),
+});
+export type RelayTunnelHttpCancelPayload = z.infer<typeof RelayTunnelHttpCancelPayloadSchema>;
+
 export const RelayTunnelWsOpenPayloadSchema = z.object({
   path: z.string().min(1),
 });

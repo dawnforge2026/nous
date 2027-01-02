@@ -247,5 +247,6 @@ export interface CloudPort {
   disconnectPeer(peerId: string, reason?: string): void;
   onPeerMessage(handler: (peerId: string, envelope: CloudPortEnvelope) => void): () => void;
   onPeerTunnelReset(handler: (peerId: string, reason: string) => void): () => void;
+  onPeerUndeliverable?(handler: (peerId: string, reason: string) => void): () => void;
   onPairingMessage?(handler: PairingTunnelMessageHandler): () => void;
 }

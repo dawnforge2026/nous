@@ -37,6 +37,15 @@ export function isPerRequestTimeoutError(err: unknown): boolean {
   );
 }
 
+export function isClientAbortError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.startsWith("TUNNEL_HTTP_ABORTED:");
+}
+
+export function shouldPreserveUpstreamContentLength(method: string, status: number): boolean {
+  return method.trim().toUpperCase() === "HEAD" || status === 204 || status === 304;
+}
+
 export function isTransportDisconnectError(err: unknown): boolean {
   if (isPerRequestTimeoutError(err)) return false;
   const msg = err instanceof Error ? err.message : String(err);
@@ -685,62 +694,122 @@ export function createLocalRelayProxyServer(
 
       const forwardPath = sanitizeForwardedHttpPath(rawPath, parsedUrl, Boolean(localToken));
 
-      let usedClient: E2eeRelayPeerClient | null = null;
-      const runReq = async () => {
-        const client = await getConnectedClient();
-        usedClient = client;
-        return client.requestHttp(method, forwardPath, {
-          headers: reqHeaders,
-          ...(bodyBuf ? { body: bodyBuf } : {}),
-          timeoutMs,
-        });
+      let clientAborted = false;
+      const abortController = new AbortController();
+      const onClientAbort = () => {
+        if (res.writableFinished || clientAborted) return;
+        clientAborted = true;
+        abortController.abort();
       };
+      req.once("aborted", onClientAbort);
+      res.once("close", onClientAbort);
 
-      let relayRes;
       try {
-        relayRes = await runReq();
-      } catch (err) {
-        if (isTransportDisconnectError(err)) {
-          if (usedClient) {
-            resetActiveClientIfMatch(usedClient);
-          } else if (activeBridgedWs.size === 0) {
-            resetActiveClient();
+        if (clientAborted || res.destroyed) {
+          return;
+        }
+
+        let usedClient: E2eeRelayPeerClient | null = null;
+        let headersCommitted = false;
+        let omitBody = false;
+
+        const runReq = async () => {
+          const client = await getConnectedClient();
+          usedClient = client;
+          return client.requestHttpStream(method, forwardPath, {
+            headers: reqHeaders,
+            ...(bodyBuf ? { body: bodyBuf } : {}),
+            timeoutMs,
+            signal: abortController.signal,
+            onHeaders: ({ status, headers, totalBytes }) => {
+              if (clientAborted || res.writableEnded || res.destroyed) {
+                throw new Error(`TUNNEL_HTTP_ABORTED: ${method} ${forwardPath}`);
+              }
+              const resHeaders: Record<string, string> = {};
+              for (const [k, v] of Object.entries(headers)) {
+                const lower = k.toLowerCase();
+                if (
+                  lower === "transfer-encoding" ||
+                  lower === "connection" ||
+                  lower === "keep-alive" ||
+                  lower === "upgrade" ||
+                  lower.startsWith("access-control-")
+                ) {
+                  continue;
+                }
+                resHeaders[lower] = v;
+              }
+              if (allowedOrigin) {
+                resHeaders["access-control-allow-origin"] = allowedOrigin;
+                resHeaders["access-control-allow-credentials"] = "true";
+                resHeaders["vary"] = mergeVaryOrigin(resHeaders["vary"]);
+              }
+              omitBody = shouldPreserveUpstreamContentLength(method, status);
+              if (!omitBody) {
+                if (totalBytes !== undefined) {
+                  resHeaders["content-length"] = String(totalBytes);
+                } else {
+                  delete resHeaders["content-length"];
+                }
+              }
+              headersCommitted = true;
+              res.writeHead(status, resHeaders);
+              res.flushHeaders?.();
+            },
+            onChunk: (chunk) => {
+              if (omitBody) return;
+              if (clientAborted || res.writableEnded || res.destroyed) {
+                throw new Error(`TUNNEL_HTTP_ABORTED: ${method} ${forwardPath}`);
+              }
+              res.write(chunk);
+            },
+          });
+        };
+
+        try {
+          await runReq();
+        } catch (err) {
+          if (clientAborted || isClientAbortError(err)) {
+            if (headersCommitted && !res.writableEnded && !res.destroyed) {
+              res.destroy();
+            }
+            return;
           }
-          if (isIdempotentHttpMethod(method) && !stopped) {
-            usedClient = null;
-            relayRes = await runReq();
+          if (isTransportDisconnectError(err)) {
+            if (usedClient) {
+              resetActiveClientIfMatch(usedClient);
+            } else if (activeBridgedWs.size === 0) {
+              resetActiveClient();
+            }
+            if (!headersCommitted && isIdempotentHttpMethod(method) && !stopped && !clientAborted) {
+              usedClient = null;
+              await runReq();
+            } else {
+              throw err;
+            }
           } else {
             throw err;
           }
-        } else {
-          throw err;
         }
-      }
 
-      const resHeaders: Record<string, string> = {};
-      for (const [k, v] of Object.entries(relayRes.headers)) {
-        const lower = k.toLowerCase();
-        if (
-          lower === "transfer-encoding" ||
-          lower === "connection" ||
-          lower === "keep-alive" ||
-          lower === "upgrade" ||
-          lower.startsWith("access-control-")
-        ) {
-          continue;
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
         }
-        resHeaders[lower] = v;
+      } finally {
+        req.off("aborted", onClientAbort);
+        res.off("close", onClientAbort);
       }
-      if (allowedOrigin) {
-        resHeaders["access-control-allow-origin"] = allowedOrigin;
-        resHeaders["access-control-allow-credentials"] = "true";
-        resHeaders["vary"] = mergeVaryOrigin(resHeaders["vary"]);
-      }
-      resHeaders["content-length"] = String(relayRes.body.byteLength);
-      res.writeHead(relayRes.status, resHeaders);
-      res.end(relayRes.body);
     } catch (err) {
+      if (isClientAbortError(err)) {
+        if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+        return;
+      }
       if (res.headersSent || res.writableEnded) {
+        if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);

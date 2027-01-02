@@ -95,6 +95,10 @@ export class NullCloudPort implements CloudPort {
     return () => {};
   }
 
+  public onPeerUndeliverable(_handler: (peerId: string, reason: string) => void): () => void {
+    return () => {};
+  }
+
   public onPairingMessage(_handler: PairingTunnelMessageHandler): () => void {
     return () => {};
   }
@@ -271,6 +275,7 @@ export class E2eeRelayCloudPort implements CloudPort {
     (peerId: string, envelope: CloudPortEnvelope) => void
   >();
   private readonly tunnelResetHandlers = new Set<(peerId: string, reason: string) => void>();
+  private readonly undeliverableHandlers = new Set<(peerId: string, reason: string) => void>();
   private readonly pairingMessageHandlers = new Set<PairingTunnelMessageHandler>();
 
   constructor(opts: E2eeRelayCloudPortOptions) {
@@ -444,6 +449,13 @@ export class E2eeRelayCloudPort implements CloudPort {
     this.tunnelResetHandlers.add(handler);
     return () => {
       this.tunnelResetHandlers.delete(handler);
+    };
+  }
+
+  public onPeerUndeliverable(handler: (peerId: string, reason: string) => void): () => void {
+    this.undeliverableHandlers.add(handler);
+    return () => {
+      this.undeliverableHandlers.delete(handler);
     };
   }
 
@@ -653,6 +665,22 @@ export class E2eeRelayCloudPort implements CloudPort {
           if (!settled) {
             this.state = "error";
             finishErr(new Error(`Blind relay rejected registration: ${code}`));
+          }
+          return;
+        }
+
+        if (msg.type === "undeliverable") {
+          const to = typeof msg.to === "string" ? msg.to : "";
+          const reason = typeof msg.reason === "string" ? msg.reason : "UNKNOWN";
+          const resolvedPeerId = this.peerIdByFingerprint.get(to) ?? to;
+          if (resolvedPeerId) {
+            for (const handler of this.undeliverableHandlers) {
+              try {
+                handler(resolvedPeerId, reason);
+              } catch {
+                // Isolate subscriber errors
+              }
+            }
           }
           return;
         }
@@ -1260,6 +1288,35 @@ export interface RelayTunnelHttpResponse {
   json<T = unknown>(): T;
 }
 
+export interface RelayTunnelHttpStreamHeadersInfo {
+  status: number;
+  headers: Record<string, string>;
+  chunked: boolean;
+  totalBytes?: number;
+}
+
+export interface RelayTunnelHttpStreamCallbacks {
+  onHeaders(info: RelayTunnelHttpStreamHeadersInfo): void;
+  onChunk(chunk: Buffer): void;
+}
+
+export interface RelayTunnelHttpStreamResult {
+  status: number;
+  headers: Record<string, string>;
+  bytesReceived: number;
+}
+
+export interface RelayTunnelHttpRequestOptions {
+  headers?: Record<string, string>;
+  body?: string | Buffer | Uint8Array;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface RelayTunnelHttpStreamOptions
+  extends RelayTunnelHttpRequestOptions,
+    RelayTunnelHttpStreamCallbacks {}
+
 export interface RelayVirtualWsChannel {
   readonly channelId: string;
   send(data: string | Record<string, unknown>): void;
@@ -1283,7 +1340,10 @@ export interface RelayBlobUploadResult {
   relativeDownloadPath?: string;
 }
 
-interface PendingHttpRequest {
+interface PendingHttpRequestBase {
+  method: string;
+  path: string;
+  timeoutMs: number;
   status: number;
   headers: Record<string, string>;
   bodyEncoding?: string;
@@ -1291,10 +1351,25 @@ interface PendingHttpRequest {
   expectedTotalBytes?: number;
   expectedTotalChunks?: number;
   chunks: Map<number, Buffer>;
+  nextExpectedSeq: number;
+  bytesStreamed: number;
+  headersEmitted: boolean;
   timer: NodeJS.Timeout;
-  resolve: (res: RelayTunnelHttpResponse) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
   reject: (err: Error) => void;
 }
+
+type PendingHttpRequest =
+  | (PendingHttpRequestBase & {
+      mode: "buffered";
+      resolve: (res: RelayTunnelHttpResponse) => void;
+    })
+  | (PendingHttpRequestBase & {
+      mode: "stream";
+      callbacks: RelayTunnelHttpStreamCallbacks;
+      resolve: (res: RelayTunnelHttpStreamResult) => void;
+    });
 
 interface PendingVirtualWsOpen {
   timer: NodeJS.Timeout;
@@ -1697,17 +1772,58 @@ export class E2eeRelayPeerClient {
     });
   }
 
-  public requestHttp(
+  private cleanupPendingHttp(id: string): PendingHttpRequest | undefined {
+    const pending = this.pendingHttp.get(id);
+    if (!pending) return undefined;
+    clearTimeout(pending.timer);
+    if (pending.signal && pending.onAbort) {
+      pending.signal.removeEventListener("abort", pending.onAbort);
+    }
+    this.pendingHttp.delete(id);
+    return pending;
+  }
+
+  private sendHttpCancel(id: string, reason: string): void {
+    try {
+      this.sendEnvelope({
+        type: "http_cancel",
+        id,
+        payload: { reason },
+        timestamp: Date.now(),
+      });
+    } catch {
+      // Best-effort cancellation when socket is already closed
+    }
+  }
+
+  private createPendingHttpTimer(
+    id: string,
     method: string,
     path: string,
-    opts: {
-      headers?: Record<string, string>;
-      body?: string | Buffer | Uint8Array;
-      timeoutMs?: number;
-    } = {},
-  ): Promise<RelayTunnelHttpResponse> {
-    const id = `http_${randomUUID().slice(0, 12)}`;
-    const timeoutMs = Math.max(500, opts.timeoutMs ?? 15_000);
+    timeoutMs: number,
+  ): NodeJS.Timeout {
+    const timer = setTimeout(() => {
+      const expired = this.cleanupPendingHttp(id);
+      if (!expired) return;
+      this.sendHttpCancel(id, "CLIENT_TIMEOUT");
+      expired.reject(new Error(`TUNNEL_HTTP_TIMEOUT: ${method} ${path}`));
+    }, timeoutMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  private refreshPendingHttpTimer(id: string, pending: PendingHttpRequest): void {
+    clearTimeout(pending.timer);
+    pending.timer = this.createPendingHttpTimer(id, pending.method, pending.path, pending.timeoutMs);
+  }
+
+  private dispatchHttpRequest(
+    id: string,
+    method: string,
+    path: string,
+    opts: RelayTunnelHttpRequestOptions,
+    pending: PendingHttpRequest,
+  ): void {
     const bodyBuf =
       opts.body === undefined
         ? undefined
@@ -1715,47 +1831,120 @@ export class E2eeRelayPeerClient {
           ? Buffer.from(opts.body, "utf8")
           : Buffer.from(opts.body);
 
-    return new Promise<RelayTunnelHttpResponse>((resolveReq, rejectReq) => {
-      const timer = setTimeout(() => {
-        this.pendingHttp.delete(id);
-        rejectReq(new Error(`TUNNEL_HTTP_TIMEOUT: ${method} ${path}`));
-      }, timeoutMs);
-      timer.unref?.();
+    if (opts.signal) {
+      const onAbort = () => {
+        const aborted = this.cleanupPendingHttp(id);
+        if (!aborted) return;
+        this.sendHttpCancel(id, "CLIENT_ABORTED");
+        aborted.reject(new Error(`TUNNEL_HTTP_ABORTED: ${aborted.method} ${aborted.path}`));
+      };
+      pending.signal = opts.signal;
+      pending.onAbort = onAbort;
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
 
-      this.pendingHttp.set(id, {
+    this.pendingHttp.set(id, pending);
+
+    try {
+      const outboundHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+      const hasAcceptEncoding = Object.keys(outboundHeaders).some(
+        (k) => k.toLowerCase() === RELAY_TUNNEL_ACCEPT_ENCODING_HEADER,
+      );
+      if (!hasAcceptEncoding) {
+        outboundHeaders[RELAY_TUNNEL_ACCEPT_ENCODING_HEADER] = "gzip";
+      }
+      this.sendEnvelope({
+        type: "http_req",
+        id,
+        payload: {
+          method: method.toUpperCase(),
+          path,
+          headers: outboundHeaders,
+          ...(bodyBuf ? { bodyB64: bodyBuf.toString("base64") } : {}),
+        },
+        timestamp: Date.now(),
+      });
+    } catch (err) {
+      this.cleanupPendingHttp(id);
+      pending.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  public requestHttp(
+    method: string,
+    path: string,
+    opts: RelayTunnelHttpRequestOptions = {},
+  ): Promise<RelayTunnelHttpResponse> {
+    const normMethod = method.toUpperCase();
+    if (opts.signal?.aborted) {
+      return Promise.reject(new Error(`TUNNEL_HTTP_ABORTED: ${normMethod} ${path}`));
+    }
+    const id = `http_${randomUUID().slice(0, 12)}`;
+    const timeoutMs = Math.max(500, opts.timeoutMs ?? 15_000);
+
+    return new Promise<RelayTunnelHttpResponse>((resolveReq, rejectReq) => {
+      const timer = this.createPendingHttpTimer(id, normMethod, path, timeoutMs);
+      const pending: PendingHttpRequest = {
+        mode: "buffered",
+        method: normMethod,
+        path,
+        timeoutMs,
         status: 0,
         headers: {},
         chunked: false,
         chunks: new Map(),
+        nextExpectedSeq: 0,
+        bytesStreamed: 0,
+        headersEmitted: false,
         timer,
         resolve: resolveReq,
         reject: rejectReq,
-      });
+      };
+      this.dispatchHttpRequest(id, normMethod, path, opts, pending);
+    });
+  }
 
-      try {
-        const outboundHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
-        const hasAcceptEncoding = Object.keys(outboundHeaders).some(
-          (k) => k.toLowerCase() === RELAY_TUNNEL_ACCEPT_ENCODING_HEADER,
-        );
-        if (!hasAcceptEncoding) {
-          outboundHeaders[RELAY_TUNNEL_ACCEPT_ENCODING_HEADER] = "gzip";
-        }
-        this.sendEnvelope({
-          type: "http_req",
-          id,
-          payload: {
-            method: method.toUpperCase(),
-            path,
-            headers: outboundHeaders,
-            ...(bodyBuf ? { bodyB64: bodyBuf.toString("base64") } : {}),
-          },
-          timestamp: Date.now(),
-        });
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingHttp.delete(id);
-        rejectReq(err instanceof Error ? err : new Error(String(err)));
-      }
+  /**
+   * Sends an HTTP request over the E2EE tunnel and incrementally emits response headers and
+   * ordered body chunks as soon as they arrive (for uncompressed `chunked: true` responses),
+   * while refreshing the inactivity timeout on every received chunk and supporting cooperative
+   * `http_cancel` via `opts.signal`.
+   */
+  public requestHttpStream(
+    method: string,
+    path: string,
+    opts: RelayTunnelHttpStreamOptions,
+  ): Promise<RelayTunnelHttpStreamResult> {
+    const normMethod = method.toUpperCase();
+    if (opts.signal?.aborted) {
+      return Promise.reject(new Error(`TUNNEL_HTTP_ABORTED: ${normMethod} ${path}`));
+    }
+    const id = `http_${randomUUID().slice(0, 12)}`;
+    const timeoutMs = Math.max(500, opts.timeoutMs ?? 15_000);
+
+    return new Promise<RelayTunnelHttpStreamResult>((resolveReq, rejectReq) => {
+      const timer = this.createPendingHttpTimer(id, normMethod, path, timeoutMs);
+      const pending: PendingHttpRequest = {
+        mode: "stream",
+        method: normMethod,
+        path,
+        timeoutMs,
+        status: 0,
+        headers: {},
+        chunked: false,
+        chunks: new Map(),
+        nextExpectedSeq: 0,
+        bytesStreamed: 0,
+        headersEmitted: false,
+        timer,
+        callbacks: {
+          onHeaders: opts.onHeaders,
+          onChunk: opts.onChunk,
+        },
+        resolve: resolveReq,
+        reject: rejectReq,
+      };
+      this.dispatchHttpRequest(id, normMethod, path, opts, pending);
     });
   }
 
@@ -2059,6 +2248,17 @@ export class E2eeRelayPeerClient {
       return;
     }
 
+    if (envelope.type === "http_cancel") {
+      const pending = this.cleanupPendingHttp(id);
+      if (!pending) return;
+      const reason =
+        typeof payload.reason === "string" && payload.reason.trim()
+          ? payload.reason.trim()
+          : "REMOTE_CANCELLED";
+      pending.reject(new Error(`RELAY_STREAM_ABORTED:${reason}`));
+      return;
+    }
+
     if (envelope.type === "http_res") {
       const pending = this.pendingHttp.get(id);
       if (!pending) return;
@@ -2070,15 +2270,13 @@ export class E2eeRelayPeerClient {
       const chunked = Boolean(payload.chunked);
       const rawBodyEncoding = payload.bodyEncoding;
       if (rawBodyEncoding !== undefined && typeof rawBodyEncoding !== "string") {
-        clearTimeout(pending.timer);
-        this.pendingHttp.delete(id);
+        this.cleanupPendingHttp(id);
         pending.reject(new Error("RELAY_UNSUPPORTED_BODY_ENCODING: non-string bodyEncoding"));
         return;
       }
       const bodyEncoding = rawBodyEncoding;
       if (!chunked) {
-        clearTimeout(pending.timer);
-        this.pendingHttp.delete(id);
+        this.cleanupPendingHttp(id);
         const rawBody =
           typeof payload.bodyB64 === "string"
             ? Buffer.from(payload.bodyB64, "base64")
@@ -2097,7 +2295,24 @@ export class E2eeRelayPeerClient {
         }
         try {
           const decodedBody = this.decodeHttpResponseBody(rawBody, bodyEncoding);
-          pending.resolve(this.makeHttpResponse(status, headers, decodedBody));
+          if (pending.mode === "stream") {
+            pending.callbacks.onHeaders({
+              status,
+              headers,
+              chunked: false,
+              totalBytes: decodedBody.byteLength,
+            });
+            if (decodedBody.byteLength > 0) {
+              pending.callbacks.onChunk(decodedBody);
+            }
+            pending.resolve({
+              status,
+              headers,
+              bytesReceived: decodedBody.byteLength,
+            });
+          } else {
+            pending.resolve(this.makeHttpResponse(status, headers, decodedBody));
+          }
         } catch (err) {
           pending.reject(err instanceof Error ? err : new Error(String(err)));
         }
@@ -2114,6 +2329,26 @@ export class E2eeRelayPeerClient {
           typeof payload.totalChunks === "number" && Number.isFinite(payload.totalChunks)
             ? Math.trunc(payload.totalChunks)
             : undefined;
+        // Refresh inactivity timer once response metadata arrives
+        this.refreshPendingHttpTimer(id, pending);
+        // Uncompressed chunked responses stream headers & chunks progressively on arrival
+        if (pending.mode === "stream" && bodyEncoding === undefined) {
+          try {
+            pending.headersEmitted = true;
+            pending.callbacks.onHeaders({
+              status,
+              headers,
+              chunked: true,
+              ...(pending.expectedTotalBytes !== undefined
+                ? { totalBytes: pending.expectedTotalBytes }
+                : {}),
+            });
+          } catch (err) {
+            this.cleanupPendingHttp(id);
+            this.sendHttpCancel(id, "CLIENT_STREAM_ERROR");
+            pending.reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        }
       }
       return;
     }
@@ -2121,15 +2356,86 @@ export class E2eeRelayPeerClient {
     if (envelope.type === "http_res_chunk") {
       const pending = this.pendingHttp.get(id);
       if (!pending || !pending.chunked) return;
+      // Refresh per-request inactivity timer on every chunk so slow links do not spuriously timeout
+      this.refreshPendingHttpTimer(id, pending);
       const seq = Number(payload.seq ?? 0);
+      if (!Number.isInteger(seq) || seq < 0) {
+        this.cleanupPendingHttp(id);
+        pending.reject(new Error(`RELAY_INCOMPLETE_RESPONSE: invalid chunk seq ${String(payload.seq)}`));
+        return;
+      }
       const chunkBuf =
         typeof payload.dataB64 === "string"
           ? Buffer.from(payload.dataB64, "base64")
           : Buffer.alloc(0);
+
+      if (pending.mode === "stream" && pending.headersEmitted) {
+        if (seq < pending.nextExpectedSeq) {
+          this.cleanupPendingHttp(id);
+          pending.reject(
+            new Error(
+              `RELAY_INCOMPLETE_RESPONSE: duplicate or out-of-order chunk index ${seq} (expected >= ${pending.nextExpectedSeq})`,
+            ),
+          );
+          return;
+        }
+        pending.chunks.set(seq, chunkBuf);
+        try {
+          while (pending.chunks.has(pending.nextExpectedSeq)) {
+            const orderedBuf = pending.chunks.get(pending.nextExpectedSeq)!;
+            pending.chunks.delete(pending.nextExpectedSeq);
+            pending.nextExpectedSeq += 1;
+            pending.bytesStreamed += orderedBuf.byteLength;
+            if (orderedBuf.byteLength > 0) {
+              pending.callbacks.onChunk(orderedBuf);
+            }
+          }
+        } catch (err) {
+          this.cleanupPendingHttp(id);
+          this.sendHttpCancel(id, "CLIENT_STREAM_ERROR");
+          pending.reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+
+        if (payload.final === true) {
+          this.cleanupPendingHttp(id);
+          const expectedChunks = pending.expectedTotalChunks ?? seq + 1;
+          if (
+            !Number.isInteger(expectedChunks) ||
+            expectedChunks <= 0 ||
+            pending.nextExpectedSeq !== expectedChunks ||
+            pending.chunks.size !== 0
+          ) {
+            pending.reject(
+              new Error(
+                `RELAY_INCOMPLETE_RESPONSE: expected ${expectedChunks} chunks, streamed ${pending.nextExpectedSeq} (buffered=${pending.chunks.size})`,
+              ),
+            );
+            return;
+          }
+          if (
+            pending.expectedTotalBytes !== undefined &&
+            pending.bytesStreamed !== pending.expectedTotalBytes
+          ) {
+            pending.reject(
+              new Error(
+                `RELAY_INCOMPLETE_RESPONSE: expected ${pending.expectedTotalBytes} bytes, received ${pending.bytesStreamed}`,
+              ),
+            );
+            return;
+          }
+          pending.resolve({
+            status: pending.status,
+            headers: pending.headers,
+            bytesReceived: pending.bytesStreamed,
+          });
+        }
+        return;
+      }
+
       pending.chunks.set(seq, chunkBuf);
       if (payload.final === true) {
-        clearTimeout(pending.timer);
-        this.pendingHttp.delete(id);
+        this.cleanupPendingHttp(id);
         const expectedChunks = pending.expectedTotalChunks ?? seq + 1;
         if (
           !Number.isInteger(expectedChunks) ||
@@ -2168,7 +2474,24 @@ export class E2eeRelayPeerClient {
         }
         try {
           const decodedBody = this.decodeHttpResponseBody(rawBody, pending.bodyEncoding);
-          pending.resolve(this.makeHttpResponse(pending.status, pending.headers, decodedBody));
+          if (pending.mode === "stream") {
+            pending.callbacks.onHeaders({
+              status: pending.status,
+              headers: pending.headers,
+              chunked: false,
+              totalBytes: decodedBody.byteLength,
+            });
+            if (decodedBody.byteLength > 0) {
+              pending.callbacks.onChunk(decodedBody);
+            }
+            pending.resolve({
+              status: pending.status,
+              headers: pending.headers,
+              bytesReceived: decodedBody.byteLength,
+            });
+          } else {
+            pending.resolve(this.makeHttpResponse(pending.status, pending.headers, decodedBody));
+          }
         } catch (err) {
           pending.reject(err instanceof Error ? err : new Error(String(err)));
         }
@@ -2264,10 +2587,9 @@ export class E2eeRelayPeerClient {
 
   private failAllPendingRequests(reason: string): void {
     const err = new Error(`TUNNEL_DISCONNECTED:${reason}`);
-    for (const [id, pending] of this.pendingHttp.entries()) {
-      clearTimeout(pending.timer);
-      this.pendingHttp.delete(id);
-      pending.reject(err);
+    for (const id of [...this.pendingHttp.keys()]) {
+      const pending = this.cleanupPendingHttp(id);
+      pending?.reject(err);
     }
     for (const [id, pending] of this.pendingWsOpens.entries()) {
       clearTimeout(pending.timer);

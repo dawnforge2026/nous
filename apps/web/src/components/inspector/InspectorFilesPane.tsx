@@ -355,6 +355,40 @@ function revokeBlobUrl(url: string | null): void {
   }
 }
 
+/**
+ * Releases an active HTML `<video>` / `<audio>` element cleanly so browsers and WKWebView
+ * immediately abort in-flight Range fetches (triggering `http_cancel` over E2EE Relay).
+ */
+export function releaseMediaElement(el: HTMLMediaElement | null): void {
+  if (!el) return;
+  try {
+    if (!el.paused && typeof el.pause === "function") {
+      el.pause();
+    }
+  } catch {
+    // Ignore pause errors in headless/JSDOM environments
+  }
+  try {
+    el.removeAttribute("src");
+    if (typeof el.load === "function") {
+      el.load();
+    }
+  } catch {
+    // Ignore media reset errors in headless/JSDOM environments
+  }
+}
+
+/**
+ * Returns true when a media `error` event corresponds to an intentional abort or cleared `src`
+ * (e.g. switching files, closing preview, or `MEDIA_ERR_ABORTED === 1`) so callers never trigger
+ * retry storms or spurious fallback errors.
+ */
+export function isMediaElementAbortError(el: HTMLMediaElement | null): boolean {
+  if (!el) return true;
+  if (!el.getAttribute("src")) return true;
+  return el.error?.code === 1;
+}
+
 function isAbsoluteFilePath(rawPath: string): boolean {
   const t = rawPath.trim();
   return t.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(t) || t.startsWith("\\\\");
@@ -1236,6 +1270,40 @@ export function InspectorFilesPane({
     if (!preview || preview.kind !== "audio") return null;
     return mediaRawBaseUrl;
   }, [preview, mediaRawBaseUrl]);
+
+  // Immediately abort in-flight browser Range requests when switching files, closing preview, or unmounting
+  useEffect(() => {
+    if (!videoStreamUrl) return;
+    const el = videoRef.current;
+    const capturedUrl = videoStreamUrl;
+    return () => {
+      if (el && (!el.isConnected || el.getAttribute("src") === capturedUrl)) {
+        releaseMediaElement(el);
+      }
+    };
+  }, [videoStreamUrl]);
+
+  useEffect(() => {
+    if (!audioStreamUrl) return;
+    const el = audioRef.current;
+    const capturedUrl = audioStreamUrl;
+    return () => {
+      if (el && (!el.isConnected || el.getAttribute("src") === capturedUrl)) {
+        releaseMediaElement(el);
+      }
+    };
+  }, [audioStreamUrl]);
+
+  useEffect(() => {
+    if (!videoLightboxOpen || !videoStreamUrl) return;
+    const el = videoLightboxRef.current;
+    const capturedUrl = videoStreamUrl;
+    return () => {
+      if (el && (!el.isConnected || el.getAttribute("src") === capturedUrl)) {
+        releaseMediaElement(el);
+      }
+    };
+  }, [videoLightboxOpen, videoStreamUrl]);
 
   const mediaDownloadUrl = useMemo(() => {
     if (!preview || (preview.kind !== "video" && preview.kind !== "audio")) return null;
@@ -3426,6 +3494,7 @@ export function InspectorFilesPane({
                           }}
                         >
                           <video
+                            key={preview.path}
                             ref={videoRef}
                             src={videoStreamUrl}
                             controls
@@ -3445,7 +3514,8 @@ export function InspectorFilesPane({
                               });
                               setMediaError(null);
                             }}
-                            onError={() => {
+                            onError={(e) => {
+                              if (isMediaElementAbortError(e.currentTarget)) return;
                               void handleMediaElementError();
                             }}
                             style={{
@@ -3746,6 +3816,7 @@ export function InspectorFilesPane({
                           </div>
 
                           <audio
+                            key={preview.path}
                             ref={audioRef}
                             src={audioStreamUrl}
                             controls
@@ -3761,7 +3832,8 @@ export function InspectorFilesPane({
                               );
                               setMediaError(null);
                             }}
-                            onError={() => {
+                            onError={(e) => {
+                              if (isMediaElementAbortError(e.currentTarget)) return;
                               void handleMediaElementError();
                             }}
                             style={{ width: "100%" }}
@@ -4043,6 +4115,7 @@ export function InspectorFilesPane({
               </button>
             </div>
             <video
+              key={preview.path}
               ref={videoLightboxRef}
               src={videoStreamUrl}
               controls

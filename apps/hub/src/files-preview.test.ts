@@ -6,10 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
 import {
+  FILE_RAW_RELAY_STREAM_CHUNK_BYTES,
   FILE_RAW_STREAM_CHUNK_BYTES,
   signFilePreviewMediaToken,
   verifyFilePreviewMediaToken,
 } from "./routes/files-preview.js";
+import { INTERNAL_RELAY_PEER_HEADER } from "./services/relay-tunnel.js";
 
 const HOST_PLATFORM =
   process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
@@ -965,5 +967,65 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
     );
     expect(malformedRes.status).toBe(401);
     expect(calls.length).toBe(callsBeforeTamper);
+
+    // Security: spoofed x-nous-internal-relay-peer header on direct LAN (without internal secret)
+    // must NOT be treated as a trusted relay request (keeps direct 2 MiB window)
+    const spoofedRelayRes = await fetch(streamUrl, {
+      headers: {
+        range: "bytes=0-",
+        [INTERNAL_RELAY_PEER_HEADER]: "peer_spoofed",
+      },
+    });
+    expect(spoofedRelayRes.status).toBe(206);
+    expect(spoofedRelayRes.headers.get("content-length")).toBe(String(FILE_RAW_STREAM_CHUNK_BYTES));
+    expect((await spoofedRelayRes.arrayBuffer()).byteLength).toBe(FILE_RAW_STREAM_CHUNK_BYTES);
+  });
+
+  it("caps inline video artifact Range and unranged requests on /api/v1/artifacts/:id (2 MiB direct LAN, preserves HEAD full length and ?download=1 full download)", async () => {
+    const { hub, info } = await startHub();
+    const videoSize = FILE_RAW_STREAM_CHUNK_BYTES + 256 * 1024; // 2.25 MiB
+    const videoBuf = Buffer.alloc(videoSize, 0x51);
+    videoBuf.write("VID_HEAD", 0, "ascii");
+    videoBuf.write("VID_TAIL", videoSize - 8, "ascii");
+
+    const stored = hub.artifacts.put({ data: videoBuf, mimeType: "video/mp4" });
+    const token = hub.artifacts.signToken(stored.id);
+    const baseArtUrl = `${info.baseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`;
+
+    // HEAD without Range returns 200 with full Content-Length
+    const headRes = await fetch(baseArtUrl, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("content-length")).toBe(String(videoSize));
+    expect(headRes.headers.get("accept-ranges")).toBe("bytes");
+
+    // Open-ended Range: bytes=0- capped at 2 MiB (direct LAN)
+    const rangeRes = await fetch(baseArtUrl, { headers: { range: "bytes=0-" } });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("content-range")).toBe(
+      `bytes 0-${FILE_RAW_STREAM_CHUNK_BYTES - 1}/${videoSize}`,
+    );
+    expect(rangeRes.headers.get("content-length")).toBe(String(FILE_RAW_STREAM_CHUNK_BYTES));
+    const rangeBody = Buffer.from(await rangeRes.arrayBuffer());
+    expect(rangeBody.byteLength).toBe(FILE_RAW_STREAM_CHUNK_BYTES);
+    expect(rangeBody.subarray(0, 8).toString("ascii")).toBe("VID_HEAD");
+
+    // Unranged inline video GET > 2 MiB returns capped 206 Partial Content
+    const unrangedRes = await fetch(baseArtUrl);
+    expect(unrangedRes.status).toBe(206);
+    expect(unrangedRes.headers.get("content-range")).toBe(
+      `bytes 0-${FILE_RAW_STREAM_CHUNK_BYTES - 1}/${videoSize}`,
+    );
+    expect((await unrangedRes.arrayBuffer()).byteLength).toBe(FILE_RAW_STREAM_CHUNK_BYTES);
+
+    // ?download=1 returns full 200 OK attachment without Range capping
+    const downloadRes = await fetch(`${baseArtUrl}&download=1`);
+    expect(downloadRes.status).toBe(200);
+    expect(downloadRes.headers.get("content-disposition")).toContain("attachment");
+    expect(downloadRes.headers.get("content-length")).toBe(String(videoSize));
+    expect((await downloadRes.arrayBuffer()).byteLength).toBe(videoSize);
+
+    // Verify relay default constant is strictly smaller than direct LAN constant
+    expect(FILE_RAW_RELAY_STREAM_CHUNK_BYTES).toBe(512 * 1024);
+    expect(FILE_RAW_RELAY_STREAM_CHUNK_BYTES).toBeLessThan(FILE_RAW_STREAM_CHUNK_BYTES);
   });
 });

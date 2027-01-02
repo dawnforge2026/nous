@@ -1,3 +1,4 @@
+import { request as httpRequest } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import type { RelayPeerRecord } from "@nous/protocol";
@@ -8,11 +9,13 @@ import {
   generateIdentityKeyPair,
   isAllowedLocalProxyHost,
   isAllowedLocalProxyOrigin,
+  isClientAbortError,
   isIdempotentHttpMethod,
   isLoopbackBindHost,
   isPerRequestTimeoutError,
   isTransportDisconnectError,
   sanitizeForwardedHttpPath,
+  shouldPreserveUpstreamContentLength,
   type BlindRelayServerHandle,
   type LocalRelayProxyServer,
 } from "./index.js";
@@ -572,5 +575,294 @@ describe("@nous/cloud-relay local relay proxy reliability & token isolation", ()
       path: "/api/v1/after-relay-restart",
       attempt: 1,
     });
+  });
+
+  it("preserves upstream Content-Length on HEAD/204/304, streams chunks incrementally with inactivity timeout refresh, and sends http_cancel on client abort", async () => {
+    expect(shouldPreserveUpstreamContentLength("HEAD", 200)).toBe(true);
+    expect(shouldPreserveUpstreamContentLength("head", 206)).toBe(true);
+    expect(shouldPreserveUpstreamContentLength("GET", 204)).toBe(true);
+    expect(shouldPreserveUpstreamContentLength("GET", 304)).toBe(true);
+    expect(shouldPreserveUpstreamContentLength("GET", 200)).toBe(false);
+    expect(isClientAbortError(new Error("TUNNEL_HTTP_ABORTED: GET /video"))).toBe(true);
+    expect(isTransportDisconnectError(new Error("TUNNEL_HTTP_ABORTED: GET /video"))).toBe(false);
+
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0 });
+    activeRelays.push(relay);
+    const relayInfo = await relay.start();
+
+    const hubIdentity = generateIdentityKeyPair();
+    const peerIdentity = generateIdentityKeyPair();
+    const peerRecord = makePeerRecord("peer_media_stream", peerIdentity);
+
+    const cloudPort = new E2eeRelayCloudPort({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      identity: hubIdentity,
+      resolvePeer: (id) =>
+        id === peerRecord.peerId || id === peerRecord.fingerprint ? peerRecord : null,
+      listPeers: () => [peerRecord],
+    });
+    activePorts.push(cloudPort);
+
+    const receivedCancels: Array<{ id: string; reason?: string }> = [];
+    const chunk0 = Buffer.alloc(64 * 1024, 0x61);
+    const chunk1 = Buffer.alloc(64 * 1024, 0x62);
+    const chunk2 = Buffer.alloc(64 * 1024, 0x63);
+    const activeTimers = new Set<NodeJS.Timeout>();
+
+    cloudPort.onPeerMessage((peerId, envelope) => {
+      if (envelope.type === "ws_open") {
+        void cloudPort.sendToPeer(peerId, {
+          type: "ws_opened",
+          id: envelope.id,
+          payload: { ok: true },
+          timestamp: Date.now(),
+        });
+        void cloudPort.sendToPeer(peerId, {
+          type: "ws_frame",
+          id: envelope.id,
+          payload: { data: JSON.stringify({ type: "hello" }) },
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      if (envelope.type === "ws_frame") {
+        const payload = envelope.payload as { data?: string };
+        try {
+          const parsed = JSON.parse(String(payload.data ?? "{}")) as { type?: string; seq?: number };
+          if (parsed.type === "ping") {
+            void cloudPort.sendToPeer(peerId, {
+              type: "ws_frame",
+              id: envelope.id,
+              payload: { data: JSON.stringify({ type: "pong", seq: parsed.seq }) },
+              timestamp: Date.now(),
+            });
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      if (envelope.type === "http_cancel") {
+        const payload = (envelope.payload ?? {}) as { reason?: string };
+        receivedCancels.push({ id: String(envelope.id ?? ""), reason: payload.reason });
+        return;
+      }
+
+      if (envelope.type !== "http_req") return;
+      const payload = envelope.payload as { method?: string; path?: string };
+      const method = String(payload.method ?? "GET").toUpperCase();
+      const path = String(payload.path ?? "/");
+
+      // 1. HEAD with full media size Content-Length
+      if (method === "HEAD" && path === "/api/v1/media/video.mp4") {
+        void cloudPort.sendToPeer(peerId, {
+          type: "http_res",
+          id: envelope.id,
+          payload: {
+            status: 200,
+            headers: {
+              "content-type": "video/mp4",
+              "accept-ranges": "bytes",
+              "content-length": "52428800",
+            },
+            bodyB64: "",
+            chunked: false,
+            totalBytes: 0,
+          },
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      // 2. Slow multi-chunk video stream whose total duration (3 * 450ms = 1350ms) exceeds
+      //    per-request inactivity timeoutMs (1000ms), proving timer refresh + incremental streaming.
+      if (method === "GET" && path === "/api/v1/media/slow-stream.mp4") {
+        const chunks = [chunk0, chunk1, chunk2];
+        const totalBytes = chunks.reduce((acc, b) => acc + b.byteLength, 0);
+        void cloudPort.sendToPeer(peerId, {
+          type: "http_res",
+          id: envelope.id,
+          payload: {
+            status: 206,
+            headers: {
+              "content-type": "video/mp4",
+              "content-range": `bytes 0-${totalBytes - 1}/10485760`,
+              "accept-ranges": "bytes",
+            },
+            chunked: true,
+            totalBytes,
+            totalChunks: chunks.length,
+          },
+          timestamp: Date.now(),
+        });
+        chunks.forEach((buf, seq) => {
+          const t = setTimeout(() => {
+            activeTimers.delete(t);
+            void cloudPort.sendToPeer(peerId, {
+              type: "http_res_chunk",
+              id: envelope.id,
+              payload: {
+                seq,
+                dataB64: buf.toString("base64"),
+                final: seq === chunks.length - 1,
+              },
+              timestamp: Date.now(),
+            });
+          }, seq === 0 ? 30 : seq * 450);
+          activeTimers.add(t);
+        });
+        return;
+      }
+
+      // 3. Stalled stream that emits chunk 0 then waits for client abort
+      if (method === "GET" && path === "/api/v1/media/abort-me.mp4") {
+        void cloudPort.sendToPeer(peerId, {
+          type: "http_res",
+          id: envelope.id,
+          payload: {
+            status: 206,
+            headers: {
+              "content-type": "video/mp4",
+              "content-range": "bytes 0-131071/10485760",
+            },
+            chunked: true,
+            totalBytes: 128 * 1024,
+            totalChunks: 2,
+          },
+          timestamp: Date.now(),
+        });
+        const t = setTimeout(() => {
+          activeTimers.delete(t);
+          void cloudPort.sendToPeer(peerId, {
+            type: "http_res_chunk",
+            id: envelope.id,
+            payload: {
+              seq: 0,
+              dataB64: chunk0.toString("base64"),
+              final: false,
+            },
+            timestamp: Date.now(),
+          });
+        }, 20);
+        activeTimers.add(t);
+      }
+    });
+
+    await cloudPort.start();
+
+    const proxy = createLocalRelayProxyServer({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      peerIdentity,
+      hubPublicKeyPem: hubIdentity.publicKeyPem,
+      host: "127.0.0.1",
+      port: 0,
+      timeoutMs: 1_000,
+    });
+    activeProxies.push(proxy);
+    const proxyInfo = await proxy.start();
+
+    const uiWs = await connectWs(proxyInfo.wsUiUrl);
+    await uiWs.waitForMessage((m) => m.type === "hello");
+
+    try {
+      // A. HEAD preserves upstream Content-Length (52428800, NOT "0")
+      const headRes = await fetch(`${proxyInfo.listenUrl}/api/v1/media/video.mp4`, {
+        method: "HEAD",
+      });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get("content-length")).toBe("52428800");
+      expect(headRes.headers.get("accept-ranges")).toBe("bytes");
+
+      // B. Incremental streaming: chunk 0 arrives immediately (ttfb << total) and total > timeoutMs succeeds
+      const streamStart = Date.now();
+      let firstByteElapsedMs = -1;
+      const receivedParts: Buffer[] = [];
+      const streamResult = await new Promise<{
+        status: number;
+        contentLength?: string;
+        body: Buffer;
+        totalMs: number;
+      }>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: proxyInfo.port,
+            method: "GET",
+            path: "/api/v1/media/slow-stream.mp4",
+          },
+          (res) => {
+            res.on("data", (d: Buffer) => {
+              if (firstByteElapsedMs < 0) {
+                firstByteElapsedMs = Date.now() - streamStart;
+              }
+              receivedParts.push(Buffer.isBuffer(d) ? d : Buffer.from(d));
+            });
+            res.on("end", () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                contentLength: res.headers["content-length"],
+                body: Buffer.concat(receivedParts),
+                totalMs: Date.now() - streamStart,
+              });
+            });
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+      expect(streamResult.status).toBe(206);
+      expect(streamResult.contentLength).toBe(String(192 * 1024));
+      expect(streamResult.body.equals(Buffer.concat([chunk0, chunk1, chunk2]))).toBe(true);
+      // First chunk arrived well before the final chunk at ~900ms
+      expect(firstByteElapsedMs).toBeGreaterThanOrEqual(0);
+      expect(firstByteElapsedMs).toBeLessThan(350);
+      expect(streamResult.totalMs).toBeGreaterThanOrEqual(800);
+
+      // C. Client abort mid-stream sends `http_cancel` to Hub and keeps /ws/ui alive
+      await new Promise<void>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: proxyInfo.port,
+            method: "GET",
+            path: "/api/v1/media/abort-me.mp4",
+          },
+          (res) => {
+            res.once("data", () => {
+              // Abort local HTTP connection right after receiving chunk 0
+              req.destroy();
+              resolve();
+            });
+          },
+        );
+        req.on("error", () => {
+          // Expected on req.destroy()
+        });
+        req.end();
+        setTimeout(() => reject(new Error("Timed out waiting for chunk 0")), 3_000);
+      });
+
+      const cancelDeadline = Date.now() + 3_000;
+      while (receivedCancels.length === 0 && Date.now() < cancelDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(receivedCancels.length).toBeGreaterThanOrEqual(1);
+      expect(receivedCancels[0]?.reason).toBe("CLIENT_ABORTED");
+
+      // Shared E2EE tunnel & /ws/ui remain 100% healthy after client abort
+      expect(uiWs.ws.readyState).toBe(WebSocket.OPEN);
+      uiWs.ws.send(JSON.stringify({ type: "ping", seq: 99 }));
+      expect(await uiWs.waitForMessage((m) => m.type === "pong" && m.seq === 99)).toMatchObject({
+        type: "pong",
+        seq: 99,
+      });
+    } finally {
+      for (const t of activeTimers) clearTimeout(t);
+    }
   });
 });

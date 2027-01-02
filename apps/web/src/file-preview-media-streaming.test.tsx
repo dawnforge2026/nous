@@ -28,7 +28,11 @@ vi.mock("./lib/api.js", async (importOriginal) => {
   };
 });
 
-import { InspectorFilesPane } from "./components/inspector/InspectorFilesPane.js";
+import {
+  InspectorFilesPane,
+  isMediaElementAbortError,
+  releaseMediaElement,
+} from "./components/inspector/InspectorFilesPane.js";
 
 function makeVideoPreview(overrides: Partial<FilePreviewResponse> = {}): FilePreviewResponse {
   return {
@@ -425,5 +429,52 @@ describe("InspectorFilesPane video & audio streaming preview", () => {
 
     expect(await screen.findByTestId("file-preview-media-error")).toBeTruthy();
     expect(mockFetchFilePreview).toHaveBeenCalledTimes(2);
+  });
+
+  it("releases video src cleanly on unmount and ignores MEDIA_ERR_ABORTED without triggering token refresh storms", async () => {
+    const first = makeVideoPreview({
+      streamUrl: "/api/v1/nodes/node_1/files/raw?path=%2Fworkspace%2Fdemo%2Fclip.mp4&mediaToken=tok_clean",
+    });
+    mockFetchFilePreview.mockResolvedValueOnce(first);
+
+    const { unmount } = render(
+      <InspectorFilesPane
+        hubUrl="http://127.0.0.1:8787"
+        sessionId="sess_abort_guard"
+        nodeId="node_1"
+        cwd={null}
+        maximized={false}
+        active={true}
+        requestedFilePath="/workspace/demo/clip.mp4"
+        onConsumedRequestedFilePath={() => {}}
+      />,
+    );
+
+    const video = (await screen.findByTestId("file-preview-video-player")) as HTMLVideoElement;
+    const pauseSpy = vi.spyOn(video, "pause").mockImplementation(() => {});
+    const loadSpy = vi.spyOn(video, "load").mockImplementation(() => {});
+    Object.defineProperty(video, "paused", { configurable: true, get: () => false });
+
+    // MEDIA_ERR_ABORTED (code 1) must be ignored without calling fetchFilePreview or setting mediaError
+    Object.defineProperty(video, "error", {
+      configurable: true,
+      get: () => ({ code: 1 }),
+    });
+    expect(isMediaElementAbortError(video)).toBe(true);
+    await act(async () => {
+      fireEvent.error(video);
+    });
+    expect(mockFetchFilePreview).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("file-preview-media-error")).toBeNull();
+
+    // Unmounting releases the <video> element (pause + removeAttribute("src") + load())
+    unmount();
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(video.getAttribute("src")).toBeNull();
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+
+    // Direct helper safety check on null
+    expect(() => releaseMediaElement(null)).not.toThrow();
+    expect(isMediaElementAbortError(null)).toBe(true);
   });
 });
