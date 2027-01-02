@@ -1,5 +1,8 @@
 import NousCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 private enum RootModalSheet: Identifiable {
     case hubSwitcher
@@ -36,6 +39,11 @@ struct RootCockpitView: View {
     @State private var activeSheet: RootModalSheet? = nil
     @State private var pendingSheetAfterDismiss: RootModalSheet? = nil
     @State private var didApplyInitialModal = false
+    @State private var toastDismissTask: Task<Void, Never>? = nil
+    @State private var showClipboardCatchPill = false
+    @State private var clipboardTargetBotLabel: String = ""
+    @State private var dismissedClipboardChangeCount: Int? = nil
+    @State private var isDispatchingQuickForward = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -124,7 +132,30 @@ struct RootCockpitView: View {
 
             // Scoped banner overlay container — animations never affect the root TabView hierarchy.
             VStack(spacing: 0) {
-                if let alert = notificationManager.activeBanner {
+                if let toast = store.pendingQuickForwardToast {
+                    QuickForwardToastView(
+                        toast: toast,
+                        onOpen: {
+                            toastDismissTask?.cancel()
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                store.clearQuickForwardToast()
+                            }
+                            Task {
+                                await store.handleDeepLink(
+                                    NousDeepLink.sessionURL(sessionId: toast.sessionId, hubId: toast.hubId)
+                                )
+                            }
+                        },
+                        onDismiss: {
+                            toastDismissTask?.cancel()
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                store.clearQuickForwardToast()
+                            }
+                        }
+                    )
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let alert = notificationManager.activeBanner {
                     InAppAlertBannerView(
                         alert: alert,
                         onOpen: {
@@ -151,9 +182,31 @@ struct RootCockpitView: View {
                 }
             }
             .frame(maxWidth: horizontalSizeClass == .regular ? 460 : .infinity)
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.pendingQuickForwardToast?.id)
             .animation(.spring(response: 0.28, dampingFraction: 0.85), value: notificationManager.activeBanner?.id)
             .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.lastErrorMessage)
             .zIndex(60)
+
+            // Zero-permission-prompt floating Clipboard Smart-Catch Pill
+            if showClipboardCatchPill && !store.hubs.isEmpty && activeSheet == nil {
+                VStack {
+                    Spacer()
+                    ClipboardSmartCatchPill(
+                        targetBotLabel: clipboardTargetBotLabel,
+                        isDispatching: isDispatchingQuickForward,
+                        onPasteStrings: { pasted in
+                            handleClipboardPasteStrings(pasted)
+                        },
+                        onDismiss: {
+                            dismissClipboardCatchPill()
+                        }
+                    )
+                    .padding(.bottom, horizontalSizeClass == .regular ? 22 : 66)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                .animation(.spring(response: 0.3, dampingFraction: 0.86), value: showClipboardCatchPill)
+                .zIndex(55)
+            }
         }
         .sheet(item: $activeSheet, onDismiss: {
             if let next = pendingSheetAfterDismiss {
@@ -230,6 +283,16 @@ struct RootCockpitView: View {
             switch route {
             case "settings":
                 activeSheet = .settings()
+            case "quickForwardSettings":
+                activeSheet = .settings(initialRoute: .quickForward)
+            case "shareHandoff":
+                activeSheet = .shareComposer(handoff: ShareHandoffRequest(
+                    draftText: "一篇实战笔记 https://www.xiaohongshu.com/explore/67a123?xsec_token=tok123&xsec_source=pc_feed&utm_source=share 复制本条信息，打开【小红书】App查看精彩内容！",
+                    rawText: "一篇实战笔记 https://www.xiaohongshu.com/explore/67a123?xsec_token=tok123&xsec_source=pc_feed&utm_source=share 复制本条信息，打开【小红书】App查看精彩内容！",
+                    urlString: "https://www.xiaohongshu.com/explore/67a123?xsec_token=tok123&xsec_source=pc_feed&utm_source=share",
+                    action: .quickSummary,
+                    autoSend: false
+                ))
             case "raceArena":
                 if let firstRace = store.races.first {
                     activeSheet = .raceArena(race: firstRace)
@@ -278,12 +341,39 @@ struct RootCockpitView: View {
         .onChange(of: store.pendingShareHandoff) { _, _ in
             consumePendingShareHandoffIfNeeded()
         }
+        .onChange(of: store.pendingQuickForwardToast?.id) { _, nextId in
+            scheduleToastAutoDismissIfNeeded(toastId: nextId)
+        }
+        .onChange(of: store.currentScenePhase) { _, nextPhase in
+            if nextPhase == .active {
+                Task { await checkClipboardForProbableURL() }
+            }
+        }
+        .task {
+            await checkClipboardForProbableURL()
+        }
+    }
+
+    private func scheduleToastAutoDismissIfNeeded(toastId: UUID?) {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        guard let toastId else { return }
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5.5))
+            guard !Task.isCancelled else { return }
+            if store.pendingQuickForwardToast?.id == toastId {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.clearQuickForwardToast()
+                }
+            }
+        }
     }
 
     private func consumePendingShareHandoffIfNeeded() {
         guard let handoff = store.pendingShareHandoff else { return }
+        store.pendingShareHandoff = nil
+
         guard !store.hubs.isEmpty else {
-            store.pendingShareHandoff = nil
             Haptics.warning()
             store.showError(L10n.t(
                 "Pair a Nous Hub first to send shared content.",
@@ -291,21 +381,170 @@ struct RootCockpitView: View {
             ))
             return
         }
-        // If a session is already open, let `ConversationComposerView` prefill it directly.
-        if store.selectedSessionId != nil {
-            store.selectedTab = .sessions
-            return
+
+        let explicitAutoSend = handoff.autoSend ?? store.quickForwardPreferences.autoSendFromShare
+        let hasExplicitTarget = (handoff.hubId?.isEmpty == false) && (handoff.botId?.isEmpty == false)
+        let hasConfiguredTarget = hasExplicitTarget || store.quickForwardPreferences.hasDefaultTarget
+
+        if explicitAutoSend && hasConfiguredTarget {
+            Task { await performBackgroundQuickForward(handoff: handoff) }
+        } else {
+            presentSheetSafely(.shareComposer(handoff: handoff))
         }
-        // Otherwise open the most recent non-archived session so its composer prefills directly,
-        // or show the standalone Share Handoff sheet if no sessions exist yet.
-        if let recent = store.snapshot.sessions.first(where: { !$0.archived && $0.status != "closed" }) {
-            store.selectedTab = .sessions
-            Task { await store.openSession(recent.id) }
-            return
-        }
-        store.pendingShareHandoff = nil
-        presentSheetSafely(.shareComposer(handoff: handoff))
     }
+
+    private func performBackgroundQuickForward(handoff: ShareHandoffRequest) async {
+        isDispatchingQuickForward = true
+        defer { isDispatchingQuickForward = false }
+
+        let outcome = await store.dispatchQuickForward(
+            QuickForwardInput(
+                rawURL: handoff.urlString,
+                rawText: handoff.rawText ?? handoff.draftText,
+                userNote: handoff.userNote,
+                attachments: handoff.attachments,
+                action: handoff.action,
+                hubId: handoff.hubId,
+                botId: handoff.botId,
+                requireConfiguredTarget: true
+            ),
+            isChinese: L10n.isChinese
+        )
+
+        switch outcome {
+        case .dispatched(let hubId, let hubName, _, let botName, let sessionId, _, let platform, let action, _):
+            Haptics.success()
+            store.pendingQuickForwardToast = QuickForwardToastBanner(
+                hubId: hubId,
+                hubName: hubName,
+                botName: botName,
+                sessionId: sessionId,
+                platform: platform,
+                action: action,
+                isQueuedOffline: false
+            )
+
+        case .queuedOffline(let hubId, let hubName, let botName, let sessionId, let platform, let action):
+            Haptics.success()
+            store.pendingQuickForwardToast = QuickForwardToastBanner(
+                hubId: hubId,
+                hubName: hubName,
+                botName: botName,
+                sessionId: sessionId,
+                platform: platform,
+                action: action,
+                isQueuedOffline: true
+            )
+
+        case .targetNotConfigured, .hubNotFound, .botNotFound:
+            // Fall back cleanly to the interactive ShareHandoffSheetView so nothing is lost.
+            presentSheetSafely(.shareComposer(handoff: handoff))
+
+        case .offline(let hubName, let message):
+            Haptics.error()
+            store.showError(L10n.t("\(hubName) is offline: \(message)", "\(hubName) 当前离线：\(message)"))
+
+        case .failed(_, let message):
+            Haptics.error()
+            store.showError(message)
+
+        case .noHubPaired:
+            Haptics.warning()
+            store.showError(L10n.t("Pair a Nous Hub first.", "请先配对 Nous Hub。"))
+
+        case .emptyContent:
+            break
+        }
+    }
+
+    // MARK: - Zero-Permission-Prompt Clipboard Smart-Catch Pill
+
+    private func checkClipboardForProbableURL() async {
+        guard !store.hubs.isEmpty, !store.isShowcaseMode else { return }
+        #if canImport(UIKit)
+        let currentChangeCount = UIPasteboard.general.changeCount
+        if dismissedClipboardChangeCount == currentChangeCount {
+            return
+        }
+        let hasProbableURL = await Self.detectProbableWebURLInClipboard()
+        guard hasProbableURL else {
+            if showClipboardCatchPill {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    showClipboardCatchPill = false
+                }
+            }
+            return
+        }
+        let label = await resolveClipboardTargetBotLabel()
+        clipboardTargetBotLabel = label
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+            showClipboardCatchPill = true
+        }
+        #endif
+    }
+
+    private func resolveClipboardTargetBotLabel() async -> String {
+        let prefs = store.quickForwardPreferences
+        if let hubId = prefs.defaultHubId, let botId = prefs.defaultBotId {
+            let bots = await store.cachedBots(forHubId: hubId)
+            if let bot = bots.first(where: { $0.id == botId }) {
+                return bot.name
+            }
+        }
+        if let firstBot = store.snapshot.bots.first {
+            return firstBot.name
+        }
+        return "Nous"
+    }
+
+    private func dismissClipboardCatchPill() {
+        #if canImport(UIKit)
+        dismissedClipboardChangeCount = UIPasteboard.general.changeCount
+        #endif
+        withAnimation(.easeOut(duration: 0.2)) {
+            showClipboardCatchPill = false
+        }
+    }
+
+    private func handleClipboardPasteStrings(_ strings: [String]) {
+        dismissClipboardCatchPill()
+        let combined = strings
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard !combined.isEmpty else { return }
+
+        let normalized = SharedPostNormalizer.normalize(rawText: combined)
+        let handoff = ShareHandoffRequest(
+            draftText: combined,
+            rawText: combined,
+            urlString: normalized.canonicalURL,
+            action: store.quickForwardPreferences.defaultAction,
+            autoSend: store.quickForwardPreferences.hasDefaultTarget,
+            source: "clipboard"
+        )
+        if store.quickForwardPreferences.hasDefaultTarget {
+            Task { await performBackgroundQuickForward(handoff: handoff) }
+        } else {
+            presentSheetSafely(.shareComposer(handoff: handoff))
+        }
+    }
+
+    #if canImport(UIKit)
+    private static func detectProbableWebURLInClipboard() async -> Bool {
+        let patterns: Set<UIPasteboard.DetectionPattern> = [.probableWebURL]
+        return await withCheckedContinuation { continuation in
+            UIPasteboard.general.detectPatterns(for: patterns) { result in
+                switch result {
+                case .success(let detected):
+                    continuation.resume(returning: detected.contains(.probableWebURL))
+                case .failure:
+                    continuation.resume(returning: false)
+                }
+            }
+        }
+    }
+    #endif
 
     private func presentSheetSafely(_ next: RootModalSheet) {
         if activeSheet != nil {
@@ -390,5 +629,140 @@ struct RootCockpitView: View {
                 .accessibilityIdentifier("global-voice-dispatch-button")
             }
         }
+    }
+}
+
+// MARK: - Quick Forward Confirmation Toast
+
+private struct QuickForwardToastView: View {
+    let toast: QuickForwardToastBanner
+    let onOpen: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: toast.isQueuedOffline ? "clock.arrow.circlepath" : "checkmark.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(toast.isQueuedOffline ? NousTheme.wakeup : NousTheme.ok)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(
+                    toast.isQueuedOffline
+                        ? L10n.t("Queued for \(toast.hubName) · \(toast.botName)", "已暂存队列 → \(toast.hubName) · \(toast.botName)")
+                        : L10n.t("Forwarded to \(toast.hubName) · \(toast.botName)", "已转发给 \(toast.hubName) · \(toast.botName)")
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .lineLimit(1)
+
+                Text("\(toast.platform.badgeLabel(isChinese: L10n.isChinese)) · \(toast.action.chipLabel(isChinese: L10n.isChinese))")
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.light()
+                onOpen()
+            } label: {
+                Text(L10n.t("Open", "查看"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(NousTheme.primaryButtonBg, in: Capsule())
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("quick-forward-toast-open-button")
+
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.t("Dismiss", "关闭"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(NousTheme.ok.opacity(0.32), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
+        .padding(.horizontal, 14)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("quick-forward-toast")
+    }
+}
+
+// MARK: - Zero-Permission-Prompt In-App Clipboard Smart-Catch Pill
+
+private struct ClipboardSmartCatchPill: View {
+    let targetBotLabel: String
+    let isDispatching: Bool
+    let onPasteStrings: ([String]) -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "link.badge.plus")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.accent)
+
+            Text(L10n.t("Forward link to \(targetBotLabel)", "转发链接给 \(targetBotLabel)"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .lineLimit(1)
+
+            if isDispatching {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                PasteButton(payloadType: String.self) { items in
+                    Haptics.medium()
+                    onPasteStrings(items)
+                }
+                .labelStyle(.titleOnly)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .tint(NousTheme.accent)
+                .accessibilityIdentifier("clipboard-smart-catch-paste-button")
+            }
+
+            Button {
+                Haptics.light()
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.t("Dismiss", "忽略"))
+            .accessibilityIdentifier("clipboard-smart-catch-dismiss-button")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(NousTheme.hairline, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 12, x: 0, y: 4)
+        .padding(.horizontal, 16)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("clipboard-smart-catch-pill")
     }
 }

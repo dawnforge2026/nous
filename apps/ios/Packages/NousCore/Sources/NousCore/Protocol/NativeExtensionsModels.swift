@@ -256,6 +256,28 @@ public struct NousWidgetFleetSnapshot: Codable, Sendable, Equatable {
     )
 }
 
+public struct NousSharedAttachmentRef: Codable, Sendable, Equatable {
+    public let filename: String
+    public let mimeType: String
+
+    public init(filename: String, mimeType: String) {
+        self.filename = filename
+        self.mimeType = mimeType
+    }
+}
+
+public struct NousSharedAttachmentPayload: Sendable, Equatable {
+    public let data: Data
+    public let filename: String
+    public let mimeType: String
+
+    public init(data: Data, filename: String, mimeType: String) {
+        self.data = data
+        self.filename = filename
+        self.mimeType = mimeType
+    }
+}
+
 public struct NousSharedInboxItem: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let text: String?
@@ -263,6 +285,9 @@ public struct NousSharedInboxItem: Codable, Sendable, Equatable, Identifiable {
     public let note: String?
     public let imageFilename: String?
     public let imageMimeType: String?
+    public let attachments: [NousSharedAttachmentRef]?
+    public let actionRaw: String?
+    public let autoSend: Bool?
     public let createdAt: Date
 
     public init(
@@ -272,6 +297,9 @@ public struct NousSharedInboxItem: Codable, Sendable, Equatable, Identifiable {
         note: String? = nil,
         imageFilename: String? = nil,
         imageMimeType: String? = nil,
+        attachments: [NousSharedAttachmentRef]? = nil,
+        actionRaw: String? = nil,
+        autoSend: Bool? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -280,7 +308,28 @@ public struct NousSharedInboxItem: Codable, Sendable, Equatable, Identifiable {
         self.note = note
         self.imageFilename = imageFilename
         self.imageMimeType = imageMimeType
+        self.attachments = attachments
+        self.actionRaw = actionRaw
+        self.autoSend = autoSend
         self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, text, url, note, imageFilename, imageMimeType, attachments, actionRaw, autoSend, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url)
+        self.note = try c.decodeIfPresent(String.self, forKey: .note)
+        self.imageFilename = try c.decodeIfPresent(String.self, forKey: .imageFilename)
+        self.imageMimeType = try c.decodeIfPresent(String.self, forKey: .imageMimeType)
+        self.attachments = try c.decodeIfPresent([NousSharedAttachmentRef].self, forKey: .attachments)
+        self.actionRaw = try c.decodeIfPresent(String.self, forKey: .actionRaw)
+        self.autoSend = try c.decodeIfPresent(Bool.self, forKey: .autoSend)
+        self.createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
     }
 
     /// Formats the shared item into a clean, ready-to-send composer draft string.
@@ -308,6 +357,7 @@ public enum NousSharedContainerStore {
     public static let infoPlistKey = "NousAppGroupIdentifier"
     private static let widgetSnapshotKey = "nous.shared.widgetSnapshot.v1"
     private static let shareQueueKey = "nous.shared.shareInboxQueue.v1"
+    private static let quickForwardPrefsKey = "nous.shared.quickForwardPrefs.v1"
     private static let shareAttachmentsDirName = "SharedInboxAttachments"
 
     /// Resolves the configured App Group ID from bundle `Info.plist`, returning `nil` if empty or unset.
@@ -353,6 +403,29 @@ public enum NousSharedContainerStore {
             return nil
         }
         return try? JSONDecoder().decode(NousWidgetFleetSnapshot.self, from: data)
+    }
+
+    // MARK: Quick Forward Preferences Mirror
+
+    @discardableResult
+    public static func saveQuickForwardPreferences(
+        _ preferences: QuickForwardPreferences,
+        defaults: UserDefaults? = sharedDefaults()
+    ) -> Bool {
+        guard let defaults, let data = try? JSONEncoder().encode(preferences) else {
+            return false
+        }
+        defaults.set(data, forKey: quickForwardPrefsKey)
+        return true
+    }
+
+    public static func loadQuickForwardPreferences(
+        defaults: UserDefaults? = sharedDefaults()
+    ) -> QuickForwardPreferences? {
+        guard let defaults, let data = defaults.data(forKey: quickForwardPrefsKey) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(QuickForwardPreferences.self, from: data)
     }
 
     // MARK: Share Extension Handoff Queue
@@ -406,12 +479,59 @@ public enum NousSharedContainerStore {
         return (try? JSONDecoder().decode([NousSharedInboxItem].self, from: data)) ?? []
     }
 
-    /// Pops either the matching `handoffId` item or the latest queued item, along with any stored image bytes.
-    public static func consumeSharedItem(
+    @discardableResult
+    public static func enqueueSharedItem(
+        _ item: NousSharedInboxItem,
+        attachments: [NousSharedAttachmentPayload],
+        defaults: UserDefaults? = sharedDefaults(),
+        containerURL: URL? = sharedContainerURL()
+    ) -> Bool {
+        guard let defaults else { return false }
+
+        var storedRefs: [NousSharedAttachmentRef] = []
+        if !attachments.isEmpty, let containerURL {
+            let dir = containerURL.appendingPathComponent(shareAttachmentsDirName, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            for (index, att) in attachments.enumerated() where !att.data.isEmpty {
+                let safeName = att.filename
+                    .replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
+                let storedFilename = "share-\(item.id)-\(index)-\(safeName)"
+                let dest = dir.appendingPathComponent(storedFilename)
+                if (try? att.data.write(to: dest, options: .atomic)) != nil {
+                    storedRefs.append(NousSharedAttachmentRef(filename: storedFilename, mimeType: att.mimeType))
+                }
+            }
+        }
+
+        let firstImage = storedRefs.first(where: { $0.mimeType.hasPrefix("image/") }) ?? storedRefs.first
+        let storedItem = NousSharedInboxItem(
+            id: item.id,
+            text: item.text,
+            url: item.url,
+            note: item.note,
+            imageFilename: firstImage?.filename ?? item.imageFilename,
+            imageMimeType: firstImage?.mimeType ?? item.imageMimeType,
+            attachments: storedRefs.isEmpty ? item.attachments : storedRefs,
+            actionRaw: item.actionRaw,
+            autoSend: item.autoSend,
+            createdAt: item.createdAt
+        )
+
+        var existing = loadQueuedSharedItems(defaults: defaults)
+        existing.append(storedItem)
+        if existing.count > 10 {
+            existing = Array(existing.suffix(10))
+        }
+        guard let encoded = try? JSONEncoder().encode(existing) else { return false }
+        defaults.set(encoded, forKey: shareQueueKey)
+        return true
+    }
+
+    public static func consumeSharedItemWithAttachments(
         id handoffId: String? = nil,
         defaults: UserDefaults? = sharedDefaults(),
         containerURL: URL? = sharedContainerURL()
-    ) -> (item: NousSharedInboxItem, imageData: Data?)? {
+    ) -> (item: NousSharedInboxItem, attachments: [NousSharedAttachmentPayload])? {
         guard let defaults else { return nil }
         var queue = loadQueuedSharedItems(defaults: defaults)
         guard !queue.isEmpty else { return nil }
@@ -431,14 +551,45 @@ public enum NousSharedContainerStore {
             defaults.set(encoded, forKey: shareQueueKey)
         }
 
-        var imageData: Data? = nil
-        if let filename = item.imageFilename, let containerURL {
-            let fileURL = containerURL
-                .appendingPathComponent(shareAttachmentsDirName, isDirectory: true)
-                .appendingPathComponent(filename)
-            imageData = try? Data(contentsOf: fileURL)
-            try? FileManager.default.removeItem(at: fileURL)
+        var payloads: [NousSharedAttachmentPayload] = []
+        if let containerURL {
+            let dir = containerURL.appendingPathComponent(shareAttachmentsDirName, isDirectory: true)
+            let refs: [NousSharedAttachmentRef]
+            if let multi = item.attachments, !multi.isEmpty {
+                refs = multi
+            } else if let filename = item.imageFilename {
+                refs = [NousSharedAttachmentRef(filename: filename, mimeType: item.imageMimeType ?? "image/jpeg")]
+            } else {
+                refs = []
+            }
+            for ref in refs {
+                let fileURL = dir.appendingPathComponent(ref.filename)
+                if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+                    payloads.append(NousSharedAttachmentPayload(
+                        data: data,
+                        filename: ref.filename,
+                        mimeType: ref.mimeType
+                    ))
+                }
+                try? FileManager.default.removeItem(at: fileURL)
+            }
         }
-        return (item, imageData)
+        return (item, payloads)
+    }
+
+    /// Pops either the matching `handoffId` item or the latest queued item, along with any stored image bytes.
+    public static func consumeSharedItem(
+        id handoffId: String? = nil,
+        defaults: UserDefaults? = sharedDefaults(),
+        containerURL: URL? = sharedContainerURL()
+    ) -> (item: NousSharedInboxItem, imageData: Data?)? {
+        guard let consumed = consumeSharedItemWithAttachments(
+            id: handoffId,
+            defaults: defaults,
+            containerURL: containerURL
+        ) else {
+            return nil
+        }
+        return (consumed.item, consumed.attachments.first?.data)
     }
 }

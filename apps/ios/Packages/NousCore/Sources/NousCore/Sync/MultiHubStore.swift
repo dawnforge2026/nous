@@ -54,28 +54,59 @@ public struct VoiceSheetRequest: Sendable, Equatable, Identifiable {
 public struct ShareHandoffRequest: Sendable, Equatable, Identifiable {
     public let id: UUID
     public let draftText: String
+    public let rawText: String?
     public let urlString: String?
+    public let userNote: String?
     public let imageData: Data?
     public let imageFilename: String?
     public let imageMimeType: String?
+    public let attachments: [QuickForwardAttachment]
     public let hubId: String?
+    public let botId: String?
+    public let action: QuickForwardAction?
+    public let autoSend: Bool?
+    public let source: String?
 
     public init(
         id: UUID = UUID(),
         draftText: String,
+        rawText: String? = nil,
         urlString: String? = nil,
+        userNote: String? = nil,
         imageData: Data? = nil,
         imageFilename: String? = nil,
         imageMimeType: String? = nil,
-        hubId: String? = nil
+        attachments: [QuickForwardAttachment] = [],
+        hubId: String? = nil,
+        botId: String? = nil,
+        action: QuickForwardAction? = nil,
+        autoSend: Bool? = nil,
+        source: String? = nil
     ) {
         self.id = id
         self.draftText = draftText
+        self.rawText = rawText
         self.urlString = urlString
-        self.imageData = imageData
-        self.imageFilename = imageFilename
-        self.imageMimeType = imageMimeType
+        self.userNote = userNote
+        self.imageData = imageData ?? attachments.first(where: { $0.mimeType.hasPrefix("image/") })?.data
+        self.imageFilename = imageFilename ?? attachments.first(where: { $0.mimeType.hasPrefix("image/") })?.filename
+        self.imageMimeType = imageMimeType ?? attachments.first(where: { $0.mimeType.hasPrefix("image/") })?.mimeType
+        if attachments.isEmpty, let imageData, !imageData.isEmpty {
+            self.attachments = [
+                QuickForwardAttachment(
+                    data: imageData,
+                    filename: imageFilename ?? "shared.jpg",
+                    mimeType: imageMimeType ?? "image/jpeg"
+                ),
+            ]
+        } else {
+            self.attachments = attachments
+        }
         self.hubId = hubId
+        self.botId = botId
+        self.action = action
+        self.autoSend = autoSend
+        self.source = source
     }
 }
 
@@ -205,6 +236,15 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var pendingVoiceSheetRequest: VoiceSheetRequest?
     /// Populated when `nous://share` or the iOS Share Extension hands off text/URL/image into NousApp.
     public var pendingShareHandoff: ShareHandoffRequest?
+    /// Non-blocking confirmation toast shown after a background Quick Forward succeeds or queues offline.
+    public var pendingQuickForwardToast: QuickForwardToastBanner?
+    /// User preferences for Cross-App Quick Forward (default Hub/Bot, action, session strategy, auto-send).
+    public var quickForwardPreferences: QuickForwardPreferences {
+        didSet {
+            guard !isSuppressingQuickForwardPersistence, quickForwardPreferences != oldValue else { return }
+            persistQuickForwardPreferences()
+        }
+    }
     #if DEBUG
     /// True when booted via `#if DEBUG -nous-showcase` so connectActiveHub() does not overwrite fixture state.
     public private(set) var isShowcaseMode: Bool = false
@@ -231,14 +271,15 @@ public final class MultiHubStore: SyncEngineDelegate {
         didSet { userDefaults.set(appearanceMode.rawValue, forKey: Self.appearanceModeKey) }
     }
 
-    private let keychain: KeychainStore
-    private let cacheStore: EncryptedCacheStore
-    private let offlineOutbox: EncryptedOfflineOutbox
+    internal let keychain: KeychainStore
+    internal let cacheStore: EncryptedCacheStore
+    internal let offlineOutbox: EncryptedOfflineOutbox
     private let biometricGuard: BiometricGuard
-    private let userDefaults: UserDefaults
+    internal let userDefaults: UserDefaults
     private let syncEngineFactory: (@MainActor (HubProfile, String, NousIdentity?, any SyncEngineDelegate) -> SyncEngine)?
     internal var pairingDirectTransportFactory: (@Sendable (URL) -> any HubTransport)? = nil
     internal var pairingRelayTransportFactory: (@Sendable (PairingQrRelayInfo, NousIdentity, Bool) throws -> any HubTransport)? = nil
+    internal var transientTransportFactory: (@Sendable (HubProfile, String, NousIdentity?) async throws -> (transport: any HubTransport, cleanup: @Sendable () async -> Void))? = nil
     internal var activeEngine: SyncEngine?
     private var connectTask: Task<Void, Never>?
     private var connectEpoch: Int = 0
@@ -247,6 +288,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     private var lastOutboxFlushConnectEpoch: Int = -1
     private var backgroundEnteredAt: Date?
     private var isSuppressingNavigationPersistence = false
+    private var isSuppressingQuickForwardPersistence = false
     private var pendingRestoreSessionIdByHub: [String: String] = [:]
     /// Per-session unsent composer drafts isolated across iPhone back-navigation and iPad split switching.
     @ObservationIgnored private var composerDraftsBySessionId: [String: String] = [:]
@@ -294,6 +336,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         } else {
             self.appearanceMode = .system
         }
+        self.quickForwardPreferences = QuickForwardPreferencesStore.load(defaults: userDefaults)
         artifactCache.countLimit = 48
         artifactCache.totalCostLimit = 48 * 1024 * 1024
         fileRawCache.countLimit = 24
@@ -1260,6 +1303,12 @@ public final class MultiHubStore: SyncEngineDelegate {
         clearPersistedNavigationState(for: hubId)
         clearPersistedLastCreatedBotId(for: hubId)
         hubs.removeAll(where: { $0.id == hubId })
+        if quickForwardPreferences.defaultHubId == hubId {
+            var updatedPrefs = quickForwardPreferences
+            updatedPrefs.defaultHubId = nil
+            updatedPrefs.defaultBotId = nil
+            quickForwardPreferences = updatedPrefs
+        }
         if activeHubId == hubId {
             activeHubId = hubs.first?.id
             resetActiveHubRuntimeState(for: activeHubId)
@@ -1385,8 +1434,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             return
 
         case .share(let route):
-            await switchHubIfMatched(route.hubId)
-            let queued = NousSharedContainerStore.consumeSharedItem(id: route.handoffId)
+            let queued = NousSharedContainerStore.consumeSharedItemWithAttachments(id: route.handoffId)
             let draftText: String
             if let queuedText = queued?.item.composedDraftText, !queuedText.isEmpty {
                 draftText = queuedText
@@ -1394,14 +1442,25 @@ public final class MultiHubStore: SyncEngineDelegate {
                 draftText = route.composedDraftText
             }
             let effectiveUrl = queued?.item.url ?? route.url
-            if !draftText.isEmpty || queued?.imageData != nil {
+            let effectiveRawText = queued?.item.text ?? route.text
+            let effectiveNote = queued?.item.note ?? route.note
+            let effectiveAction = route.action ?? QuickForwardAction.parse(queued?.item.actionRaw)
+            let effectiveAutoSend = route.autoSend ?? queued?.item.autoSend
+            let attachments: [QuickForwardAttachment] = (queued?.attachments ?? []).map {
+                QuickForwardAttachment(data: $0.data, filename: $0.filename, mimeType: $0.mimeType)
+            }
+            if !draftText.isEmpty || !attachments.isEmpty || route.source == "clipboard" {
                 self.pendingShareHandoff = ShareHandoffRequest(
                     draftText: draftText,
+                    rawText: effectiveRawText,
                     urlString: effectiveUrl,
-                    imageData: queued?.imageData,
-                    imageFilename: queued?.item.imageFilename,
-                    imageMimeType: queued?.item.imageMimeType,
-                    hubId: route.hubId
+                    userNote: effectiveNote,
+                    attachments: attachments,
+                    hubId: route.hubId,
+                    botId: route.botId,
+                    action: effectiveAction,
+                    autoSend: effectiveAutoSend,
+                    source: route.source
                 )
             }
             return
@@ -4060,6 +4119,12 @@ public final class MultiHubStore: SyncEngineDelegate {
         Task { try? await self.offlineOutbox.wipe(hubId: hubId) }
         clearPersistedNavigationState(for: hubId)
         hubs.removeAll(where: { $0.id == hubId })
+        if quickForwardPreferences.defaultHubId == hubId {
+            var updatedPrefs = quickForwardPreferences
+            updatedPrefs.defaultHubId = nil
+            updatedPrefs.defaultBotId = nil
+            quickForwardPreferences = updatedPrefs
+        }
         if activeHubId == hubId {
             activeHubId = hubs.first?.id
             resetActiveHubRuntimeState(for: activeHubId)

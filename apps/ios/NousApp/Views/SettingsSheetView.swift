@@ -10,6 +10,7 @@ import UIKit
 enum SettingsRoute: String, Hashable {
     case hubsAndMaintenance
     case hubMaintenance
+    case quickForward
     case notifications
     case securityAndApprovals
     case preferences
@@ -198,6 +199,21 @@ struct SettingsSheetView: View {
                     .listRowBackground(NousTheme.cardBackground)
                     .accessibilityIdentifier("settings-hubs-maintenance-row")
 
+                    NavigationLink(value: SettingsRoute.quickForward) {
+                        settingsCategoryRow(
+                            icon: "arrowshape.turn.up.right.fill",
+                            tint: NousTheme.wakeup,
+                            title: L10n.t("Quick Forward", "跨 App 快捷转发"),
+                            subtitle: quickForwardRowSubtitle,
+                            badgeText: store.quickForwardPreferences.hasDefaultTarget
+                                ? store.quickForwardPreferences.defaultAction.shortLabel(isChinese: L10n.isChinese)
+                                : nil,
+                            badgeTint: NousTheme.accent
+                        )
+                    }
+                    .listRowBackground(NousTheme.cardBackground)
+                    .accessibilityIdentifier("settings-quick-forward-row")
+
                     NavigationLink(value: SettingsRoute.notifications) {
                         settingsCategoryRow(
                             icon: "bell.badge.fill",
@@ -284,6 +300,8 @@ struct SettingsSheetView: View {
                     hubsAndMaintenanceSubView
                 case .hubMaintenance:
                     HubMaintenanceView(store: store)
+                case .quickForward:
+                    QuickForwardSettingsView(store: store)
                 case .notifications:
                     notificationsSubView
                 case .securityAndApprovals:
@@ -538,6 +556,24 @@ struct SettingsSheetView: View {
         let count = store.hubs.count
         let activeName = store.activeHub?.cleanDisplayName ?? L10n.t("None", "无")
         return L10n.t("\(count) paired · \(activeName)", "已配对 \(count) 个 · \(activeName)")
+    }
+
+    private var quickForwardRowSubtitle: String {
+        let prefs = store.quickForwardPreferences
+        if let hubId = prefs.defaultHubId,
+           let hub = store.hubs.first(where: { $0.id == hubId }) {
+            let botName: String? = (hub.id == store.activeHubId)
+                ? store.snapshot.bots.first(where: { $0.id == prefs.defaultBotId })?.name
+                : nil
+            if let botName {
+                return "\(hub.cleanDisplayName) · \(botName)"
+            }
+            if prefs.defaultBotId != nil {
+                return L10n.t("\(hub.cleanDisplayName) · Default Bot set", "\(hub.cleanDisplayName) · 已设默认智能体")
+            }
+            return L10n.t("\(hub.cleanDisplayName) · Select Bot", "\(hub.cleanDisplayName) · 请选择智能体")
+        }
+        return L10n.t("Set default Hub, Bot & one-tap action", "配置默认 Hub、智能体与一键转发动作")
     }
 
     private var notificationsRowSubtitle: String {

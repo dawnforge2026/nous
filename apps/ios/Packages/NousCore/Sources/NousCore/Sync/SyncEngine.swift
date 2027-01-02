@@ -425,6 +425,7 @@ public actor SyncEngine {
         pinned: Bool? = nil,
         archived: Bool? = nil,
         permissionMode: String? = nil,
+        tags: [String]? = nil,
         includeSubtree: Bool? = nil,
         cancelPendingWakeups: Bool? = nil
     ) async throws -> SessionSummary {
@@ -433,6 +434,7 @@ public actor SyncEngine {
             let pinned: Bool?
             let archived: Bool?
             let permissionMode: String?
+            let tags: [String]?
             let includeSubtree: Bool?
             let cancelPendingWakeups: Bool?
         }
@@ -448,6 +450,7 @@ public actor SyncEngine {
                     pinned: pinned,
                     archived: archived,
                     permissionMode: permissionMode,
+                    tags: tags,
                     includeSubtree: includeSubtree,
                     cancelPendingWakeups: cancelPendingWakeups
                 ),
