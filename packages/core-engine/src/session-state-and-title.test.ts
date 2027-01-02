@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cleanSessionPreviewText,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -8,7 +9,9 @@ import {
   deriveTitleFromContinuityBrief,
   deriveTitleFromPlanSnapshot,
   isWeakOrCasualSessionTitle,
+  sanitizeSessionTitle,
 } from "./index.js";
+import { formatSessionPreviewText } from "./orchestrator/helpers.js";
 
 function setupOrchestrator() {
   const coreDb = new CoreDatabase(":memory:");
@@ -534,5 +537,142 @@ describe("Wave A3: Derived Session State, Rollover Plan Continuity & Auto-Evolvi
     const safeAfterDrop = orch.getSessionWithDerivedState(s2Id)!;
     expect(safeAfterDrop.derivedState).toBe("idle");
     expect(safeAfterDrop.activeDelegationsCount).toBe(0);
+  });
+
+  it("cleanSessionPreviewText strips nested-parenthesis execution notes and XML/quote wrappers cleanly", () => {
+    // 1. Nested ASCII & fullwidth parentheses inside Chinese execution note
+    const nestedZh =
+      "帮我查一下今天的构建日志（执行说明：请先用 nous_session_status（如果可用）检查状态，再返回(JSON)摘要（不要修改文件））";
+    expect(cleanSessionPreviewText(nestedZh)).toBe("帮我查一下今天的构建日志");
+
+    // 2. Nested parentheses inside English execution note (both closed and unclosed)
+    const nestedEn =
+      "Fix login regression (Execution note: verify OAuth2 (PKCE) flow and retry (max 3))";
+    expect(cleanSessionPreviewText(nestedEn)).toBe("Fix login regression");
+
+    const unclosedNested =
+      "Deploy release build (Execution instructions: check staging (us-east-1) and logs";
+    expect(cleanSessionPreviewText(unclosedNested)).toBe("Deploy release build");
+
+    // 3. Preserves normal non-execution parenthetical text (including nested parens)
+    expect(cleanSessionPreviewText("Update parser (supports (a + b) expressions)")).toBe(
+      "Update parser (supports (a + b) expressions)",
+    );
+
+    // 4. Strips raw XML wrapper tags (<forwarded_messages>, <card...>, <p>, <br>, <quote>) & bracketed quote headers
+    const wrapped =
+      '<forwarded_messages count="2"><card title="Alert"><p>[Quoted message from Alice] Check CI failure<br/>on main branch</p></card></forwarded_messages>';
+    expect(formatSessionPreviewText(wrapped, 120)).toBe("Check CI failure on main branch");
+
+    expect(cleanSessionPreviewText("【引用消息】请确认发布窗口")).toBe("请确认发布窗口");
+    expect(cleanSessionPreviewText("[Reply to Bob] Ship PR #235")).toBe("Ship PR #235");
+
+    // 5. Preserves TypeScript generic syntax (Array<string>, Map<string, p>) and card title fallback
+    expect(cleanSessionPreviewText("Refactor Array<string> and Map<string, p> helpers")).toBe(
+      "Refactor Array<string> and Map<string, p> helpers",
+    );
+    expect(sanitizeSessionTitle('<card title="Build Summary"></card>')).toBe("Build Summary");
+  });
+
+  it("allows titleLocked: false provisional titles to evolve across plan_update, delegation_batch, and rollover until manually renamed", () => {
+    const { coreDb, orch, bot } = setupOrchestrator();
+
+    // 1. Provisional non-casual title with titleLocked: false evolves on delegation_batch
+    const sDeleg = orch.createSession({
+      botId: bot.id,
+      title: "External Chat Thread #42",
+      titleLocked: false,
+    });
+    expect(orch.isSessionTitleManuallyLocked(sDeleg.id)).toBe(false);
+    const batchEvolved = orch.maybeAutoEvolveTitleForDelegationBatch(sDeleg.id, [
+      "# Migrate Session Preview Sanitizer\nFix nested paren stripping",
+    ]);
+    expect(batchEvolved.updated).toBe(true);
+    expect(orch.getSession(sDeleg.id)?.title).toBe("Migrate Session Preview Sanitizer");
+
+    // 2. Provisional non-casual title with titleLocked: false evolves on rollover
+    const sRoll = orch.createSession({
+      botId: bot.id,
+      title: "Incoming IM Topic #99",
+      titleLocked: false,
+    });
+    expect(orch.isSessionTitleManuallyLocked(sRoll.id)).toBe(false);
+    const r1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "roll-unlocked-1",
+      sessionId: sRoll.id,
+      userPrompt: "Start working on database WAL compaction",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: r1.runId,
+      generation: r1.generation,
+      event: { type: "done", finalText: "Finished initial analysis." },
+    });
+    coreDb.db
+      .prepare("UPDATE sessions SET peak_context_tokens = context_window_tokens WHERE id = ?")
+      .run(sRoll.id);
+    const r2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "roll-unlocked-2",
+      sessionId: sRoll.id,
+      userPrompt: "Continue compaction work",
+      precomputedContinuityBrief: "## Goal\nOptimize SQLite WAL Compaction\n## Progress\n- Analyzed locks",
+    });
+    expect(r2.rolledOverFrom).toBe(sRoll.id);
+    expect(orch.getSession(r2.sessionId)?.title).toBe("Optimize SQLite WAL Compaction");
+
+    // 3. Explicit titleLocked: true locks even a casual title
+    const sExplicitLock = orch.createSession({
+      botId: bot.id,
+      title: "Hi",
+      titleLocked: true,
+    });
+    expect(orch.isSessionTitleManuallyLocked(sExplicitLock.id)).toBe(true);
+
+    // 4. displayPreview populates first_user_preview (Turn 1) & last_message_preview while keeping full user_msg text
+    const sPreview = orch.createSession({ botId: bot.id });
+    const p1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "preview-t1",
+      sessionId: sPreview.id,
+      userPrompt: "Full detailed prompt with raw metadata and long body text",
+      displayPreview: "Short Turn 1 Preview",
+      ephemeralContext: "<turn_hint>keep concise</turn_hint>",
+    });
+    const afterP1 = orch.getSession(sPreview.id)!;
+    expect(afterP1.firstUserPreview).toBe("Short Turn 1 Preview");
+    expect(afterP1.lastMessagePreview).toBe("Short Turn 1 Preview");
+    const userEvt1 = orch.listSessionEvents(sPreview.id, 10).find((e) => e.kind === "user_msg");
+    expect((userEvt1?.payload as { text: string }).text).toBe(
+      "Full detailed prompt with raw metadata and long body text",
+    );
+    expect(JSON.stringify(userEvt1?.payload)).not.toContain("<turn_hint>");
+
+    // Outbox payload carries ephemeralContext
+    const outboxRow = coreDb.db
+      .prepare("SELECT payload_json FROM outbox_effects WHERE run_id = ? AND effect_type = 'node.run_turn'")
+      .get(p1.runId) as { payload_json: string } | undefined;
+    expect(JSON.parse(outboxRow!.payload_json).ephemeralContext).toBe(
+      "<turn_hint>keep concise</turn_hint>",
+    );
+
+    // Turn 2 displayPreview updates lastMessagePreview without overwriting firstUserPreview
+    orch.ingestTurnEvent({
+      sessionId: sPreview.id,
+      runId: p1.runId,
+      generation: p1.generation,
+      event: { type: "done", finalText: "Done 1" },
+    });
+    orch.submitTurn({
+      callerId: "test",
+      requestId: "preview-t2",
+      sessionId: sPreview.id,
+      userPrompt: "Second verbose prompt",
+      displayPreview: "Short Turn 2 Preview",
+    });
+    const afterP2 = orch.getSession(sPreview.id)!;
+    expect(afterP2.firstUserPreview).toBe("Short Turn 1 Preview");
+    expect(afterP2.lastMessagePreview).toBe("Short Turn 2 Preview");
   });
 });

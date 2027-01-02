@@ -787,9 +787,10 @@ await acp
         onEvent: (ev) => case2Events.push(ev),
       });
       expect(res2.stopReason).toBe("end_turn");
-      expect(res2.finalText).toContain("Updating src/app.ts now.");
-      expect(res2.finalText).toContain("Finished updating src/app.ts without repeating edits.");
+      expect(res2.finalText).toBe("Finished updating src/app.ts without repeating edits.");
+      expect(res2.narrationSegments).toEqual(["Updating src/app.ts now."]);
       expect(res2.finalText).not.toContain("Verification Required");
+      expect(res2.narrationSegments?.join("\n") ?? "").not.toContain("Verification Required");
       expect(res2.mutatingToolCalls).toBe(1);
       expect(case2Events.some((e) => e.type === "done")).toBe(true);
 

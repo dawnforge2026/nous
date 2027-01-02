@@ -48,6 +48,12 @@ export interface SessionServiceDeps {
   getWorktree(id: string): WorktreeRecord | null;
   listChannelBindingsBySession(sessionId: string): ChannelBindingRecord[];
   mergeAffectedBatchParents(entries: AffectedBatchParent[]): AffectedBatchParent[];
+  recordInitialTitleUpdateInTx?(
+    session: SessionRecord,
+    title: string | null,
+    locked: boolean,
+    now: number,
+  ): DurableEventBroadcast;
   recordManualTitleUpdateInTx?(session: SessionRecord, nextTitle: string | null, now: number): DurableEventBroadcast;
   upsertSessionWorktreeInTx(params: UpsertSessionWorktreeParams): {
     promotedPrimary: boolean;
@@ -67,6 +73,7 @@ export class SessionService {
     parentSessionId?: string;
     entityKey?: string;
     title?: string;
+    titleLocked?: boolean;
     source?: string;
     projectId?: string;
     workstreamId?: string | null;
@@ -247,7 +254,12 @@ export class SessionService {
       });
     }
 
-    return this.getSession(id)!;
+    const created = this.getSession(id)!;
+    if (typeof params.titleLocked === "boolean" && this.deps.recordInitialTitleUpdateInTx) {
+      this.deps.recordInitialTitleUpdateInTx(created, cleanTitle, params.titleLocked, now);
+    }
+
+    return created;
   }
 
   public resolveActiveParentSession(parentSessionId: string): SessionRecord | null {

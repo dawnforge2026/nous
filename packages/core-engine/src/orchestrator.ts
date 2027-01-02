@@ -547,6 +547,12 @@ export class CoreOrchestrator {
       getWorktree: (id) => this.workstreams.getWorktree(id),
       listChannelBindingsBySession: (sessionId) => this.channelsCronDrafts.listChannelBindingsBySession(sessionId),
       mergeAffectedBatchParents: (entries) => this.delegations.mergeAffectedBatchParents(entries),
+      recordInitialTitleUpdateInTx: (session, title, locked, now) =>
+        this.sessionTitle.recordTitleUpdateEventInTx(session, title, {
+          source: "initial",
+          locked,
+          now,
+        }),
       recordManualTitleUpdateInTx: (session, nextTitle, now) =>
         this.sessionTitle.recordTitleUpdateEventInTx(session, nextTitle, {
           source: "manual",
@@ -1048,6 +1054,7 @@ export class CoreOrchestrator {
     parentSessionId?: string;
     entityKey?: string;
     title?: string;
+    titleLocked?: boolean;
     source?: string;
     projectId?: string;
     workstreamId?: string | null;

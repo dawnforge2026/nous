@@ -14,6 +14,7 @@ import {
 import {
   ApprovalResolutionSchema,
   BulkSessionsRequestSchema,
+  CreateSessionRequestSchema,
   detectBlockedNativeSlashPrompt,
   EffortLevelSchema,
   EnqueueTurnRequestSchema,
@@ -24,7 +25,6 @@ import {
   ResumeSessionQueueRequestSchema,
   RollbackSessionRequestSchema,
   SessionBroadcastRequestSchema,
-  SessionCompletionCallbackInputSchema,
   SessionSetConfigOptionRequestSchema,
   SessionSetModeRequestSchema,
   SessionSteerRequestSchema,
@@ -1236,15 +1236,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
 
   app.post("/api/v1/sessions", async (c) => {
     try {
-      const rawBody = (await c.req.json()) as Parameters<CoreOrchestrator["createSession"]>[0] & {
-        completionCallback?: unknown;
-      };
-      const { completionCallback: rawCompletionCallback, ...body } = rawBody ?? {};
-      const parsedCompletionCallback =
-        rawCompletionCallback !== undefined
-          ? SessionCompletionCallbackInputSchema.parse(rawCompletionCallback)
-          : undefined;
-      if (typeof body?.workstreamId === "string" && body.workstreamId.trim()) {
+      const rawBody = await c.req.json();
+      const parsedBody = CreateSessionRequestSchema.parse(rawBody ?? {});
+      const { completionCallback: parsedCompletionCallback, ...body } = parsedBody;
+      if (typeof body.workstreamId === "string" && body.workstreamId.trim()) {
         const ws = ctx.orchestrator.getWorkstream(body.workstreamId.trim());
         if (ws && ws.status === "archived") {
           return c.json(
@@ -1253,17 +1248,16 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           );
         }
       }
-      const targetBot =
-        typeof body?.botId === "string" && body.botId.trim()
-          ? ctx.orchestrator.getBotByNameOrId(body.botId.trim())
-          : null;
+      const targetBot = body.botId.trim()
+        ? ctx.orchestrator.getBotByNameOrId(body.botId.trim())
+        : null;
       const targetNodeId =
-        (typeof body?.nodeId === "string" && body.nodeId.trim()) || targetBot?.defaultNodeId;
+        (typeof body.nodeId === "string" && body.nodeId.trim()) || targetBot?.defaultNodeId;
       const targetProvider =
-        (typeof body?.provider === "string" && body.provider.trim()) || targetBot?.defaultProvider;
+        (typeof body.provider === "string" && body.provider.trim()) || targetBot?.defaultProvider;
       const targetModel =
-        (typeof body?.model === "string" && body.model.trim()) || targetBot?.defaultModel;
-      const rawRequestedEffort = body?.effort ?? targetBot?.defaultEffort;
+        (typeof body.model === "string" && body.model.trim()) || targetBot?.defaultModel;
+      const rawRequestedEffort = body.effort ?? targetBot?.defaultEffort;
       const parsedRequestedEffort =
         rawRequestedEffort !== undefined ? EffortLevelSchema.safeParse(rawRequestedEffort) : null;
       const clampedEffort =
@@ -1274,7 +1268,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
               model: targetModel,
               effort: parsedRequestedEffort.data,
             })
-          : body?.effort;
+          : body.effort;
 
       const session = ctx.orchestrator.createSession({
         ...body,
@@ -1754,6 +1748,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         systemPrompt: body.systemPrompt,
         ...(typeof body.systemContextUpdate === "string" && body.systemContextUpdate.trim()
           ? { systemContextUpdate: body.systemContextUpdate }
+          : {}),
+        ...(typeof body.ephemeralContext === "string" && body.ephemeralContext.trim()
+          ? { ephemeralContext: body.ephemeralContext.trim() }
+          : {}),
+        ...(typeof body.displayPreview === "string" && body.displayPreview.trim()
+          ? { displayPreview: body.displayPreview.trim() }
           : {}),
         ...(body.allowNewRootOnBudgetExceeded === true
           ? { allowNewRootOnBudgetExceeded: true }

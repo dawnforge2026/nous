@@ -45,10 +45,59 @@ export function normalizeComparableWorkspacePath(
     : normalized;
 }
 
+const PARENTHETICAL_EXEC_NOTE_START_RE =
+  /[（(]\s*(?:执行说明|Execution\s+(?:note|instructions?))\s*[:：]/gi;
+
 /**
- * Strips protocol/bridge wrappers, `<card ...>` tags, HTML comments (`<!-- ... -->`), routing tags
- * (`[TIER:*]`, `[turn:...]`, `[CHILD_REPORT ...]`), execution notes, and markdown syntax to produce
- * a clean human-readable preview.
+ * Strips parenthetical execution note blocks (`（执行说明：...）`, `(Execution note: ...)`)
+ * using balanced parenthesis scanning so nested ASCII/fullwidth parentheses inside the note
+ * never truncate early and leak trailing boilerplate into session previews.
+ * Unclosed trailing execution notes are stripped to end-of-string.
+ */
+function stripBalancedParentheticalExecutionNotes(input: string): string {
+  let out = "";
+  let cursor = 0;
+  PARENTHETICAL_EXEC_NOTE_START_RE.lastIndex = 0;
+
+  while (cursor < input.length) {
+    PARENTHETICAL_EXEC_NOTE_START_RE.lastIndex = cursor;
+    const match = PARENTHETICAL_EXEC_NOTE_START_RE.exec(input);
+    if (!match) {
+      out += input.slice(cursor);
+      break;
+    }
+
+    const start = match.index;
+    out += input.slice(cursor, start);
+
+    // Scan forward from the opening '(' / '（' with balanced parenthesis depth tracking.
+    let depth = 0;
+    let end = input.length;
+    for (let i = start; i < input.length; i += 1) {
+      const ch = input[i];
+      if (ch === "(" || ch === "（") {
+        depth += 1;
+      } else if (ch === ")" || ch === "）") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+
+    out += " ";
+    cursor = end;
+  }
+
+  return out;
+}
+
+/**
+ * Strips protocol/bridge wrappers, `<card ...>` / `<forwarded_messages>` / `<p>` / `<br>` tags,
+ * HTML comments (`<!-- ... -->`), routing tags (`[TIER:*]`, `[turn:...]`, `[CHILD_REPORT ...]`),
+ * bracketed quote headers, execution notes (including nested parentheses), and markdown syntax to
+ * produce a clean human-readable preview.
  * Strictly platform-agnostic (zero IM-channel or OS conditionals).
  */
 export function cleanSessionPreviewText(raw: string): string {
@@ -59,14 +108,17 @@ export function cleanSessionPreviewText(raw: string): string {
   s = s.replace(/```\s*(?:nous-visual|html-visual)[\s\S]*$/gi, "[可视化卡片]");
   // Remove HTML comment payloads (e.g. <!-- OUTBOUND_DRAFT {...} -->)
   s = s.replace(/<!--[\s\S]*?-->/g, " ");
-  // Remove machine card wrapper tags (`<card title="...">` / `</card>`)
-  s = s.replace(/<\/?card\b[^>]*>/gi, " ");
-  // Remove trailing or inline execution instruction parenthetical blocks
-  s = s.replace(/[（(]\s*执行说明\s*[:：][\s\S]*?[）)]/g, " ");
-  s = s.replace(/[（(]\s*执行说明\s*[:：][\s\S]*$/g, " ");
-  s = s.replace(/\(\s*Execution\s+(?:note|instructions?)\s*[:：][\s\S]*?\)/gi, " ");
-  s = s.replace(/(?:^|\n)\s*执行说明\s*[:：][\s\S]*$/g, "");
-  // Strip repeated leading routing / tier / turn / child-report / bridge header tags
+  // Remove common raw XML/HTML wrapper tags while preserving generic type parameters like Array<T>
+  s = s.replace(/<\/?card(?:\s+[^>]*)?>/gi, " ");
+  s = s.replace(/<\/?forwarded_messages?(?:\s+[^>]*)?>/gi, "\n");
+  s = s.replace(/<\/?(?:quote|quoted_message|reply_to)(?:\s+[^>]*)?>/gi, "\n");
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<\/p(?:\s+[^>]*)?>/gi, "\n");
+  s = s.replace(/(?<![A-Za-z0-9_$])<p(?:\s+[^>]*)?>/gi, "\n");
+  // Remove trailing or inline execution instruction parenthetical blocks (balanced nested parens)
+  s = stripBalancedParentheticalExecutionNotes(s);
+  s = s.replace(/(?:^|\n)\s*(?:执行说明|Execution\s+(?:note|instructions?))\s*[:：][\s\S]*$/gi, "");
+  // Strip repeated leading routing / tier / turn / child-report / quote / bridge header tags
   let prev = "";
   while (prev !== s) {
     prev = s;
@@ -77,6 +129,12 @@ export function cleanSessionPreviewText(raw: string): string {
     s = s.replace(/^\s*\[DECISION_ANSWERED[^\]]*\]\s*/i, "");
     s = s.replace(/^\s*【来自[^】]*】\s*[:：]?\s*/u, "");
     s = s.replace(/^\s*\[From\s+[^\]]+\]\s*[:：]?\s*/i, "");
+    s = s.replace(
+      /^\s*\[(?:Quote|Quoted|Reply(?:\s+to)?|Replying\s+to|Forwarded(?:\s+from)?)\b[^\]]*\]\s*[:：]?\s*/i,
+      "",
+    );
+    s = s.replace(/^\s*【(?:引用|回复|转发)[^】]*】\s*[:：]?\s*/u, "");
+    s = s.replace(/^\s*\[(?:引用|回复|转发)[^\]]*\]\s*[:：]?\s*/u, "");
   }
   // Also strip inline machine markers (`[TIER:*]`, `[turn:*]`) that appeared mid-prefix after tags
   s = s.replace(/\[(?:TIER|turn):[^\]]*\]/gi, " ");

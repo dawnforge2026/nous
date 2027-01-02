@@ -3108,6 +3108,9 @@ export class NodeAgent {
                 {
                   type: "done",
                   finalText: turnResult?.finalText ?? "",
+                  ...(turnResult?.narrationSegments && turnResult.narrationSegments.length > 0
+                    ? { narrationSegments: turnResult.narrationSegments }
+                    : {}),
                   ...(turnResult?.sessionId ? { nativeSessionRef: turnResult.sessionId } : {}),
                 },
                 parsed.nativeSessionRef,

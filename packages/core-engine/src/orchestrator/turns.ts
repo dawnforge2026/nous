@@ -572,7 +572,11 @@ export class TurnService {
             ? deriveSidechatTitle(params.userPrompt)
             : deriveAutoSessionTitle(params.userPrompt)
           : null;
-      const turnPreview = formatSessionPreviewText(params.userPrompt, 120);
+      const cleanDisplayPreview =
+        typeof params.displayPreview === "string" && params.displayPreview.trim().length > 0
+          ? params.displayPreview.trim()
+          : undefined;
+      const turnPreview = formatSessionPreviewText(cleanDisplayPreview ?? params.userPrompt, 120);
 
       // Update session projection (auto-fill readable title & inline previews on first/latest human turn;
       // never clobber an active awaiting_approval/checkpointing status when queueing a follow-up turn)
@@ -700,6 +704,10 @@ export class TurnService {
         typeof params.systemContextUpdate === "string" && params.systemContextUpdate.trim().length > 0
           ? params.systemContextUpdate
           : undefined;
+      const cleanEphemeralContext =
+        typeof params.ephemeralContext === "string" && params.ephemeralContext.trim().length > 0
+          ? params.ephemeralContext.trim()
+          : undefined;
       this.ctx.coreDb.db
         .prepare(
           `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
@@ -724,6 +732,7 @@ export class TurnService {
             worktreeId: activeSess.worktreeId ?? undefined,
             systemPrompt: params.systemPrompt,
             ...(cleanContextUpdate ? { systemContextUpdate: cleanContextUpdate } : {}),
+            ...(cleanEphemeralContext ? { ephemeralContext: cleanEphemeralContext } : {}),
             userPrompt: dispatchedUserPrompt,
             artifacts: params.artifacts ?? [],
             permissionLevel: effectivePermission,
