@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   AGENT_ANOMALY_KINDS,
   AgentAnomalyStatusSchema,
@@ -121,48 +121,78 @@ function safeParseObject(raw: string): Record<string, unknown> {
   return {};
 }
 
-function extractToolTargetSignature(rawName: string, input: unknown): string {
-  const pickKeys = [
-    "path",
-    "filePath",
-    "file_path",
-    "target",
-    "command",
-    "cmd",
-    "url",
-    "query",
-    "pattern",
-    "selector",
-    "ref",
-    "name",
-    "worktreePath",
-    "repoPath",
-  ];
+const TOOL_TARGET_PICK_KEYS = [
+  "path",
+  "filepath",
+  "target",
+  "command",
+  "commandline",
+  "cmd",
+  "url",
+  "query",
+  "pattern",
+  "selector",
+  "ref",
+  "name",
+  "worktreepath",
+  "repopath",
+] as const;
+
+const TOOL_TARGET_SIG_MAX_LEN = 96;
+const TOOL_TARGET_SIG_PREFIX_LEN = 44;
+const TOOL_TARGET_SIG_SUFFIX_LEN = 42;
+
+function normalizeToolTargetKey(key: string): string {
+  return key.trim().toLowerCase().replace(/[_-]/g, "");
+}
+
+function formatToolTargetSignature(raw: string): string {
+  const normalized = raw.trim().replace(/\s+/g, " ").toLowerCase();
+  if (normalized.length <= TOOL_TARGET_SIG_MAX_LEN) {
+    return normalized;
+  }
+  const digest = createHash("sha256").update(normalized).digest("hex").slice(0, 8);
+  const prefix = normalized.slice(0, TOOL_TARGET_SIG_PREFIX_LEN);
+  const tail = normalized.slice(-TOOL_TARGET_SIG_SUFFIX_LEN);
+  return `${prefix}…${tail}#${digest}`;
+}
+
+export function extractToolTargetSignature(rawName: string, input: unknown): string {
   if (input && typeof input === "object" && !Array.isArray(input)) {
     const rec = input as Record<string, unknown>;
-    for (const key of pickKeys) {
-      const val = rec[key];
-      if (typeof val === "string" && val.trim().length > 0) {
-        return val.trim().replace(/\s+/g, " ").slice(0, 96).toLowerCase();
+    const nonEmptyByNormKey = new Map<string, string>();
+    for (const [k, v] of Object.entries(rec)) {
+      if (typeof v === "string" && v.trim().length > 0) {
+        const nk = normalizeToolTargetKey(k);
+        if (!nonEmptyByNormKey.has(nk)) {
+          nonEmptyByNormKey.set(nk, v);
+        }
+      }
+    }
+    for (const pick of TOOL_TARGET_PICK_KEYS) {
+      const val = nonEmptyByNormKey.get(pick);
+      if (val !== undefined) {
+        return formatToolTargetSignature(val);
       }
     }
     const keys = Object.keys(rec).sort();
     if (keys.length > 0) {
       try {
-        return JSON.stringify(
+        const serialized = JSON.stringify(
           Object.fromEntries(keys.slice(0, 4).map((k) => [k, rec[k]])),
-        )
-          .slice(0, 96)
-          .toLowerCase();
+        );
+        if (typeof serialized === "string" && serialized.trim().length > 0) {
+          return formatToolTargetSignature(serialized);
+        }
       } catch {
         // fallback below
       }
     }
   }
   if (typeof input === "string" && input.trim().length > 0) {
-    return input.trim().replace(/\s+/g, " ").slice(0, 96).toLowerCase();
+    return formatToolTargetSignature(input);
   }
-  return rawName.trim().replace(/\s+/g, " ").slice(0, 96).toLowerCase();
+  return formatToolTargetSignature(rawName);
 }
 
 function maxSlidingWindowCount(timestampsAsc: number[], windowMs: number): {
