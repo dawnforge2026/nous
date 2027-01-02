@@ -141,11 +141,26 @@ export interface VerifiedReleaseBundle {
 export interface LifecycleHealthCheckResult {
   healthy: boolean;
   version?: string;
+  pid?: number;
+  uptimeMs?: number;
   nodesOnline?: number;
   nodesTotal?: number;
   onlineNodeIds?: string[];
   error?: string;
 }
+
+export interface LinuxSystemdUnitInspection {
+  unit: string;
+  loadState: string;
+  activeState: string;
+  subState: string;
+  unitFileState: string;
+  execStart: string;
+}
+
+export type LinuxSystemdUnitInspector = (
+  unit: string,
+) => Promise<LinuxSystemdUnitInspection | null>;
 
 export interface ExecuteLifecycleOperationOptions {
   operationId?: string;
@@ -769,45 +784,198 @@ export function buildServiceControlPlan(opts: {
   return commands;
 }
 
-async function detectActiveServiceNames(
+const ACTIVE_LINUX_SYSTEMD_STATES = new Set(["active", "activating", "reloading"]);
+const MANAGED_LINUX_UNIT_FILE_STATES = new Set([
+  "enabled",
+  "enabled-runtime",
+  "static",
+  "linked",
+  "linked-runtime",
+]);
+
+/**
+ * Parses `systemctl --user show -p LoadState -p ActiveState -p SubState -p UnitFileState -p ExecStart <unit>`
+ * output into a structured inspection object.
+ */
+export function parseSystemdShowOutput(
+  unit: string,
+  stdout: string,
+): LinuxSystemdUnitInspection {
+  let loadState = "";
+  let activeState = "";
+  let subState = "";
+  let unitFileState = "";
+  const execStartLines: string[] = [];
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const idx = rawLine.indexOf("=");
+    if (idx <= 0) continue;
+    const key = rawLine.slice(0, idx).trim();
+    const val = rawLine.slice(idx + 1).trim();
+    switch (key) {
+      case "LoadState":
+        loadState = val;
+        break;
+      case "ActiveState":
+        activeState = val;
+        break;
+      case "SubState":
+        subState = val;
+        break;
+      case "UnitFileState":
+        unitFileState = val;
+        break;
+      case "ExecStart":
+        if (val) execStartLines.push(val);
+        break;
+    }
+  }
+
+  return {
+    unit,
+    loadState,
+    activeState,
+    subState,
+    unitFileState,
+    execStart: execStartLines.join("\n"),
+  };
+}
+
+export function isLinuxSystemdUnitActive(info: LinuxSystemdUnitInspection): boolean {
+  return info.loadState === "loaded" && ACTIVE_LINUX_SYSTEMD_STATES.has(info.activeState);
+}
+
+/**
+ * In systemd, any instantiated template unit (`nous-hub@<profile>.service`) reports
+ * `LoadState=loaded` as soon as the `@.service` template exists on disk, even when
+ * the instance is `disabled` and `inactive`/`failed`. Require either an active
+ * runtime state or an explicitly installed/enabled unit file state.
+ */
+export function isLinuxSystemdUnitManaged(info: LinuxSystemdUnitInspection): boolean {
+  if (info.loadState !== "loaded") return false;
+  return (
+    ACTIVE_LINUX_SYSTEMD_STATES.has(info.activeState) ||
+    MANAGED_LINUX_UNIT_FILE_STATES.has(info.unitFileState)
+  );
+}
+
+export function isLinuxAllInOneUnit(
+  info: LinuxSystemdUnitInspection,
+  profileName: string,
+): boolean {
+  if (info.unit === `nous-all-in-one@${profileName}.service`) {
+    return true;
+  }
+  return /\ball-in-one\b/.test(info.execStart);
+}
+
+export async function inspectLinuxSystemdUnit(
+  unit: string,
+): Promise<LinuxSystemdUnitInspection | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      "systemctl",
+      [
+        "--user",
+        "show",
+        "-p",
+        "LoadState",
+        "-p",
+        "ActiveState",
+        "-p",
+        "SubState",
+        "-p",
+        "UnitFileState",
+        "-p",
+        "ExecStart",
+        unit,
+      ],
+      { timeout: 5000, env: sanitizeSubprocessEnv(process.env) },
+    );
+    return parseSystemdShowOutput(unit, stdout);
+  } catch {
+    return null;
+  }
+}
+
+export async function detectActiveServiceNames(
   profile: NousProfileConfig,
   target: LifecycleTarget,
   platform: Platform,
+  opts: { inspectLinuxUnit?: LinuxSystemdUnitInspector } = {},
 ): Promise<string[] | undefined> {
   const profName = profile.profile;
   if (platform === "linux") {
-    const candidates =
-      target === "hub"
-        ? [profile.deployment.linuxUserUnit, `nous-all-in-one@${profName}.service`]
-        : target === "node"
-          ? [`nous-node@${profName}.service`, `nous-all-in-one@${profName}.service`]
-          : [
-              `nous-all-in-one@${profName}.service`,
-              profile.deployment.linuxUserUnit,
-              `nous-node@${profName}.service`,
-            ];
-    const loaded: string[] = [];
+    const inspectUnit = opts.inspectLinuxUnit ?? inspectLinuxSystemdUnit;
+    const allInOneUnit = `nous-all-in-one@${profName}.service`;
+    const profileUnit = `nous-${profName}.service`;
+    const configuredUnit = profile.deployment.linuxUserUnit;
+    const nodeUnit = `nous-node@${profName}.service`;
+
+    const candidates = Array.from(
+      new Set(
+        [allInOneUnit, profileUnit, configuredUnit, nodeUnit].filter(
+          (u): u is string => typeof u === "string" && u.trim().length > 0,
+        ),
+      ),
+    );
+
+    const managed: LinuxSystemdUnitInspection[] = [];
     for (const unit of candidates) {
-      try {
-        const { stdout } = await execFileAsync(
-          "systemctl",
-          ["--user", "show", "-p", "LoadState", "--value", unit],
-          { timeout: 5000, env: sanitizeSubprocessEnv(process.env) },
-        );
-        if (stdout.trim() === "loaded") {
-          loaded.push(unit);
-        }
-      } catch {
-        // unit not loaded
+      const info = await inspectUnit(unit);
+      if (info && isLinuxSystemdUnitManaged(info)) {
+        managed.push(info);
       }
     }
-    if (loaded.length > 0) {
-      if (target === "all" && loaded.includes(`nous-all-in-one@${profName}.service`)) {
-        return [`nous-all-in-one@${profName}.service`];
-      }
-      return loaded;
+    if (managed.length === 0) {
+      return undefined;
     }
-    return undefined;
+
+    const allInOneManaged = managed.filter((info) => isLinuxAllInOneUnit(info, profName));
+    const nonAllInOneManaged = managed.filter((info) => !isLinuxAllInOneUnit(info, profName));
+
+    // Prefer an active all-in-one unit unconditionally — it owns both Hub and Node.
+    const activeAllInOne = allInOneManaged.find(isLinuxSystemdUnitActive);
+    if (activeAllInOne) {
+      return [activeAllInOne.unit];
+    }
+
+    const hubCandidateSet = new Set([configuredUnit, profileUnit].filter(Boolean));
+    const hubManaged = nonAllInOneManaged.filter(
+      (info) => info.unit !== nodeUnit && hubCandidateSet.has(info.unit),
+    );
+    const nodeManaged = nonAllInOneManaged.filter((info) => info.unit === nodeUnit);
+
+    // Prefer currently active split units over an inactive enabled all-in-one unit;
+    // otherwise an enabled all-in-one unit owns all targets.
+    const hasActiveSplitForTarget =
+      target === "hub"
+        ? hubManaged.some(isLinuxSystemdUnitActive)
+        : target === "node"
+          ? nodeManaged.some(isLinuxSystemdUnitActive)
+          : hubManaged.some(isLinuxSystemdUnitActive) ||
+            nodeManaged.some(isLinuxSystemdUnitActive);
+
+    if (allInOneManaged.length > 0 && !hasActiveSplitForTarget) {
+      return [allInOneManaged[0]!.unit];
+    }
+
+    const selectedHub =
+      hubManaged.find(isLinuxSystemdUnitActive) ??
+      hubManaged.find((info) => info.unit === configuredUnit) ??
+      hubManaged[0];
+    const selectedNode =
+      nodeManaged.find(isLinuxSystemdUnitActive) ?? nodeManaged[0];
+
+    const selected: string[] = [];
+    if (target === "hub" || target === "all") {
+      if (selectedHub) selected.push(selectedHub.unit);
+    }
+    if (target === "node" || target === "all") {
+      if (selectedNode) selected.push(selectedNode.unit);
+    }
+
+    return selected.length > 0 ? Array.from(new Set(selected)) : undefined;
   }
 
   if (platform === "darwin") {
@@ -875,12 +1043,18 @@ async function detectActiveServiceNames(
 
 export function createNativeServiceController(
   profile: NousProfileConfig,
-  opts: { platform?: Platform; log?: (msg: string) => void } = {},
+  opts: {
+    platform?: Platform;
+    log?: (msg: string) => void;
+    inspectLinuxUnit?: LinuxSystemdUnitInspector;
+  } = {},
 ): LifecycleServiceController {
   const platform = opts.platform ?? currentPlatform();
 
   const runAction = async (target: LifecycleTarget, action: "restart" | "stop" | "start") => {
-    const activeNames = await detectActiveServiceNames(profile, target, platform);
+    const activeNames = await detectActiveServiceNames(profile, target, platform, {
+      inspectLinuxUnit: opts.inspectLinuxUnit,
+    });
     const plan = buildServiceControlPlan({
       profile,
       target,
@@ -1398,11 +1572,84 @@ async function prepareLocalSource(opts: {
   );
 }
 
+function parseHubHealthPayload(raw: unknown): LifecycleHealthCheckResult {
+  const parsed = HubHealthResponseSchema.safeParse(raw);
+  if (parsed.success) {
+    return {
+      healthy: true,
+      version: parsed.data.version,
+      pid: parsed.data.pid,
+      uptimeMs: parsed.data.uptimeMs,
+      nodesOnline: parsed.data.nodes.online,
+      nodesTotal: parsed.data.nodes.total,
+      onlineNodeIds: parsed.data.nodes.onlineIds,
+    };
+  }
+  // Fallback tolerance if custom mock health endpoint returned { ok: true, version?, pid?, uptimeMs? }
+  if (raw && typeof raw === "object" && (raw as { ok?: unknown }).ok === true) {
+    const obj = raw as { version?: unknown; pid?: unknown; uptimeMs?: unknown };
+    const version = typeof obj.version === "string" ? obj.version : undefined;
+    const pid =
+      typeof obj.pid === "number" && Number.isInteger(obj.pid) && obj.pid > 0
+        ? obj.pid
+        : undefined;
+    const uptimeMs =
+      typeof obj.uptimeMs === "number" && Number.isFinite(obj.uptimeMs) && obj.uptimeMs >= 0
+        ? obj.uptimeMs
+        : undefined;
+    return {
+      healthy: true,
+      ...(version !== undefined ? { version } : {}),
+      ...(pid !== undefined ? { pid } : {}),
+      ...(uptimeMs !== undefined ? { uptimeMs } : {}),
+    };
+  }
+  return {
+    healthy: false,
+    error: `Invalid /api/v1/health payload: ${JSON.stringify(raw).slice(0, 200)}`,
+  };
+}
+
+async function probeHubHealthOnce(opts: {
+  hubBaseUrl: string;
+  apiToken?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<LifecycleHealthCheckResult> {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const timeoutMs = Math.max(200, Math.min(2000, opts.timeoutMs ?? 1500));
+  const base = opts.hubBaseUrl.replace(/\/+$/, "");
+  const headers: Record<string, string> = {};
+  if (opts.apiToken?.trim()) {
+    headers.authorization = `Bearer ${opts.apiToken.trim()}`;
+  }
+
+  const controller = new AbortController();
+  const perReqTimer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await doFetch(`${base}/api/v1/health`, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { healthy: false, error: `HTTP ${res.status} from /api/v1/health` };
+    }
+    const raw = await res.json();
+    return parseHubHealthPayload(raw);
+  } catch (err) {
+    return { healthy: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(perReqTimer);
+  }
+}
+
 export async function pollHubHealth(opts: {
   hubBaseUrl: string;
   apiToken?: string;
   timeoutMs: number;
   pollIntervalMs?: number;
+  previousPid?: number;
   fetchImpl?: typeof fetch;
   onAttempt?: (attempt: number, error?: string) => void;
 }): Promise<LifecycleHealthCheckResult & { attempts: number }> {
@@ -1422,7 +1669,10 @@ export async function pollHubHealth(opts: {
     attempts += 1;
     try {
       const controller = new AbortController();
-      const perReqTimer = setTimeout(() => controller.abort(), Math.min(3000, Math.max(300, deadline - Date.now() + 200)));
+      const perReqTimer = setTimeout(
+        () => controller.abort(),
+        Math.min(3000, Math.max(300, deadline - Date.now() + 200)),
+      );
       try {
         const res = await doFetch(`${base}/api/v1/health`, {
           method: "GET",
@@ -1431,30 +1681,23 @@ export async function pollHubHealth(opts: {
         });
         if (res.ok) {
           const raw = await res.json();
-          const parsed = HubHealthResponseSchema.safeParse(raw);
-          if (parsed.success) {
-            return {
-              healthy: true,
-              version: parsed.data.version,
-              nodesOnline: parsed.data.nodes.online,
-              nodesTotal: parsed.data.nodes.total,
-              onlineNodeIds: parsed.data.nodes.onlineIds,
-              attempts,
-            };
+          const parsed = parseHubHealthPayload(raw);
+          if (parsed.healthy) {
+            if (
+              opts.previousPid !== undefined &&
+              parsed.pid !== undefined &&
+              parsed.pid === opts.previousPid
+            ) {
+              lastError = `Waiting for Hub restart (still serving previous pid ${opts.previousPid})`;
+            } else {
+              return {
+                ...parsed,
+                attempts,
+              };
+            }
+          } else {
+            lastError = parsed.error ?? "Invalid /api/v1/health payload";
           }
-          // Fallback tolerance if custom mock health endpoint returned { ok: true, version }
-          if (raw && typeof raw === "object" && (raw as { ok?: unknown }).ok === true) {
-            const ver =
-              typeof (raw as { version?: unknown }).version === "string"
-                ? (raw as { version: string }).version
-                : undefined;
-            return {
-              healthy: true,
-              version: ver,
-              attempts,
-            };
-          }
-          lastError = `Invalid /api/v1/health payload: ${JSON.stringify(raw).slice(0, 200)}`;
         } else {
           lastError = `HTTP ${res.status} from /api/v1/health`;
         }
@@ -1711,6 +1954,28 @@ export async function executeLifecycleOperation(
       log(`Runtime swap complete (${installedPaths.length} managed paths updated).`);
     }
 
+    // Capture pre-restart Hub PID (best-effort) so post-restart health verification
+    // ensures the Hub process actually restarted instead of passing against a stale PID.
+    let previousPid: number | undefined;
+    if (target === "hub" || target === "all") {
+      const preHealth = await probeHubHealthOnce({
+        hubBaseUrl,
+        apiToken: opts.apiToken,
+        timeoutMs: Math.min(2000, healthTimeoutSec * 1000),
+        fetchImpl: opts.fetchImpl,
+      });
+      if (preHealth.healthy && preHealth.pid !== undefined) {
+        previousPid = preHealth.pid;
+        log(
+          `Captured pre-restart Hub pid=${previousPid} (version=${preHealth.version ?? "unknown"}).`,
+        );
+      } else {
+        log(
+          `Pre-restart Hub health probe did not return a live PID (${preHealth.error ?? "no pid"}); continuing without PID-change gate.`,
+        );
+      }
+    }
+
     // Phase 4: Restart target service(s)
     statusPath = persistStatus({ phase: "restarting" });
     log(`Restarting service target=${target}...`);
@@ -1718,12 +1983,15 @@ export async function executeLifecycleOperation(
 
     // Phase 5: Anti-brick health watchdog polling /api/v1/health
     statusPath = persistStatus({ phase: "verifying" });
-    log(`Polling ${hubBaseUrl}/api/v1/health for up to ${healthTimeoutSec}s...`);
+    log(
+      `Polling ${hubBaseUrl}/api/v1/health for up to ${healthTimeoutSec}s${previousPid !== undefined ? ` (expecting pid != ${previousPid})` : ""}...`,
+    );
     const health = await pollHubHealth({
       hubBaseUrl,
       apiToken: opts.apiToken,
       timeoutMs: healthTimeoutSec * 1000,
       pollIntervalMs: opts.pollIntervalMs,
+      ...(previousPid !== undefined ? { previousPid } : {}),
       fetchImpl: opts.fetchImpl,
       onAttempt: (attempts, err) => {
         statusPath = persistStatus({
@@ -1749,7 +2017,9 @@ export async function executeLifecycleOperation(
         .filter(Boolean)
         .join("\n");
 
-      log(`Health check GREEN (version=${currentVersion}, attempts=${health.attempts}).`);
+      log(
+        `Health check GREEN (version=${currentVersion}${health.pid !== undefined ? `, pid=${health.pid}` : ""}, attempts=${health.attempts}).`,
+      );
       statusPath = persistStatus({
         phase: "succeeded",
         currentVersion,
