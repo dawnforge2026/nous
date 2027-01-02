@@ -63,6 +63,10 @@ export interface RecordedBrowserTrajectoryEntry {
   by?: "value" | "label";
   direction?: "up" | "down" | "left" | "right";
   amount?: number;
+  files?: string[];
+  savePath?: string;
+  materializeArtifact?: boolean;
+  maxBytes?: number;
   waitMode?: "selector" | "text" | "url" | "load";
   waitState?: "visible" | "hidden" | "attached" | "detached";
   loadState?: "domcontentloaded" | "load" | "networkidle";
@@ -83,6 +87,10 @@ export interface RecordTrajectoryInput {
   by?: "value" | "label";
   direction?: "up" | "down" | "left" | "right";
   amount?: number;
+  files?: readonly string[];
+  savePath?: string;
+  materializeArtifact?: boolean;
+  maxBytes?: number;
   waitMode?: "selector" | "text" | "url" | "load";
   waitState?: "visible" | "hidden" | "attached" | "detached";
   loadState?: "domcontentloaded" | "load" | "networkidle";
@@ -144,6 +152,12 @@ export class LeaseTrajectoryBuffer {
       ...(input.by ? { by: input.by } : {}),
       ...(input.direction ? { direction: input.direction } : {}),
       ...(input.amount !== undefined ? { amount: input.amount } : {}),
+      ...(input.files && input.files.length > 0 ? { files: [...input.files] } : {}),
+      ...(input.savePath ? { savePath: input.savePath } : {}),
+      ...(input.materializeArtifact !== undefined
+        ? { materializeArtifact: input.materializeArtifact }
+        : {}),
+      ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
       ...(input.waitMode ? { waitMode: input.waitMode } : {}),
       ...(input.waitState ? { waitState: input.waitState } : {}),
       ...(input.loadState ? { loadState: input.loadState } : {}),
@@ -163,6 +177,7 @@ export class LeaseTrajectoryBuffer {
     return this.entries.map((e) => ({
       ...e,
       ...(e.locators ? { locators: [...e.locators] } : {}),
+      ...(e.files ? { files: [...e.files] } : {}),
       ...(e.extract ? { extract: { ...e.extract, fields: [...e.extract.fields] } } : {}),
     }));
   }
@@ -253,6 +268,7 @@ export function compileTrajectoryToBrowserFlow(
     let extractCounter = 0;
     let textCounter = 0;
     let urlCounter = 0;
+    let downloadCounter = 0;
 
     for (const entry of entries) {
       if (steps.length >= maxSteps) break;
@@ -451,6 +467,63 @@ export function compileTrajectoryToBrowserFlow(
             op: "dialog",
             dialogAction: entry.dialogAction ?? "status",
             ...(entry.value ? { value: opts.redactText(entry.value) } : {}),
+          });
+          break;
+        }
+        case "upload": {
+          if (locators.length === 0 || !entry.files || entry.files.length === 0) {
+            skippedUnstableSteps += 1;
+            continue;
+          }
+          const compiledFiles = entry.files.map((f, idx) => {
+            if (looksLikeSecretString(f)) {
+              const key = toSafeInputKey(`upload_file_${idx + 1}`, "upload_file", usedInputKeys);
+              inputs.push({
+                key,
+                label: `Upload File #${idx + 1}`,
+                type: "string",
+                required: true,
+                description: "Parameterized local file path for browser upload",
+              });
+              parameterizedInputs.push(key);
+              return `{{inputs.${key}}}`;
+            }
+            return f;
+          });
+          steps.push({
+            id: `step-${stepNum}`,
+            op: "upload",
+            locators,
+            files: compiledFiles,
+          });
+          break;
+        }
+        case "download": {
+          downloadCounter += 1;
+          let compiledSavePath = entry.savePath;
+          if (compiledSavePath && looksLikeSecretString(compiledSavePath)) {
+            const key = toSafeInputKey(`download_path_${downloadCounter}`, "download_path", usedInputKeys);
+            inputs.push({
+              key,
+              label: `Download Save Path #${downloadCounter}`,
+              type: "string",
+              required: true,
+              description: "Parameterized local save path for browser download",
+            });
+            parameterizedInputs.push(key);
+            compiledSavePath = `{{inputs.${key}}}`;
+          }
+          steps.push({
+            id: `step-${stepNum}`,
+            op: "download",
+            ...(locators.length > 0 ? { locators } : {}),
+            ...(compiledSavePath ? { savePath: compiledSavePath } : {}),
+            ...(entry.materializeArtifact !== undefined
+              ? { materializeArtifact: entry.materializeArtifact }
+              : {}),
+            ...(entry.maxBytes !== undefined ? { maxBytes: entry.maxBytes } : {}),
+            ...(entry.timeoutMs !== undefined ? { timeoutMs: entry.timeoutMs } : {}),
+            saveAs: `download_${downloadCounter}`,
           });
           break;
         }

@@ -287,7 +287,7 @@ export class BrowserLeaseRegistry {
 
 export function classifyBrowserRpcError(
   err: unknown,
-): { status: 400 | 403 | 404 | 409 | 422 | 502 | 503 | 504; body: { error: string; message: string } } | null {
+): { status: 400 | 403 | 404 | 409 | 413 | 422 | 502 | 503 | 504; body: { error: string; message: string } } | null {
   if (err instanceof NodeNotConnectedError) {
     return { status: 503, body: { error: "NODE_OFFLINE", message: redactSecrets(err.message) } };
   }
@@ -353,6 +353,24 @@ export function classifyBrowserRpcError(
     }
     if (/\bUPLOAD_FILE_TOO_LARGE\b/.test(msg)) {
       return { status: 400, body: { error: "UPLOAD_FILE_TOO_LARGE", message: safeMsg } };
+    }
+    if (/\bDOWNLOAD_SENSITIVE_PATH\b/.test(msg)) {
+      return { status: 403, body: { error: "DOWNLOAD_SENSITIVE_PATH", message: safeMsg } };
+    }
+    if (/\bDOWNLOAD_INVALID_SAVE_PATH\b/.test(msg)) {
+      return { status: 400, body: { error: "DOWNLOAD_INVALID_SAVE_PATH", message: safeMsg } };
+    }
+    if (/\bDOWNLOAD_FILE_TOO_LARGE\b/.test(msg)) {
+      return { status: 413, body: { error: "DOWNLOAD_FILE_TOO_LARGE", message: safeMsg } };
+    }
+    if (/\bDOWNLOAD_CANCELED\b/.test(msg)) {
+      return { status: 400, body: { error: "DOWNLOAD_CANCELED", message: safeMsg } };
+    }
+    if (/\bDOWNLOAD_TRANSFER_NOT_FOUND\b/.test(msg)) {
+      return { status: 404, body: { error: "DOWNLOAD_TRANSFER_NOT_FOUND", message: safeMsg } };
+    }
+    if (/\bDOWNLOAD_TIMEOUT\b/.test(msg)) {
+      return { status: 504, body: { error: "DOWNLOAD_TIMEOUT", message: safeMsg } };
     }
     if (/\bSENSITIVE_FILE_BLOCKED\b/.test(msg)) {
       return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: safeMsg } };

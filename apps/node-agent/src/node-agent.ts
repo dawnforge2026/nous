@@ -80,6 +80,8 @@ import {
   type CanonicalTurnEvent,
   BrowserActionParamsSchema,
   BrowserCloseTabParamsSchema,
+  BrowserDownloadCleanupParamsSchema,
+  BrowserDownloadReadChunkParamsSchema,
   BrowserEscalateModeParamsSchema,
   BrowserFlowCompileParamsSchema,
   BrowserFlowRunParamsSchema,
@@ -204,7 +206,10 @@ import {
 } from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots, resolveAuthorizedSymlinkRoots } from "./allowed-roots.js";
-import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
+import {
+  validateBrowserDownloadSavePath,
+  validateBrowserUploadFiles,
+} from "./browser-upload-guard.js";
 import { openFileExternally, readFileChunk, readFilePreview } from "./file-preview.js";
 import { executeLocalHttpProxy } from "./http-proxy.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
@@ -897,6 +902,20 @@ export class NodeAgent {
       });
     }
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
+    this.browser.setSecurityGuards({
+      validateUploadFiles: (files) =>
+        validateBrowserUploadFiles(files, {
+          allowedRoots: this.allowedRoots,
+          browserProfilesDir: this.browserProfilesDir,
+          profileRootDir: this.profileRootDir,
+        }),
+      validateDownloadSavePath: (savePath) =>
+        validateBrowserDownloadSavePath(savePath, {
+          allowedRoots: this.allowedRoots,
+          browserProfilesDir: this.browserProfilesDir,
+          profileRootDir: this.profileRootDir,
+        }),
+    });
     this.desktopCua =
       opts.desktopCuaBridge ??
       new DesktopCuaBridge({
@@ -2019,6 +2038,10 @@ export class NodeAgent {
       if (method === "node.challenge") {
         const nonce = (msg.params as { nonce?: string } | undefined)?.nonce;
         if (!nonce) return;
+        // Phase 1 (awaiting node.challenge) succeeded; pause registerTimer during local capability
+        // probing so slow host probes (e.g. mobile/browser drivers) do not self-terminate a healthy
+        // handshake, then re-arm registerTimer when `node.register` is sent.
+        this.clearRegisterTimer();
         void this.handleNodeChallenge(ws, nonce).catch(() => {
           if (this.ws === ws) {
             ws.terminate();
@@ -2194,6 +2217,13 @@ export class NodeAgent {
             : {}),
       },
     });
+    // Phase 2: enforce handshakeTimeoutMs while waiting for Hub's `register-handshake` ACK.
+    this.clearRegisterTimer();
+    this.registerTimer = setTimeout(() => {
+      if (this.ws === ws && !this.registered) {
+        ws.terminate();
+      }
+    }, this.handshakeTimeoutMs);
   }
 
   private scheduleReconnect(): void {
@@ -4317,11 +4347,42 @@ export class NodeAgent {
                       profileRootDir: this.profileRootDir,
                     }),
                   }
-                : parsed;
+                : parsed.action === "download" && parsed.savePath !== undefined
+                  ? {
+                      ...parsed,
+                      savePath: validateBrowserDownloadSavePath(parsed.savePath, {
+                        allowedRoots: this.allowedRoots,
+                        browserProfilesDir: this.browserProfilesDir,
+                        profileRootDir: this.profileRootDir,
+                      }),
+                    }
+                  : parsed;
             const result = await this.browser.executeAction(effectiveParams);
             replyOk(result);
           } catch (err) {
             replyErr(sanitizeBrowserRpcError(err, sensitiveText));
+          }
+          return;
+        }
+
+        case "browser.download_read_chunk": {
+          const parsed = BrowserDownloadReadChunkParamsSchema.parse(params);
+          try {
+            const result = this.browser.readDownloadTransferChunk(parsed);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
+        case "browser.download_cleanup": {
+          const parsed = BrowserDownloadCleanupParamsSchema.parse(params);
+          try {
+            const result = this.browser.cleanupDownloadTransfer(parsed.transferId);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
           }
           return;
         }

@@ -1,5 +1,12 @@
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import type { BrowserInputMode } from "@nous/protocol";
 import WebSocket from "ws";
+import {
+  isTemporaryDownloadFilename,
+  removePathBestEffort,
+  sanitizeBrowserDownloadFilename,
+} from "./browser-download.js";
 
 const DEFAULT_CDP_CONNECT_TIMEOUT_MS = 5_000;
 const DEFAULT_CDP_COMMAND_TIMEOUT_MS = 15_000;
@@ -69,6 +76,45 @@ interface PendingCdpRequest {
   timer: ReturnType<typeof setTimeout>;
   cleanupAbort?: () => void;
 }
+
+export interface CdpTrackedDownload {
+  guid: string;
+  url?: string;
+  suggestedFilename?: string;
+  totalBytes?: number;
+  receivedBytes?: number;
+  state: "inProgress" | "completed" | "canceled";
+  filePath?: string;
+  updatedAt: number;
+  consumed?: boolean;
+}
+
+export interface CdpCaptureDownloadOptions {
+  downloadPath: string;
+  sessionId?: string;
+  maxBytes: number;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  /** Optional trigger callback (e.g. clicking a download link/button) invoked AFTER arming CDP capture. */
+  trigger?: () => Promise<void>;
+  /** Optional domain/scheme validator invoked on `downloadWillBegin` for http(s) download URLs. */
+  checkDownloadUrl?: (url: string) => void;
+}
+
+export interface CdpCaptureDownloadResult {
+  guid?: string;
+  url?: string;
+  suggestedFilename: string;
+  filePath: string;
+  byteSize: number;
+  usedFilesystemFallback: boolean;
+}
+
+export type CdpRawEventListener = (
+  method: string,
+  params: Record<string, unknown>,
+  sessionId?: string,
+) => void;
 
 interface SessionEventWaiter {
   sessionId: string;
@@ -832,6 +878,8 @@ export class CdpBrowserConnection {
   private readonly refBackendNodes = new Map<string, Map<string, number>>();
   private readonly lastPointerPos = new Map<string, { x: number; y: number }>();
   private readonly eventWaiters = new Set<SessionEventWaiter>();
+  private readonly eventListeners = new Set<CdpRawEventListener>();
+  private readonly trackedDownloads = new Map<string, CdpTrackedDownload>();
 
   private constructor(
     public readonly cdpUrl: string,
@@ -1113,6 +1161,29 @@ export class CdpBrowserConnection {
     });
   }
 
+  public addEventListener(listener: CdpRawEventListener): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  public listTrackedDownloads(): CdpTrackedDownload[] {
+    return [...this.trackedDownloads.values()].map((d) => ({ ...d }));
+  }
+
+  public getTrackedDownload(guid: string): CdpTrackedDownload | undefined {
+    const found = this.trackedDownloads.get(guid);
+    return found ? { ...found } : undefined;
+  }
+
+  public markDownloadConsumed(guid: string): void {
+    const found = this.trackedDownloads.get(guid);
+    if (found) {
+      found.consumed = true;
+    }
+  }
+
   public waitForSessionEvent(
     sessionId: string,
     methods: readonly string[],
@@ -1254,6 +1325,71 @@ export class CdpBrowserConnection {
         if (!frame || frame.parentId === undefined) {
           this.refBackendNodes.delete(msg.sessionId);
         }
+      } else if (
+        msg.method === "Browser.downloadWillBegin" ||
+        msg.method === "Page.downloadWillBegin"
+      ) {
+        const guid = typeof params.guid === "string" ? params.guid : "";
+        if (guid) {
+          const existing = this.trackedDownloads.get(guid);
+          this.trackedDownloads.set(guid, {
+            guid,
+            url: typeof params.url === "string" ? params.url : existing?.url,
+            suggestedFilename:
+              typeof params.suggestedFilename === "string"
+                ? params.suggestedFilename
+                : existing?.suggestedFilename,
+            totalBytes: existing?.totalBytes,
+            receivedBytes: existing?.receivedBytes,
+            state: existing?.state ?? "inProgress",
+            filePath: existing?.filePath,
+            updatedAt: Date.now(),
+            consumed: existing?.consumed ?? false,
+          });
+          if (this.trackedDownloads.size > 64) {
+            const oldestKey = this.trackedDownloads.keys().next().value;
+            if (oldestKey) this.trackedDownloads.delete(oldestKey);
+          }
+        }
+      } else if (
+        msg.method === "Browser.downloadProgress" ||
+        msg.method === "Page.downloadProgress"
+      ) {
+        const guid = typeof params.guid === "string" ? params.guid : "";
+        if (guid) {
+          const existing = this.trackedDownloads.get(guid);
+          const rawState = typeof params.state === "string" ? params.state : "inProgress";
+          const state: CdpTrackedDownload["state"] =
+            rawState === "completed" || rawState === "canceled" ? rawState : "inProgress";
+          this.trackedDownloads.set(guid, {
+            guid,
+            url: existing?.url,
+            suggestedFilename: existing?.suggestedFilename,
+            totalBytes:
+              typeof params.totalBytes === "number" ? params.totalBytes : existing?.totalBytes,
+            receivedBytes:
+              typeof params.receivedBytes === "number"
+                ? params.receivedBytes
+                : existing?.receivedBytes,
+            state,
+            filePath:
+              typeof params.filePath === "string" && params.filePath.trim().length > 0
+                ? params.filePath
+                : existing?.filePath,
+            updatedAt: Date.now(),
+            consumed: existing?.consumed ?? false,
+          });
+        }
+      }
+
+      if (this.eventListeners.size > 0) {
+        for (const listener of [...this.eventListeners]) {
+          try {
+            listener(msg.method, params, msg.sessionId);
+          } catch {
+            // Isolate listener errors from CDP message dispatch
+          }
+        }
       }
 
       if (msg.sessionId && this.eventWaiters.size > 0) {
@@ -1304,6 +1440,8 @@ export class CdpBrowserConnection {
     this.openDialogs.clear();
     this.refBackendNodes.clear();
     this.lastPointerPos.clear();
+    this.eventListeners.clear();
+    this.trackedDownloads.clear();
 
     for (const [id, pending] of [...this.pending.entries()]) {
       clearTimeout(pending.timer);
@@ -3337,5 +3475,487 @@ export class BrowserCdpHotChannelPool {
       compacted,
       attempts,
     };
+  }
+
+  /**
+   * Configures Chrome's download directory and event streaming on a browser CDP connection
+   * via `Browser.setDownloadBehavior` (falling back to `Page.setDownloadBehavior` on older
+   * attached targets).
+   */
+  public async setDownloadBehavior(
+    conn: CdpBrowserConnection,
+    opts: {
+      behavior: "allowAndName" | "allow" | "default" | "deny";
+      downloadPath?: string;
+      eventsEnabled?: boolean;
+      sessionId?: string;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
+  ): Promise<void> {
+    const cmdOpts: CdpCommandOptions = {
+      signal: opts.signal,
+      timeoutMs: Math.min(5_000, opts.timeoutMs ?? 5_000),
+    };
+    const browserParams: Record<string, unknown> = {
+      behavior: opts.behavior,
+      ...(opts.downloadPath ? { downloadPath: opts.downloadPath } : {}),
+      ...(opts.eventsEnabled !== undefined ? { eventsEnabled: opts.eventsEnabled } : {}),
+    };
+    try {
+      await conn.send("Browser.setDownloadBehavior", browserParams, cmdOpts);
+      return;
+    } catch (err) {
+      if (opts.signal?.aborted || err instanceof CdpFallbackError) {
+        throw err;
+      }
+      // Fallback for older Chromium targets that only implement Page.setDownloadBehavior
+      if (opts.sessionId) {
+        const pageBehavior = opts.behavior === "allowAndName" ? "allow" : opts.behavior;
+        await conn.send(
+          "Page.setDownloadBehavior",
+          {
+            behavior: pageBehavior,
+            ...(opts.downloadPath ? { downloadPath: opts.downloadPath } : {}),
+          },
+          { ...cmdOpts, sessionId: opts.sessionId },
+        );
+      }
+    }
+  }
+
+  /**
+   * Best-effort cancels an active Chrome download by `guid`.
+   */
+  public async cancelDownload(
+    conn: CdpBrowserConnection,
+    guid: string,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<void> {
+    if (!guid) return;
+    await conn
+      .send(
+        "Browser.cancelDownload",
+        { guid },
+        { signal: opts.signal, timeoutMs: Math.min(3_000, opts.timeoutMs ?? 3_000) },
+      )
+      .catch(() => undefined);
+  }
+
+  /**
+   * Captures a single browser download into an isolated `downloadPath` using CDP
+   * `Browser.setDownloadBehavior` (`allowAndName` + `eventsEnabled: true`),
+   * `Browser.downloadWillBegin` / `Browser.downloadProgress`, and a safe filesystem
+   * stabilization fallback when an attached target omits progress events.
+   */
+  public async captureDownload(
+    conn: CdpBrowserConnection,
+    opts: CdpCaptureDownloadOptions,
+  ): Promise<CdpCaptureDownloadResult> {
+    if (opts.signal?.aborted) {
+      throw makeAbortError(opts.signal.reason);
+    }
+
+    const downloadRoot = resolve(opts.downloadPath);
+    const isInsideDownloadRoot = (candidatePath: string): boolean => {
+      const resolvedCandidate = resolve(candidatePath);
+      const normRoot = process.platform === "win32" ? downloadRoot.toLowerCase() : downloadRoot;
+      const normCand =
+        process.platform === "win32" ? resolvedCandidate.toLowerCase() : resolvedCandidate;
+      return (
+        normCand.startsWith(normRoot + "/") ||
+        normCand.startsWith(normRoot + "\\")
+      );
+    };
+
+    const listDirFiles = (): Map<string, { fullPath: string; size: number; mtimeMs: number }> => {
+      const out = new Map<string, { fullPath: string; size: number; mtimeMs: number }>();
+      try {
+        for (const entry of readdirSync(downloadRoot, { withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          const fullPath = join(downloadRoot, entry.name);
+          try {
+            const st = statSync(fullPath);
+            if (!st.isFile()) continue;
+            out.set(entry.name, { fullPath, size: st.size, mtimeMs: st.mtimeMs });
+          } catch {
+            // File may be mid-rename by Chromium
+          }
+        }
+      } catch {
+        // Directory may not be readable yet
+      }
+      return out;
+    };
+
+    await this.setDownloadBehavior(conn, {
+      behavior: "allowAndName",
+      downloadPath: downloadRoot,
+      eventsEnabled: true,
+      sessionId: opts.sessionId,
+      signal: opts.signal,
+      timeoutMs: Math.min(5_000, opts.timeoutMs),
+    });
+
+    const hasTrigger = typeof opts.trigger === "function";
+    const preExistingFiles = hasTrigger ? new Set(listDirFiles().keys()) : new Set<string>();
+    const preExistingGuids = hasTrigger
+      ? new Set(conn.listTrackedDownloads().map((d) => d.guid))
+      : new Set<string>();
+
+    const resolveCompletedFilePath = (
+      tracked: CdpTrackedDownload | undefined,
+    ): { filePath: string; byteSize: number } | null => {
+      const candidates: string[] = [];
+      if (tracked?.filePath && isInsideDownloadRoot(tracked.filePath)) {
+        candidates.push(tracked.filePath);
+      }
+      if (tracked?.guid) {
+        candidates.push(join(downloadRoot, tracked.guid));
+      }
+      if (tracked?.suggestedFilename) {
+        const sanitized = sanitizeBrowserDownloadFilename(tracked.suggestedFilename, "");
+        if (sanitized) {
+          candidates.push(join(downloadRoot, sanitized));
+        }
+      }
+      for (const cand of candidates) {
+        try {
+          if (!existsSync(cand)) continue;
+          const st = statSync(cand);
+          if (st.isFile()) {
+            return { filePath: cand, byteSize: st.size };
+          }
+        } catch {
+          // ignore
+        }
+      }
+      // Fallback: pick newest completed non-temp file inside downloadRoot
+      const files = [...listDirFiles().entries()]
+        .filter(([name]) => !isTemporaryDownloadFilename(name) && !preExistingFiles.has(name))
+        .sort((a, b) => b[1].mtimeMs - a[1].mtimeMs);
+      if (files.length > 0) {
+        const newest = files[0]![1];
+        return { filePath: newest.fullPath, byteSize: newest.size };
+      }
+      return null;
+    };
+
+    // Fast-path when `target` is omitted: claim an already-completed unconsumed download on this lease
+    if (!hasTrigger) {
+      const unconsumed = conn
+        .listTrackedDownloads()
+        .filter((d) => !d.consumed && d.state !== "canceled")
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+
+      for (const tracked of unconsumed) {
+        if (tracked.state === "completed") {
+          const found = resolveCompletedFilePath(tracked);
+          if (found) {
+            if (tracked.url) {
+              opts.checkDownloadUrl?.(tracked.url);
+            }
+            if (found.byteSize > opts.maxBytes) {
+              removePathBestEffort(found.filePath);
+              conn.markDownloadConsumed(tracked.guid);
+              throw new Error(
+                `DOWNLOAD_FILE_TOO_LARGE: Downloaded file (${found.byteSize} bytes) exceeds maxBytes limit (${opts.maxBytes} bytes)`,
+              );
+            }
+            conn.markDownloadConsumed(tracked.guid);
+            return {
+              guid: tracked.guid,
+              url: tracked.url,
+              suggestedFilename: sanitizeBrowserDownloadFilename(
+                tracked.suggestedFilename || basename(found.filePath),
+                "download.bin",
+              ),
+              filePath: found.filePath,
+              byteSize: found.byteSize,
+              usedFilesystemFallback: false,
+            };
+          }
+        }
+      }
+    }
+
+    return new Promise<CdpCaptureDownloadResult>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let activeGuid: string | undefined;
+      let activeUrl: string | undefined;
+      let activeSuggestedFilename: string | undefined;
+      let lastProgressEventAt = 0;
+
+      // Track any already-in-progress download when target is omitted
+      if (!hasTrigger) {
+        const inProgress = conn
+          .listTrackedDownloads()
+          .filter((d) => !d.consumed && d.state === "inProgress")
+          .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+        if (inProgress) {
+          activeGuid = inProgress.guid;
+          activeUrl = inProgress.url;
+          activeSuggestedFilename = inProgress.suggestedFilename;
+          lastProgressEventAt = inProgress.updatedAt;
+        }
+      }
+
+      const stableTracker = new Map<string, { size: number; mtimeMs: number; stablePolls: number }>();
+
+      const cleanupAll = () => {
+        removeEventListener();
+        clearTimeout(timeoutTimer);
+        clearInterval(pollTimer);
+        opts.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const finishOk = (result: CdpCaptureDownloadResult) => {
+        if (settled) return;
+        settled = true;
+        cleanupAll();
+        if (result.guid) {
+          conn.markDownloadConsumed(result.guid);
+        }
+        resolvePromise(result);
+      };
+
+      const finishErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupAll();
+        rejectPromise(err);
+      };
+
+      const rejectOversized = (byteSize: number, guid?: string, filePath?: string) => {
+        if (guid) {
+          conn.markDownloadConsumed(guid);
+          void this.cancelDownload(conn, guid);
+          removePathBestEffort(join(downloadRoot, guid));
+        }
+        if (filePath && isInsideDownloadRoot(filePath)) {
+          removePathBestEffort(filePath);
+        }
+        finishErr(
+          new Error(
+            `DOWNLOAD_FILE_TOO_LARGE: Downloaded file (${byteSize} bytes) exceeds maxBytes limit (${opts.maxBytes} bytes)`,
+          ),
+        );
+      };
+
+      const onAbort = () => {
+        if (activeGuid) {
+          void this.cancelDownload(conn, activeGuid);
+        }
+        finishErr(makeAbortError(opts.signal?.reason));
+      };
+
+      const removeEventListener = conn.addEventListener((method, params) => {
+        if (settled) return;
+
+        if (method === "Browser.downloadWillBegin" || method === "Page.downloadWillBegin") {
+          const guid = typeof params.guid === "string" ? params.guid : "";
+          if (!guid) return;
+          if (hasTrigger && preExistingGuids.has(guid)) return;
+          if (activeGuid && activeGuid !== guid) return;
+
+          const url = typeof params.url === "string" ? params.url : undefined;
+          const suggested =
+            typeof params.suggestedFilename === "string" ? params.suggestedFilename : undefined;
+
+          if (url && opts.checkDownloadUrl) {
+            try {
+              opts.checkDownloadUrl(url);
+            } catch (err) {
+              conn.markDownloadConsumed(guid);
+              void this.cancelDownload(conn, guid);
+              finishErr(err instanceof Error ? err : new Error(String(err)));
+              return;
+            }
+          }
+
+          activeGuid = guid;
+          activeUrl = url;
+          activeSuggestedFilename = suggested;
+          lastProgressEventAt = Date.now();
+          return;
+        }
+
+        if (method === "Browser.downloadProgress" || method === "Page.downloadProgress") {
+          const guid = typeof params.guid === "string" ? params.guid : "";
+          if (!guid) return;
+          if (hasTrigger && preExistingGuids.has(guid)) return;
+          if (activeGuid && activeGuid !== guid) return;
+          if (!activeGuid) {
+            activeGuid = guid;
+          }
+
+          lastProgressEventAt = Date.now();
+          const totalBytes = typeof params.totalBytes === "number" ? params.totalBytes : 0;
+          const receivedBytes = typeof params.receivedBytes === "number" ? params.receivedBytes : 0;
+          const state = typeof params.state === "string" ? params.state : "inProgress";
+          const filePath =
+            typeof params.filePath === "string" && params.filePath.trim().length > 0
+              ? params.filePath
+              : undefined;
+
+          if (totalBytes > opts.maxBytes || receivedBytes > opts.maxBytes) {
+            rejectOversized(Math.max(totalBytes, receivedBytes), guid, filePath);
+            return;
+          }
+
+          if (state === "canceled") {
+            conn.markDownloadConsumed(guid);
+            if (filePath && isInsideDownloadRoot(filePath)) {
+              removePathBestEffort(filePath);
+            }
+            removePathBestEffort(join(downloadRoot, guid));
+            finishErr(new Error("DOWNLOAD_CANCELED: Browser download was canceled"));
+            return;
+          }
+
+          if (state === "completed") {
+            const tracked: CdpTrackedDownload = {
+              guid,
+              url: activeUrl ?? conn.getTrackedDownload(guid)?.url,
+              suggestedFilename:
+                activeSuggestedFilename ?? conn.getTrackedDownload(guid)?.suggestedFilename,
+              state: "completed",
+              filePath,
+              updatedAt: Date.now(),
+            };
+            const found = resolveCompletedFilePath(tracked);
+            if (!found) {
+              // Brief race: Chrome may still be flushing rename; let pollTimer pick it up
+              return;
+            }
+            if (found.byteSize > opts.maxBytes) {
+              rejectOversized(found.byteSize, guid, found.filePath);
+              return;
+            }
+            finishOk({
+              guid,
+              url: tracked.url,
+              suggestedFilename: sanitizeBrowserDownloadFilename(
+                tracked.suggestedFilename || basename(found.filePath),
+                "download.bin",
+              ),
+              filePath: found.filePath,
+              byteSize: found.byteSize,
+              usedFilesystemFallback: false,
+            });
+          }
+        }
+      });
+
+      const pollTimer = setInterval(() => {
+        if (settled) return;
+
+        // 1. Check if activeGuid already reached completed on connection tracker
+        if (activeGuid) {
+          const tracked = conn.getTrackedDownload(activeGuid);
+          if (tracked?.state === "completed") {
+            const found = resolveCompletedFilePath(tracked);
+            if (found) {
+              if (found.byteSize > opts.maxBytes) {
+                rejectOversized(found.byteSize, activeGuid, found.filePath);
+                return;
+              }
+              finishOk({
+                guid: activeGuid,
+                url: tracked.url ?? activeUrl,
+                suggestedFilename: sanitizeBrowserDownloadFilename(
+                  tracked.suggestedFilename || activeSuggestedFilename || basename(found.filePath),
+                  "download.bin",
+                ),
+                filePath: found.filePath,
+                byteSize: found.byteSize,
+                usedFilesystemFallback: false,
+              });
+              return;
+            }
+          }
+        }
+
+        // 2. Filesystem stabilization fallback (handles attached targets omitting progress events)
+        const dirFiles = listDirFiles();
+        let hasActiveTempFile = false;
+        for (const [name, info] of dirFiles.entries()) {
+          if (isTemporaryDownloadFilename(name)) {
+            hasActiveTempFile = true;
+            if (info.size > opts.maxBytes) {
+              rejectOversized(info.size, activeGuid, info.fullPath);
+              return;
+            }
+          }
+        }
+        if (hasActiveTempFile) {
+          return;
+        }
+
+        // If CDP is actively reporting progress events, let CDP finish unless silent > 1s
+        if (activeGuid && lastProgressEventAt > 0 && Date.now() - lastProgressEventAt < 1_000) {
+          return;
+        }
+
+        for (const [name, info] of dirFiles.entries()) {
+          if (isTemporaryDownloadFilename(name)) continue;
+          if (preExistingFiles.has(name)) continue;
+
+          if (info.size > opts.maxBytes) {
+            rejectOversized(info.size, activeGuid, info.fullPath);
+            return;
+          }
+
+          const prev = stableTracker.get(name);
+          if (prev && prev.size === info.size && prev.mtimeMs === info.mtimeMs) {
+            prev.stablePolls += 1;
+            if (prev.stablePolls >= 2) {
+              const fallbackName = activeSuggestedFilename || name;
+              finishOk({
+                ...(activeGuid ? { guid: activeGuid } : {}),
+                ...(activeUrl ? { url: activeUrl } : {}),
+                suggestedFilename: sanitizeBrowserDownloadFilename(fallbackName, "download.bin"),
+                filePath: info.fullPath,
+                byteSize: info.size,
+                usedFilesystemFallback: true,
+              });
+              return;
+            }
+          } else {
+            stableTracker.set(name, {
+              size: info.size,
+              mtimeMs: info.mtimeMs,
+              stablePolls: 0,
+            });
+          }
+        }
+      }, 120);
+      pollTimer.unref?.();
+
+      const timeoutTimer = setTimeout(() => {
+        if (activeGuid) {
+          void this.cancelDownload(conn, activeGuid);
+        }
+        finishErr(
+          new Error(
+            `DOWNLOAD_TIMEOUT: Timed out after ${opts.timeoutMs}ms waiting for browser download`,
+          ),
+        );
+      }, Math.max(100, opts.timeoutMs));
+      timeoutTimer.unref?.();
+
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+      if (hasTrigger) {
+        void Promise.resolve()
+          .then(() => opts.trigger!())
+          .catch((err) => {
+            if (activeGuid) {
+              void this.cancelDownload(conn, activeGuid);
+            }
+            finishErr(err instanceof Error ? err : new Error(String(err)));
+          });
+      }
+    });
   }
 }

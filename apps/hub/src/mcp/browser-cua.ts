@@ -13,6 +13,9 @@ import {
   BrowserLeaseRequestSchema,
   BrowserSsoProbeParamsSchema,
   BrowserTakeoverRequestInputSchema,
+  DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS,
+  MAX_BROWSER_DOWNLOAD_BYTES,
+  MAX_BROWSER_LONG_ACTION_TIMEOUT_MS,
   type ArtifactRef,
   type BrowserActionParams,
   type BrowserChallengeInfo,
@@ -412,14 +415,32 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           amount: { type: "integer", minimum: 1, maximum: 20_000 },
           by: { type: "string", enum: ["value", "label"] },
           files: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 10 },
+          savePath: {
+            type: "string",
+            description:
+              "Optional validated local destination file path on the Node for action='download'",
+          },
+          materializeArtifact: {
+            type: "boolean",
+            description:
+              "When true (default) on action='download', materialize the downloaded file into Hub ArtifactStore and return an ArtifactRef + signed downloadUrl",
+          },
+          maxBytes: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAX_BROWSER_DOWNLOAD_BYTES,
+            description:
+              "Optional per-file byte size cap for action='download' (default & max 50 MiB, bounded by Hub maxArtifactUploadBytes)",
+          },
           waitMode: { type: "string", enum: ["selector", "text", "url", "load"] },
           waitState: { type: "string", enum: ["visible", "hidden", "attached", "detached"] },
           loadState: { type: "string", enum: ["domcontentloaded", "load", "networkidle"] },
           timeoutMs: {
             type: "integer",
             minimum: 1,
-            maximum: 60_000,
-            description: "Timeout in ms (max 30000 for wait; max 60000 for script)",
+            maximum: MAX_BROWSER_LONG_ACTION_TIMEOUT_MS,
+            description:
+              "Timeout in ms (max 30000 standard; max 60000 script; max 180000 download/wait, default 60000 for download)",
           },
           dialogAction: { type: "string", enum: ["status", "accept", "dismiss"] },
           filter: { type: "string" },
@@ -555,6 +576,9 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         "amount",
         "by",
         "files",
+        "savePath",
+        "materializeArtifact",
+        "maxBytes",
         "waitMode",
         "waitState",
         "loadState",
@@ -609,14 +633,31 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
         );
       }
 
+      const rpcParams: Record<string, unknown> = { ...params };
+      if (params.action === "download" && params.materializeArtifact !== false) {
+        const effectiveMaxBytes = Math.min(
+          params.maxBytes ?? ctx.maxArtifactUploadBytes,
+          ctx.maxArtifactUploadBytes,
+          MAX_BROWSER_DOWNLOAD_BYTES,
+        );
+        rpcParams.maxBytes = Math.max(1, effectiveMaxBytes);
+      }
+
       const rpcTimeoutMs =
-        params.action === "script"
-          ? Math.max(45_000, (params.timeoutMs ?? 25_000) + 15_000)
-          : 45_000;
+        params.action === "download"
+          ? Math.max(
+              75_000,
+              (params.timeoutMs ?? DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS) + 20_000,
+            )
+          : params.action === "wait"
+            ? Math.max(45_000, (params.timeoutMs ?? 10_000) + 15_000)
+            : params.action === "script"
+              ? Math.max(45_000, (params.timeoutMs ?? 25_000) + 15_000)
+              : 45_000;
       const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         lease.nodeId,
         "browser.action",
-        params,
+        rpcParams,
         { timeoutMs: rpcTimeoutMs },
       );
       const summaryObj =
@@ -648,9 +689,18 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             ? { challenge: null }
             : {}),
       });
-      const materialized = ctx.services.browser.materializeBrowserActionResult(rawRes, {
-        sessionId: toolCtx.sessionId,
-      });
+      const { payload: materialized, inlineImage: downloadInlineImage } =
+        await ctx.services.browser.materializeBrowserActionResultAsync(rawRes, {
+          nodeId: lease.nodeId,
+          sessionId: toolCtx.sessionId,
+        });
+
+      if (params.action === "download") {
+        if (downloadInlineImage && inlineImage !== false) {
+          return buildMcpImageToolResult(materialized, downloadInlineImage, { inlineImage });
+        }
+        return materialized;
+      }
 
       // Materialize any script keyframes (`page.screenshot()`) into ArtifactRefs (zero raw base64 in JSON)
       const inlineImages: McpImageContentBlock[] = [];
@@ -769,6 +819,16 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
       return materialized;
     },
     (args) => {
+      const action = typeof args.action === "string" ? args.action.trim() : "";
+      if (action === "download") {
+        const savePath = typeof args.savePath === "string" ? args.savePath.trim() : "(unspecified)";
+        return {
+          summary: `Save browser download to local path: ${savePath}`,
+          commandPreview: `nous_browser_act(action=download, target=${String(args.target ?? "")}, savePath=${savePath})`,
+          matchedRule: "hub_tool:nous_browser_act:download_save",
+          matchedSnippet: savePath,
+        };
+      }
       const filesList = Array.isArray(args.files)
         ? args.files.map((f) => String(f)).filter(Boolean)
         : [];
@@ -811,6 +871,24 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             approvalScopeKey: "upload",
             summary: `Upload local file(s) to browser: ${previewFiles}`,
           };
+        }
+        if (action === "download") {
+          const savePath = typeof args.savePath === "string" ? args.savePath.trim() : "";
+          if (savePath) {
+            const effectiveMode = ctx.orchestrator.getSessionEffectivePermissionMode(
+              toolCtx.sessionId,
+            );
+            // Under strict `ask` mode, prompt Owner confirmation before writing to an explicit local savePath
+            // (Node-side `validateBrowserDownloadSavePath` always enforces allowedRoots & sensitive-path denylist).
+            if (effectiveMode === "ask") {
+              return {
+                level: "L2",
+                approvalScopeKey: "download_save",
+                summary: `Save browser download to local path: ${savePath}`,
+              };
+            }
+          }
+          return "L1";
         }
         return "L1";
       },
@@ -1468,8 +1546,8 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
           timeoutMs: {
             type: "integer",
             minimum: 1,
-            maximum: 120_000,
-            description: "Total flow timeout in milliseconds (default 45000)",
+            maximum: 300_000,
+            description: "Total flow timeout in milliseconds (default 45000, max 300000)",
           },
           finalObserve: {
             type: "string",
@@ -1652,9 +1730,12 @@ export function registerBrowserCuaMcpTools(ctx: HubContext): void {
             ? rawRes.stateSummary.currentUrl
             : undefined;
         ctx.browserLeases.touch(lease.leaseId, currentUrl ? { url: currentUrl } : undefined);
-        const redacted = redactUnknownPayload(rawRes) as Record<string, unknown>;
+        const materialized = await ctx.services.browser.materializeBrowserFlowResultAsync(rawRes, {
+          nodeId: lease.nodeId,
+          sessionId: toolCtx.sessionId,
+        });
         return {
-          ...redacted,
+          ...materialized,
           leaseId: lease.leaseId,
           nodeId: lease.nodeId,
           profileId: lease.profileId,

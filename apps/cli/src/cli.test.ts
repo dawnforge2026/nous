@@ -1913,8 +1913,8 @@ describe("@nous/cli", () => {
         allowedDomains: [],
       });
 
-      // 9. `browser action` supports ALL 25 protocol actions
-      expect(BrowserActionNameSchema.options).toHaveLength(25);
+      // 9. `browser action` supports ALL 26 protocol actions
+      expect(BrowserActionNameSchema.options).toHaveLength(26);
       for (const actionName of BrowserActionNameSchema.options) {
         requests.length = 0;
         const extraArgs =
@@ -1938,6 +1938,37 @@ describe("@nous/cli", () => {
         expect(requests[0]?.url).toBe("/api/v1/nodes/node-auto/browser/action");
         expect((requests[0]?.body as { action: string }).action).toBe(actionName);
       }
+
+      // 9b. `browser download` shorthand and `browser action --action download` typed flags
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "download",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--target",
+        "#export-btn",
+        "--save-path",
+        "/tmp/export.mp4",
+        "--max-bytes",
+        "52428800",
+        "--timeout-ms",
+        "180000",
+        "--no-materialize-artifact",
+      ]);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.url).toBe("/api/v1/nodes/node-auto/browser/action");
+      expect(requests[0]?.body).toMatchObject({
+        leaseId: "lease-1",
+        action: "download",
+        target: "#export-btn",
+        savePath: "/tmp/export.mp4",
+        maxBytes: 52_428_800,
+        timeoutMs: 180_000,
+        materializeArtifact: false,
+      });
 
       // 10. `browser action` typed flags routing (scroll, select, upload csv+repeatable+Windows paths, wait, dialog, network, screenshot, snapshot)
       requests.length = 0;
@@ -2163,7 +2194,7 @@ describe("@nous/cli", () => {
           "--action",
           "wait",
           "--timeout-ms",
-          "60000",
+          "200000",
         ]),
       ).rejects.toThrow(/Invalid --timeout-ms/);
       await expect(

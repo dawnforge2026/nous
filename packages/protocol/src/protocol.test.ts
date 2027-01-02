@@ -1520,8 +1520,8 @@ describe("@nous/protocol schemas", () => {
     expect(richCaps.chromiumAvailable).toBe(true);
     expect(richCaps.agentBrowserVersion).toBe("0.45.1");
 
-    // 3. All 25 BrowserActionNameSchema actions & typed BrowserActionParamsSchema fields
-    expect(BrowserActionNameSchema.options).toHaveLength(25);
+    // 3. All 26 BrowserActionNameSchema actions & typed BrowserActionParamsSchema fields
+    expect(BrowserActionNameSchema.options).toHaveLength(26);
     expect(BrowserActionNameSchema.options).toEqual([
       "open",
       "back",
@@ -1543,6 +1543,7 @@ describe("@nous/protocol schemas", () => {
       "select",
       "scroll",
       "upload",
+      "download",
       "wait",
       "frame",
       "dialog",
@@ -1625,8 +1626,15 @@ describe("@nous/protocol schemas", () => {
     expect(() =>
       BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "wait", timeoutMs: 0 }),
     ).toThrow();
+    expect(
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "wait", timeoutMs: 180_000 })
+        .timeoutMs,
+    ).toBe(180_000);
     expect(() =>
-      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "wait", timeoutMs: 30_001 }),
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "wait", timeoutMs: 180_001 }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "click", timeoutMs: 30_001 }),
     ).toThrow();
 
     const netParams = BrowserActionParamsSchema.parse({

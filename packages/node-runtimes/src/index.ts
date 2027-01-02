@@ -7,6 +7,7 @@ export * from "./herdr-pty.js";
 export * from "./herdr-status.js";
 export * from "./interactive-pty.js";
 export * from "./browser-challenge.js";
+export * from "./browser-download.js";
 export * from "./browser-bridge.js";
 export * from "./browser-cdp-hot-channel.js";
 export * from "./browser-concurrency-gate.js";
