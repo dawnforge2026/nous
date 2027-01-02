@@ -639,7 +639,10 @@ final class CollabRoomModelTests: XCTestCase {
 
     @MainActor
     func testMultiHubStoreLiveCollabRoomEventReducer() {
-        let store = MultiHubStore(userDefaults: UserDefaults(suiteName: "nous.test.collab.\(UUID().uuidString)")!)
+        let store = MultiHubStore(
+            keychain: KeychainStore(backing: InMemoryKeychainBacking()),
+            userDefaults: UserDefaults(suiteName: "nous.test.collab.\(UUID().uuidString)") ?? .standard
+        )
         let baseRoom = CollabRoomRecord(
             id: "room_live",
             kind: .council,

@@ -143,7 +143,7 @@ public enum CollabMemberRuntime: RawRepresentable, Codable, Sendable, Equatable,
         switch self {
         case .piInproc: return "pi_inproc"
         case .nousBot: return "nous_bot"
-        case "federation_peer": return "federation_peer"
+        case .federationPeer: return "federation_peer"
         case .externalSwarm: return "external_swarm"
         case .owner: return "owner"
         case .unknown(let raw): return raw
