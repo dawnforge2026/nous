@@ -14,6 +14,7 @@ export type SwitchableRoute =
   | { kind: "inbox" }
   | { kind: "workstreams" }
   | { kind: "workstream"; workstreamId: string }
+  | { kind: "room"; roomId: string }
   | { kind: "session"; sessionId: string }
   | { kind: "bot"; botId: string; subTab?: string }
   | { kind: "project"; projectId: string }

@@ -44,6 +44,8 @@ import {
   dispatchRaceUpdatedEvent,
   type RaceUpdatedEventDetail,
 } from "../components/race/race-events.js";
+import { dispatchCollabRoomWsEvent } from "../lib/collab-room-store.js";
+import type { CollabRoomEvent } from "../lib/collab-room-api.js";
 import {
   dispatchCompactionUpdateEvent,
   dispatchSessionNativeMetaEvent,
@@ -953,6 +955,26 @@ export function useHubWebSocket({
             }
             if (kind === "plugin_snapshot_updated") {
               dispatchPluginSnapshotUpdatedWsEvent(hubUrl, rawPayloadObj);
+              return;
+            }
+            if (kind === "collab_room_event") {
+              const rawEv = parsed.event as unknown as {
+                roomId?: string;
+                event?: CollabRoomEvent;
+                sessionId?: string;
+                payload?: { roomId?: string; event?: CollabRoomEvent };
+              };
+              const targetRoomId =
+                (typeof rawEv?.roomId === "string" && rawEv.roomId) ||
+                (typeof rawEv?.payload?.roomId === "string" ? rawEv.payload.roomId : "");
+              const roomEvent = rawEv?.event ?? rawEv?.payload?.event;
+              if (targetRoomId && roomEvent && typeof roomEvent.type === "string") {
+                dispatchCollabRoomWsEvent({
+                  roomId: targetRoomId,
+                  event: roomEvent,
+                  sessionId: sid ?? null,
+                });
+              }
               return;
             }
             if (kind === "sidechat_updated") {

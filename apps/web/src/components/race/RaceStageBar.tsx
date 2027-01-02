@@ -10,6 +10,7 @@ import {
   EyeOff,
   LayoutGrid,
   Loader2,
+  Scale,
   ShieldCheck,
   Swords,
 } from "lucide-react";
@@ -20,6 +21,8 @@ import {
   selectRaceWinner,
   type SessionRaceRecord,
 } from "../../lib/api.js";
+import { promoteRaceToCouncilRoom } from "../../lib/collab-room-api.js";
+import { dispatchOpenCollabRoom } from "../../lib/collab-room-store.js";
 import {
   formatRaceCompactTokens,
   formatRaceElapsed,
@@ -62,6 +65,7 @@ export function RaceStageBar({
   const cleanTitle = stripLegacyRaceTitlePrefix(race.title) || "多路赛马";
   const [busyLaneId, setBusyLaneId] = useState<string | null>(null);
   const [revealing, setRevealing] = useState(false);
+  const [promotingCouncil, setPromotingCouncil] = useState(false);
   const [winnerPopoverOpen, setWinnerPopoverOpen] = useState(false);
   const [winnerLaneIdDraft, setWinnerLaneIdDraft] = useState<string>("");
   const [archiveLosers, setArchiveLosers] = useState(true);
@@ -95,6 +99,23 @@ export function RaceStageBar({
       toast.error(err instanceof Error ? err.message : "淘汰赛道失败");
     } finally {
       setBusyLaneId(null);
+    }
+  }
+
+  async function handlePromoteToCouncil() {
+    if (promotingCouncil) return;
+    setPromotingCouncil(true);
+    try {
+      const res = await promoteRaceToCouncilRoom(hubUrl, race.id, {
+        title: `Council: ${cleanTitle}`,
+        includeDiffs: true,
+      });
+      toast.success(`已升级为圆桌协作室「${res.room.title}」`);
+      dispatchOpenCollabRoom(res.room.id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "升级为 Council 失败");
+    } finally {
+      setPromotingCouncil(false);
     }
   }
 
@@ -275,6 +296,18 @@ export function RaceStageBar({
               盲测已揭晓
             </span>
           )}
+
+          <button
+            type="button"
+            data-testid="race-promote-to-council-btn"
+            className="ui-btn ui-btn-subtle ui-btn-xs"
+            disabled={promotingCouncil}
+            onClick={() => void handlePromoteToCouncil()}
+            title="将多路赛马方案升级为 Council 圆桌交叉评审与共识综合"
+          >
+            {promotingCouncil ? <Loader2 size={11} className="nous-spin" /> : <Scale size={11} />}
+            <span>Promote to Council</span>
+          </button>
 
           <Popover.Root
             open={winnerPopoverOpen}

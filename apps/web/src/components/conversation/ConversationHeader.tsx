@@ -64,6 +64,7 @@ import {
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import type { InspectorTab } from "../RightInspector.js";
 import { ContextWaterLevelPopover } from "../ui/ContextWaterLevelPopover.js";
+import { PromoteToRoomPopover } from "../collab/PromoteToRoomPopover.js";
 import type { InspectorOpenContext } from "./helpers.js";
 
 const EMPTY_BOOKMARKS: ReadonlySet<number> = new Set<number>();
@@ -1014,6 +1015,15 @@ export function ConversationHeader({
             data-testid="header-actions-divider"
             aria-hidden="true"
           />
+
+          {/* 1a. Quiet-Ghost + Add Member / Promote to CollabRoom Popover (1v1 sessions only) */}
+          {hubUrl && session.edgeKind !== "sidechat" && !compactRacePane && (
+            <PromoteToRoomPopover
+              hubUrl={hubUrl}
+              session={session}
+              currentBotId={bot?.id}
+            />
+          )}
 
           {/* 1b. Quick Side Chat (旁聊) Toggle Button (shown only when Right Inspector is closed to avoid duplicating RightInspectorHeader's SideChat tab) */}
           {session.edgeKind !== "sidechat" && !inspectorOpen && (

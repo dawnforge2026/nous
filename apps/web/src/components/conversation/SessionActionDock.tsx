@@ -45,6 +45,8 @@ import {
 } from "../QuickKnowledgeCaptureModal.js";
 import { BrowserTakeoverCard } from "./BrowserTakeoverCard.js";
 import { StructuredApprovalCard } from "./StructuredApprovalCard.js";
+import { SessionSwarmRoomBanner } from "../collab/SessionSwarmRoomBanner.js";
+import { dispatchOpenCollabRoom } from "../../lib/collab-room-store.js";
 
 export interface DockItemProvenance {
   isChildSession: boolean;
@@ -1060,6 +1062,11 @@ export const SessionActionDock = memo(function SessionActionDock({
 
       return (
         <>
+          <SessionSwarmRoomBanner
+            hubUrl={hubUrl}
+            sessionId={session.id}
+            onOpenRoom={dispatchOpenCollabRoom}
+          />
           <section
             data-testid="session-action-dock-jump-bar"
             data-inline-pending-count={inlinePendingItems.length}
@@ -1126,16 +1133,25 @@ export const SessionActionDock = memo(function SessionActionDock({
         </>
       );
     }
-    return capturePrefill ? (
-      <QuickKnowledgeCaptureModal
-        open={true}
-        hubUrl={hubUrl}
-        prefill={capturePrefill}
-        bots={bots}
-        onClose={() => setCapturePrefill(null)}
-        onSaved={() => onRefresh?.()}
-      />
-    ) : null;
+    return (
+      <>
+        <SessionSwarmRoomBanner
+          hubUrl={hubUrl}
+          sessionId={session.id}
+          onOpenRoom={dispatchOpenCollabRoom}
+        />
+        {capturePrefill ? (
+          <QuickKnowledgeCaptureModal
+            open={true}
+            hubUrl={hubUrl}
+            prefill={capturePrefill}
+            bots={bots}
+            onClose={() => setCapturePrefill(null)}
+            onSaved={() => onRefresh?.()}
+          />
+        ) : null}
+      </>
+    );
   }
 
   const activeItem = items.find((item) => item.key === activeKey) ?? items[0]!;
@@ -1217,6 +1233,12 @@ export const SessionActionDock = memo(function SessionActionDock({
   };
 
   return (
+    <>
+    <SessionSwarmRoomBanner
+      hubUrl={hubUrl}
+      sessionId={session.id}
+      onOpenRoom={dispatchOpenCollabRoom}
+    />
     <section
       data-testid="session-action-dock"
       data-item-count={items.length}
@@ -1777,5 +1799,6 @@ export const SessionActionDock = memo(function SessionActionDock({
         onSaved={() => onRefresh?.()}
       />
     </section>
+    </>
   );
 });

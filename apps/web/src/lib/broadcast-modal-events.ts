@@ -1,6 +1,7 @@
 export const OPEN_BROADCAST_MODAL_EVENT = "nous:open-broadcast-modal";
 
 export type RaceModalMode = "same_bot" | "mixed";
+export type BroadcastModalIntent = "race" | "collab_room";
 
 export interface RaceForkSourcePrefill {
   sessionId: string;
@@ -16,6 +17,7 @@ export interface RaceForkSourcePrefill {
 }
 
 export interface OpenBroadcastModalOptions {
+  intent?: BroadcastModalIntent;
   mode?: RaceModalMode;
   forkSource?: RaceForkSourcePrefill;
   projectId?: string | null;
