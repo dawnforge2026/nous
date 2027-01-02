@@ -374,8 +374,9 @@ describe("CollabRoomEngine", () => {
     expect(state.room.botTurnsSinceOwner).toBe(0);
     expect(state.room.autoHopsSinceOwner).toBe(0);
 
-    // Stall watchdog catches unanswered @beta mention
+    // Stall watchdog stays dormant within stallThresholdMs (10s), then catches unanswered @beta mention
     state = updateMemberState(state, "m_b", { state: "waiting" }, { nowMs: 2500 }).state;
+    expect(evaluateStall(state, 2550).nudge).toBeNull();
     const stallRes = evaluateStall(state, 20_000);
     expect(stallRes.nudge?.cause).toBe("unanswered_mention");
     expect(stallRes.nudge?.targetHandle).toBe("beta");

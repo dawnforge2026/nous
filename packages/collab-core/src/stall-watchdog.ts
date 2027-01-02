@@ -82,11 +82,13 @@ function detectRawStall(
     .sort((a, b) => a.seq - b.seq);
 
   // Priority 1: `unanswered_mention` — waiting/idle member was @mentioned at seq > member.lastPostSeq
+  // and at least `stallThresholdMs` has elapsed since the mention post.
   for (const member of nonOwnerActive) {
     if (member.state !== "waiting" && member.state !== "idle") continue;
     const pendingMentionPosts = revealedPosts.filter(
       (p) =>
         p.seq > member.lastPostSeq &&
+        nowMs - p.createdAt >= thresholdMs &&
         p.authorId !== member.memberId &&
         p.authorHandle !== member.handle &&
         p.mentions.includes(member.handle),
@@ -102,13 +104,15 @@ function detectRawStall(
     }
   }
 
-  // Priority 2: `orphaned_result` — worker posted finding/task_report after coordinator's lastReadSeq without naming coordinator
+  // Priority 2: `orphaned_result` — worker posted finding/task_report after coordinator's lastReadSeq
+  // without naming coordinator, and at least `stallThresholdMs` has elapsed since that post.
   const coordinator = nonOwnerActive.find((m) => m.role === "coordinator");
   if (coordinator) {
     const orphanedPosts = revealedPosts.filter(
       (p) =>
         (p.kind === "finding" || p.kind === "task_report") &&
         p.seq > coordinator.lastReadSeq &&
+        nowMs - p.createdAt >= thresholdMs &&
         p.authorId !== coordinator.memberId &&
         p.authorHandle !== coordinator.handle &&
         !p.mentions.includes(coordinator.handle),
@@ -124,7 +128,8 @@ function detectRawStall(
     }
   }
 
-  // Priority 3: `circular_wait` — all active non-owner members are waiting/idle while open todo/running tasks remain
+  // Priority 3: `circular_wait` — all active non-owner members are waiting/idle while open todo/running
+  // tasks remain AND the room has been inactive for at least `stallThresholdMs`.
   const tasks = room.goal.tasks;
   const openTasks = tasks.filter(
     (t) => t.status === "todo" || t.status === "running",
@@ -134,21 +139,36 @@ function detectRawStall(
   );
 
   if (allWaitingOrIdle && openTasks.length > 0) {
-    const firstOpen = openTasks[0]!;
-    const assignee = firstOpen.assigneeHandle
-      ? nonOwnerActive.find((m) => m.handle === firstOpen.assigneeHandle)
-      : undefined;
-    const target = coordinator ?? assignee ?? nonOwnerActive[0]!;
-    const lastSeq =
-      revealedPosts.length > 0
-        ? [revealedPosts[revealedPosts.length - 1]!.seq]
-        : [];
-    return {
-      cause: "circular_wait",
-      targetHandle: target.handle,
-      citedSeqs: lastSeq,
-      message: `All active room members are waiting/idle while ${openTasks.length} task(s) remain open (e.g. "${firstOpen.taskId}"). @${target.handle}, please pick up or reassign next steps.`,
-    };
+    let latestActivityAt = room.updatedAt;
+    for (const m of nonOwnerActive) {
+      if (m.lastActivityAt > latestActivityAt) {
+        latestActivityAt = m.lastActivityAt;
+      }
+    }
+    if (revealedPosts.length > 0) {
+      const latestPostAt = revealedPosts[revealedPosts.length - 1]!.createdAt;
+      if (latestPostAt > latestActivityAt) {
+        latestActivityAt = latestPostAt;
+      }
+    }
+
+    if (nowMs - latestActivityAt >= thresholdMs) {
+      const firstOpen = openTasks[0]!;
+      const assignee = firstOpen.assigneeHandle
+        ? nonOwnerActive.find((m) => m.handle === firstOpen.assigneeHandle)
+        : undefined;
+      const target = coordinator ?? assignee ?? nonOwnerActive[0]!;
+      const lastSeq =
+        revealedPosts.length > 0
+          ? [revealedPosts[revealedPosts.length - 1]!.seq]
+          : [];
+      return {
+        cause: "circular_wait",
+        targetHandle: target.handle,
+        citedSeqs: lastSeq,
+        message: `All active room members are waiting/idle while ${openTasks.length} task(s) remain open (e.g. "${firstOpen.taskId}"). @${target.handle}, please pick up or reassign next steps.`,
+      };
+    }
   }
 
   // Dormancy check: if all tasks are completed/cancelled (and no unanswered mention / orphaned result above),

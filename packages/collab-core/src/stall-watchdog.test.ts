@@ -220,6 +220,120 @@ describe("ZeroLlmStallWatchdog", () => {
     expect(res4?.targetHandle).toBe("alice");
   });
 
+  it("enforces stallThresholdMs grace window on Priorities 1-3 (no spurious immediate nudges)", () => {
+    const room = makeRoom({
+      updatedAt: 5_000,
+      goal: {
+        revision: 1,
+        acceptanceCriteria: [],
+        decisions: [],
+        openQuestions: [],
+        tasks: [
+          {
+            taskId: "t1",
+            title: "Build",
+            assigneeHandle: "alice",
+            dependsOn: [],
+            status: "todo",
+          },
+        ],
+      },
+    }); // stallThresholdMs = 60_000
+
+    // Priority 1: fresh @mention at t=5_000 -> dormant at t=5_050 and t=64_999, fires at t=65_000
+    const freshMention = makePost({
+      seq: 1,
+      authorId: owner.memberId,
+      authorHandle: owner.handle,
+      mentions: ["alice"],
+      content: "@alice please start",
+      createdAt: 5_000,
+    });
+    expect(
+      evaluateRoomStall({
+        room,
+        members: [owner, coord, alice],
+        posts: [freshMention],
+        nowMs: 5_050,
+        state: createInitialStallWatchdogState(),
+      }),
+    ).toBeNull();
+    expect(
+      evaluateRoomStall({
+        room,
+        members: [owner, coord, alice],
+        posts: [freshMention],
+        nowMs: 64_999,
+        state: createInitialStallWatchdogState(),
+      }),
+    ).toBeNull();
+    expect(
+      evaluateRoomStall({
+        room,
+        members: [owner, coord, alice],
+        posts: [freshMention],
+        nowMs: 65_000,
+        state: createInitialStallWatchdogState(),
+      })?.cause,
+    ).toBe("unanswered_mention");
+
+    // Priority 2: fresh finding/task_report at t=5_000 -> dormant at t=5_050, fires at t=65_000
+    const freshReport = makePost({
+      seq: 2,
+      authorId: alice.memberId,
+      authorHandle: alice.handle,
+      kind: "task_report",
+      content: "Completed phase 1",
+      createdAt: 5_000,
+    });
+    expect(
+      evaluateRoomStall({
+        room,
+        members: [owner, { ...coord, lastReadSeq: 1 }, { ...alice, lastPostSeq: 2 }],
+        posts: [freshReport],
+        nowMs: 5_050,
+        state: createInitialStallWatchdogState(),
+      }),
+    ).toBeNull();
+    expect(
+      evaluateRoomStall({
+        room,
+        members: [owner, { ...coord, lastReadSeq: 1 }, { ...alice, lastPostSeq: 2 }],
+        posts: [freshReport],
+        nowMs: 65_000,
+        state: createInitialStallWatchdogState(),
+      })?.cause,
+    ).toBe("orphaned_result");
+
+    // Priority 3: fresh circular_wait (room.updatedAt=5_000, member activity=5_000) -> dormant at t=5_050, fires at t=65_000
+    expect(
+      evaluateRoomStall({
+        room,
+        members: [
+          owner,
+          { ...coord, lastActivityAt: 5_000 },
+          { ...alice, lastActivityAt: 5_000 },
+        ],
+        posts: [],
+        nowMs: 5_050,
+        state: createInitialStallWatchdogState(),
+      }),
+    ).toBeNull();
+    expect(
+      evaluateRoomStall({
+        room,
+        members: [
+          owner,
+          { ...coord, lastActivityAt: 5_000 },
+          { ...alice, lastActivityAt: 5_000 },
+        ],
+        posts: [],
+        nowMs: 65_000,
+        state: createInitialStallWatchdogState(),
+      })?.cause,
+    ).toBe("circular_wait");
+  });
+
   it("enforces cooldown backoff, deduplication, and owner_attention escalation after maxStallNudges", () => {
     const room = makeRoom(); // stallThresholdMs = 60_000, maxStallNudges = 3
     const posts = [
