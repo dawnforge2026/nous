@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
@@ -8,6 +8,8 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowUpLeft,
+  Bell,
+  BellOff,
   BookOpen,
   Check,
   Clock,
@@ -38,9 +40,11 @@ import { triggerPopoutRouteWindow } from "../../hooks/useCockpitNavigation.js";
 import {
   formatNodeDisplay,
   getSessionDisplayTitle,
+  updateSessionApi,
   WORKSTREAM_STAGE_PRESETS,
   type BotSummary,
   type NodeSummary,
+  type ParentWakeupMode,
   type ProjectSummary,
   type SessionContextMode,
   type SessionExportFormat,
@@ -151,7 +155,33 @@ export interface ConversationHeaderProps {
   compacting?: boolean;
   isRunning?: boolean;
   onTriggerCompact?: () => void | Promise<void>;
+  /** Optional handler for toggling parent wakeup mode on delegated child sessions. */
+  onUpdateParentWakeupMode?: (mode: ParentWakeupMode) => void | Promise<void>;
 }
+
+const PARENT_WAKEUP_MODE_META: Record<
+  ParentWakeupMode,
+  { label: string; hint: string }
+> = {
+  delegated_only: {
+    label: "仅委托轮次同步父会话",
+    hint: "默认 · 你直接追问时不唤醒父会话",
+  },
+  muted: {
+    label: "已断开父会话回传",
+    hint: "静默 · 所有轮次均不回传父会话",
+  },
+  always: {
+    label: "每轮同步父会话",
+    hint: "每轮完成后均向父会话回报",
+  },
+};
+
+const PARENT_WAKEUP_MODE_ORDER: readonly ParentWakeupMode[] = [
+  "delegated_only",
+  "muted",
+  "always",
+];
 
 export function ConversationHeader({
   hubUrl,
@@ -226,12 +256,44 @@ export function ConversationHeader({
   compacting = false,
   isRunning = false,
   onTriggerCompact,
+  onUpdateParentWakeupMode,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
   const splitControls = useSplitPaneControls();
   const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
   const derivedStateMeta = useMemo(() => getSessionDerivedStateMeta(derivedState), [derivedState]);
   const titleIme = useImeCompositionGuard();
+  const [optimisticWakeupMode, setOptimisticWakeupMode] = useState<ParentWakeupMode | null>(null);
+  const [savingWakeupMode, setSavingWakeupMode] = useState(false);
+
+  useEffect(() => {
+    setOptimisticWakeupMode(null);
+  }, [session.id, session.parentWakeupMode]);
+
+  const isDelegatedChildSession =
+    Boolean(session.parentSessionId) &&
+    (session.edgeKind === "delegation" ||
+      (session.edgeKind === "rollover" && (session.delegationDepth ?? 0) > 0));
+  const currentParentWakeupMode: ParentWakeupMode =
+    optimisticWakeupMode ?? session.parentWakeupMode ?? "delegated_only";
+  const currentWakeupMeta = PARENT_WAKEUP_MODE_META[currentParentWakeupMode];
+
+  const handleSelectParentWakeupMode = async (nextMode: ParentWakeupMode) => {
+    if (savingWakeupMode || nextMode === currentParentWakeupMode) return;
+    setOptimisticWakeupMode(nextMode);
+    setSavingWakeupMode(true);
+    try {
+      if (onUpdateParentWakeupMode) {
+        await onUpdateParentWakeupMode(nextMode);
+      } else if (hubUrl) {
+        await updateSessionApi(hubUrl, activeStreamSessionId, { parentWakeupMode: nextMode });
+      }
+    } catch {
+      setOptimisticWakeupMode(null);
+    } finally {
+      setSavingWakeupMode(false);
+    }
+  };
   const isRaceSession = Boolean(raceContext || session.raceId);
   const blindHidden = Boolean(raceContext?.blindHidden);
   const rawDisplayTitle = getSessionDisplayTitle(session, bot?.name);
@@ -800,6 +862,84 @@ export function ConversationHeader({
                       Fork @ T{session.forkedAtTurn ?? 0}
                     </span>
                   </button>
+                </>
+              )}
+
+              {isDelegatedChildSession && (
+                <>
+                  <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
+                  <DropdownMenu.Root>
+                    <DropdownMenu.Trigger asChild>
+                      <button
+                        type="button"
+                        data-testid="parent-wakeup-mode-pill"
+                        data-parent-wakeup-mode={currentParentWakeupMode}
+                        disabled={savingWakeupMode}
+                        title={`${currentWakeupMeta.label}（${currentWakeupMeta.hint} · 点击切换）`}
+                        style={{
+                          border: "1px solid var(--border-hairline)",
+                          background:
+                            currentParentWakeupMode === "muted"
+                              ? "color-mix(in srgb, var(--bg-subtle) 85%, transparent)"
+                              : currentParentWakeupMode === "always"
+                                ? "color-mix(in srgb, var(--accent-primary) 10%, var(--bg-subtle))"
+                                : "transparent",
+                          color:
+                            currentParentWakeupMode === "always"
+                              ? "var(--accent-primary)"
+                              : "var(--text-muted)",
+                          borderRadius: 999,
+                          padding: "0 6px",
+                          height: 18,
+                          fontSize: 10.5,
+                          fontWeight: 500,
+                          lineHeight: 1,
+                          cursor: savingWakeupMode ? "wait" : "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3,
+                          flexShrink: 1,
+                          minWidth: 0,
+                          maxWidth: 180,
+                          overflow: "hidden",
+                        }}
+                      >
+                        {currentParentWakeupMode === "muted" ? (
+                          <BellOff size={9.5} style={{ flexShrink: 0 }} />
+                        ) : currentParentWakeupMode === "always" ? (
+                          <Bell size={9.5} style={{ flexShrink: 0 }} />
+                        ) : (
+                          <ArrowUpLeft size={9.5} style={{ flexShrink: 0 }} />
+                        )}
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {currentWakeupMeta.label}
+                        </span>
+                      </button>
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.Content className="radix-menu" side="bottom" align="start" sideOffset={6}>
+                        {PARENT_WAKEUP_MODE_ORDER.map((mode) => {
+                          const meta = PARENT_WAKEUP_MODE_META[mode];
+                          const active = mode === currentParentWakeupMode;
+                          return (
+                            <DropdownMenu.Item
+                              key={mode}
+                              data-testid={`parent-wakeup-option-${mode}`}
+                              className="radix-menu-item"
+                              onSelect={() => void handleSelectParentWakeupMode(mode)}
+                              style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}
+                            >
+                              <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
+                                <span style={{ fontWeight: active ? 600 : 500 }}>{meta.label}</span>
+                                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{meta.hint}</span>
+                              </div>
+                              {active && <Check size={12} style={{ marginTop: 2, flexShrink: 0 }} />}
+                            </DropdownMenu.Item>
+                          );
+                        })}
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Root>
                 </>
               )}
             </div>

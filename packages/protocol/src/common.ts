@@ -235,6 +235,9 @@ export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
 export const SessionContextModeSchema = z.enum(["standard", "minimal"]);
 export type SessionContextMode = z.infer<typeof SessionContextModeSchema>;
 
+export const ParentWakeupModeSchema = z.enum(["delegated_only", "always", "muted"]);
+export type ParentWakeupMode = z.infer<typeof ParentWakeupModeSchema>;
+
 export const ProjectSessionCreateInputSchema = z.object({
   mode: z.enum(["main_checkout", "new_worktree", "existing_worktree"]).default("new_worktree"),
   botId: z.string().trim().min(1).optional(),
@@ -256,6 +259,7 @@ export const SessionUpdateInputSchema = z.object({
   workstreamId: z.string().trim().min(1).nullable().optional(),
   stageTag: z.string().max(64).nullable().optional(),
   contextMode: SessionContextModeSchema.optional(),
+  parentWakeupMode: ParentWakeupModeSchema.optional(),
   cancelPendingWakeups: z.boolean().optional(),
   projectId: z.string().trim().min(1).nullable().optional(),
   worktreeId: z.string().trim().min(1).nullable().optional(),
@@ -913,6 +917,7 @@ export const SessionRecordSchema = z.object({
   workstreamId: z.string().nullable(),
   stageTag: z.string().nullable(),
   contextMode: SessionContextModeSchema,
+  parentWakeupMode: ParentWakeupModeSchema.default("delegated_only"),
   worktreeId: z.string().nullable(),
   worktreePath: z.string().nullable(),
   branchName: z.string().nullable(),

@@ -346,7 +346,7 @@ describe("@nous/core-engine SQLite v22: session_completion_callbacks, rollover m
         .prepare("UPDATE sessions SET peak_context_tokens = context_window_tokens WHERE id = ?")
         .run(child.id);
       const childTurn = orch.submitTurn({
-        callerId: "test",
+        callerId: `delegate:${parent.id}`,
         requestId: "req-child-rollover-1",
         sessionId: child.id,
         userPrompt: "Continue child after rollover",

@@ -109,6 +109,7 @@ import type {
   SanitizedVisualGroundingConfig,
   SessionArchivePreview,
   SessionContextMode,
+  ParentWakeupMode,
   SessionDerivedState,
   SessionEdgeKind,
   SessionExportFormat,
@@ -281,6 +282,7 @@ export type {
   SanitizedVisualGroundingConfig,
   SessionArchivePreview,
   SessionContextMode,
+  ParentWakeupMode,
   SessionDerivedState,
   SessionEdgeKind,
   SessionExportFormat,
@@ -766,6 +768,7 @@ export interface SessionSummary {
   workstreamId?: string | null;
   stageTag?: string | null;
   contextMode?: SessionContextMode;
+  parentWakeupMode?: ParentWakeupMode;
   provider: string;
   model: string;
   effort: string;
@@ -7073,6 +7076,7 @@ export interface UpdateSessionPatchDto {
   workstreamId?: string | null;
   stageTag?: string | null;
   contextMode?: SessionContextMode;
+  parentWakeupMode?: ParentWakeupMode;
   cancelPendingWakeups?: boolean;
   includeSubtree?: boolean;
 }

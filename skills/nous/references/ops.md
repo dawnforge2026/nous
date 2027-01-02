@@ -165,7 +165,8 @@ nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
 nous session tail <sessionId> [--follow|-f] [--tail 20] [--show-thinking] [--json]
 nous artifacts upload <filePath> [--session <sessionId>] [--mime <type>] [--ttl-ms <ms>] --json
 nous artifacts sign <artifactId> [--ttl-ms <ms>] --json
-nous session update --session <sessionId> --title "Release readiness review" --pin [--permission-mode auto_edit|inherit|clear] --json
+nous session update --session <sessionId> --title "Release readiness review" --pin [--permission-mode auto_edit|inherit|clear] [--parent-wakeup-mode delegated_only|always|muted] --json
+# Delegated child sessions default to `parentWakeupMode: delegated_only` (direct owner follow-ups do not wake the parent); pass `wakeParentOnComplete: false` on `nous_bot_delegate` for silent one-way handoffs (`muted`).
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
 nous session clear-plan <sessionId> --json

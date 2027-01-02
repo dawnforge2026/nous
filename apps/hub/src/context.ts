@@ -192,6 +192,8 @@ export interface DelegatedTaskInput {
   targetPaths?: string[];
   /** Optional opt-out flag to disable Turn 0 pre-run `<context_pack>` injection. */
   skipContextPack?: boolean;
+  /** Optional toggle controlling whether completing this delegated turn wakes the parent session (default true). */
+  wakeParentOnComplete?: boolean;
 }
 
 export interface PreparedDelegatedTask {
@@ -208,6 +210,7 @@ export interface PreparedDelegatedTask {
   inheritedSoftGrants?: string[];
   targetPaths?: string[];
   skipContextPack?: boolean;
+  wakeParentOnComplete?: boolean;
   createdNewWorktree?: {
     nodeId: string;
     repoPath: string;
@@ -536,6 +539,7 @@ export interface DelegationServiceFacade {
     childSessionId: string,
     status: "succeeded" | "failed",
     summaryText: string,
+    opts?: { runId?: string },
   ): void;
   recordChildWakeupError(
     parentSessionId: string,

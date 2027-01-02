@@ -109,6 +109,7 @@ describe("PR #19 (v0.7.1) Multi-Component E2E Hardening Suite (Hub + NodeAgent +
     userPrompt: string,
     cwd: string,
     extraBody: Record<string, unknown> = {},
+    extraHeaders: Record<string, string> = {},
   ): Promise<{
     receipt: {
       sessionId: string;
@@ -126,6 +127,7 @@ describe("PR #19 (v0.7.1) Multi-Component E2E Hardening Suite (Hub + NodeAgent +
         authorization: `Bearer ${hub.apiToken}`,
         "content-type": "application/json",
         "idempotency-key": `e2e-pr19-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        ...extraHeaders,
       },
       body: JSON.stringify({ userPrompt, cwd, useSandbox: false, ...extraBody }),
     });
@@ -282,7 +284,10 @@ describe("PR #19 (v0.7.1) Multi-Component E2E Hardening Suite (Hub + NodeAgent +
     });
     const childStartRes = await fetch(`${hubInfo.baseUrl}/api/v1/sessions/${childSess.id}/turns`, {
       method: "POST",
-      headers,
+      headers: {
+        ...headers,
+        "x-caller-id": `delegate:${parentSess.id}`,
+      },
       body: JSON.stringify({
         userPrompt: "[DELAYED_OK:350]",
         cwd: workspaceDir,
@@ -668,6 +673,8 @@ describe("PR #19 (v0.7.1) Multi-Component E2E Hardening Suite (Hub + NodeAgent +
       childSess.id,
       "[PLAIN_REPLY:CHILD_REPORT_THROUGH_CHECKPOINT]",
       workspaceRoot,
+      {},
+      { "x-caller-id": `delegate:${coordSess.id}` },
     );
 
     // Coordinator completes Turn 1 -> enters `checkpointing` -> real Git checkpoint completes ->
