@@ -1,8 +1,10 @@
 import { createServer, type Server } from "node:http";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { HubServer } from "@nous/hub";
 import type {
   CollabBoardPost,
   CollabMemberRecord,
@@ -982,5 +984,211 @@ describe("@nous/cli CollabRooms (`nous rooms`), promotion commands, schema & Rul
     expect(opsMd).toContain("nous rooms dispatch");
     expect(opsMd).toContain("nous session promote-to-room");
     expect(opsMd).toContain("nous races promote-to-council");
+  });
+
+  it("executes real CLI rooms & promote commands end-to-end against a live ephemeral HubServer (zero mocks)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-cli-rooms-live-"));
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(dir, "hub.sqlite"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "tok_rooms_test",
+      collabRoomWatchdogIntervalMs: 0,
+    });
+
+    try {
+      const started = await hub.start();
+      const hubUrl = started.baseUrl;
+
+      hub.orchestrator.upsertNode({
+        id: "node-live",
+        name: "Live Node",
+        platform: "linux",
+        arch: "x64",
+        publicKey: "pub-live",
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [],
+        status: "online",
+      });
+      const botA = hub.orchestrator.createBot({
+        name: "AliceBot",
+        defaultNodeId: "node-live",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5.4",
+        defaultEffort: "medium",
+        permissionPolicy: "L1",
+        homeDir: dir,
+      });
+      const botB = hub.orchestrator.createBot({
+        name: "BobBot",
+        defaultNodeId: "node-live",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5.4",
+        defaultEffort: "medium",
+        permissionPolicy: "L1",
+        homeDir: dir,
+      });
+
+      // P1-1: `nous rooms create --member <handle>:<botId>:researcher` & `--member <handle>:<botId>` (omitted displayName & role)
+      const created1 = (await runCliJson(hubUrl, [
+        "rooms",
+        "create",
+        "--title",
+        "QA Council",
+        "--kind",
+        "council",
+        "--member",
+        `alice:${botA.id}:researcher`,
+        "--member",
+        `bob:${botB.id}`,
+      ])) as { room: CollabRoomRecord; members: CollabMemberRecord[] };
+      expect(created1.room.kind).toBe("council");
+      expect(created1.members).toHaveLength(2);
+      expect(created1.members[0]).toMatchObject({
+        handle: "alice",
+        displayName: "AliceBot",
+        role: "researcher",
+        runtimeKind: "nous_bot",
+        botId: botA.id,
+      });
+      expect(created1.members[1]).toMatchObject({
+        handle: "bob",
+        displayName: "BobBot",
+        role: "bot",
+        runtimeKind: "nous_bot",
+        botId: botB.id,
+      });
+
+      // P1-2: `nous rooms create --bot <botId>` shorthand
+      const created2 = (await runCliJson(hubUrl, [
+        "rooms",
+        "create",
+        "--title",
+        "Quick Bot Group",
+        "--kind",
+        "group",
+        "--bot",
+        botA.id,
+      ])) as { room: CollabRoomRecord; members: CollabMemberRecord[] };
+      expect(created2.members).toHaveLength(1);
+      expect(created2.members[0]).toMatchObject({
+        botId: botA.id,
+        displayName: "AliceBot",
+        role: "bot",
+        runtimeKind: "nous_bot",
+      });
+
+      // P1-3: `nous rooms members add` with omitted --display-name and --runtime
+      const added1 = (await runCliJson(hubUrl, [
+        "rooms",
+        "members",
+        "add",
+        created2.room.id,
+        "--handle",
+        "reviewer",
+        "--bot",
+        botB.id,
+        "--role",
+        "reviewer",
+      ])) as { member: CollabMemberRecord };
+      expect(added1.member).toMatchObject({
+        handle: "reviewer",
+        displayName: "BobBot",
+        role: "reviewer",
+        runtimeKind: "nous_bot",
+        botId: botB.id,
+      });
+
+      // Also works with only --handle (all optional flags omitted)
+      const added2 = (await runCliJson(hubUrl, [
+        "rooms",
+        "members",
+        "add",
+        created2.room.id,
+        "--handle",
+        "guest-observer",
+      ])) as { member: CollabMemberRecord };
+      expect(added2.member).toMatchObject({
+        handle: "guest-observer",
+        displayName: "guest-observer",
+        role: "bot",
+        runtimeKind: "nous_bot",
+      });
+
+      // Posting without --author auto-resolves/creates @owner and honors --no-wake
+      const posted = (await runCliJson(hubUrl, [
+        "rooms",
+        "post",
+        created1.room.id,
+        "--content",
+        "Please analyze SQLite WAL tradeoffs @alice @bob",
+        "--no-wake",
+      ])) as { accepted: boolean; post: CollabBoardPost };
+      expect(posted.accepted).toBe(true);
+      expect(posted.post.authorHandle).toBe("owner");
+      expect(posted.post.seq).toBe(1);
+
+      // Council advance with --no-wake
+      const blind = (await runCliJson(hubUrl, [
+        "rooms",
+        "council",
+        created1.room.id,
+        "--action",
+        "start_blind",
+        "--round-id",
+        "r_live_1",
+        "--no-wake",
+      ])) as { councilStage: string; wakeTargetHandles: string[] };
+      expect(blind.councilStage).toBe("blind");
+      expect(blind.wakeTargetHandles).toEqual(["alice", "bob"]);
+
+      // Promote session to room with --bots and --objective
+      const srcSess = hub.orchestrator.createSession({
+        botId: botA.id,
+        title: "Design Discussion",
+      });
+      const promoted = (await runCliJson(hubUrl, [
+        "session",
+        "promote-to-room",
+        "--session",
+        srcSess.id,
+        "--kind",
+        "council",
+        "--bots",
+        botB.id,
+        "--objective",
+        "Finalize storage architecture",
+      ])) as { room: CollabRoomRecord; members: CollabMemberRecord[]; sourceSessionId: string };
+      expect(promoted.sourceSessionId).toBe(srcSess.id);
+      expect(promoted.room.kind).toBe("council");
+      expect(promoted.room.goal.objective).toBe("Finalize storage architecture");
+      expect(promoted.members.some((m) => m.botId === botA.id)).toBe(true);
+      expect(promoted.members.some((m) => m.botId === botB.id)).toBe(true);
+
+      // Pause, resume, archive
+      const paused = (await runCliJson(hubUrl, ["rooms", "pause", created1.room.id])) as {
+        room: CollabRoomRecord;
+      };
+      expect(paused.room.status).toBe("paused");
+      const resumed = (await runCliJson(hubUrl, ["rooms", "resume", created1.room.id])) as {
+        room: CollabRoomRecord;
+      };
+      expect(resumed.room.status).toBe("active");
+      const archived = (await runCliJson(hubUrl, ["rooms", "archive", created1.room.id])) as {
+        room: CollabRoomRecord;
+      };
+      expect(archived.room.status).toBe("archived");
+    } finally {
+      await hub.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

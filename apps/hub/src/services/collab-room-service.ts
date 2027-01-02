@@ -97,8 +97,22 @@ interface InFlightRoomWake {
   postedExplicitlyViaMcp: boolean;
 }
 
+export type AddCollabMemberRequest = Omit<
+  AddCollabMemberInput,
+  "displayName" | "role" | "runtimeKind"
+> & {
+  displayName?: string;
+  role?: AddCollabMemberInput["role"];
+  runtimeKind?: AddCollabMemberInput["runtimeKind"];
+};
+
+export type PostCollabBoardRequest = Omit<PostCollabBoardInput, "authorId"> & {
+  authorId?: string;
+  wake?: boolean;
+};
+
 export interface CreateCollabRoomRequest extends CreateCollabRoomInput {
-  members?: AddCollabMemberInput[];
+  members?: AddCollabMemberRequest[];
 }
 
 export interface UpdateCollabRoomRequest {
@@ -118,6 +132,7 @@ export interface AdvanceCouncilRequest {
   chairHandle?: string;
   summary?: string;
   decidedBy?: string;
+  wake?: boolean;
 }
 
 export interface PromoteSessionToRoomRequest {
@@ -127,14 +142,17 @@ export interface PromoteSessionToRoomRequest {
   workstreamId?: string;
   projectId?: string;
   bots?: string[];
-  members?: AddCollabMemberInput[];
+  memberBots?: string[];
+  members?: AddCollabMemberRequest[];
   briefNote?: string;
+  objective?: string;
   goal?: CreateCollabRoomInput["goal"];
   config?: CreateCollabRoomInput["config"];
 }
 
 export interface PromoteRaceToCouncilRequest {
   title?: string;
+  chairHandle?: string;
   includeDiffs?: boolean;
   autoWakeCritique?: boolean;
   config?: CreateCollabRoomInput["config"];
@@ -379,28 +397,72 @@ export class CollabRoomService implements CollabRoomServiceFacade {
     return state;
   }
 
-  private resolveBotForMemberInput(raw: AddCollabMemberInput): AddCollabMemberInput {
-    const parsed = AddCollabMemberInputSchema.parse(raw);
-    if (parsed.runtimeKind !== "nous_bot") {
-      return parsed;
+  private resolveBotForMemberInput(raw: AddCollabMemberRequest): AddCollabMemberInput {
+    const rawObj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const rawHandle =
+      typeof rawObj.handle === "string" ? rawObj.handle.trim().toLowerCase() : undefined;
+    const rawBotId =
+      typeof rawObj.botId === "string" && rawObj.botId.trim() ? rawObj.botId.trim() : undefined;
+    const rawPeerId =
+      typeof rawObj.peerId === "string" && rawObj.peerId.trim() ? rawObj.peerId.trim() : undefined;
+    const rawRole =
+      typeof rawObj.role === "string" && rawObj.role.trim() ? rawObj.role.trim() : undefined;
+    const rawRuntimeKind =
+      typeof rawObj.runtimeKind === "string" && rawObj.runtimeKind.trim()
+        ? rawObj.runtimeKind.trim()
+        : undefined;
+    const rawDisplayName =
+      typeof rawObj.displayName === "string" && rawObj.displayName.trim()
+        ? rawObj.displayName.trim()
+        : undefined;
+
+    const inferredRuntimeKind =
+      rawRuntimeKind ??
+      (rawRole === "owner" ? "owner" : rawPeerId ? "federation_peer" : "nous_bot");
+
+    const bot =
+      inferredRuntimeKind === "nous_bot"
+        ? ((rawBotId ? this.ctx.orchestrator.getBotByNameOrId(rawBotId) : null) ??
+          (rawHandle ? this.ctx.orchestrator.getBotByNameOrId(rawHandle) : null))
+        : null;
+
+    if (inferredRuntimeKind === "nous_bot" && rawBotId && !bot) {
+      throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${rawBotId}`);
     }
-    const botRef = parsed.botId ?? parsed.handle;
-    const bot = botRef ? this.ctx.orchestrator.getBotByNameOrId(botRef) : null;
-    if (parsed.botId && !bot) {
-      throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${parsed.botId}`);
-    }
-    if (!bot) {
-      return parsed;
-    }
-    return {
-      ...parsed,
-      botId: bot.id,
-      displayName: parsed.displayName || bot.name,
-      nodeId: parsed.nodeId ?? bot.defaultNodeId,
-      provider: parsed.provider ?? bot.defaultProvider,
-      model: parsed.model ?? bot.defaultModel,
-      effort: parsed.effort ?? bot.defaultEffort,
+
+    const inferredRole = rawRole ?? (inferredRuntimeKind === "owner" ? "owner" : "bot");
+    const inferredDisplayName = rawDisplayName ?? bot?.name ?? rawHandle;
+
+    const normalized = {
+      ...rawObj,
+      ...(rawHandle !== undefined ? { handle: rawHandle } : {}),
+      runtimeKind: inferredRuntimeKind,
+      role: inferredRole,
+      ...(inferredDisplayName !== undefined ? { displayName: inferredDisplayName } : {}),
+      ...(bot
+        ? {
+            botId: bot.id,
+            nodeId:
+              typeof rawObj.nodeId === "string" && rawObj.nodeId.trim()
+                ? rawObj.nodeId.trim()
+                : bot.defaultNodeId,
+            provider:
+              typeof rawObj.provider === "string" && rawObj.provider.trim()
+                ? rawObj.provider.trim()
+                : bot.defaultProvider,
+            model:
+              typeof rawObj.model === "string" && rawObj.model.trim()
+                ? rawObj.model.trim()
+                : bot.defaultModel,
+            effort:
+              typeof rawObj.effort === "string" && rawObj.effort.trim()
+                ? rawObj.effort.trim()
+                : bot.defaultEffort,
+          }
+        : {}),
     };
+
+    return AddCollabMemberInputSchema.parse(normalized);
   }
 
   private resolveEffectiveRoomLanePermission(
@@ -615,7 +677,7 @@ export class CollabRoomService implements CollabRoomServiceFacade {
 
   public addMemberToRoom(
     roomId: string,
-    rawInput: AddCollabMemberInput,
+    rawInput: AddCollabMemberRequest,
   ): CollabMemberRecord {
     const state = this.requireRoomState(roomId);
     const enriched = this.resolveBotForMemberInput(rawInput);
@@ -681,7 +743,7 @@ export class CollabRoomService implements CollabRoomServiceFacade {
 
   public async postToBoard(
     roomId: string,
-    rawInput: PostCollabBoardInput,
+    rawInput: PostCollabBoardRequest,
     opts?: {
       duplicateOutcome?: "suppressed" | "held";
       skipWakes?: boolean;
@@ -710,7 +772,7 @@ export class CollabRoomService implements CollabRoomServiceFacade {
 
   private async postToBoardInternal(
     roomId: string,
-    rawInput: PostCollabBoardInput,
+    rawInput: PostCollabBoardRequest,
     opts?: {
       duplicateOutcome?: "suppressed" | "held";
       skipWakes?: boolean;
@@ -718,8 +780,43 @@ export class CollabRoomService implements CollabRoomServiceFacade {
       fromRoomWake?: InFlightRoomWake;
     },
   ): Promise<SubmitBoardPostResult> {
-    const state = this.requireRoomState(roomId);
-    const parsedInput = PostCollabBoardInputSchema.parse(rawInput);
+    let state = this.requireRoomState(roomId);
+    const rawAuthorId =
+      typeof rawInput.authorId === "string" && rawInput.authorId.trim()
+        ? rawInput.authorId.trim()
+        : undefined;
+
+    let resolvedAuthorId = rawAuthorId;
+    if (!resolvedAuthorId) {
+      let ownerMember = state.members.find(
+        (m) => isOwnerMember(m) && m.state !== "killed",
+      );
+      if (!ownerMember) {
+        const nowOwnerMs = Date.now();
+        const usedHandles = new Set(state.members.map((m) => m.handle.toLowerCase()));
+        const ownerAdded = addMember(
+          state,
+          {
+            memberId: `mem_owner_${randomUUID().slice(0, 6)}`,
+            handle: allocateUniqueHandle("owner", usedHandles),
+            displayName: "Owner",
+            role: "owner",
+            runtimeKind: "owner",
+          },
+          { nowMs: nowOwnerMs },
+        );
+        state = ownerAdded.state;
+        ownerMember = ownerAdded.member;
+        this.ctx.orchestrator.upsertCollabRoomMember(ownerMember, nowOwnerMs);
+        this.broadcastRoomEvents(roomId, ownerAdded.events);
+      }
+      resolvedAuthorId = ownerMember.memberId;
+    }
+
+    const parsedInput = PostCollabBoardInputSchema.parse({
+      ...rawInput,
+      authorId: resolvedAuthorId,
+    });
 
     const author = this.resolveAuthorMember(state.members, parsedInput.authorId);
     if (!author) {
@@ -1513,7 +1610,11 @@ export class CollabRoomService implements CollabRoomServiceFacade {
     this.ctx.orchestrator.saveCollabRoomState(res.state);
     this.broadcastRoomEvents(roomId, res.events);
 
-    if (res.state.room.status === "active" && res.wakeTargets.length > 0) {
+    if (
+      input.wake !== false &&
+      res.state.room.status === "active" &&
+      res.wakeTargets.length > 0
+    ) {
       const postKind: CollabBoardPostKind =
         input.action === "start_blind"
           ? "finding"
@@ -1948,6 +2049,16 @@ export class CollabRoomService implements CollabRoomServiceFacade {
       rawInput.title?.trim() ||
       `Room: ${sourceSession.title?.trim() || sourceSession.id}`.slice(0, 240);
 
+    const mergedGoal =
+      rawInput.goal || rawInput.objective?.trim()
+        ? {
+            ...(rawInput.goal ?? {}),
+            ...(rawInput.objective?.trim() && !rawInput.goal?.objective
+              ? { objective: rawInput.objective.trim() }
+              : {}),
+          }
+        : undefined;
+
     let { state, events } = createCollabRoomState(
       {
         kind,
@@ -1956,7 +2067,7 @@ export class CollabRoomService implements CollabRoomServiceFacade {
         workstreamId: rawInput.workstreamId ?? sourceSession.workstreamId ?? undefined,
         projectId: rawInput.projectId ?? sourceSession.projectId ?? undefined,
         parentSessionId: sourceSession.id,
-        ...(rawInput.goal ? { goal: rawInput.goal } : {}),
+        ...(mergedGoal ? { goal: mergedGoal } : {}),
         ...(rawInput.config ? { config: rawInput.config } : {}),
       },
       {
@@ -2013,8 +2124,9 @@ export class CollabRoomService implements CollabRoomServiceFacade {
       addedBotIds.add(sourceBot.id);
     }
 
-    // 3. Add requested extra bots (by ID, slug, or name)
-    for (const botRef of rawInput.bots ?? []) {
+    // 3. Add requested extra bots (by ID, slug, or name; accepts both `bots` and `memberBots`)
+    const extraBotRefs = [...(rawInput.bots ?? []), ...(rawInput.memberBots ?? [])];
+    for (const botRef of extraBotRefs) {
       const bot = this.ctx.orchestrator.getBotByNameOrId(botRef);
       if (!bot) {
         throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${botRef}`);

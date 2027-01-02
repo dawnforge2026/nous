@@ -140,10 +140,12 @@ import type { ApnsPushProvider, MobilePushService } from "./services/mobile-push
 import type { RelayTunnelService } from "./services/relay-tunnel.js";
 import type { RecipeRunnerService } from "./services/recipe-runner.js";
 import type {
+  AddCollabMemberRequest,
   AdvanceCouncilRequest,
   CollabRoomWatchdogSweepResult,
   CreateCollabRoomRequest,
   DispatchedRoomTaskSummary,
+  PostCollabBoardRequest,
   PromoteRaceToCouncilRequest,
   PromoteSessionToRoomRequest,
   SkippedRoomTaskSummary,
@@ -1364,7 +1366,7 @@ export interface CollabRoomServiceFacade {
   archiveRoom(roomId: string, reason?: string): import("@nous/protocol").CollabRoomRecord;
   addMemberToRoom(
     roomId: string,
-    rawInput: import("@nous/protocol").AddCollabMemberInput,
+    rawInput: AddCollabMemberRequest,
   ): import("@nous/protocol").CollabMemberRecord;
   removeMemberFromRoom(
     roomId: string,
@@ -1377,7 +1379,7 @@ export interface CollabRoomServiceFacade {
   ): import("@nous/protocol").CollabBoardPost[];
   postToBoard(
     roomId: string,
-    rawInput: import("@nous/protocol").PostCollabBoardInput,
+    rawInput: PostCollabBoardRequest,
     opts?: {
       duplicateOutcome?: "suppressed" | "held";
       skipWakes?: boolean;

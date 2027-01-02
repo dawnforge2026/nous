@@ -271,10 +271,14 @@ export function registerCollabRoomRoutes(app: Hono, ctx: HubContext): void {
         body.value.duplicateOutcome === "held" || body.value.duplicateOutcome === "suppressed"
           ? body.value.duplicateOutcome
           : undefined;
+      const skipWakes = body.value.wake === false;
       const result = await ctx.services.collabRooms.postToBoard(
         id,
         body.value as unknown as Parameters<typeof ctx.services.collabRooms.postToBoard>[1],
-        duplicateOutcome ? { duplicateOutcome } : undefined,
+        {
+          ...(duplicateOutcome ? { duplicateOutcome } : {}),
+          ...(skipWakes ? { skipWakes: true } : {}),
+        },
       );
       return c.json(result, result.accepted ? 201 : 200);
     } catch (err) {
