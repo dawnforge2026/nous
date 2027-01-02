@@ -1,5 +1,11 @@
 import type * as acp from "@agentclientprotocol/sdk";
-import type { McpExposure, McpServerConfig } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionFactory,
+  McpExposure,
+  McpServerConfig,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import type { PiMcpExposure } from "@nous/protocol";
 import { isVerifiedHubMcpServer } from "./permission-bridge.js";
 
@@ -215,4 +221,204 @@ export function convertAcpMcpServerToPiConfig(
   }
 
   return null;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Checks whether a JSON Schema property accepts string values and should have
+ * empty-string (`""`) placeholders stripped when the property is optional.
+ *
+ * Respects explicit `minLength === 0` opt-in so schemas that intentionally accept
+ * empty strings on an optional property are left untouched.
+ */
+function isStrippableOptionalStringSchema(propSchema: Record<string, unknown>): boolean {
+  if (propSchema.minLength === 0) {
+    return false;
+  }
+  if (Array.isArray(propSchema.enum) && propSchema.enum.includes("")) {
+    return false;
+  }
+  if (propSchema.type === "string") {
+    return true;
+  }
+  if (Array.isArray(propSchema.type) && propSchema.type.includes("string")) {
+    return true;
+  }
+  const unionBranches = Array.isArray(propSchema.anyOf)
+    ? propSchema.anyOf
+    : Array.isArray(propSchema.oneOf)
+      ? propSchema.oneOf
+      : undefined;
+  if (unionBranches) {
+    let hasStringBranch = false;
+    for (const branch of unionBranches) {
+      if (!isPlainRecord(branch)) continue;
+      if (
+        (branch.minLength === 0 || (Array.isArray(branch.enum) && branch.enum.includes(""))) &&
+        (branch.type === "string" || (Array.isArray(branch.type) && branch.type.includes("string")))
+      ) {
+        return false;
+      }
+      if (isStrippableOptionalStringSchema(branch)) {
+        hasStringBranch = true;
+      }
+    }
+    if (hasStringBranch) return true;
+  }
+  if (
+    Array.isArray(propSchema.enum) &&
+    propSchema.enum.length > 0 &&
+    propSchema.enum.some((entry) => typeof entry === "string")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveObjectSchemaBranch(schema: Record<string, unknown>): Record<string, unknown> | null {
+  if (isPlainRecord(schema.properties)) {
+    return schema;
+  }
+  const unionBranches = Array.isArray(schema.anyOf)
+    ? schema.anyOf
+    : Array.isArray(schema.oneOf)
+      ? schema.oneOf
+      : undefined;
+  if (unionBranches) {
+    for (const branch of unionBranches) {
+      if (isPlainRecord(branch) && isPlainRecord(branch.properties)) {
+        return branch;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Strips empty-string (`""`) values for non-required string properties declared in an MCP
+ * tool's JSON Schema (`inputSchema`), recursing into nested object properties and arrays of
+ * objects (e.g. `tasks[]`, `targets[]`, `race`).
+ *
+ * Strict-schema tool callers (such as OpenAI Responses models) routinely populate every
+ * optional string property with `""`, which can break downstream enum/minLength/Zod checks.
+ *
+ * Guarantees:
+ * - Required properties are NEVER stripped (even if `""`).
+ * - Non-empty strings and non-string values are NEVER stripped.
+ * - Optional properties declaring explicit `minLength: 0` or `enum` containing `""` are preserved.
+ * - Free-form object properties without declared `properties` (e.g. arbitrary `inputs` maps) are preserved.
+ * - Returns the original reference unchanged when nothing is modified.
+ */
+export function sanitizeMcpToolParams(params: unknown, inputSchema: unknown): unknown {
+  if (!isPlainRecord(inputSchema)) {
+    return params;
+  }
+
+  if (Array.isArray(params)) {
+    const itemSchema = isPlainRecord(inputSchema.items) ? inputSchema.items : null;
+    if (!itemSchema) return params;
+    let changed = false;
+    const next = params.map((entry) => {
+      const sanitized = sanitizeMcpToolParams(entry, itemSchema);
+      if (sanitized !== entry) changed = true;
+      return sanitized;
+    });
+    return changed ? next : params;
+  }
+
+  if (!isPlainRecord(params)) {
+    return params;
+  }
+
+  const objectSchema = resolveObjectSchemaBranch(inputSchema);
+  if (!objectSchema || !isPlainRecord(objectSchema.properties)) {
+    return params;
+  }
+
+  const properties = objectSchema.properties as Record<string, unknown>;
+  const required = new Set<string>(
+    Array.isArray(objectSchema.required)
+      ? objectSchema.required.filter((k): k is string => typeof k === "string")
+      : [],
+  );
+
+  let changed = false;
+  const out: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(params)) {
+    const propSchema = properties[key];
+    if (
+      !required.has(key) &&
+      value === "" &&
+      isPlainRecord(propSchema) &&
+      isStrippableOptionalStringSchema(propSchema)
+    ) {
+      changed = true;
+      continue;
+    }
+    const nextValue = isPlainRecord(propSchema) ? sanitizeMcpToolParams(value, propSchema) : value;
+    if (nextValue !== value) {
+      changed = true;
+    }
+    out[key] = nextValue;
+  }
+
+  return changed ? out : params;
+}
+
+const SANITIZED_MCP_TOOL_BRAND = Symbol("nous.sanitizedMcpTool");
+
+/**
+ * Wraps a Pi SDK MCP `ToolDefinition` so optional `""` string parameters are stripped both
+ * before Pi's schema validation (`prepareArguments`) and before upstream MCP `tools/call`
+ * execution (`execute`). Idempotent when an extension re-registers a tool definition.
+ */
+export function wrapMcpToolDefinition<T extends ToolDefinition<any, any, any>>(definition: T): T {
+  if ((definition as unknown as Record<PropertyKey, unknown>)[SANITIZED_MCP_TOOL_BRAND] === true) {
+    return definition;
+  }
+  const basePrepare = definition.prepareArguments;
+  const baseExecute = definition.execute;
+  const schema = definition.parameters;
+
+  const wrapped: T = {
+    ...definition,
+    prepareArguments: (rawArgs: unknown) => {
+      const prepared = basePrepare ? basePrepare(rawArgs) : rawArgs;
+      return sanitizeMcpToolParams(prepared, schema) as typeof prepared;
+    },
+    execute: (toolCallId, params, signal, onUpdate, ctx) => {
+      const sanitized = sanitizeMcpToolParams(params, schema) as typeof params;
+      return baseExecute(toolCallId, sanitized, signal, onUpdate, ctx);
+    },
+  };
+  Object.defineProperty(wrapped, SANITIZED_MCP_TOOL_BRAND, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+  });
+  return wrapped;
+}
+
+/**
+ * Wraps Pi SDK's MCP `ExtensionFactory` so every MCP tool registered via `pi.registerTool(...)`
+ * automatically sanitizes optional empty-string (`""`) parameters against its MCP `inputSchema`
+ * before validation and upstream `tools/call` dispatch.
+ */
+export function wrapMcpExtensionFactory(factory: ExtensionFactory): ExtensionFactory {
+  return (pi: ExtensionAPI) => {
+    const originalRegisterTool = pi.registerTool.bind(pi);
+    const wrappedPi: ExtensionAPI = Object.create(pi, {
+      registerTool: {
+        value: ((tool: ToolDefinition<any, any, any>) =>
+          originalRegisterTool(wrapMcpToolDefinition(tool))) as ExtensionAPI["registerTool"],
+        configurable: true,
+        writable: true,
+      },
+    });
+    return factory(wrappedPi);
+  };
 }

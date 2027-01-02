@@ -22,6 +22,55 @@ import {
   dispatchExternalDelegationWakeup,
   emitFederationCompletedHook,
 } from "../routes/federation.js";
+import {
+  normalizeOptionalNullableString,
+  normalizeOptionalString,
+  parseOptionalEnum,
+} from "./input-normalize.js";
+
+function normalizeFederationRaceSpec(
+  rawRace: unknown,
+): import("@nous/protocol").FederationRaceSpec | undefined {
+  if (!rawRace || typeof rawRace !== "object" || Array.isArray(rawRace)) {
+    return undefined;
+  }
+  const raceObj = rawRace as Record<string, unknown>;
+  const rawTargets = Array.isArray(raceObj.targets) ? raceObj.targets : undefined;
+  const normalizedTargets = rawTargets?.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const t = entry as Record<string, unknown>;
+    const laneId = normalizeOptionalString(t.laneId);
+    const label = normalizeOptionalString(t.label);
+    const nodeId = normalizeOptionalString(t.nodeId);
+    const provider = normalizeOptionalString(t.provider);
+    const model = normalizeOptionalString(t.model);
+    const effort = normalizeOptionalString(t.effort);
+    const baseRef = normalizeOptionalString(t.baseRef);
+    return {
+      ...t,
+      botId: typeof t.botId === "string" ? t.botId.trim() : t.botId,
+      ...(laneId !== undefined ? { laneId } : { laneId: undefined }),
+      ...(label !== undefined ? { label } : { label: undefined }),
+      ...(nodeId !== undefined ? { nodeId } : { nodeId: undefined }),
+      ...(provider !== undefined ? { provider } : { provider: undefined }),
+      ...(model !== undefined ? { model } : { model: undefined }),
+      ...(effort !== undefined ? { effort } : { effort: undefined }),
+      ...(baseRef !== undefined ? { baseRef } : { baseRef: undefined }),
+    };
+  });
+  const isolationMode = normalizeOptionalString(raceObj.isolationMode);
+  const baseRef = normalizeOptionalString(raceObj.baseRef);
+  const projectId = normalizeOptionalString(raceObj.projectId);
+  const wakePolicy = normalizeOptionalString(raceObj.wakePolicy);
+  return {
+    ...raceObj,
+    ...(normalizedTargets !== undefined ? { targets: normalizedTargets } : {}),
+    ...(isolationMode !== undefined ? { isolationMode } : { isolationMode: undefined }),
+    ...(baseRef !== undefined ? { baseRef } : { baseRef: undefined }),
+    ...(projectId !== undefined ? { projectId } : { projectId: undefined }),
+    ...(wakePolicy !== undefined ? { wakePolicy } : { wakePolicy: undefined }),
+  } as import("@nous/protocol").FederationRaceSpec;
+}
 
 /**
  * Registers the 7 `delegation` MCP tools:
@@ -111,39 +160,39 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           "SIDECHAT_DELEGATION_NOT_SUPPORTED: Hidden SideChat sessions cannot delegate tasks. Delegate from the main parent session or fork this SideChat into an independent session first.",
         );
       }
+      const rawWorktreeMode = normalizeOptionalString(args.worktreeMode);
       const prepared = await ctx.services.delegation.prepareDelegatedTask(callerSess, {
         targetBot: String(args.targetBot ?? ""),
         prompt: String(args.prompt ?? ""),
-        cwd: typeof args.cwd === "string" ? args.cwd : undefined,
-        nodeId: typeof args.nodeId === "string" ? args.nodeId : undefined,
-        entityKey: typeof args.entityKey === "string" ? args.entityKey : undefined,
-        targetSessionId: typeof args.targetSessionId === "string" ? args.targetSessionId : undefined,
-        workstreamId: typeof args.workstreamId === "string" ? args.workstreamId : undefined,
-        stageTag: typeof args.stageTag === "string" ? args.stageTag : undefined,
-        contextMode:
-          args.contextMode === "standard" || args.contextMode === "minimal"
-            ? args.contextMode
-            : undefined,
-        projectId: typeof args.projectId === "string" ? args.projectId : undefined,
+        cwd: normalizeOptionalString(args.cwd),
+        nodeId: normalizeOptionalString(args.nodeId),
+        entityKey: normalizeOptionalString(args.entityKey),
+        targetSessionId: normalizeOptionalString(args.targetSessionId),
+        workstreamId: normalizeOptionalString(args.workstreamId),
+        stageTag: normalizeOptionalString(args.stageTag),
+        contextMode: parseOptionalEnum(args.contextMode, SessionContextModeSchema),
+        projectId: normalizeOptionalString(args.projectId),
         worktreeMode:
-          args.worktreeMode === "new_worktree" ||
-          args.worktreeMode === "existing_worktree" ||
-          args.worktreeMode === "main_checkout"
-            ? args.worktreeMode
+          rawWorktreeMode === "new_worktree" ||
+          rawWorktreeMode === "existing_worktree" ||
+          rawWorktreeMode === "main_checkout"
+            ? rawWorktreeMode
             : undefined,
         createWorktree: typeof args.createWorktree === "boolean" ? args.createWorktree : undefined,
-        branch: typeof args.branch === "string" ? args.branch : undefined,
-        baseRef: typeof args.baseRef === "string" ? args.baseRef : undefined,
-        worktreeId: typeof args.worktreeId === "string" ? args.worktreeId : undefined,
-        worktreePath: typeof args.worktreePath === "string" ? args.worktreePath : undefined,
-        provider: typeof args.provider === "string" ? args.provider : undefined,
-        model: typeof args.model === "string" ? args.model : undefined,
-        effort:
-          args.effort !== undefined ? EffortLevelSchema.parse(args.effort) : undefined,
+        branch: normalizeOptionalString(args.branch),
+        baseRef: normalizeOptionalString(args.baseRef),
+        worktreeId: normalizeOptionalString(args.worktreeId),
+        worktreePath: normalizeOptionalString(args.worktreePath),
+        provider: normalizeOptionalString(args.provider),
+        model: normalizeOptionalString(args.model),
+        effort: parseOptionalEnum(args.effort, EffortLevelSchema),
         fast: typeof args.fast === "boolean" ? args.fast : undefined,
         useSandbox: typeof args.useSandbox === "boolean" ? args.useSandbox : undefined,
         inheritedSoftGrants: Array.isArray(args.inheritedSoftGrants)
-          ? args.inheritedSoftGrants.filter((x): x is string => typeof x === "string")
+          ? args.inheritedSoftGrants
+              .filter((x): x is string => typeof x === "string")
+              .map((x) => x.trim())
+              .filter((x) => x.length > 0)
           : undefined,
       });
 
@@ -265,45 +314,43 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
       if (rawTasks.length === 0) {
         throw new Error("tasks must be a non-empty array");
       }
-      const wakePolicy: DelegationWakePolicy = DelegationWakePolicySchema.parse(
-        args.wakePolicy ?? "wait_all_or_error",
-      );
+      const wakePolicy: DelegationWakePolicy =
+        parseOptionalEnum(args.wakePolicy, DelegationWakePolicySchema) ?? "wait_all_or_error";
 
       // Parse & pre-validate ALL tasks BEFORE creating any remote worktree or child session
       const normalizedTasks: DelegatedTaskInput[] = rawTasks.map((item) => {
         const obj = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+        const rawWorktreeMode = normalizeOptionalString(obj.worktreeMode);
         return {
           targetBot: String(obj.targetBot ?? ""),
           prompt: String(obj.prompt ?? ""),
-          cwd: typeof obj.cwd === "string" ? obj.cwd : undefined,
-          nodeId: typeof obj.nodeId === "string" ? obj.nodeId : undefined,
-          entityKey: typeof obj.entityKey === "string" ? obj.entityKey : undefined,
-          targetSessionId:
-            typeof obj.targetSessionId === "string" ? obj.targetSessionId : undefined,
-          workstreamId: typeof obj.workstreamId === "string" ? obj.workstreamId : undefined,
-          stageTag: typeof obj.stageTag === "string" ? obj.stageTag : undefined,
-          contextMode:
-            obj.contextMode !== undefined
-              ? SessionContextModeSchema.parse(obj.contextMode)
-              : undefined,
-          projectId: typeof obj.projectId === "string" ? obj.projectId : undefined,
+          cwd: normalizeOptionalString(obj.cwd),
+          nodeId: normalizeOptionalString(obj.nodeId),
+          entityKey: normalizeOptionalString(obj.entityKey),
+          targetSessionId: normalizeOptionalString(obj.targetSessionId),
+          workstreamId: normalizeOptionalString(obj.workstreamId),
+          stageTag: normalizeOptionalString(obj.stageTag),
+          contextMode: parseOptionalEnum(obj.contextMode, SessionContextModeSchema),
+          projectId: normalizeOptionalString(obj.projectId),
           worktreeMode:
-            obj.worktreeMode !== undefined
-              ? (obj.worktreeMode as DelegatedTaskInput["worktreeMode"])
+            rawWorktreeMode !== undefined
+              ? (rawWorktreeMode as DelegatedTaskInput["worktreeMode"])
               : undefined,
           createWorktree: typeof obj.createWorktree === "boolean" ? obj.createWorktree : undefined,
-          branch: typeof obj.branch === "string" ? obj.branch : undefined,
-          baseRef: typeof obj.baseRef === "string" ? obj.baseRef : undefined,
-          worktreeId: typeof obj.worktreeId === "string" ? obj.worktreeId : undefined,
-          worktreePath: typeof obj.worktreePath === "string" ? obj.worktreePath : undefined,
-          provider: typeof obj.provider === "string" ? obj.provider : undefined,
-          model: typeof obj.model === "string" ? obj.model : undefined,
-          effort:
-            obj.effort !== undefined ? EffortLevelSchema.parse(obj.effort) : undefined,
+          branch: normalizeOptionalString(obj.branch),
+          baseRef: normalizeOptionalString(obj.baseRef),
+          worktreeId: normalizeOptionalString(obj.worktreeId),
+          worktreePath: normalizeOptionalString(obj.worktreePath),
+          provider: normalizeOptionalString(obj.provider),
+          model: normalizeOptionalString(obj.model),
+          effort: parseOptionalEnum(obj.effort, EffortLevelSchema),
           fast: typeof obj.fast === "boolean" ? obj.fast : undefined,
           useSandbox: typeof obj.useSandbox === "boolean" ? obj.useSandbox : undefined,
           inheritedSoftGrants: Array.isArray(obj.inheritedSoftGrants)
-            ? obj.inheritedSoftGrants.filter((x): x is string => typeof x === "string")
+            ? obj.inheritedSoftGrants
+                .filter((x): x is string => typeof x === "string")
+                .map((x) => x.trim())
+                .filter((x) => x.length > 0)
             : undefined,
         };
       });
@@ -512,14 +559,12 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
       }
 
       const cwd =
-        typeof args.cwd === "string" && args.cwd.trim()
-          ? args.cwd.trim()
-          : sess.worktreePath?.trim() || bot?.homeDir || ctx.defaultCwd || process.cwd();
+        normalizeOptionalString(args.cwd) ??
+        (sess.worktreePath?.trim() || bot?.homeDir || ctx.defaultCwd || process.cwd());
       const useSandbox =
         typeof args.useSandbox === "boolean" ? args.useSandbox : ctx.defaultUseSandbox;
 
-      const turnEffort =
-        args.effort !== undefined ? EffortLevelSchema.parse(args.effort) : undefined;
+      const turnEffort = parseOptionalEnum(args.effort, EffortLevelSchema);
       const turnFast = typeof args.fast === "boolean" ? args.fast : undefined;
 
       const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
@@ -663,22 +708,22 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           );
         }
 
+        const cleanTitle = normalizeOptionalString(args.title);
+        const cleanStatus = normalizeOptionalString(args.status);
+        const cleanBranchName = normalizeOptionalNullableString(args.branchName);
+        const cleanPrUrl = normalizeOptionalNullableString(args.prUrl);
+        const cleanRemoteHubUrl = normalizeOptionalNullableString(args.remoteHubUrl);
+        const cleanMergeSha = normalizeOptionalNullableString(args.mergeSha);
         const patch = ExternalDelegationUpdateInputSchema.parse({
-          ...(args.title !== undefined ? { title: String(args.title) } : {}),
-          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(cleanTitle !== undefined ? { title: cleanTitle } : {}),
+          ...(cleanStatus !== undefined ? { status: cleanStatus } : {}),
           ...(args.stepCount !== undefined ? { stepCount: Number(args.stepCount) } : {}),
           ...(args.summary !== undefined
             ? { summary: args.summary === null ? null : redactSecrets(String(args.summary)) }
             : {}),
-          ...(args.branchName !== undefined
-            ? { branchName: args.branchName === null ? null : String(args.branchName) }
-            : {}),
-          ...(args.prUrl !== undefined
-            ? { prUrl: args.prUrl === null ? null : String(args.prUrl) }
-            : {}),
-          ...(args.remoteHubUrl !== undefined
-            ? { remoteHubUrl: args.remoteHubUrl === null ? null : String(args.remoteHubUrl) }
-            : {}),
+          ...(cleanBranchName !== undefined ? { branchName: cleanBranchName } : {}),
+          ...(cleanPrUrl !== undefined ? { prUrl: cleanPrUrl } : {}),
+          ...(cleanRemoteHubUrl !== undefined ? { remoteHubUrl: cleanRemoteHubUrl } : {}),
           ...(typeof args.wakeParentOnComplete === "boolean"
             ? { wakeParentOnComplete: args.wakeParentOnComplete }
             : {}),
@@ -689,7 +734,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           mergeSha: true,
         }).parse({
           ...(args.changedAreas !== undefined ? { changedAreas: args.changedAreas } : {}),
-          ...(args.mergeSha !== undefined ? { mergeSha: args.mergeSha } : {}),
+          ...(cleanMergeSha !== undefined ? { mergeSha: cleanMergeSha } : {}),
         });
 
         const wasTerminalBefore = isExternalDelegationTerminalStatus(existing.status);
@@ -736,35 +781,31 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         };
       }
 
+      const cleanWorkstreamId = normalizeOptionalNullableString(args.workstreamId);
+      const cleanBatchKey = normalizeOptionalNullableString(args.batchKey);
+      const cleanWakePolicy = normalizeOptionalString(args.wakePolicy);
+      const cleanTargetProfile = normalizeOptionalNullableString(args.targetProfile);
+      const cleanRemoteHubUrl = normalizeOptionalNullableString(args.remoteHubUrl);
+      const cleanBranchName = normalizeOptionalNullableString(args.branchName);
+      const cleanStatus = normalizeOptionalString(args.status);
+      const cleanPrUrl = normalizeOptionalNullableString(args.prUrl);
       const input = ExternalDelegationCreateInputSchema.parse({
-        ...(args.workstreamId !== undefined
-          ? { workstreamId: args.workstreamId === null ? null : String(args.workstreamId) }
-          : {}),
-        ...(args.batchKey !== undefined
-          ? { batchKey: args.batchKey === null ? null : String(args.batchKey) }
-          : {}),
-        ...(args.wakePolicy !== undefined ? { wakePolicy: args.wakePolicy } : {}),
+        ...(cleanWorkstreamId !== undefined ? { workstreamId: cleanWorkstreamId } : {}),
+        ...(cleanBatchKey !== undefined ? { batchKey: cleanBatchKey } : {}),
+        ...(cleanWakePolicy !== undefined ? { wakePolicy: cleanWakePolicy } : {}),
         targetHubLabel: String(args.targetHubLabel ?? ""),
-        ...(args.targetProfile !== undefined
-          ? { targetProfile: args.targetProfile === null ? null : String(args.targetProfile) }
-          : {}),
+        ...(cleanTargetProfile !== undefined ? { targetProfile: cleanTargetProfile } : {}),
         targetBotName: String(args.targetBotName ?? ""),
         remoteSessionId: String(args.remoteSessionId ?? ""),
-        ...(args.remoteHubUrl !== undefined
-          ? { remoteHubUrl: args.remoteHubUrl === null ? null : String(args.remoteHubUrl) }
-          : {}),
+        ...(cleanRemoteHubUrl !== undefined ? { remoteHubUrl: cleanRemoteHubUrl } : {}),
         title: redactSecrets(String(args.title ?? "")),
-        ...(args.branchName !== undefined
-          ? { branchName: args.branchName === null ? null : String(args.branchName) }
-          : {}),
-        ...(args.status !== undefined ? { status: args.status } : {}),
+        ...(cleanBranchName !== undefined ? { branchName: cleanBranchName } : {}),
+        ...(cleanStatus !== undefined ? { status: cleanStatus } : {}),
         ...(args.stepCount !== undefined ? { stepCount: Number(args.stepCount) } : {}),
         ...(args.summary !== undefined
           ? { summary: args.summary === null ? null : redactSecrets(String(args.summary)) }
           : {}),
-        ...(args.prUrl !== undefined
-          ? { prUrl: args.prUrl === null ? null : String(args.prUrl) }
-          : {}),
+        ...(cleanPrUrl !== undefined ? { prUrl: cleanPrUrl } : {}),
         ...(typeof args.wakeParentOnComplete === "boolean"
           ? { wakeParentOnComplete: args.wakeParentOnComplete }
           : {}),
@@ -919,30 +960,29 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
+      const targetBot = normalizeOptionalString(args.targetBot);
+      const title = normalizeOptionalString(args.title);
+      const cwd = normalizeOptionalString(args.cwd);
+      const remoteSessionId = normalizeOptionalString(args.remoteSessionId);
+      const branchName = normalizeOptionalString(args.branchName);
+      const workstreamId = normalizeOptionalNullableString(args.workstreamId);
+      const batchKey = normalizeOptionalNullableString(args.batchKey);
+      const wakePolicy = normalizeOptionalString(args.wakePolicy);
+      const race = normalizeFederationRaceSpec(args.race);
       return ctx.services.federation.delegateToPeer({
         callerSessionId: toolCtx.sessionId,
         input: {
           peerId: String(args.peerId ?? ""),
-          ...(typeof args.targetBot === "string" && args.targetBot.trim()
-            ? { targetBot: args.targetBot }
-            : {}),
+          ...(targetBot !== undefined ? { targetBot } : {}),
           prompt: String(args.prompt ?? ""),
-          ...(typeof args.title === "string" ? { title: args.title } : {}),
-          ...(typeof args.cwd === "string" ? { cwd: args.cwd } : {}),
-          ...(typeof args.remoteSessionId === "string"
-            ? { remoteSessionId: args.remoteSessionId }
-            : {}),
-          ...(typeof args.branchName === "string" ? { branchName: args.branchName } : {}),
-          ...(args.workstreamId !== undefined
-            ? {
-                workstreamId: args.workstreamId === null ? null : String(args.workstreamId),
-              }
-            : {}),
-          ...(args.batchKey !== undefined
-            ? { batchKey: args.batchKey === null ? null : String(args.batchKey) }
-            : {}),
-          ...(args.wakePolicy === "immediate" || args.wakePolicy === "wait_all"
-            ? { wakePolicy: args.wakePolicy }
+          ...(title !== undefined ? { title } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(remoteSessionId !== undefined ? { remoteSessionId } : {}),
+          ...(branchName !== undefined ? { branchName } : {}),
+          ...(workstreamId !== undefined ? { workstreamId } : {}),
+          ...(batchKey !== undefined ? { batchKey } : {}),
+          ...(wakePolicy === "immediate" || wakePolicy === "wait_all"
+            ? { wakePolicy }
             : {}),
           ...(typeof args.wakeParentOnComplete === "boolean"
             ? { wakeParentOnComplete: args.wakeParentOnComplete }
@@ -951,9 +991,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             ? { summary: args.summary === null ? null : String(args.summary) }
             : {}),
           ...(typeof args.useSandbox === "boolean" ? { useSandbox: args.useSandbox } : {}),
-          ...(args.race && typeof args.race === "object"
-            ? { race: args.race as import("@nous/protocol").FederationRaceSpec }
-            : {}),
+          ...(race !== undefined ? { race } : {}),
         },
       });
     },
@@ -1034,51 +1072,45 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
       const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
       const tasks: FederationDelegateBatchTaskInput[] = rawTasks.map((item) => {
         const obj = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+        const targetBot = normalizeOptionalString(obj.targetBot);
+        const title = normalizeOptionalString(obj.title);
+        const cwd = normalizeOptionalString(obj.cwd);
+        const remoteSessionId = normalizeOptionalString(obj.remoteSessionId);
+        const branchName = normalizeOptionalString(obj.branchName);
+        const workstreamId = normalizeOptionalNullableString(obj.workstreamId);
+        const race = normalizeFederationRaceSpec(obj.race);
         return {
-          ...(typeof obj.targetBot === "string" && obj.targetBot.trim()
-            ? { targetBot: obj.targetBot }
-            : {}),
+          ...(targetBot !== undefined ? { targetBot } : {}),
           prompt: String(obj.prompt ?? ""),
-          ...(typeof obj.title === "string" ? { title: obj.title } : {}),
-          ...(typeof obj.cwd === "string" ? { cwd: obj.cwd } : {}),
-          ...(typeof obj.remoteSessionId === "string"
-            ? { remoteSessionId: obj.remoteSessionId }
-            : {}),
-          ...(typeof obj.branchName === "string" ? { branchName: obj.branchName } : {}),
-          ...(obj.workstreamId !== undefined
-            ? {
-                workstreamId: obj.workstreamId === null ? null : String(obj.workstreamId),
-              }
-            : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(remoteSessionId !== undefined ? { remoteSessionId } : {}),
+          ...(branchName !== undefined ? { branchName } : {}),
+          ...(workstreamId !== undefined ? { workstreamId } : {}),
           ...(obj.summary !== undefined
             ? { summary: obj.summary === null ? null : String(obj.summary) }
             : {}),
           ...(typeof obj.useSandbox === "boolean" ? { useSandbox: obj.useSandbox } : {}),
-          ...(obj.race && typeof obj.race === "object"
-            ? { race: obj.race as import("@nous/protocol").FederationRaceSpec }
-            : {}),
+          ...(race !== undefined ? { race } : {}),
         };
       });
 
+      const batchKey = normalizeOptionalNullableString(args.batchKey);
+      const wakePolicy = normalizeOptionalString(args.wakePolicy);
+      const workstreamId = normalizeOptionalNullableString(args.workstreamId);
       return ctx.services.federation.delegateBatchToPeer({
         callerSessionId: toolCtx.sessionId,
         input: {
           peerId: String(args.peerId ?? ""),
           tasks,
-          ...(args.batchKey !== undefined
-            ? { batchKey: args.batchKey === null ? null : String(args.batchKey) }
-            : {}),
-          ...(args.wakePolicy === "immediate" || args.wakePolicy === "wait_all"
-            ? { wakePolicy: args.wakePolicy }
+          ...(batchKey !== undefined ? { batchKey } : {}),
+          ...(wakePolicy === "immediate" || wakePolicy === "wait_all"
+            ? { wakePolicy }
             : {}),
           ...(typeof args.wakeParentOnComplete === "boolean"
             ? { wakeParentOnComplete: args.wakeParentOnComplete }
             : {}),
-          ...(args.workstreamId !== undefined
-            ? {
-                workstreamId: args.workstreamId === null ? null : String(args.workstreamId),
-              }
-            : {}),
+          ...(workstreamId !== undefined ? { workstreamId } : {}),
         },
       });
     },

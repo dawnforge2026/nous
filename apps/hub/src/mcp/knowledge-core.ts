@@ -8,6 +8,7 @@ import {
 import type { SessionRecord, SessionSearchHit } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
 import { extractFirstNonHeadingParagraph, truncateToUtf8Bytes } from "../utils/http-helpers.js";
+import { normalizeOptionalString } from "./input-normalize.js";
 
 const KNOWLEDGE_SEARCH_MAX_RESPONSE_BYTES = 6144;
 const SKILL_SLICE_MAX_BYTES = 8192;
@@ -624,9 +625,13 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const name = String(
-        args.name ?? args.skillName ?? args.skill ?? args.skill_name ?? args.skillId ?? "",
-      ).trim();
+      const name =
+        normalizeOptionalString(args.name) ??
+        normalizeOptionalString(args.skillName) ??
+        normalizeOptionalString(args.skill) ??
+        normalizeOptionalString(args.skill_name) ??
+        normalizeOptionalString(args.skillId) ??
+        "";
       if (!name) {
         throw new Error('INVALID_ARGUMENT: Parameter "name" is required.');
       }

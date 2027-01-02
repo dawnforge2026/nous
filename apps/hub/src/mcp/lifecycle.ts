@@ -1,5 +1,16 @@
 import { LifecycleManageToolInputSchema } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import { normalizeOptionalString } from "./input-normalize.js";
+
+function normalizeLifecycleManageArgs(args: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...args,
+    operationId: normalizeOptionalString(args.operationId),
+    target: normalizeOptionalString(args.target),
+    fromRelease: normalizeOptionalString(args.fromRelease),
+    fromLocal: normalizeOptionalString(args.fromLocal),
+  };
+}
 
 /**
  * Registers the opt-in `lifecycle` MCP tool (`nous_lifecycle_manage`).
@@ -62,7 +73,7 @@ export function registerLifecycleMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
-      const parsed = LifecycleManageToolInputSchema.safeParse(args);
+      const parsed = LifecycleManageToolInputSchema.safeParse(normalizeLifecycleManageArgs(args));
       if (!parsed.success) {
         throw new Error(
           `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
@@ -120,7 +131,7 @@ export function registerLifecycleMcpTools(ctx: HubContext): void {
     },
     {
       resolveLevel: (args) => {
-        const parsed = LifecycleManageToolInputSchema.safeParse(args);
+        const parsed = LifecycleManageToolInputSchema.safeParse(normalizeLifecycleManageArgs(args));
         if (!parsed.success) {
           throw new Error(
             `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,

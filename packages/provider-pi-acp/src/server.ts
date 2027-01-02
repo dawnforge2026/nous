@@ -19,7 +19,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { PiMcpExposure, SessionPermissionMode } from "@nous/protocol";
 import { discoverPiModelsFromDir } from "@nous/provider-acp";
-import { convertAcpMcpServerToPiConfig } from "./mcp-bridge.js";
+import { convertAcpMcpServerToPiConfig, wrapMcpExtensionFactory } from "./mcp-bridge.js";
 import {
   buildStructuredToolMeta,
   extractEditPairs,
@@ -1104,15 +1104,17 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       });
     };
 
-    const mcpExtension = createMcpExtension({
-      loadConfig: () => ({
-        servers: [],
-        errors: [],
-        autoEnableCodemode: mcpExposure === "codemode",
+    const mcpExtension = wrapMcpExtensionFactory(
+      createMcpExtension({
+        loadConfig: () => ({
+          servers: [],
+          errors: [],
+          autoEnableCodemode: mcpExposure === "codemode",
+        }),
+        logPath: join(agentDir, "mcp.log"),
+        startupWaitMs: mcpConnectTimeoutMs,
       }),
-      logPath: join(agentDir, "mcp.log"),
-      startupWaitMs: mcpConnectTimeoutMs,
-    });
+    );
 
     const extensionFactories: Array<{ name: string; factory: ExtensionFactory; hidden: boolean }> = [
       { name: "nous-pi-acp-bridge", factory: bridgeExtension, hidden: true },

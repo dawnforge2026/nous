@@ -6,6 +6,9 @@ export {
   DEFAULT_HUB_MCP_TIMEOUT_SECONDS,
   escapePiConfigLiteral,
   normalizeDirectMcpTools,
+  sanitizeMcpToolParams,
+  wrapMcpExtensionFactory,
+  wrapMcpToolDefinition,
   type PiMcpBridgeOptions,
 } from "./mcp-bridge.js";
 export {

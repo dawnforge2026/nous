@@ -13,6 +13,7 @@ import {
   type MemoryCardScope,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import { normalizeOptionalString, parseOptionalEnum } from "./input-normalize.js";
 
 function assertNotL0OrNonOwner(
   ctx: HubContext,
@@ -358,13 +359,9 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
           } else if (item && typeof item === "object") {
             const obj = item as Record<string, unknown>;
             const objFallbackScope =
-              obj.scope !== undefined
-                ? MemoryCardScopeSchema.parse(obj.scope)
-                : defaultScope;
+              parseOptionalEnum(obj.scope, MemoryCardScopeSchema) ?? defaultScope;
             const objFallbackCat =
-              obj.category !== undefined
-                ? MemoryCardCategorySchema.parse(obj.category)
-                : defaultCategory;
+              parseOptionalEnum(obj.category, MemoryCardCategorySchema) ?? defaultCategory;
             const objKeyRaw = String(obj.key ?? "").trim();
             const parsedObjRef = parseCardRefString(objKeyRaw, objFallbackScope, objFallbackCat);
             if (parsedObjRef) {
@@ -373,8 +370,12 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
               itemKey = parsedObjRef.key;
               if (parsedObjRef.packId) itemPackId = parsedObjRef.packId;
             } else {
-              itemScope = MemoryCardScopeSchema.parse(obj.scope ?? defaultScope);
-              itemCategory = MemoryCardCategorySchema.parse(obj.category ?? defaultCategory);
+              itemScope = MemoryCardScopeSchema.parse(
+                normalizeOptionalString(obj.scope) ?? defaultScope,
+              );
+              itemCategory = MemoryCardCategorySchema.parse(
+                normalizeOptionalString(obj.category) ?? defaultCategory,
+              );
               itemKey = objKeyRaw;
             }
             if (typeof obj.projectId === "string" && obj.projectId.trim()) {
@@ -639,7 +640,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
         summary: args.summary,
         content: args.content,
         ttlDays: args.ttlDays === undefined ? undefined : (args.ttlDays as number | null),
-        verifiedAt: typeof args.verifiedAt === "string" ? args.verifiedAt : undefined,
+        verifiedAt: normalizeOptionalString(args.verifiedAt),
         ...(typeof args.pinned === "boolean" ? { pinned: args.pinned } : {}),
         ...(args.triggers !== undefined ? { triggers: args.triggers } : {}),
         ...(args.pathGlobs !== undefined ? { pathGlobs: args.pathGlobs } : {}),
@@ -649,7 +650,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
         ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
         ...(args.supersedes !== undefined ? { supersedes: args.supersedes } : {}),
         sourceSession: toolCtx.sessionId,
-        commitMessage: typeof args.commitMessage === "string" ? args.commitMessage : undefined,
+        commitMessage: normalizeOptionalString(args.commitMessage),
       });
 
       return await ctx.services.memory.upsertCard(parsed);
@@ -713,7 +714,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
           : parsedRef?.packId;
       const explicitBotId =
         typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : undefined;
-      const reason = typeof args.reason === "string" ? args.reason.trim() : undefined;
+      const reason = normalizeOptionalString(args.reason);
 
       return await ctx.services.memory.deleteCard({
         scope,
@@ -795,7 +796,7 @@ export function registerMemoryMcpTools(ctx: HubContext): void {
         category,
         key,
         targetKind: args.targetKind,
-        title: typeof args.title === "string" ? args.title : undefined,
+        title: normalizeOptionalString(args.title),
       });
 
       return ctx.services.memory.promoteCardToDraft({

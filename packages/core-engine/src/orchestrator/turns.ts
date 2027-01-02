@@ -729,7 +729,7 @@ export class TurnService {
             effort: activeSess.effort,
             nativeSessionRef: activeSess.nativeSessionRef ?? undefined,
             cwd: effectiveCwd,
-            worktreeId: activeSess.worktreeId ?? undefined,
+            worktreeId: activeSess.worktreeId?.trim() || undefined,
             systemPrompt: params.systemPrompt,
             ...(cleanContextUpdate ? { systemContextUpdate: cleanContextUpdate } : {}),
             ...(cleanEphemeralContext ? { ephemeralContext: cleanEphemeralContext } : {}),
