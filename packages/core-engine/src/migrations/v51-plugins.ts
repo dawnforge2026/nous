@@ -1,13 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 
 /**
- * Standalone, 100% idempotent, zero-downtime SQLite migration v50:
+ * Standalone, 100% idempotent, zero-downtime SQLite migration v51:
  * Adds generic Plugin System persistence tables:
  * - `plugin_states`: enabled state, approved permissions fingerprint hash, non-secret config & slot defaults
  * - `plugin_snapshots`: SWR-cached data source snapshots & redacted summary badges
  * - `plugin_kv`: plugin-private key-value storage
  */
-export function applyMigrationV50(db: DatabaseSync): void {
+export function applyMigrationV51(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS plugin_states (
       plugin_id TEXT PRIMARY KEY,

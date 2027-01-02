@@ -54,6 +54,7 @@ import type {
   ObservatoryOverview,
   OutboundResponse,
   OutboxLane,
+  ParentWakeupMode,
   PendingLifecycleReportRecord,
   PermissionLevel,
   Platform,
@@ -243,7 +244,7 @@ import {
 import { SessionService } from "./orchestrator/sessions.js";
 import { TerminalAttentionService } from "./orchestrator/terminal-attention.js";
 import { TraceService } from "./orchestrator/traces.js";
-import { TurnService } from "./orchestrator/turns.js";
+import { classifyTurnWakeParentCaller, TurnService } from "./orchestrator/turns.js";
 import {
   DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
   type AffectedBatchParent,
@@ -334,6 +335,7 @@ import {
 } from "./orchestrator/plugins.js";
 
 export * from "./orchestrator/types.js";
+export { classifyTurnWakeParentCaller };
 export {
   ProviderCircuitBreaker,
   classifyFallbackErrorText,
@@ -1089,6 +1091,7 @@ export class CoreOrchestrator {
     workstreamId?: string | null;
     stageTag?: string | null;
     contextMode?: SessionContextMode;
+    parentWakeupMode?: ParentWakeupMode;
     worktreeId?: string;
     worktreePath?: string;
     branchName?: string;
@@ -1161,6 +1164,7 @@ export class CoreOrchestrator {
       workstreamId?: string | null;
       stageTag?: string | null;
       contextMode?: SessionContextMode;
+      parentWakeupMode?: ParentWakeupMode;
       projectId?: string | null;
       worktreeId?: string | null;
       worktreePath?: string | null;
@@ -1560,6 +1564,10 @@ export class CoreOrchestrator {
     now = Date.now(),
   ): SessionMetricsUpdatedNotification | null {
     return this.turns.flushLiveStepUsage(sessionId, now);
+  }
+
+  public getJobWakeupInfo(sessionId: string, runId?: string | null) {
+    return this.turns.getJobWakeupInfo(sessionId, runId);
   }
 
   public recordSteerEvent(params: {
@@ -3187,7 +3195,7 @@ export class CoreOrchestrator {
     return this.workflowRuns.tryAcquireHookCooldown(hookId, cooldownMs, now);
   }
 
-  // ---------- Generic Plugin System Store (v50) ----------
+  // ---------- Generic Plugin System Store (v51) ----------
 
   public getPluginState(pluginId: string): PluginStateRecord | null {
     return this.plugins.getPluginState(pluginId);

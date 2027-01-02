@@ -1516,6 +1516,23 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           });
         }
       }
+      if (parsed.parentWakeupMode !== undefined && existing.parentWakeupMode !== session.parentWakeupMode) {
+        ctx.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "session_updated",
+            sessionId: session.id,
+            ...(session.workstreamId ? { workstreamId: session.workstreamId } : {}),
+            payload: {
+              action: "parent_wakeup_mode_updated",
+              sessionId: session.id,
+              parentWakeupMode: session.parentWakeupMode,
+              ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
+            },
+            createdAt: Date.now(),
+          },
+        });
+      }
       if (parsed.workstreamId !== undefined && existing.workstreamId !== session.workstreamId) {
         if (existing.workstreamId) {
           ctx.broadcastWorkstreamUpdate(existing.workstreamId, "sessions_bound", {
@@ -2394,6 +2411,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         cwd,
         ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
         useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+        wakeParent: "inherit",
       });
       const safeReceipt = receipt.continuityBrief
         ? { ...receipt, continuityBrief: redactSecrets(receipt.continuityBrief) }
@@ -2833,6 +2851,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         userPrompt: "/compact",
         cwd,
         useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+        wakeParent: "inherit",
       });
       const safeReceipt = receipt.continuityBrief
         ? { ...receipt, continuityBrief: redactSecrets(receipt.continuityBrief) }

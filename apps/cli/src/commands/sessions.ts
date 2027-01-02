@@ -2,8 +2,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
 import {
   EffortLevelSchema,
+  ParentWakeupModeSchema,
   SessionPermissionModeSchema,
   type EffortLevel,
+  type ParentWakeupMode,
   type SessionBroadcastResponse,
   type SessionPermissionMode,
 } from "@nous/protocol";
@@ -148,6 +150,18 @@ function parsePermissionModeOption(
   return parsed.data;
 }
 
+function parseParentWakeupModeOption(raw: string): ParentWakeupMode {
+  const trimmed = String(raw).trim();
+  const parsed = ParentWakeupModeSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new CliError(
+      `Invalid --parent-wakeup-mode "${raw}". Expected one of: ${ParentWakeupModeSchema.options.join(", ")}.`,
+      { code: "CLI_USAGE_ERROR", exitCode: 2 },
+    );
+  }
+  return parsed.data;
+}
+
 export function registerSessionCommands(ctx: CliContext): void {
   const { program, hubApi, hubFetchRaw } = ctx;
 
@@ -185,11 +199,16 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--workstream <workstreamId>", "Optional Workstream ID to bind this session to")
     .option("--stage <tag>", "Optional stage tag within the Workstream")
     .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
+    .option("--parent-wakeup-mode <mode>", "Parent wakeup policy for delegated child sessions (delegated_only|always|muted)")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const permissionMode =
         opts.permissionMode !== undefined
           ? (parsePermissionModeOption(String(opts.permissionMode)) ?? undefined)
+          : undefined;
+      const parentWakeupMode =
+        opts.parentWakeupMode !== undefined
+          ? parseParentWakeupModeOption(String(opts.parentWakeupMode))
           : undefined;
       printOut(
         await hubApi("/api/v1/sessions", {
@@ -207,6 +226,7 @@ export function registerSessionCommands(ctx: CliContext): void {
             ...(opts.workstream ? { workstreamId: opts.workstream } : {}),
             ...(opts.stage ? { stageTag: opts.stage } : {}),
             ...(opts.contextMode ? { contextMode: opts.contextMode } : {}),
+            ...(parentWakeupMode !== undefined ? { parentWakeupMode } : {}),
           }),
         }),
         g.json,
@@ -290,6 +310,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--include-subtree", "When changing --workstream, bind/unbind the entire rootSessionId subtree", false)
     .option("--stage <tag>", "Stage tag within the workstream (or `clear` to unset)")
     .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
+    .option("--parent-wakeup-mode <mode>", "Parent wakeup policy for delegated child sessions (delegated_only|always|muted)")
     .option("--permission-mode <mode>", "Session permission mode override (full_access|auto_edit|ask|read_only|inherit|clear)")
     .option("--tags <csv>", "Replace session tags with comma-separated list (empty string clears)")
     .action(async (sessionId: string | undefined, opts) => {
@@ -318,6 +339,9 @@ export function registerSessionCommands(ctx: CliContext): void {
       }
       if (opts.contextMode !== undefined) {
         patch.contextMode = opts.contextMode;
+      }
+      if (opts.parentWakeupMode !== undefined) {
+        patch.parentWakeupMode = parseParentWakeupModeOption(String(opts.parentWakeupMode));
       }
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(resolvedId)}`, {

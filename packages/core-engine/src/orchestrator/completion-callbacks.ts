@@ -240,7 +240,7 @@ export class SessionCompletionCallbackService {
     const laneSessionIds = this.resolveLogicalLaneSessionIds(sess);
     const lanePlaceholders = laneSessionIds.map(() => "?").join(", ");
 
-    // 1. Active delegated child sessions (including rolled-over child lanes)
+    // 1. Active delegated child sessions that will wake this parent (excluding muted or owner-taken-over turns)
     const activeChildRow = this.ctx.coreDb.db
       .prepare(
         `SELECT s.id
@@ -248,6 +248,14 @@ export class SessionCompletionCallbackService {
          WHERE s.archived = 0
            AND s.rolled_over_to IS NULL
            AND s.id NOT IN (${lanePlaceholders})
+           AND COALESCE(s.parent_wakeup_mode, 'delegated_only') != 'muted'
+           AND (
+             s.parent_wakeup_mode = 'always'
+             OR COALESCE(
+               (SELECT j.wake_parent FROM jobs j WHERE j.session_id = s.id ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1),
+               1
+             ) != 0
+           )
            AND (
              s.status IN ('running', 'queued', 'awaiting_approval', 'checkpointing', 'paused')
              OR EXISTS (

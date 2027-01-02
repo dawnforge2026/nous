@@ -11,6 +11,9 @@ export const INSPECTOR_OPEN_STORAGE_KEY = "nous.inspector.open";
 export const INSPECTOR_TAB_STORAGE_KEY = "nous.inspector.tab";
 export const INSPECTOR_DIFF_BASE_REF_STORAGE_KEY = "nous.inspector.diffBaseRefByScope";
 export const WORKSTREAM_LAST_SUBTAB_STORAGE_KEY = "nous.workstream.lastSubTab";
+export const WORKSTREAM_LIST_VIEW_MODE_STORAGE_KEY = "nous.workstream.listViewMode";
+
+export type WorkstreamListViewMode = "kanban" | "list";
 
 const MAX_PERSISTED_MAP_KEYS = 200;
 const MAX_INSPECTOR_PANE_STATES = 20;
@@ -308,6 +311,47 @@ export function resolveWorkstreamSubTabForSwitch(
     return "brief";
   }
   return typed;
+}
+
+let inMemoryWorkstreamListViewMode: WorkstreamListViewMode | null = null;
+
+export function readSavedWorkstreamListViewMode(
+  storage?: Pick<Storage, "getItem"> | null,
+): WorkstreamListViewMode {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    const raw = target?.getItem(WORKSTREAM_LIST_VIEW_MODE_STORAGE_KEY);
+    if (raw === "kanban" || raw === "list") {
+      return raw;
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+  return inMemoryWorkstreamListViewMode ?? "kanban";
+}
+
+export function saveWorkstreamListViewMode(
+  mode: WorkstreamListViewMode,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  if (mode !== "kanban" && mode !== "list") return;
+  inMemoryWorkstreamListViewMode = mode;
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    target?.setItem(WORKSTREAM_LIST_VIEW_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore restricted storage environments
+  }
 }
 
 // ---------------------------------------------------------------------------

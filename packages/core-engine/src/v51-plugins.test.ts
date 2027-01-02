@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { CoreDatabase, SCHEMA_VERSION } from "./database.js";
 import { CoreEventBus } from "./event-bus.js";
-import { applyMigrationV50 } from "./migrations/v50-plugins.js";
+import { applyMigrationV51 } from "./migrations/v51-plugins.js";
 import { CoreOrchestrator, GuardrailError } from "./orchestrator.js";
 
 const tempDirs: string[] = [];
@@ -16,32 +16,32 @@ afterEach(() => {
   }
 });
 
-describe("Migration v50 & PluginStoreService (SQLite WAL)", () => {
-  it("applies migration v50 idempotently on a legacy v49 database and sets SCHEMA_VERSION >= 50", () => {
-    const dir = mkdtempSync(join(tmpdir(), "nous-v50-plugins-"));
+describe("Migration v51 & PluginStoreService (SQLite WAL)", () => {
+  it("applies migration v51 idempotently on a legacy v50 database and sets SCHEMA_VERSION >= 51", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-v51-plugins-"));
     tempDirs.push(dir);
     const dbPath = join(dir, "legacy.sqlite");
 
-    // Bootstrap fresh DB, then simulate downgrade to v49 and drop v50 tables
+    // Bootstrap fresh DB, then simulate downgrade to v50 and drop v51 tables
     const initial = new CoreDatabase(dbPath);
     initial.db.exec(`
       DROP TABLE IF EXISTS plugin_kv;
       DROP TABLE IF EXISTS plugin_snapshots;
       DROP TABLE IF EXISTS plugin_states;
-      UPDATE schema_meta SET value = '49' WHERE key = 'schema_version';
+      UPDATE schema_meta SET value = '50' WHERE key = 'schema_version';
     `);
     initial.close();
 
-    // Standalone migration v50 called twice (idempotency check)
+    // Standalone migration v51 called twice (idempotency check)
     const raw = new DatabaseSync(dbPath);
-    applyMigrationV50(raw);
-    applyMigrationV50(raw);
+    applyMigrationV51(raw);
+    applyMigrationV51(raw);
     raw.close();
 
     // Full CoreDatabase bootstrap upgrades schema_version cleanly
     const upgraded = new CoreDatabase(dbPath);
     try {
-      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(50);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(51);
       const ver = upgraded.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };

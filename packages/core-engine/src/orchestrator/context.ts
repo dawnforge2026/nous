@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import {
   McpToolGroupSchema,
   normalizeSessionTags,
+  ParentWakeupModeSchema,
   SessionPermissionModeSchema,
   SessionPlanSnapshotSchema,
   type EffortLevel,
   type McpToolGroup,
   type OutboxLane,
+  type ParentWakeupMode,
   type SessionPermissionMode,
   type SessionPlanSnapshot,
   type SessionStatus,
@@ -234,6 +236,7 @@ export class OrchestratorContext {
       seq: Number(info.lastInsertRowid),
       eventId,
       sessionId,
+      ...(dedup?.runId ? { runId: dedup.runId } : {}),
       turnIndex,
       generation,
       kind,
@@ -405,6 +408,11 @@ export class OrchestratorContext {
       workstreamId: (row.workstream_id as string | null) ?? null,
       stageTag: (row.stage_tag as string | null) ?? null,
       contextMode: row.context_mode === "minimal" ? "minimal" : "standard",
+      parentWakeupMode:
+        typeof row.parent_wakeup_mode === "string" &&
+        ParentWakeupModeSchema.safeParse(row.parent_wakeup_mode).success
+          ? (row.parent_wakeup_mode as ParentWakeupMode)
+          : "delegated_only",
       worktreeId: (row.worktree_id as string | null) ?? null,
       worktreePath: (row.worktree_path as string | null) ?? null,
       branchName: (row.branch_name as string | null) ?? null,

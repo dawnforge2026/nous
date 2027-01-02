@@ -60,6 +60,51 @@ export function isAutomatedRecipeWorkstream(
   return false;
 }
 
+/**
+ * Strips leading Markdown heading lines (`# Title`, `## Subtitle`) from brief preview excerpts
+ * when they duplicate the card title (or are an H1 title heading followed by body text),
+ * so Workstream card subtitles display meaningful summary content rather than repeating the title.
+ */
+export function stripLeadingDuplicateHeading(md: string, title: string): string {
+  if (!md) return "";
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const norm = (s: string) =>
+    s
+      .replace(/^#+\s*/, "")
+      .replace(/[`*_~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  const normTitle = norm(title);
+
+  let idx = 0;
+  while (idx < lines.length && lines[idx]!.trim() === "") {
+    idx += 1;
+  }
+  while (idx < lines.length) {
+    const trimmed = lines[idx]!.trim();
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (!headingMatch) break;
+    const level = headingMatch[1]!.length;
+    const headingNorm = norm(headingMatch[2]!);
+    const hasFollowingBody = lines.slice(idx + 1).some((l) => l.trim().length > 0);
+    const isDuplicate =
+      normTitle.length > 0 &&
+      (headingNorm === normTitle ||
+        headingNorm.includes(normTitle) ||
+        normTitle.includes(headingNorm));
+    if (hasFollowingBody && (isDuplicate || level === 1)) {
+      idx += 1;
+      while (idx < lines.length && lines[idx]!.trim() === "") {
+        idx += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return lines.slice(idx).join("\n");
+}
+
 export const WORKSTREAM_PHASE_ORDER: readonly WorkstreamPhase[] = [
   "planning",
   "in_progress",

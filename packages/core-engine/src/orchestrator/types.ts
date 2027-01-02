@@ -28,6 +28,7 @@ import type {
   NodeCapabilities,
   ObservatoryRange,
   OutboxLane,
+  ParentWakeupMode,
   PermissionLevel,
   Platform,
   RelayPeerStatus,
@@ -184,6 +185,20 @@ export interface SubmitTurnParams {
   clientMessageId?: string;
   /** Optional target-Hub completion callback registered atomically with the turn (token never stored in events/receipts). */
   completionCallback?: SessionCompletionCallbackInput;
+  /**
+   * Optional explicit turn-origin parent-wakeup override:
+   * - `false`: force `jobs.wake_parent = 0` for this turn (e.g. `nous_bot_delegate({ wakeParentOnComplete: false })`).
+   * - `true`: force `jobs.wake_parent = 1` when on a non-muted delegation lane.
+   * - `"inherit"`: inherit previous job's `wake_parent` even if HTTP `x-caller-id` overrides `http:retry` / `http:compact`.
+   */
+  wakeParent?: boolean | "inherit";
+}
+
+export interface JobWakeupInfo {
+  runId: string;
+  callerId: string | null;
+  wakeParent: number | null;
+  state: string;
 }
 
 export interface SubmitTurnResult {
@@ -389,6 +404,7 @@ export interface SessionRecord {
   workstreamId: string | null;
   stageTag: string | null;
   contextMode: SessionContextMode;
+  parentWakeupMode: ParentWakeupMode;
   worktreeId: string | null;
   worktreePath: string | null;
   branchName: string | null;

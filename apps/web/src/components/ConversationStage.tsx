@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useMemo, useRef, useState } from "react";
 import { Upload } from "lucide-react";
-import type { RolloverChainGeneration } from "../lib/api.js";
+import { updateSessionApi, type ParentWakeupMode, type RolloverChainGeneration } from "../lib/api.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
 import type { QuickKnowledgeCapturePrefill } from "./QuickKnowledgeCaptureModal.js";
@@ -241,6 +241,13 @@ function ConversationStageInner({
   );
   const handleOpenRenameTitle = useCallback(() => actions.setEditingTitle(true), [actions.setEditingTitle]);
   const handleCloseCaptureModal = useCallback(() => setCapturePrefill(null), []);
+  const handleUpdateParentWakeupMode = useCallback(
+    async (mode: ParentWakeupMode) => {
+      await updateSessionApi(hubUrl, stream.activeStreamSessionId, { parentWakeupMode: mode });
+      await onRefresh();
+    },
+    [hubUrl, stream.activeStreamSessionId, onRefresh],
+  );
 
   const sharedTurnProps = useMemo(() => ({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
@@ -361,6 +368,7 @@ function ConversationStageInner({
         raceContext={raceContext} compactRacePane={compactRacePane}
         supportsCompact={nativeCaps.supportsCompact} compacting={nativeCaps.compacting}
         isRunning={stream.isRunning} onTriggerCompact={nativeCaps.handleTriggerCompact}
+        onUpdateParentWakeupMode={handleUpdateParentWakeupMode}
       />
 
       <ConversationStreamList

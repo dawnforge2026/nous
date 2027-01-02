@@ -329,6 +329,10 @@ export class DelegationService implements DelegationServiceFacade {
       task.contextMode !== undefined ? SessionContextModeSchema.parse(task.contextMode) : undefined;
     const stageTag =
       typeof task.stageTag === "string" && task.stageTag.trim() ? task.stageTag.trim() : undefined;
+    const wakeParentOnComplete =
+      typeof task.wakeParentOnComplete === "boolean" ? task.wakeParentOnComplete : undefined;
+    const initialParentWakeupMode =
+      wakeParentOnComplete === false ? ("muted" as const) : undefined;
 
     let childSess: SessionRecord | null = null;
     let createdNewSession = false;
@@ -438,6 +442,7 @@ export class DelegationService implements DelegationServiceFacade {
             workstreamId: effectiveWorkstreamId,
             stageTag,
             contextMode,
+            ...(initialParentWakeupMode ? { parentWakeupMode: initialParentWakeupMode } : {}),
             worktreeId: provisioned.worktreeId,
             worktreePath: provisioned.worktreePath,
             branchName: provisioned.branchName,
@@ -490,6 +495,7 @@ export class DelegationService implements DelegationServiceFacade {
           workstreamId: effectiveWorkstreamId,
           stageTag,
           contextMode,
+          ...(initialParentWakeupMode ? { parentWakeupMode: initialParentWakeupMode } : {}),
           worktreeId: cleanWorktreeId,
           worktreePath: cleanWorktreePath,
           branchName: cleanBranch,
@@ -533,6 +539,7 @@ export class DelegationService implements DelegationServiceFacade {
       ...(createdNewWorktree ? { createdNewWorktree } : {}),
       ...(targetPaths && targetPaths.length > 0 ? { targetPaths } : {}),
       ...(skipContextPack ? { skipContextPack } : {}),
+      ...(wakeParentOnComplete !== undefined ? { wakeParentOnComplete } : {}),
     };
   }
 
@@ -1024,9 +1031,10 @@ export class DelegationService implements DelegationServiceFacade {
     childSessionId: string,
     status: "succeeded" | "failed",
     summaryText: string,
+    opts?: { runId?: string },
   ): void {
     const childCheck = this.ctx.orchestrator.getSession(childSessionId);
-    if (childCheck?.edgeKind === "sidechat") {
+    if (!childCheck || childCheck.edgeKind === "sidechat") {
       return;
     }
     // [BE-P1-1] Match both 'open' and already-'flushed' batches so post-error wait_all_or_error
@@ -1045,26 +1053,57 @@ export class DelegationService implements DelegationServiceFacade {
       return null;
     };
 
+    const advanceBatchSilentlyIfNeeded = (): void => {
+      if (!batch) return;
+      const { shouldWakeParent } = this.ctx.orchestrator.recordBatchChildCompletion(
+        batch.id,
+        childSessionId,
+        status,
+      );
+      this.broadcastDelegationBatchUpdated(batch.id, "child_completed", {
+        childSessionId,
+        childStatus: status,
+      });
+      if (shouldWakeParent) {
+        const parent = resolveParent();
+        if (parent) {
+          this.flushQueuedChildReportsIfIdle(parent.id);
+        }
+      }
+    };
+
+    // Gate parent wakeup based on session parentWakeupMode & turn-origin jobs.wake_parent
+    const parentWakeupMode = childCheck.parentWakeupMode ?? "delegated_only";
+    const isUncompletedOpenBatch = Boolean(batch && batch.status === "open");
+    if (parentWakeupMode === "muted") {
+      // Muted child lanes never wake their parent, but still advance any open batch barrier
+      // cleanly so peer reports are never deadlocked.
+      advanceBatchSilentlyIfNeeded();
+      return;
+    }
+    const jobWakeInfo = this.ctx.orchestrator.getJobWakeupInfo(childSessionId, opts?.runId);
+    if (
+      parentWakeupMode === "delegated_only" &&
+      jobWakeInfo?.wakeParent === 0 &&
+      !isUncompletedOpenBatch
+    ) {
+      advanceBatchSilentlyIfNeeded();
+      return;
+    }
+    if (
+      parentWakeupMode === "always" &&
+      jobWakeInfo?.wakeParent === 0 &&
+      jobWakeInfo.callerId?.startsWith("delegate:") &&
+      !isUncompletedOpenBatch
+    ) {
+      advanceBatchSilentlyIfNeeded();
+      return;
+    }
+
     // Filter silent NO_REPLY sentinel so silent child turns never trigger noisy parent wakeups
     // (if part of a batch, still advance batch completion so peer reports are not deadlocked)
     if (status === "succeeded" && isSilentNoReply(summaryText)) {
-      if (batch) {
-        const { shouldWakeParent } = this.ctx.orchestrator.recordBatchChildCompletion(
-          batch.id,
-          childSessionId,
-          status,
-        );
-        this.broadcastDelegationBatchUpdated(batch.id, "child_completed", {
-          childSessionId,
-          childStatus: status,
-        });
-        if (shouldWakeParent) {
-          const parent = resolveParent();
-          if (parent) {
-            this.flushQueuedChildReportsIfIdle(parent.id);
-          }
-        }
-      }
+      advanceBatchSilentlyIfNeeded();
       return;
     }
 

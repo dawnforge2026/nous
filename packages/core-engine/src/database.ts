@@ -37,9 +37,10 @@ import { applyMigrationV46 } from "./migrations/v46-permission-mode.js";
 import { applyMigrationV47 } from "./migrations/v47-relay-peer-scopes.js";
 import { applyMigrationV48 } from "./migrations/v48-browser-takeover-handoff.js";
 import { applyMigrationV49 } from "./migrations/v49-workstream-creator.js";
-import { applyMigrationV50 } from "./migrations/v50-plugins.js";
+import { applyMigrationV50 } from "./migrations/v50-delegation-parent-wakeup-control.js";
+import { applyMigrationV51 } from "./migrations/v51-plugins.js";
 
-export const SCHEMA_VERSION = 50;
+export const SCHEMA_VERSION = 51;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -99,6 +100,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   workstream_id            TEXT,
   stage_tag                TEXT,
   context_mode             TEXT NOT NULL DEFAULT 'standard' CHECK(context_mode IN ('standard', 'minimal')),
+  parent_wakeup_mode       TEXT NOT NULL DEFAULT 'delegated_only' CHECK(parent_wakeup_mode IN ('delegated_only', 'always', 'muted')),
   worktree_id              TEXT,
   worktree_path            TEXT,
   branch_name              TEXT,
@@ -199,6 +201,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   node_id          TEXT NOT NULL,
   generation       INTEGER NOT NULL,
   permission_level TEXT NOT NULL DEFAULT 'L1' CHECK(permission_level IN ('L0', 'L1', 'L2')),
+  caller_id        TEXT,
+  wake_parent      INTEGER CHECK(wake_parent IS NULL OR wake_parent IN (0, 1)),
   state            TEXT NOT NULL CHECK(state IN ('queued', 'running', 'waiting_approval', 'checkpointing', 'succeeded', 'failed', 'cancelled', 'stalled', 'interrupted_unknown')),
   last_activity_at INTEGER NOT NULL,
   error_text       TEXT,
@@ -974,8 +978,10 @@ export class CoreDatabase {
     if (prevSchemaVersion < 48) applyMigrationV48(this.db);
     // Idempotent v49 migration: workstreams.{creator_session_id,creator_bot_id}
     if (prevSchemaVersion < 49) applyMigrationV49(this.db);
-    // Idempotent v50 migration: generic plugin_states, plugin_snapshots, plugin_kv
+    // Idempotent v50 migration: sessions.parent_wakeup_mode & jobs.{caller_id,wake_parent}
     if (prevSchemaVersion < 50) applyMigrationV50(this.db);
+    // Idempotent v51 migration: generic plugin_states, plugin_snapshots, plugin_kv
+    if (prevSchemaVersion < 51) applyMigrationV51(this.db);
 
     if (prevSchemaVersion < SCHEMA_VERSION) {
       this.db

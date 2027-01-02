@@ -289,9 +289,9 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
       parentSessionId: parentSess.id,
     });
 
-    // Start child run
+    // Start child run (delegated turn so completion wakes parent)
     const childTurn = hub.orchestrator.submitTurn({
-      callerId: "test",
+      callerId: `delegate:${parentSess.id}`,
       requestId: "req-child-1",
       sessionId: childSess.id,
       cwd: dir,
@@ -442,7 +442,7 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
       userPrompt: "Delegate and finish",
     });
     const childATurn = hub.orchestrator.submitTurn({
-      callerId: "test",
+      callerId: `delegate:${coordA.id}`,
       requestId: "cp-a-child",
       sessionId: childA.id,
       cwd: dir,
@@ -494,7 +494,7 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
       userPrompt: "Delegate B",
     });
     const childBTurn = hub.orchestrator.submitTurn({
-      callerId: "test",
+      callerId: `delegate:${coordB.id}`,
       requestId: "cp-b-child",
       sessionId: childB.id,
       cwd: dir,
