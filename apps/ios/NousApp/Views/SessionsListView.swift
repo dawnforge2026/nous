@@ -50,6 +50,7 @@ struct SessionsListView: View {
     @State private var inspectedSearchWorkstream: (workstreamId: String, docSlug: String?)? = nil
 
     @State private var showNewSessionSheet = false
+    @State private var showCreateCollabRoomSheet = false
     @State private var newSessionSheetInitialBotId: String? = nil
     @State private var isCreatingQuickSession = false
     @State private var selectedRace: SessionRaceRecord? = nil
@@ -106,6 +107,23 @@ struct SessionsListView: View {
                 lastCreatedBotId: store.lastCreatedBotId
             )
         showNewSessionSheet = true
+    }
+
+    private var visibleCollabRooms: [CollabRoomSummary] {
+        guard !store.collabRoomsUnsupportedByHub else { return [] }
+        return store.collabRooms.filter { summary in
+            switch selectedFilter {
+            case .all:
+                return summary.room.status != .archived
+            case .active:
+                return summary.isLiveActive
+            case .archived:
+                return summary.room.status == .archived
+            case .bot:
+                return false
+            }
+        }
+        .sorted { $0.room.updatedAt > $1.room.updatedAt }
     }
 
     /// Single-pass O(N) filter & section partitioner (eliminates repeated chained filters/sorts).
@@ -213,6 +231,11 @@ struct SessionsListView: View {
                     }
                 }
 
+                // Seamless Flat Progressive Entry for Unified CollabRooms alongside 1v1 chats
+                if !visibleCollabRooms.isEmpty {
+                    collabRoomsSection
+                }
+
                 if store.isSyncing && store.snapshot.sessions.isEmpty {
                     initialLoadingSection
                 } else {
@@ -256,7 +279,7 @@ struct SessionsListView: View {
                         }
                     }
 
-                    if partitioned.totalCount == 0 {
+                    if partitioned.totalCount == 0 && visibleCollabRooms.isEmpty {
                         filterAwareEmptyStateSection(botLookup: botLookup)
                     }
                 }
@@ -318,12 +341,18 @@ struct SessionsListView: View {
         .modifier(ConditionalSessionNavigationDestination(
             enabled: useInlineNavigationDestination,
             selectedSessionId: $store.selectedSessionId,
+            selectedCollabRoomId: $store.selectedCollabRoomId,
             store: store,
             startConversationAtTop: startConversationAtTop,
             highlightTurnIndex: store.pendingHighlightTurnIndex
         ))
         .refreshable {
             await store.refreshActiveHub()
+        }
+        .sheet(isPresented: $showCreateCollabRoomSheet) {
+            CreateCollabRoomSheetView(store: store) { roomId in
+                store.openCollabRoom(roomId)
+            }
         }
         .sheet(isPresented: $showNewSessionSheet, onDismiss: {
             newSessionSheetInitialBotId = nil
@@ -495,6 +524,16 @@ struct SessionsListView: View {
                     Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
                 }
                 .accessibilityIdentifier("sessions-quick-new-custom")
+
+                if !store.collabRoomsUnsupportedByHub {
+                    Button {
+                        Haptics.light()
+                        showCreateCollabRoomSheet = true
+                    } label: {
+                        Label(L10n.t("New Collab Room…", "新建多人协作室…"), systemImage: "person.3.sequence.fill")
+                    }
+                    .accessibilityIdentifier("sessions-quick-new-collab-room")
+                }
             }
             .accessibilityLabel(L10n.t("Quick New Session", "快速新建会话"))
             .accessibilityIdentifier("sessions-thumb-compose-fab")
@@ -554,6 +593,16 @@ struct SessionsListView: View {
                     Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
                 }
                 .accessibilityIdentifier("sessions-quick-new-custom")
+
+                if !store.collabRoomsUnsupportedByHub {
+                    Button {
+                        Haptics.light()
+                        showCreateCollabRoomSheet = true
+                    } label: {
+                        Label(L10n.t("New Collab Room…", "新建多人协作室…"), systemImage: "person.3.sequence.fill")
+                    }
+                    .accessibilityIdentifier("sessions-quick-new-collab-room")
+                }
             }
             .accessibilityLabel(L10n.t("New Session", "新建会话"))
             .accessibilityIdentifier("sessions-new-button")
@@ -615,6 +664,16 @@ struct SessionsListView: View {
             Label(L10n.t("Custom New Session…", "自定义配置新建…"), systemImage: "slider.horizontal.3")
         }
         .accessibilityIdentifier("sessions-quick-new-custom")
+
+        if !store.collabRoomsUnsupportedByHub {
+            Button {
+                Haptics.light()
+                showCreateCollabRoomSheet = true
+            } label: {
+                Label(L10n.t("New Collab Room…", "新建多人协作室…"), systemImage: "person.3.sequence.fill")
+            }
+            .accessibilityIdentifier("sessions-quick-new-collab-room")
+        }
     }
 
     @ViewBuilder
@@ -679,6 +738,193 @@ struct SessionsListView: View {
             .buttonStyle(.borderedProminent)
             .tint(NousTheme.primaryButtonBg)
             .accessibilityIdentifier("sessions-empty-new-session-button")
+        }
+    }
+
+    // MARK: - Unified CollabRooms Section (Flat Progressive Entry)
+
+    private var collabRoomsSection: some View {
+        Section {
+            ForEach(visibleCollabRooms) { summary in
+                collabRoomRow(summary)
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Image(systemName: "person.3.sequence.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+                Text(L10n.t("Collab Rooms (\(visibleCollabRooms.count))", "多人协作室 (\(visibleCollabRooms.count))"))
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                if !store.collabRoomsUnsupportedByHub {
+                    Button {
+                        Haptics.light()
+                        showCreateCollabRoomSheet = true
+                    } label: {
+                        Label(L10n.t("New", "新建"), systemImage: "plus")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sessions-collab-rooms-new-button")
+                }
+            }
+            .accessibilityIdentifier("sessions-collab-rooms-section-header")
+        }
+    }
+
+    private func collabRoomRow(_ summary: CollabRoomSummary) -> some View {
+        let room = summary.room
+        let isSelected = store.selectedCollabRoomId == room.id
+        let kindBadge = collabKindTag(room.kind)
+        return Button {
+            Haptics.selection()
+            store.openCollabRoom(room.id)
+        } label: {
+            HStack(spacing: 11) {
+                collabStackedAvatarBadge(room: room)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(room.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isSelected ? NousTheme.accent : NousTheme.inkPrimary)
+                            .lineLimit(1)
+
+                        Text(kindBadge.label)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(kindBadge.tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(kindBadge.tint.opacity(0.13), in: Capsule())
+                            .fixedSize()
+                    }
+
+                    HStack(spacing: 5) {
+                        Text(L10n.t(
+                            "\(max(1, summary.memberCount)) members",
+                            "\(max(1, summary.memberCount)) 成员"
+                        ))
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkSecondary)
+
+                        if summary.openTaskCount > 0 {
+                            Text("·")
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                            Text(L10n.t("\(summary.openTaskCount) tasks", "\(summary.openTaskCount) 任务"))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(NousTheme.ok)
+                        }
+
+                        if room.status == .paused {
+                            Text("· \(L10n.t("Paused", "已暂停"))")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.warn)
+                        } else if room.kind == .council || room.floorPolicy == .council,
+                                  room.councilStage != .idle {
+                            Text("· \(room.councilStage.rawValue)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(NousTheme.delegation)
+                        }
+                    }
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                PulsingStatusDot(
+                    color: collabRoomStatusColor(room.status),
+                    isPulsing: summary.isLiveActive,
+                    size: 7
+                )
+            }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(
+            isSelected
+                ? NousTheme.accentSoft
+                : NousTheme.cardBackground
+        )
+        .contextMenu {
+            if room.status != .archived {
+                Button {
+                    Task {
+                        if room.status == .paused {
+                            _ = await store.resumeCollabRoom(roomId: room.id)
+                        } else {
+                            _ = await store.pauseCollabRoom(roomId: room.id)
+                        }
+                    }
+                } label: {
+                    Label(
+                        room.status == .paused ? L10n.t("Resume Room", "恢复房间") : L10n.t("Pause Room", "暂停房间"),
+                        systemImage: room.status == .paused ? "play.circle" : "pause.circle"
+                    )
+                }
+
+                Button(role: .destructive) {
+                    Task { _ = await store.archiveCollabRoom(roomId: room.id) }
+                } label: {
+                    Label(L10n.t("Archive Room", "归档房间"), systemImage: "archivebox")
+                }
+            }
+        }
+        .accessibilityIdentifier("sessions-collab-room-row-\(room.id)")
+    }
+
+    private func collabStackedAvatarBadge(room: CollabRoomRecord) -> some View {
+        let primaryTint = NousTheme.avatarTint(for: room.id)
+        let secondaryTint = NousTheme.avatarTint(for: room.title + room.kind.rawValue)
+        return ZStack(alignment: .bottomTrailing) {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(primaryTint.opacity(0.16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(primaryTint.opacity(0.32), lineWidth: 1)
+                )
+                .frame(width: 30, height: 30)
+                .overlay {
+                    Image(systemName: room.kind == .council ? "scale.3d" : "person.2.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(primaryTint)
+                }
+                .offset(x: -3, y: -3)
+
+            Circle()
+                .fill(secondaryTint)
+                .frame(width: 16, height: 16)
+                .overlay(
+                    Circle().strokeBorder(NousTheme.cardBackground, lineWidth: 1.5)
+                )
+                .overlay {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .offset(x: 2, y: 2)
+        }
+        .frame(width: 36, height: 36)
+    }
+
+    private func collabKindTag(_ kind: CollabRoomKind) -> (label: String, tint: Color) {
+        switch kind {
+        case .swarm: return (L10n.t("Swarm", "蜂群"), NousTheme.accent)
+        case .group: return (L10n.t("Group", "协作群"), NousTheme.ok)
+        case .council: return (L10n.t("Council", "评审团"), NousTheme.delegation)
+        case .unknown(let raw): return (raw, NousTheme.inkSecondary)
+        }
+    }
+
+    private func collabRoomStatusColor(_ status: CollabRoomStatus) -> Color {
+        switch status {
+        case .active: return NousTheme.ok
+        case .review: return NousTheme.delegation
+        case .paused: return NousTheme.warn
+        case .done, .archived, .unknown: return NousTheme.inkTertiary
         }
     }
 
@@ -1652,20 +1898,25 @@ private struct SoftBottomScrollEdgeModifier: ViewModifier {
 private struct ConditionalSessionNavigationDestination: ViewModifier {
     let enabled: Bool
     @Binding var selectedSessionId: String?
+    @Binding var selectedCollabRoomId: String?
     let store: MultiHubStore
     let startConversationAtTop: Bool
     let highlightTurnIndex: Int?
 
     func body(content: Content) -> some View {
         if enabled {
-            content.navigationDestination(item: $selectedSessionId) { sessionId in
-                ConversationDetailView(
-                    store: store,
-                    sessionId: sessionId,
-                    startAtTop: startConversationAtTop,
-                    highlightTurnIndex: highlightTurnIndex
-                )
-            }
+            content
+                .navigationDestination(item: $selectedSessionId) { sessionId in
+                    ConversationDetailView(
+                        store: store,
+                        sessionId: sessionId,
+                        startAtTop: startConversationAtTop,
+                        highlightTurnIndex: highlightTurnIndex
+                    )
+                }
+                .navigationDestination(item: $selectedCollabRoomId) { roomId in
+                    CollabRoomView(store: store, roomId: roomId)
+                }
         } else {
             content
         }

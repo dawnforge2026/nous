@@ -67,6 +67,7 @@ struct ConversationDetailView: View {
     @State private var renameSessionDraft: String = ""
     @State private var showSessionInspector = false
     @State private var showSideChatSheet = false
+    @State private var showPromoteToRoomSheet = false
     @State private var pendingInitialSidechatId: String? = nil
     @State private var diffSheetSessionId: String? = nil
     @State private var selectableTextPayload: SelectableTextPayload? = nil
@@ -329,6 +330,19 @@ struct ConversationDetailView: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if !isSessionReadOnly && !store.collabRoomsUnsupportedByHub {
+                    Button {
+                        Haptics.light()
+                        showPromoteToRoomSheet = true
+                    } label: {
+                        Image(systemName: "person.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                    }
+                    .accessibilityLabel(L10n.t("Add Member / Group", "邀请成员 / 升级群聊"))
+                    .accessibilityIdentifier("conversation-promote-room-button")
+                }
+
                 Button {
                     Haptics.light()
                     pendingInitialSidechatId = nil
@@ -446,6 +460,15 @@ struct ConversationDetailView: View {
                 initialSidechatId: pendingInitialSidechatId,
                 onInsertIntoMainComposer: { quoted in
                     appendQuotedTextToComposer(quoted)
+                }
+            )
+        }
+        .sheet(isPresented: $showPromoteToRoomSheet) {
+            CreateCollabRoomSheetView(
+                store: store,
+                sourceSession: session,
+                onCreated: { roomId in
+                    store.openCollabRoom(roomId)
                 }
             )
         }
