@@ -34,6 +34,8 @@ export * from "./provider-quota-snapshots.js";
 export * from "./migrations/v45-wakeup-sync-triggers.js";
 export * from "./migrations/v46-permission-mode.js";
 export * from "./migrations/v47-relay-peer-scopes.js";
+export * from "./migrations/v48-browser-takeover-handoff.js";
+export * from "./migrations/v49-workstream-creator.js";
 export * from "./orchestrator/knowledge-v2.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";

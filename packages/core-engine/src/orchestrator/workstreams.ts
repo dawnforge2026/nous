@@ -67,6 +67,8 @@ export class WorkstreamService {
       status: row.status as WorkstreamStatus,
       phase,
       coordinatorBotId: (row.coordinator_bot_id as string | null) ?? null,
+      creatorSessionId: (row.creator_session_id as string | null) ?? null,
+      creatorBotId: (row.creator_bot_id as string | null) ?? null,
       briefMd: String(row.brief_md ?? ""),
       closureSummary: (row.closure_summary as string | null) ?? null,
       tags,
@@ -128,6 +130,8 @@ export class WorkstreamService {
         contentMd: string;
         authorBotId?: string | null;
       }>;
+      creatorSessionId?: string | null;
+      creatorBotId?: string | null;
     },
   ): WorkstreamRecord {
     const parsed = WorkstreamCreateInputSchema.parse(raw);
@@ -173,16 +177,29 @@ export class WorkstreamService {
     const tags = [...new Set(parsed.tags ?? [])];
     const id = `ws_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const now = Date.now();
+    const creatorSessionId = opts?.creatorSessionId?.trim() || null;
+    const creatorBotId = opts?.creatorBotId?.trim() || null;
 
     this.ctx.coreDb.transaction(() => {
       this.ctx.coreDb.db
         .prepare(
           `INSERT INTO workstreams (
-             id, title, status, phase, coordinator_bot_id, brief_md, closure_summary,
-             tags_json, created_at, updated_at, archived_at
-           ) VALUES (?, ?, 'active', ?, ?, ?, NULL, ?, ?, ?, NULL)`,
+             id, title, status, phase, coordinator_bot_id, creator_session_id, creator_bot_id,
+             brief_md, closure_summary, tags_json, created_at, updated_at, archived_at
+           ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)`,
         )
-        .run(id, parsed.title, phase, coordinatorBotId, briefMd, JSON.stringify(tags), now, now);
+        .run(
+          id,
+          parsed.title,
+          phase,
+          coordinatorBotId,
+          creatorSessionId,
+          creatorBotId,
+          briefMd,
+          JSON.stringify(tags),
+          now,
+          now,
+        );
       this.reindexWorkstreamFtsInTx({
         id,
         title: parsed.title,

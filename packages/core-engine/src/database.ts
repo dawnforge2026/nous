@@ -36,8 +36,9 @@ import { applyMigrationV45 } from "./migrations/v45-wakeup-sync-triggers.js";
 import { applyMigrationV46 } from "./migrations/v46-permission-mode.js";
 import { applyMigrationV47 } from "./migrations/v47-relay-peer-scopes.js";
 import { applyMigrationV48 } from "./migrations/v48-browser-takeover-handoff.js";
+import { applyMigrationV49 } from "./migrations/v49-workstream-creator.js";
 
-export const SCHEMA_VERSION = 48;
+export const SCHEMA_VERSION = 49;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -332,6 +333,8 @@ CREATE TABLE IF NOT EXISTS workstreams (
   status             TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
   phase              TEXT NOT NULL DEFAULT 'in_progress' CHECK(phase IN ('planning', 'in_progress', 'verifying', 'ready_to_archive')),
   coordinator_bot_id TEXT,
+  creator_session_id TEXT,
+  creator_bot_id     TEXT,
   brief_md           TEXT NOT NULL DEFAULT '',
   closure_summary    TEXT,
   tags_json          TEXT NOT NULL DEFAULT '[]',
@@ -968,6 +971,8 @@ export class CoreDatabase {
     if (prevSchemaVersion < 47) applyMigrationV47(this.db);
     // Idempotent v48 migration: browser_takeovers.{handoff_kind,launch_mode,auto_resume_on_clear}
     if (prevSchemaVersion < 48) applyMigrationV48(this.db);
+    // Idempotent v49 migration: workstreams.{creator_session_id,creator_bot_id}
+    if (prevSchemaVersion < 49) applyMigrationV49(this.db);
 
     if (prevSchemaVersion < SCHEMA_VERSION) {
       this.db

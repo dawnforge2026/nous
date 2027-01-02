@@ -453,14 +453,16 @@ export class WorkstreamService implements WorkstreamServiceFacade {
         `WORKSTREAM_ARCHIVED: Workstream "${ws.title}" (${ws.id}) is archived and read-only. Reopen it first before editing.`,
       );
     }
-    if (ws.coordinatorBotId && callerSess.botId !== ws.coordinatorBotId) {
+    const isCoordinator = Boolean(ws.coordinatorBotId && callerSess.botId === ws.coordinatorBotId);
+    const isCreator = this.isWorkstreamCreatorSession(ws, callerSess);
+    if (ws.coordinatorBotId && !isCoordinator && !isCreator) {
       const coordBot = this.ctx.orchestrator.getBot(ws.coordinatorBotId);
       const coordLabel = coordBot ? `${coordBot.name} (${coordBot.id})` : ws.coordinatorBotId;
       throw new Error(
-        `WORKSTREAM_SINGLE_WRITER_VIOLATION: Workstream "${ws.title}" (${ws.id}) is coordinated by Bot ${coordLabel}. Only the coordinator Bot (or human via REST/UI) can modify briefMd. Report your proposed brief updates back to the coordinator Bot instead.`,
+        `WORKSTREAM_SINGLE_WRITER_VIOLATION: Workstream "${ws.title}" (${ws.id}) is coordinated by Bot ${coordLabel}. Only the coordinator Bot, the creator session, or human via REST/UI can modify briefMd. Report your proposed brief updates back to the coordinator Bot instead.`,
       );
     }
-    if (!ws.coordinatorBotId && callerSess.workstreamId !== ws.id) {
+    if (!ws.coordinatorBotId && callerSess.workstreamId !== ws.id && !isCreator) {
       throw new Error(
         `WORKSTREAM_NOT_BOUND: Session ${callerSess.id} is not bound to workstream ${ws.id}.`,
       );
@@ -500,9 +502,10 @@ export class WorkstreamService implements WorkstreamServiceFacade {
     }
     const isCoordinator = Boolean(ws.coordinatorBotId && callerSess.botId === ws.coordinatorBotId);
     const isBoundParticipant = callerSess.workstreamId === ws.id;
-    if (!isCoordinator && !isBoundParticipant) {
+    const isCreator = this.isWorkstreamCreatorSession(ws, callerSess);
+    if (!isCoordinator && !isBoundParticipant && !isCreator) {
       throw new Error(
-        `WORKSTREAM_NOT_BOUND: Session "${callerSess.id}" is not bound to workstream "${ws.title}" (${ws.id}). Only bound participating L1+ Bots or the coordinator Bot can write workstream_docs.`,
+        `WORKSTREAM_NOT_BOUND: Session "${callerSess.id}" is not bound to workstream "${ws.title}" (${ws.id}). Only bound participating L1+ Bots, the creator session, or the coordinator Bot can write workstream_docs.`,
       );
     }
     const existingDoc = this.ctx.orchestrator.getWorkstreamDoc(ws.id, slug);
@@ -524,6 +527,27 @@ export class WorkstreamService implements WorkstreamServiceFacade {
 
   public isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
     return this.ctx.orchestrator.isReadOnlyOrNonOwnerSession(sessionId);
+  }
+
+  /**
+   * Returns `true` when `caller` is the L1+ session that created `ws` (or a rollover
+   * continuation of that same logical lane on the same Bot), allowing clean initial
+   * setup (bind/brief/docs) even when another Bot was assigned as `coordinatorBotId`.
+   */
+  public isWorkstreamCreatorSession(ws: WorkstreamRecord, caller: SessionRecord): boolean {
+    if (!ws.creatorSessionId) return false;
+    if (this.isReadOnlyOrNonOwnerSession(caller.id)) return false;
+    if (ws.creatorBotId && caller.botId !== ws.creatorBotId) return false;
+    if (caller.id === ws.creatorSessionId) return true;
+    const creatorSess = this.ctx.orchestrator.getSession(ws.creatorSessionId);
+    if (
+      creatorSess &&
+      creatorSess.botId === caller.botId &&
+      creatorSess.logicalLaneId === caller.logicalLaneId
+    ) {
+      return true;
+    }
+    return false;
   }
 
   public isSessionSelfOrDescendant(ancestorId: string, target: SessionRecord): boolean {

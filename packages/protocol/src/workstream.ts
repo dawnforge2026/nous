@@ -81,6 +81,8 @@ export const WorkstreamRecordSchema = z.object({
   status: WorkstreamStatusSchema,
   phase: WorkstreamPhaseSchema.default("in_progress"),
   coordinatorBotId: z.string().min(1).nullable().optional(),
+  creatorSessionId: z.string().min(1).nullable().optional(),
+  creatorBotId: z.string().min(1).nullable().optional(),
   briefMd: z.string(),
   closureSummary: z.string().nullable().optional(),
   tags: z.array(z.string()).default([]),

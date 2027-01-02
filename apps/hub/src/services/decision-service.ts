@@ -1,12 +1,26 @@
-import { GuardrailError } from "@nous/core-engine";
+import { GuardrailError, type UpsertApprovalGrantParams } from "@nous/core-engine";
 import {
+  DECISION_GRANT_BUNDLE_DEFAULT_TTL_MS,
+  DECISION_GRANT_BUNDLE_MAX_TTL_MS,
+  DECISION_GRANT_BUNDLE_MIN_TTL_MS,
   isNonCacheableHubRedline,
   isSafeGrantBundleRule,
   type ApprovalGrantRecord,
+  type DecisionGrantBundleItem,
   type DecisionOptionInput,
   type DecisionRequestRecord,
 } from "@nous/protocol";
 import type { DecisionServiceFacade, HubContext } from "../context.js";
+
+function clampGrantBundleTtlMs(rawTtlMs: number | undefined): number {
+  if (typeof rawTtlMs !== "number" || !Number.isFinite(rawTtlMs)) {
+    return DECISION_GRANT_BUNDLE_DEFAULT_TTL_MS;
+  }
+  return Math.max(
+    DECISION_GRANT_BUNDLE_MIN_TTL_MS,
+    Math.min(DECISION_GRANT_BUNDLE_MAX_TTL_MS, Math.trunc(rawTtlMs)),
+  );
+}
 
 export class DecisionService implements DecisionServiceFacade {
   constructor(private readonly ctx: HubContext) {}
@@ -55,6 +69,108 @@ export class DecisionService implements DecisionServiceFacade {
     }
   }
 
+  /**
+   * Atomically mints all validated Soft L2 grants declared on an answered decision's
+   * selected option(s) into `approval_grants`, scoped cleanly to `ws:<workstreamId>`
+   * when bound or `rootSessionId` otherwise (`scopeKind: "tree"`).
+   */
+  public mintDecisionGrantBundle(
+    decision: DecisionRequestRecord,
+    opts?: { skipGrantBundle?: boolean; now?: number },
+  ): ApprovalGrantRecord[] {
+    if (decision.status !== "answered" || opts?.skipGrantBundle === true) {
+      return [];
+    }
+    const selectedIds = decision.selectedOptionIds ?? [];
+    if (selectedIds.length === 0) return [];
+
+    const optionById = new Map(decision.options.map((o) => [o.id, o]));
+    const selectedOptions = selectedIds
+      .map((id) => optionById.get(id))
+      .filter((o): o is NonNullable<typeof o> => Boolean(o));
+
+    this.validateOptionGrantBundles(selectedOptions);
+
+    // Deduplicate identical (matchedRule, targetScope) items across multi-select options, keeping max TTL
+    const deduped = new Map<string, DecisionGrantBundleItem>();
+    for (const opt of selectedOptions) {
+      for (const item of opt.grantBundle ?? []) {
+        const matchedRule = item.matchedRule.trim();
+        const targetScope = item.targetScope?.trim() || "*";
+        const ttlMs = clampGrantBundleTtlMs(item.ttlMs);
+        const key = `${matchedRule}\0${targetScope}`;
+        const prev = deduped.get(key);
+        if (!prev || ttlMs > (prev.ttlMs ?? DECISION_GRANT_BUNDLE_DEFAULT_TTL_MS)) {
+          deduped.set(key, {
+            matchedRule,
+            targetScope,
+            ttlMs,
+            ...(item.label?.trim() ? { label: item.label.trim() } : {}),
+          });
+        }
+      }
+    }
+
+    if (deduped.size === 0) return [];
+
+    const session = this.ctx.orchestrator.getSession(decision.sessionId);
+    if (!session) return [];
+
+    const scopeId = session.workstreamId?.trim()
+      ? `ws:${session.workstreamId.trim()}`
+      : session.rootSessionId;
+    const now = opts?.now ?? Date.now();
+    const grantedBy = `owner:decision:${decision.id}`;
+
+    const grantParams: UpsertApprovalGrantParams[] = [];
+    for (const item of deduped.values()) {
+      // Defense-in-depth re-check immediately before minting
+      if (isNonCacheableHubRedline(item.matchedRule)) {
+        throw new GuardrailError(
+          "HARD_L2_CANNOT_BE_BUNDLED",
+          `Non-cacheable redline rule "${item.matchedRule}" cannot be minted from decision ${decision.id}`,
+        );
+      }
+      if (!isSafeGrantBundleRule(item.matchedRule)) {
+        throw new GuardrailError(
+          "INVALID_GRANT_BUNDLE_RULE",
+          `Invalid grantBundle matchedRule "${item.matchedRule}" on decision ${decision.id}`,
+        );
+      }
+      grantParams.push({
+        scopeKind: "tree",
+        scopeId,
+        botId: session.botId,
+        matchedRule: item.matchedRule,
+        targetScope: item.targetScope,
+        grantedBy,
+        expiresAt: now + clampGrantBundleTtlMs(item.ttlMs),
+        now,
+      });
+    }
+
+    const mintedGrants = this.ctx.orchestrator.upsertApprovalGrantsBatch(grantParams);
+    if (mintedGrants.length > 0) {
+      this.ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "approvals_updated",
+          sessionId: decision.sessionId,
+          payload: {
+            reason: "decision_grant_bundle_minted",
+            decisionId: decision.id,
+            sessionId: decision.sessionId,
+            scopeKind: "tree",
+            scopeId,
+            mintedGrants,
+          },
+          createdAt: now,
+        },
+      });
+    }
+    return mintedGrants;
+  }
+
   public answerDecisionWithGrantBundle(
     decisionId: string,
     input: {
@@ -86,13 +202,21 @@ export class DecisionService implements DecisionServiceFacade {
       answeredBy: input.answeredBy ?? "owner",
     });
 
-    this.broadcastDecisionsUpdated("answered", resolved.decision);
+    const mintedGrants = this.mintDecisionGrantBundle(resolved.decision, {
+      skipGrantBundle: input.skipGrantBundle,
+    });
+
+    this.broadcastDecisionsUpdated(
+      "answered",
+      resolved.decision,
+      mintedGrants.length > 0 ? { mintedGrants } : undefined,
+    );
 
     return {
       decision: resolved.decision,
       shouldResume: resolved.shouldResume,
       ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
-      mintedGrants: [],
+      mintedGrants,
     };
   }
 

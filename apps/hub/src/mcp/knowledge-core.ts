@@ -1,10 +1,11 @@
 import {
   assertNoSecrets,
+  redactSecrets,
   tokenizeBilingualText,
   type KnowledgeSearchHit,
   type LoadedSkill,
 } from "@nous/knowledge";
-import type { SessionSearchHit } from "@nous/core-engine";
+import type { SessionRecord, SessionSearchHit } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
 import { extractFirstNonHeadingParagraph, truncateToUtf8Bytes } from "../utils/http-helpers.js";
 
@@ -715,12 +716,13 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
     },
   );
 
-  // L0: Read-only status/progress/result query for a session, full root tree (rollover-safe), and workstream peers
+  // L0: Read-only status/progress/result query for a session, full root tree (rollover-safe), workstream peers,
+  // and compact safe progress snapshots for same-bot sibling sessions (L1+ callers only).
   ctx.tools.registerTool(
     {
       name: "nous_session_status",
       description:
-        "Read-only status, token usage, and latest summary for a specific sessionId or all sessions in the current root tree (survives Auto-Rollover) and active workstream.",
+        "Read-only status, token usage, and latest summary for a specific sessionId or all sessions in the current root tree (survives Auto-Rollover) and active workstream. For L1+ callers inspecting another sibling session of the same botId outside the current tree/workstream, returns a compact safe progress snapshot without transcripts.",
       level: "L0",
       group: "core",
       inputSchema: {
@@ -770,19 +772,140 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         };
       };
 
+      const summarizeSameBotSibling = (s: SessionRecord) => {
+        const isActive =
+          s.status === "running" ||
+          s.status === "awaiting_approval" ||
+          s.status === "checkpointing";
+        const pendingAsync = ctx.orchestrator.hasPendingAsyncContinuation(s.id);
+        let activeToolName: string | null = null;
+        let lastErrorCode: string | null = null;
+
+        const evts = ctx.orchestrator.listSessionEvents(s.id, {
+          tail: 50,
+          excludeSubagentDetails: true,
+        });
+        const completedCallIds = new Set<string>();
+        let sawToolResultWithoutId = false;
+
+        for (let i = evts.length - 1; i >= 0; i--) {
+          const ev = evts[i]!;
+          const p = (ev.payload ?? {}) as Record<string, unknown>;
+          if (!lastErrorCode && ev.kind === "error") {
+            const code =
+              typeof p.errorCode === "string" && p.errorCode.trim()
+                ? p.errorCode.trim()
+                : typeof p.code === "string" && p.code.trim()
+                  ? p.code.trim()
+                  : null;
+            if (code) {
+              lastErrorCode = redactSecrets(code).slice(0, 80);
+            }
+          }
+          if (!isActive || activeToolName !== null) continue;
+          if (ev.turnIndex < s.turnCount) continue;
+          if (
+            ev.kind === "assistant_final" ||
+            ev.kind === "done" ||
+            ev.kind === "error" ||
+            ev.kind === "cancelled"
+          ) {
+            break;
+          }
+          if (ev.kind === "tool_result" || ev.kind === "tool_end") {
+            const cid =
+              typeof p.callId === "string"
+                ? p.callId
+                : typeof p.toolCallId === "string"
+                  ? p.toolCallId
+                  : "";
+            if (cid) completedCallIds.add(cid);
+            else sawToolResultWithoutId = true;
+            continue;
+          }
+          if (ev.kind === "tool_call" || ev.kind === "tool_start") {
+            const cid =
+              typeof p.callId === "string"
+                ? p.callId
+                : typeof p.toolCallId === "string"
+                  ? p.toolCallId
+                  : "";
+            if (cid ? !completedCallIds.has(cid) : !sawToolResultWithoutId) {
+              const rawTool =
+                typeof p.toolName === "string" && p.toolName.trim()
+                  ? p.toolName.trim()
+                  : typeof p.name === "string" && p.name.trim()
+                    ? p.name.trim()
+                    : "";
+              if (rawTool) {
+                activeToolName = redactSecrets(rawTool).slice(0, 80);
+              }
+            }
+          }
+        }
+
+        let progressSummary: string;
+        if (s.rolledOverTo) {
+          progressSummary = `Rolled over to ${s.rolledOverTo}`;
+        } else if (activeToolName) {
+          progressSummary = `Running ${activeToolName} (turn ${s.turnCount}, step ${s.stepCount})`;
+        } else if (s.latestPlan && s.latestPlan.entries.length > 0) {
+          const total = s.latestPlan.entries.length;
+          const completed = s.latestPlan.entries.filter((e) => e.status === "completed").length;
+          const inProgress = s.latestPlan.entries.find((e) => e.status === "in_progress");
+          const currentLabel = inProgress?.content
+            ? redactSecrets(inProgress.content).trim().slice(0, 100)
+            : "";
+          progressSummary = currentLabel
+            ? `Plan ${completed}/${total} completed (in progress: ${currentLabel})`
+            : `Plan ${completed}/${total} completed`;
+        } else if (pendingAsync.waiting) {
+          progressSummary = `Waiting on async continuation (${pendingAsync.reason ?? "pending"})`;
+        } else if (s.status === "awaiting_approval") {
+          progressSummary = `Awaiting approval (turn ${s.turnCount}, step ${s.stepCount})`;
+        } else if (s.status === "interrupted_unknown") {
+          progressSummary = lastErrorCode
+            ? `Interrupted (${lastErrorCode}) at turn ${s.turnCount}, step ${s.stepCount}`
+            : `Interrupted at turn ${s.turnCount}, step ${s.stepCount}`;
+        } else {
+          progressSummary = `${s.status} (turn ${s.turnCount}, step ${s.stepCount})`;
+        }
+
+        return {
+          scope: "same_bot_sibling" as const,
+          sessionId: s.id,
+          title: s.title ? redactSecrets(s.title).slice(0, 160) : null,
+          botId: s.botId,
+          status: s.status,
+          stepCount: s.stepCount,
+          turnCount: s.turnCount,
+          activeToolName,
+          progressSummary,
+          updatedAt: s.updatedAt,
+          rolledOverTo: s.rolledOverTo ?? null,
+          hasPendingAsyncContinuation: pendingAsync.waiting,
+        };
+      };
+
       if (typeof args.sessionId === "string" && args.sessionId.trim()) {
         const targetId = args.sessionId.trim();
         const target = ctx.orchestrator.getSession(targetId);
         if (!target) {
           return { found: false };
         }
-        // [BE-P0-5] Strictly verify caller belongs to the same root tree OR same non-null workstream
+        // [BE-P0-5] Strictly verify caller belongs to the same root tree OR same non-null workstream;
+        // for read-only status only, allow L1+ callers to inspect a compact non-sensitive progress
+        // snapshot of another sibling session owned by the exact same botId.
         const sameRootTree = caller.rootSessionId === target.rootSessionId;
         const sameWorkstream =
           Boolean(caller.workstreamId) &&
           Boolean(target.workstreamId) &&
           caller.workstreamId === target.workstreamId;
         if (!sameRootTree && !sameWorkstream) {
+          const sameBotL1Caller = caller.botId === target.botId && !toolCtx.isReadOnlyL0;
+          if (sameBotL1Caller) {
+            return { found: true, session: summarizeSameBotSibling(target) };
+          }
           throw new Error(
             `FORBIDDEN_SESSION_SCOPE: Target session "${targetId}" is outside the caller's session tree (root=${caller.rootSessionId}) and workstream (${caller.workstreamId ?? "none"}).`,
           );

@@ -5,6 +5,7 @@ import type {
   AgentAnomalyStatus,
   AgentAnomalySummary,
   ApprovalDecision,
+  ApprovalGrantRecord,
   ApprovalRequest,
   ApprovalRulesConfigInput,
   BrowserProfileMeta,
@@ -108,6 +109,10 @@ import {
   type AgentAnomalyScanOptions,
   type AgentAnomalyScanResult,
 } from "./orchestrator/anomaly-engine.js";
+import {
+  ApprovalGrantService,
+  type UpsertApprovalGrantParams,
+} from "./orchestrator/approval-grants.js";
 import {
   BookmarksTagsService,
   type BulkOperateSessionsParams,
@@ -368,6 +373,9 @@ export {
   type UpdateQueuedTurnParams,
 } from "./orchestrator/session-queue.js";
 export {
+  type UpsertApprovalGrantParams,
+} from "./orchestrator/approval-grants.js";
+export {
   generateRandomizedBlindAliases,
   type CreateRaceLaneInput,
   type CreateRaceParams,
@@ -479,6 +487,7 @@ export class CoreOrchestrator {
   private readonly observatory: ObservatoryService;
   private readonly anomalies: AgentAnomalyEngine;
   private readonly browserTakeovers: BrowserTakeoverService;
+  private readonly approvalGrants: ApprovalGrantService;
   private readonly decisions: DecisionService;
   private readonly lifecycle: LifecycleReportService;
   private readonly failover: FailoverService;
@@ -648,6 +657,9 @@ export class CoreOrchestrator {
       getSession: (sessionId) => this.sessions.getSession(sessionId),
     });
     this.browserTakeovers = new BrowserTakeoverService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+    });
+    this.approvalGrants = new ApprovalGrantService(this.ctx, {
       getSession: (sessionId) => this.sessions.getSession(sessionId),
     });
     this.decisions = new DecisionService(this.ctx, {
@@ -885,6 +897,8 @@ export class CoreOrchestrator {
         contentMd: string;
         authorBotId?: string | null;
       }>;
+      creatorSessionId?: string | null;
+      creatorBotId?: string | null;
     },
   ): WorkstreamRecord {
     return this.workstreams.createWorkstream(raw, opts);
@@ -2113,6 +2127,36 @@ export class CoreOrchestrator {
     params?: DismissDecisionParams,
   ): DecisionRequestRecord {
     return this.decisions.dismissDecisionRequest(decisionId, params);
+  }
+
+  public upsertApprovalGrant(params: UpsertApprovalGrantParams): ApprovalGrantRecord {
+    return this.approvalGrants.upsertGrant(params);
+  }
+
+  public upsertApprovalGrantsBatch(
+    items: ReadonlyArray<UpsertApprovalGrantParams>,
+  ): ApprovalGrantRecord[] {
+    return this.approvalGrants.upsertGrantsBatch(items);
+  }
+
+  public listActiveApprovalGrantsForSession(
+    sessionId: string,
+    opts?: { includeExpired?: boolean; now?: number },
+  ): ApprovalGrantRecord[] {
+    return this.approvalGrants.listActiveGrantsForSession(sessionId, opts);
+  }
+
+  public hasMatchingApprovalGrant(
+    sessionId: string,
+    matchedRule: string,
+    targetScope = "*",
+    now = Date.now(),
+  ): boolean {
+    return this.approvalGrants.hasMatchingGrantForSession(sessionId, matchedRule, targetScope, now);
+  }
+
+  public revokeApprovalGrant(grantId: string): boolean {
+    return this.approvalGrants.revokeGrant(grantId);
   }
 
   public peekUndispatchedDecisionResumes(sessionId: string): DecisionRequestRecord[] {
