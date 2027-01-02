@@ -43,6 +43,15 @@ import {
   resolveSafeHubRoute,
   SwitchSequenceGuard,
 } from "../lib/hub-switch-cache.js";
+import {
+  bookmarkMatchesHubUrl,
+  isDualEndpointBookmark,
+  normalizeComparableHubUrl,
+  normalizeOptionalHubUrl,
+  parseProxyTransportHeader,
+  resolveBestHubEndpoint,
+  type HubTransportKind,
+} from "../lib/hub-endpoint-resolver.js";
 import { credentialStoreName } from "../lib/platform.js";
 import {
   confirmWebBundleBoot,
@@ -186,6 +195,15 @@ export function useHubConnection({
   const [connecting, setConnecting] = useState(false);
   const [switchingHub, setSwitchingHub] = useState(false);
   const [authEpoch, setAuthEpoch] = useState(0);
+  const [hubTransport, setHubTransport] = useState<HubTransportKind | null>(null);
+  const [reprobingLan, setReprobingLan] = useState(false);
+
+  const savedHubsRef = useRef<SavedHubBookmark[]>(savedHubs);
+  savedHubsRef.current = savedHubs;
+  const hubTransportRef = useRef<HubTransportKind | null>(hubTransport);
+  hubTransportRef.current = hubTransport;
+  const reprobingLanRef = useRef<boolean>(false);
+  const lastAutoReprobeAtRef = useRef<number>(0);
 
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
   const [bots, setBots] = useState<BotSummary[]>([]);
@@ -704,6 +722,8 @@ export function useHubConnection({
         tokenToCache?: string | null;
         onSuccessBeforeCommit?: () => void;
         onProfileResolved?: (profile: string | undefined) => void;
+        onFingerprintResolved?: (fingerprint: string | null | undefined) => void;
+        transportHint?: HubTransportKind | null;
         checkWebBundleOnLegacyHub?: boolean;
         webBundleTrigger?: WebBundleCheckTrigger;
       },
@@ -719,13 +739,17 @@ export function useHubConnection({
         opts?.switchSeq !== undefined && Boolean(opts?.onSuccessBeforeCommit);
       const isDifferentHubTarget = Boolean(prevHubBaseAtStart && prevHubBaseAtStart !== base);
       const commitStateOnError = opts?.commitStateOnError ?? true;
-      const fetchInit: HubFetchInit | undefined =
-        opts && ("explicitToken" in opts || opts.signal)
-          ? {
-              ...("explicitToken" in opts ? { explicitToken: opts.explicitToken } : {}),
-              ...(opts.signal ? { signal: opts.signal } : {}),
-            }
-          : undefined;
+      let observedProxyTransport: HubTransportKind | null = null;
+      const fetchInit: HubFetchInit = {
+        ...(opts && "explicitToken" in opts ? { explicitToken: opts.explicitToken } : {}),
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+        onResponseHeaders: (headers) => {
+          const parsed = parseProxyTransportHeader(headers.get("x-nous-proxy-transport"));
+          if (parsed) {
+            observedProxyTransport = parsed;
+          }
+        },
+      };
       try {
         const bootRes = await fetchHubBootstrap(base, fetchInit);
 
@@ -839,6 +863,35 @@ export function useHubConnection({
           updatedAt: Date.now(),
         });
         opts?.onProfileResolved?.(resolvedProfile);
+        const resolvedFingerprint =
+          typeof bootRes.hubFingerprint === "string" && bootRes.hubFingerprint.trim()
+            ? bootRes.hubFingerprint.trim()
+            : null;
+        opts?.onFingerprintResolved?.(resolvedFingerprint);
+
+        // Determine active transport: authoritative x-nous-proxy-transport header > explicit hint > dual-endpoint bookmark
+        let nextTransport: HubTransportKind | null = observedProxyTransport;
+        if (!nextTransport && opts?.transportHint !== undefined) {
+          nextTransport = opts.transportHint;
+        }
+        if (!nextTransport) {
+          const matchedBm = savedHubsRef.current.find(
+            (bm) => isDualEndpointBookmark(bm) && bookmarkMatchesHubUrl(bm, base),
+          );
+          if (matchedBm) {
+            const normBase = normalizeComparableHubUrl(base);
+            if (normalizeComparableHubUrl(matchedBm.lanUrl) === normBase) {
+              nextTransport = "lan";
+            } else if (
+              normalizeComparableHubUrl(matchedBm.fallbackUrl) === normBase ||
+              normalizeComparableHubUrl(matchedBm.hubUrl) === normBase
+            ) {
+              nextTransport = "relay";
+            }
+          }
+        }
+        setHubTransport(nextTransport);
+        hubTransportRef.current = nextTransport;
 
         if (typeof bootRes.webBundleId === "string" && bootRes.webBundleId.trim().length > 0) {
           const remoteBundleId = bootRes.webBundleId.trim();
@@ -933,9 +986,10 @@ export function useHubConnection({
     async (params: {
       targetUrl: string;
       profileLabel?: string;
+      transportHint?: HubTransportKind | null;
       resolveRawToken: () => Promise<string | null>;
-      onColdSuccessExtra?: (info: { resolvedProfile?: string }) => void;
-      onWarmRevalidateSuccessExtra?: (info: { resolvedProfile?: string }) => void;
+      onColdSuccessExtra?: (info: { resolvedProfile?: string; resolvedFingerprint?: string | null }) => void;
+      onWarmRevalidateSuccessExtra?: (info: { resolvedProfile?: string; resolvedFingerprint?: string | null }) => void;
       successToast: string;
       authRequiredToast: string;
       failureToast: string;
@@ -1011,6 +1065,7 @@ export function useHubConnection({
           if (!switchGuardRef.current.isCurrent(seq)) return false;
 
           let resolvedProfile: string | undefined;
+          let resolvedFingerprint: string | null | undefined;
           const status = await refreshAll(targetUrl, {
             explicitToken: probeToken,
             signal,
@@ -1020,6 +1075,7 @@ export function useHubConnection({
             profileLabel: warmProfile,
             tokenToCache: probeToken,
             commitStateOnError: false,
+            transportHint: params.transportHint,
             onSuccessBeforeCommit: () => {
               if (probeToken !== cached.cachedToken) {
                 setHubApiToken(probeToken);
@@ -1029,10 +1085,13 @@ export function useHubConnection({
             onProfileResolved: (profile) => {
               resolvedProfile = profile;
             },
+            onFingerprintResolved: (fp) => {
+              resolvedFingerprint = fp;
+            },
           });
           if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return false;
           if (status === "connected") {
-            params.onWarmRevalidateSuccessExtra?.({ resolvedProfile });
+            params.onWarmRevalidateSuccessExtra?.({ resolvedProfile, resolvedFingerprint });
             return true;
           }
           if (status === "auth_required") {
@@ -1099,6 +1158,7 @@ export function useHubConnection({
         const probeToken =
           candidateToken ?? (wasConnected && isSameHub ? getHubApiToken() : null);
         let resolvedProfile: string | undefined;
+        let resolvedFingerprint: string | null | undefined;
         const status = await refreshAll(targetUrl, {
           explicitToken: probeToken,
           signal,
@@ -1107,6 +1167,7 @@ export function useHubConnection({
           profileLabel: params.profileLabel,
           tokenToCache: probeToken,
           commitStateOnError: !wasConnected,
+          transportHint: params.transportHint,
           onSuccessBeforeCommit: () => {
             setHubApiToken(probeToken);
             if (params.profileLabel) {
@@ -1121,10 +1182,13 @@ export function useHubConnection({
           onProfileResolved: (profile) => {
             resolvedProfile = profile;
           },
+          onFingerprintResolved: (fp) => {
+            resolvedFingerprint = fp;
+          },
         });
         if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return false;
         if (status === "connected") {
-          params.onColdSuccessExtra?.({ resolvedProfile });
+          params.onColdSuccessExtra?.({ resolvedProfile, resolvedFingerprint });
           toast.success(params.successToast);
           return true;
         }
@@ -1428,7 +1492,7 @@ export function useHubConnection({
   async function handleSubmitAuth(
     targetUrl: string,
     token: string,
-    opts: { rememberCredential: boolean; label?: string },
+    opts: { rememberCredential: boolean; label?: string; lanUrl?: string; fallbackUrl?: string },
   ) {
     const normalizedTarget = normalizeHubCacheKey(targetUrl);
     if (!normalizedTarget) return;
@@ -1442,6 +1506,9 @@ export function useHubConnection({
       });
       if (!switchGuardRef.current.isCurrent(seq)) return;
       let resolvedProfile: string | undefined;
+      let resolvedFingerprint: string | null | undefined;
+      const cleanLanUrl = normalizeOptionalHubUrl(opts.lanUrl);
+      const cleanFallbackUrl = normalizeOptionalHubUrl(opts.fallbackUrl);
       const status = await refreshAll(normalizedTarget, {
         explicitToken: resolvedToken,
         tokenToCache: resolvedToken,
@@ -1461,12 +1528,18 @@ export function useHubConnection({
         onProfileResolved: (profile) => {
           resolvedProfile = profile;
         },
+        onFingerprintResolved: (fp) => {
+          resolvedFingerprint = fp;
+        },
       });
       if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return;
       if (status === "connected") {
         const updated = saveSavedHub({
           name: opts.label || deriveHubDisplayName(normalizedTarget),
           hubUrl: normalizedTarget,
+          ...(cleanLanUrl ? { lanUrl: cleanLanUrl } : {}),
+          ...(cleanFallbackUrl ? { fallbackUrl: cleanFallbackUrl } : {}),
+          ...(resolvedFingerprint ? { hubFingerprint: resolvedFingerprint } : {}),
           ...(resolvedProfile ? { profile: resolvedProfile } : {}),
         });
         setSavedHubs(updated);
@@ -1490,7 +1563,10 @@ export function useHubConnection({
     }
   }
 
-  async function handleRetryConnection(targetUrl: string, opts?: { label?: string }) {
+  async function handleRetryConnection(
+    targetUrl: string,
+    opts?: { label?: string; lanUrl?: string; fallbackUrl?: string },
+  ) {
     const normalizedTarget = normalizeHubCacheKey(targetUrl);
     if (!normalizedTarget) return;
     const prevHub = normalizeHubCacheKey(hubUrlRef.current);
@@ -1515,6 +1591,9 @@ export function useHubConnection({
       }
       if (!switchGuardRef.current.isCurrent(seq)) return;
       let resolvedProfile: string | undefined;
+      let resolvedFingerprint: string | null | undefined;
+      const cleanLanUrl = normalizeOptionalHubUrl(opts?.lanUrl);
+      const cleanFallbackUrl = normalizeOptionalHubUrl(opts?.fallbackUrl);
       const status = await refreshAll(normalizedTarget, {
         explicitToken: candidateToken,
         tokenToCache: candidateToken,
@@ -1535,12 +1614,18 @@ export function useHubConnection({
         onProfileResolved: (profile) => {
           resolvedProfile = profile;
         },
+        onFingerprintResolved: (fp) => {
+          resolvedFingerprint = fp;
+        },
       });
       if (status === "aborted" || !switchGuardRef.current.isCurrent(seq)) return;
       if (status === "connected") {
         const updated = saveSavedHub({
           name: opts?.label || deriveHubDisplayName(normalizedTarget),
           hubUrl: normalizedTarget,
+          ...(cleanLanUrl ? { lanUrl: cleanLanUrl } : {}),
+          ...(cleanFallbackUrl ? { fallbackUrl: cleanFallbackUrl } : {}),
+          ...(resolvedFingerprint ? { hubFingerprint: resolvedFingerprint } : {}),
           ...(resolvedProfile ? { profile: resolvedProfile } : {}),
         });
         setSavedHubs(updated);
@@ -1573,39 +1658,206 @@ export function useHubConnection({
   }
 
   async function handleConnectSavedHub(bookmark: SavedHubBookmark) {
-    const targetUrl = normalizeHubCacheKey(bookmark.hubUrl);
+    let targetUrl = normalizeHubCacheKey(bookmark.hubUrl);
+    let transportHint: HubTransportKind | null | undefined = undefined;
+    const hasDualLan = Boolean(normalizeOptionalHubUrl(bookmark.lanUrl));
+
+    if (hasDualLan) {
+      const desktopLanTok = isTauriDesktop()
+        ? (await loadHubCredential(normalizeHubCacheKey(bookmark.lanUrl!))) ??
+          (await loadHubCredential(targetUrl))
+        : null;
+      const resolved = await resolveBestHubEndpoint(bookmark, {
+        token: desktopLanTok ?? getHubApiToken(),
+      });
+      if (resolved.url) {
+        targetUrl = normalizeHubCacheKey(resolved.url);
+      }
+      transportHint = resolved.transport;
+    }
+
     const wasConnected = connStateRef.current === "connected";
     await performHubSwitch({
       targetUrl,
       profileLabel: bookmark.profile,
-      resolveRawToken: async () => (isTauriDesktop() ? await loadHubCredential(targetUrl) : null),
-      onColdSuccessExtra: ({ resolvedProfile }) => {
+      transportHint,
+      resolveRawToken: async () => {
+        if (!isTauriDesktop()) return null;
+        return (
+          (await loadHubCredential(targetUrl)) ??
+          (targetUrl !== normalizeHubCacheKey(bookmark.hubUrl)
+            ? await loadHubCredential(normalizeHubCacheKey(bookmark.hubUrl))
+            : null)
+        );
+      },
+      onColdSuccessExtra: ({ resolvedProfile, resolvedFingerprint }) => {
         setSavedHubs(
           saveSavedHub({
             ...bookmark,
-            hubUrl: targetUrl,
+            hubUrl: hasDualLan ? normalizeHubCacheKey(bookmark.hubUrl) : targetUrl,
+            ...(resolvedFingerprint && !bookmark.hubFingerprint
+              ? { hubFingerprint: resolvedFingerprint }
+              : {}),
             ...(resolvedProfile ? { profile: resolvedProfile } : {}),
             lastConnectedAt: Date.now(),
           }),
         );
       },
-      onWarmRevalidateSuccessExtra: ({ resolvedProfile }) => {
+      onWarmRevalidateSuccessExtra: ({ resolvedProfile, resolvedFingerprint }) => {
         setSavedHubs(
           saveSavedHub({
             ...bookmark,
-            hubUrl: targetUrl,
+            hubUrl: hasDualLan ? normalizeHubCacheKey(bookmark.hubUrl) : targetUrl,
+            ...(resolvedFingerprint && !bookmark.hubFingerprint
+              ? { hubFingerprint: resolvedFingerprint }
+              : {}),
             ...(resolvedProfile ? { profile: resolvedProfile } : {}),
             lastConnectedAt: Date.now(),
           }),
         );
       },
-      successToast: `已切换到 ${bookmark.name}`,
+      successToast: `已切换到 ${bookmark.name}${transportHint === "lan" ? " (LAN)" : transportHint === "relay" ? " (Relay)" : ""}`,
       authRequiredToast: `${bookmark.name} 需要重新认证，请先断开连接或输入新的 API Token`,
       failureToast: wasConnected
         ? `切换到 ${bookmark.name} 失败，已保留原 Hub 连接`
         : `切换到 ${bookmark.name} 失败，请检查目标 Hub 状态`,
     });
   }
+
+  const handleReprobeLan = useCallback(
+    async (opts?: { silent?: boolean }): Promise<boolean> => {
+      if (reprobingLanRef.current || connStateRef.current !== "connected") return false;
+      const currentBase = normalizeHubCacheKey(hubUrlRef.current);
+      if (!currentBase) return false;
+      reprobingLanRef.current = true;
+      setReprobingLan(true);
+      try {
+        const matchedDualBm = savedHubsRef.current.find(
+          (bm) => isDualEndpointBookmark(bm) && bookmarkMatchesHubUrl(bm, currentBase),
+        );
+        if (matchedDualBm && matchedDualBm.lanUrl) {
+          const lanTarget = normalizeHubCacheKey(matchedDualBm.lanUrl);
+          const tok = isTauriDesktop()
+            ? (await loadHubCredential(lanTarget)) ??
+              (await loadHubCredential(normalizeHubCacheKey(matchedDualBm.hubUrl))) ??
+              getHubApiToken()
+            : getHubApiToken();
+          const resolved = await resolveBestHubEndpoint(matchedDualBm, { token: tok });
+          if (resolved.lanReachable && resolved.transport === "lan") {
+            if (normalizeComparableHubUrl(currentBase) === normalizeComparableHubUrl(lanTarget)) {
+              setHubTransport("lan");
+              hubTransportRef.current = "lan";
+              if (!opts?.silent) toast.success("当前已处于局域网直连 (LAN)");
+              return true;
+            }
+            return await performHubSwitch({
+              targetUrl: lanTarget,
+              profileLabel: matchedDualBm.profile,
+              transportHint: "lan",
+              resolveRawToken: async () => tok,
+              onColdSuccessExtra: ({ resolvedProfile, resolvedFingerprint }) => {
+                setSavedHubs(
+                  saveSavedHub({
+                    ...matchedDualBm,
+                    ...(resolvedFingerprint && !matchedDualBm.hubFingerprint
+                      ? { hubFingerprint: resolvedFingerprint }
+                      : {}),
+                    ...(resolvedProfile ? { profile: resolvedProfile } : {}),
+                    lastConnectedAt: Date.now(),
+                  }),
+                );
+              },
+              onWarmRevalidateSuccessExtra: ({ resolvedProfile, resolvedFingerprint }) => {
+                setSavedHubs(
+                  saveSavedHub({
+                    ...matchedDualBm,
+                    ...(resolvedFingerprint && !matchedDualBm.hubFingerprint
+                      ? { hubFingerprint: resolvedFingerprint }
+                      : {}),
+                    ...(resolvedProfile ? { profile: resolvedProfile } : {}),
+                    lastConnectedAt: Date.now(),
+                  }),
+                );
+              },
+              successToast: `已切换至局域网直连 (${matchedDualBm.name})`,
+              authRequiredToast: `${matchedDualBm.name} 局域网端需要重新认证，已保留 Relay 连接`,
+              failureToast: `${matchedDualBm.name} 局域网直连切换失败，已保留 Relay 连接`,
+              closeSwitcher: false,
+            });
+          }
+          if (!opts?.silent) {
+            toast.info("局域网地址暂不可达，保持 Relay 连接");
+          }
+          return false;
+        }
+
+        // Single-URL local relay proxy: inspect /_nous/proxy-status or re-read bootstrap transport header
+        if (typeof globalThis.fetch === "function") {
+          try {
+            const statusRes = await fetch(`${currentBase}/_nous/proxy-status`, {
+              method: "GET",
+              signal: AbortSignal.timeout(1_200),
+            });
+            if (statusRes.ok) {
+              const statusJson = (await statusRes.json().catch(() => null)) as {
+                transport?: string;
+              } | null;
+              const parsed = parseProxyTransportHeader(
+                statusJson?.transport ?? statusRes.headers?.get?.("x-nous-proxy-transport"),
+              );
+              if (parsed) {
+                setHubTransport(parsed);
+                hubTransportRef.current = parsed;
+                if (parsed === "lan") {
+                  if (!opts?.silent) toast.success("代理已恢复局域网直连 (LAN)");
+                  return true;
+                }
+                if (!opts?.silent) toast.info("局域网地址暂不可达，代理保持 Relay 连接");
+                return false;
+              }
+            }
+          } catch {
+            // Fall through to bootstrap refresh
+          }
+        }
+        await refreshAll(currentBase);
+        const nowLan = hubTransportRef.current === "lan";
+        if (!opts?.silent) {
+          if (nowLan) toast.success("已切换至局域网直连 (LAN)");
+          else toast.info("局域网暂不可达，保持 Relay 连接");
+        }
+        return nowLan;
+      } finally {
+        reprobingLanRef.current = false;
+        setReprobingLan(false);
+      }
+    },
+    [performHubSwitch, refreshAll],
+  );
+
+  // Auto re-probe LAN on network online / window focus after cooldown when currently on Relay
+  useEffect(() => {
+    if (connState !== "connected" || hubTransport !== "relay") return;
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const AUTO_REPROBE_COOLDOWN_MS = 30_000;
+    const maybeReprobe = () => {
+      if (connStateRef.current !== "connected" || hubTransportRef.current !== "relay") return;
+      const now = Date.now();
+      if (now - lastAutoReprobeAtRef.current < AUTO_REPROBE_COOLDOWN_MS) return;
+      lastAutoReprobeAtRef.current = now;
+      void handleReprobeLan({ silent: true });
+    };
+    window.addEventListener("online", maybeReprobe);
+    window.addEventListener("focus", maybeReprobe);
+    return () => {
+      window.removeEventListener("online", maybeReprobe);
+      window.removeEventListener("focus", maybeReprobe);
+    };
+  }, [connState, hubTransport, handleReprobeLan]);
+
+  const canReprobeLan =
+    hubTransport === "relay" ||
+    savedHubs.some((bm) => isDualEndpointBookmark(bm) && bookmarkMatchesHubUrl(bm, hubUrl));
 
   async function handleDisconnect() {
     setHubSwitcherOpen(false);
@@ -1618,6 +1870,8 @@ export function useHubConnection({
     appliedSyncSeqByHubRef.current.delete(normalizedActive);
     observedRemoteSyncSeqByHubRef.current.delete(normalizedActive);
     setSwitchingHub(false);
+    setHubTransport(null);
+    hubTransportRef.current = null;
     updateConnState("auth_required");
     setConnError("已主动断开连接，可切换 Hub 地址或重新登录。");
     await logoutHubSession(activeUrl);
@@ -1639,6 +1893,10 @@ export function useHubConnection({
     hubUrl,
     setHubUrl,
     activeProfile,
+    hubTransport,
+    reprobingLan,
+    canReprobeLan,
+    handleReprobeLan,
     desktopInfo,
     localProfiles,
     savedHubs,

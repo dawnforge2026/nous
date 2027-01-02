@@ -1,15 +1,29 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import { request as httpsRequest } from "node:https";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { E2eeRelayPeerClient, type RelayVirtualWsChannel } from "./cloud-port.js";
-import type { IdentityKeyPair } from "./crypto.js";
+import { computePublicKeyFingerprint, type IdentityKeyPair } from "./crypto.js";
 
 const DEFAULT_MAX_HTTP_REQUEST_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
 const DEFAULT_MAX_VIRTUAL_WS_CONNECTIONS = 8;
+const DEFAULT_DIRECT_PROBE_TIMEOUT_MS = 800;
+const DEFAULT_DIRECT_PROBE_INTERVAL_MS = 10_000;
+const MAX_PROBE_RESPONSE_BYTES = 512 * 1024;
 const SESSION_COOKIE_NAME = "nous_relay_proxy_session";
 const SESSION_COOKIE_MAX_AGE_SEC = 7 * 24 * 60 * 60;
+export const PROXY_TRANSPORT_HEADER = "x-nous-proxy-transport";
+export const PROXY_STATUS_PATH = "/_nous/proxy-status";
+
+export type LocalProxyTransportMode = "direct" | "relay";
 
 const TRUSTED_DESKTOP_ORIGINS = new Set<string>([
   "tauri://localhost",
@@ -121,6 +135,26 @@ export interface LocalRelayProxyOptions {
   maxWsPayloadBytes?: number;
   /** Maximum concurrent local `/ws/ui` WebSocket connections bridged through this proxy (default 8). */
   maxVirtualWsConnections?: number;
+  /** Optional direct LAN Hub HTTP(S) base URL for LAN-direct-first auto-failover. */
+  directUrl?: string;
+  /** Optional Hub API Bearer token used for direct LAN requests & probes (never logged). */
+  directToken?: string;
+  /** Timeout in ms for direct LAN health/identity probes (default `800`). */
+  directProbeTimeoutMs?: number;
+  /** Background periodic LAN re-probe interval in ms (default `10000`; `0` disables). */
+  directProbeIntervalMs?: number;
+  /** Allow direct LAN targets that do not expose a `hubFingerprint` field (default `false`, for tests). */
+  allowUnverifiedDirectFingerprint?: boolean;
+}
+
+export interface LocalRelayProxyStatus {
+  ok: true;
+  transport: LocalProxyTransportMode;
+  directConfigured: boolean;
+  directHealthy: boolean;
+  hubFingerprint: string;
+  lastProbeAt: number | null;
+  lastSwitchAt: number | null;
 }
 
 export interface LocalRelayProxyStartResult {
@@ -130,6 +164,9 @@ export interface LocalRelayProxyStartResult {
   wsUiUrl: string;
   relayUrl: string;
   peerFingerprint: string;
+  hubFingerprint: string;
+  transport: LocalProxyTransportMode;
+  directConfigured: boolean;
   localAuthEnabled: boolean;
 }
 
@@ -137,6 +174,8 @@ export interface LocalRelayProxyServer {
   start(): Promise<LocalRelayProxyStartResult>;
   stop(): Promise<void>;
   getActiveVirtualWsCount(): number;
+  getStatus(): LocalRelayProxyStatus;
+  reprobeDirect(): Promise<boolean>;
 }
 
 function normalizeHostLiteral(host: string): string {
@@ -339,6 +378,253 @@ function mergeVaryOrigin(existing: string | undefined): string {
   return parts.join(", ");
 }
 
+function mergeExposeHeaders(existing: string | undefined, headerName: string): string {
+  const targetLower = headerName.toLowerCase();
+  if (!existing || !existing.trim()) return headerName;
+  const parts = existing
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (!parts.some((p) => p.toLowerCase() === targetLower)) {
+    parts.push(headerName);
+  }
+  return parts.join(", ");
+}
+
+export function isDirectTransportError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    const msg = String(err ?? "").toLowerCase();
+    return msg.includes("socket hang up") || msg.includes("direct_upstream_timeout");
+  }
+  const e = err as NodeJS.ErrnoException;
+  const code = e.code;
+  if (
+    code === "ECONNREFUSED" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH" ||
+    code === "ETIMEDOUT" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ENOTFOUND" ||
+    code === "ECONNABORTED" ||
+    code === "ERR_SOCKET_CLOSED" ||
+    code === "EHOSTDOWN"
+  ) {
+    return true;
+  }
+  const msg = (e.message ?? "").toLowerCase();
+  return (
+    msg.includes("socket hang up") ||
+    msg.includes("direct_upstream_timeout") ||
+    msg.includes("econnrefused") ||
+    msg.includes("ehostunreach") ||
+    msg.includes("enetunreach") ||
+    msg.includes("etimedout")
+  );
+}
+
+interface ParsedDirectEndpoint {
+  rawUrl: string;
+  url: URL;
+  basePath: string;
+  isHttps: boolean;
+  hostname: string;
+  port: number;
+}
+
+function parseDirectEndpoint(rawDirectUrl: string): ParsedDirectEndpoint {
+  const trimmed = rawDirectUrl.trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`INVALID_DIRECT_URL: "${rawDirectUrl}" is not a valid HTTP(S) URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `INVALID_DIRECT_URL: directUrl must use http:// or https:// (got "${parsed.protocol}")`,
+    );
+  }
+  const isHttps = parsed.protocol === "https:";
+  const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
+  const basePath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+  return {
+    rawUrl: trimmed,
+    url: parsed,
+    basePath,
+    isHttps,
+    hostname: normalizeHostLiteral(parsed.hostname),
+    port,
+  };
+}
+
+interface DirectProbeJsonResult {
+  ok: true;
+  status: number;
+  json: Record<string, unknown> | null;
+}
+
+function requestDirectProbeJson(
+  endpoint: ParsedDirectEndpoint,
+  path: string,
+  directToken: string | undefined,
+  timeoutMs: number,
+): Promise<DirectProbeJsonResult | { ok: false; reason: "timeout" | "unreachable" }> {
+  const boundedTimeout = Math.max(20, Math.trunc(timeoutMs));
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (
+      result: DirectProbeJsonResult | { ok: false; reason: "timeout" | "unreachable" },
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const reqFn = endpoint.isHttps ? httpsRequest : httpRequest;
+    const headers: Record<string, string> = {
+      accept: "application/json",
+    };
+    if (directToken) {
+      headers.authorization = `Bearer ${directToken}`;
+    }
+
+    const req = reqFn(
+      {
+        hostname: endpoint.hostname,
+        port: endpoint.port,
+        method: "GET",
+        path: `${endpoint.basePath}${path}`,
+        headers,
+        agent: false,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on("data", (chunk: Buffer | string) => {
+          const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+          totalBytes += buf.byteLength;
+          if (totalBytes > MAX_PROBE_RESPONSE_BYTES) {
+            req.destroy();
+            res.destroy();
+            finish({ ok: false, reason: "unreachable" });
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => {
+          let json: Record<string, unknown> | null = null;
+          if (chunks.length > 0) {
+            try {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                json = parsed as Record<string, unknown>;
+              }
+            } catch {
+              json = null;
+            }
+          }
+          finish({ ok: true, status, json });
+        });
+        res.on("error", () => {
+          finish({ ok: false, reason: "unreachable" });
+        });
+      },
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish({ ok: false, reason: "timeout" });
+    }, boundedTimeout);
+
+    req.on("error", () => {
+      finish({ ok: false, reason: "unreachable" });
+    });
+    req.end();
+  });
+}
+
+async function probeDirectLanIdentity(params: {
+  endpoint: ParsedDirectEndpoint;
+  expectedHubFingerprint: string;
+  directToken?: string;
+  timeoutMs: number;
+  allowUnverifiedDirectFingerprint: boolean;
+}): Promise<{ ok: boolean; reason: string }> {
+  const deadline = Date.now() + params.timeoutMs;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  const expectedLower = params.expectedHubFingerprint.toLowerCase();
+
+  const checkCandidate = (
+    res: DirectProbeJsonResult | { ok: false; reason: "timeout" | "unreachable" },
+  ): "match" | "reject" | "fallback" => {
+    if (!res.ok) return "reject";
+    if (res.status === 401 || res.status === 403) return "reject";
+    if (res.status === 404) return "fallback";
+    if (res.status < 200 || res.status >= 300) return "reject";
+
+    const rawFp =
+      res.json && typeof res.json.hubFingerprint === "string"
+        ? res.json.hubFingerprint.trim()
+        : "";
+    if (rawFp) {
+      return timingSafeStringEqual(rawFp.toLowerCase(), expectedLower) ? "match" : "reject";
+    }
+    return "fallback";
+  };
+
+  // 1. Prefer lightweight /api/v1/relay/status first (returns hubFingerprint without full snapshot)
+  const relayStatusRes = await requestDirectProbeJson(
+    params.endpoint,
+    "/api/v1/relay/status",
+    params.directToken,
+    remaining(),
+  );
+  const relayVerdict = checkCandidate(relayStatusRes);
+  if (relayVerdict === "match") return { ok: true, reason: "fingerprint_verified" };
+  if (relayVerdict === "reject") return { ok: false, reason: "relay_status_rejected" };
+
+  // 2. Fallback to /api/v1/bootstrap (e.g. mock or Hub exposing hubFingerprint on bootstrap)
+  const remAfterStatus = remaining();
+  if (remAfterStatus <= 10) return { ok: false, reason: "timeout" };
+  const bootstrapRes = await requestDirectProbeJson(
+    params.endpoint,
+    "/api/v1/bootstrap",
+    params.directToken,
+    remAfterStatus,
+  );
+  const bootVerdict = checkCandidate(bootstrapRes);
+  if (bootVerdict === "match") return { ok: true, reason: "fingerprint_verified" };
+  if (bootVerdict === "reject") return { ok: false, reason: "bootstrap_rejected" };
+
+  if (
+    params.allowUnverifiedDirectFingerprint &&
+    ((relayStatusRes.ok && relayStatusRes.status >= 200 && relayStatusRes.status < 300) ||
+      (bootstrapRes.ok && bootstrapRes.status >= 200 && bootstrapRes.status < 300))
+  ) {
+    return { ok: true, reason: "unverified_allowed" };
+  }
+
+  // 3. If explicitly opted-in to allowUnverifiedDirectFingerprint, accept /health 200 OK
+  if (params.allowUnverifiedDirectFingerprint) {
+    const remAfterBoot = remaining();
+    if (remAfterBoot <= 10) return { ok: false, reason: "timeout" };
+    const healthRes = await requestDirectProbeJson(
+      params.endpoint,
+      "/health",
+      params.directToken,
+      remAfterBoot,
+    );
+    if (healthRes.ok && healthRes.status >= 200 && healthRes.status < 300) {
+      return { ok: true, reason: "health_unverified_allowed" };
+    }
+  }
+
+  return { ok: false, reason: "missing_fingerprint" };
+}
+
 function writeJsonResponse(
   res: ServerResponse,
   status: number,
@@ -384,13 +670,15 @@ function buildCorsHeaders(allowedOrigin: string): Record<string, string> {
     "access-control-allow-credentials": "true",
     "access-control-allow-methods": ALLOWED_CORS_METHODS,
     "access-control-allow-headers": ALLOWED_CORS_HEADERS,
+    "access-control-expose-headers": PROXY_TRANSPORT_HEADER,
     vary: "Origin",
   };
 }
 
 interface BridgedWsEntry {
+  transport: LocalProxyTransportMode;
   localWs: WebSocket;
-  virtualWs: RelayVirtualWsChannel;
+  closeRemote: (code: number, reason: string) => void;
   cleanup: () => void;
 }
 
@@ -419,6 +707,18 @@ export function createLocalRelayProxyServer(
     Math.trunc(options.maxVirtualWsConnections ?? DEFAULT_MAX_VIRTUAL_WS_CONNECTIONS),
   );
   const localToken = options.localToken?.trim() || undefined;
+  const expectedHubFingerprint = computePublicKeyFingerprint(options.hubPublicKeyPem.trim());
+  const directEndpoint = options.directUrl?.trim() ? parseDirectEndpoint(options.directUrl) : null;
+  const directToken = options.directToken?.trim() || undefined;
+  const directProbeTimeoutMs = Math.max(
+    100,
+    Math.trunc(options.directProbeTimeoutMs ?? DEFAULT_DIRECT_PROBE_TIMEOUT_MS),
+  );
+  const directProbeIntervalMs = Math.max(
+    0,
+    Math.trunc(options.directProbeIntervalMs ?? DEFAULT_DIRECT_PROBE_INTERVAL_MS),
+  );
+  const allowUnverifiedDirectFingerprint = Boolean(options.allowUnverifiedDirectFingerprint);
   const cookieSecret = randomBytes(32);
   const extraAllowedOrigins = new Set(
     (options.allowedOrigins ?? [])
@@ -433,16 +733,30 @@ export function createLocalRelayProxyServer(
   let connectPromise: Promise<E2eeRelayPeerClient> | null = null;
   let stopped = false;
 
+  let activeTransport: LocalProxyTransportMode = "relay";
+  let directHealthy = false;
+  let lastProbeAt: number | null = null;
+  let lastSwitchAt: number | null = null;
+  let probeTimer: NodeJS.Timeout | null = null;
+  let probeInFlight: Promise<boolean> | null = null;
+
   const activeBridgedWs = new Set<BridgedWsEntry>();
 
-  const closeAllBridgedWs = (code: number, reason: string): void => {
+  const closeBridgedWs = (
+    code: number,
+    reason: string,
+    filterTransport?: LocalProxyTransportMode,
+  ): void => {
     const safeCode = sanitizeWsCloseCode(code);
     const safeReason = sanitizeWsCloseReason(reason);
     for (const entry of [...activeBridgedWs]) {
+      if (filterTransport && entry.transport !== filterTransport) {
+        continue;
+      }
       activeBridgedWs.delete(entry);
       entry.cleanup();
       try {
-        entry.virtualWs.close(safeCode, safeReason);
+        entry.closeRemote(safeCode, safeReason);
       } catch {
         // ignore
       }
@@ -458,6 +772,63 @@ export function createLocalRelayProxyServer(
       }
     }
   };
+
+  const switchTransport = (nextTransport: LocalProxyTransportMode): void => {
+    if (nextTransport === "relay") {
+      directHealthy = false;
+    } else {
+      directHealthy = true;
+    }
+    if (activeTransport === nextTransport) return;
+    const prevTransport = activeTransport;
+    activeTransport = nextTransport;
+    lastSwitchAt = Date.now();
+    closeBridgedWs(1012, "TRANSPORT_SWITCHED", prevTransport);
+  };
+
+  const reprobeDirect = async (): Promise<boolean> => {
+    if (!directEndpoint || stopped) {
+      directHealthy = false;
+      if (activeTransport === "direct") {
+        switchTransport("relay");
+      }
+      return false;
+    }
+    if (probeInFlight) return probeInFlight;
+    probeInFlight = (async () => {
+      const result = await probeDirectLanIdentity({
+        endpoint: directEndpoint,
+        expectedHubFingerprint,
+        directToken,
+        timeoutMs: directProbeTimeoutMs,
+        allowUnverifiedDirectFingerprint,
+      });
+      if (stopped) return false;
+      lastProbeAt = Date.now();
+      if (result.ok) {
+        switchTransport("direct");
+        return true;
+      }
+      directHealthy = false;
+      if (activeTransport === "direct") {
+        switchTransport("relay");
+      }
+      return false;
+    })().finally(() => {
+      probeInFlight = null;
+    });
+    return probeInFlight;
+  };
+
+  const getStatus = (): LocalRelayProxyStatus => ({
+    ok: true,
+    transport: activeTransport,
+    directConfigured: Boolean(directEndpoint),
+    directHealthy,
+    hubFingerprint: expectedHubFingerprint,
+    lastProbeAt,
+    lastSwitchAt,
+  });
 
   const createRelayClient = () =>
     new E2eeRelayPeerClient({
@@ -483,7 +854,7 @@ export function createLocalRelayProxyServer(
       client.onDisconnected(() => {
         if (activeClient === client) {
           activeClient = null;
-          closeAllBridgedWs(1012, "RELAY_DISCONNECTED");
+          closeBridgedWs(1012, "RELAY_DISCONNECTED", "relay");
         }
       });
       await client.connect();
@@ -556,6 +927,192 @@ export function createLocalRelayProxyServer(
     return { ok: true, ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}) };
   };
 
+  const forwardHttpDirect = (params: {
+    req: IncomingMessage;
+    res: ServerResponse;
+    method: string;
+    forwardPath: string;
+    allowedOrigin?: string;
+    endpoint: ParsedDirectEndpoint;
+  }): Promise<"completed" | "failover_relay"> => {
+    const { req, res, method, forwardPath, allowedOrigin, endpoint } = params;
+    return new Promise((resolveForward, rejectForward) => {
+      let settled = false;
+      let headersCommitted = false;
+      let clientAborted = false;
+      let upstreamResRef: IncomingMessage | null = null;
+
+      const finish = (outcome: "completed" | "failover_relay") => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        resolveForward(outcome);
+      };
+
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        rejectForward(err);
+      };
+
+      const upstreamHeaders: Record<string, string> = {};
+      const incomingAuth =
+        typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+
+      for (const [k, v] of Object.entries(req.headers)) {
+        const lower = k.toLowerCase();
+        if (
+          lower === "host" ||
+          lower === "connection" ||
+          lower === "keep-alive" ||
+          lower === "upgrade" ||
+          lower === "origin" ||
+          lower.startsWith("x-nous-internal-")
+        ) {
+          continue;
+        }
+        // When localToken is enabled, strip local proxy credentials so they never leak to the Hub
+        if (localToken && (lower === "authorization" || lower === "cookie")) {
+          continue;
+        }
+        if (typeof v === "string") upstreamHeaders[lower] = v;
+        else if (Array.isArray(v)) upstreamHeaders[lower] = v.join(", ");
+      }
+
+      if (directToken && (localToken || !incomingAuth)) {
+        upstreamHeaders.authorization = `Bearer ${directToken}`;
+      }
+
+      const reqFn = endpoint.isHttps ? httpsRequest : httpRequest;
+      const upstreamReq = reqFn(
+        {
+          hostname: endpoint.hostname,
+          port: endpoint.port,
+          method,
+          path: `${endpoint.basePath}${forwardPath}`,
+          headers: upstreamHeaders,
+          agent: false,
+        },
+        (upstreamRes) => {
+          upstreamResRef = upstreamRes;
+          if (clientAborted || res.writableEnded || res.destroyed) {
+            upstreamRes.destroy();
+            finish("completed");
+            return;
+          }
+
+          const status = upstreamRes.statusCode ?? 502;
+          const resHeaders: Record<string, string | string[]> = {};
+          for (const [k, v] of Object.entries(upstreamRes.headers)) {
+            if (v === undefined) continue;
+            const lower = k.toLowerCase();
+            if (
+              lower === "transfer-encoding" ||
+              lower === "connection" ||
+              lower === "keep-alive" ||
+              lower === "upgrade" ||
+              lower.startsWith("access-control-")
+            ) {
+              continue;
+            }
+            resHeaders[lower] = v;
+          }
+          resHeaders[PROXY_TRANSPORT_HEADER] = "direct";
+          if (allowedOrigin) {
+            resHeaders["access-control-allow-origin"] = allowedOrigin;
+            resHeaders["access-control-allow-credentials"] = "true";
+            const existingExpose =
+              typeof resHeaders["access-control-expose-headers"] === "string"
+                ? resHeaders["access-control-expose-headers"]
+                : undefined;
+            resHeaders["access-control-expose-headers"] = mergeExposeHeaders(
+              existingExpose,
+              PROXY_TRANSPORT_HEADER,
+            );
+            const existingVary =
+              typeof resHeaders["vary"] === "string" ? resHeaders["vary"] : undefined;
+            resHeaders["vary"] = mergeVaryOrigin(existingVary);
+          }
+
+          headersCommitted = true;
+          res.writeHead(status, resHeaders);
+          res.flushHeaders?.();
+
+          if (shouldPreserveUpstreamContentLength(method, status)) {
+            upstreamRes.resume();
+            res.end();
+            finish("completed");
+            return;
+          }
+
+          upstreamRes.on("error", () => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.destroy();
+            }
+            finish("completed");
+          });
+          res.once("finish", () => {
+            finish("completed");
+          });
+          upstreamRes.pipe(res);
+        },
+      );
+
+      upstreamReq.setTimeout(timeoutMs, () => {
+        upstreamReq.destroy(
+          Object.assign(new Error(`DIRECT_UPSTREAM_TIMEOUT: ${method} ${forwardPath}`), {
+            code: "ETIMEDOUT",
+          }),
+        );
+      });
+
+      const onClientAbort = () => {
+        if (res.writableFinished || clientAborted) return;
+        clientAborted = true;
+        upstreamReq.destroy();
+        upstreamResRef?.destroy();
+        finish("completed");
+      };
+
+      const cleanupListeners = () => {
+        req.off("aborted", onClientAbort);
+        res.off("close", onClientAbort);
+      };
+
+      req.once("aborted", onClientAbort);
+      res.once("close", onClientAbort);
+
+      upstreamReq.on("error", (err) => {
+        if (clientAborted) {
+          finish("completed");
+          return;
+        }
+        if (!headersCommitted && isDirectTransportError(err)) {
+          switchTransport("relay");
+          if (isIdempotentHttpMethod(method) && !stopped && !clientAborted) {
+            finish("failover_relay");
+            return;
+          }
+        }
+        if (headersCommitted) {
+          if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+          finish("completed");
+          return;
+        }
+        fail(err);
+      });
+
+      if (isIdempotentHttpMethod(method)) {
+        upstreamReq.end();
+      } else {
+        req.pipe(upstreamReq);
+      }
+    });
+  };
+
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     let corsHeaders: Record<string, string> = {};
     try {
@@ -602,9 +1159,26 @@ export function createLocalRelayProxyServer(
         ? {
             "access-control-allow-origin": allowedOrigin,
             "access-control-allow-credentials": "true",
+            "access-control-expose-headers": PROXY_TRANSPORT_HEADER,
             vary: "Origin",
           }
         : {};
+
+      // Local sanitized transport status endpoint (loopback-protected, never forwarded to Hub)
+      if (parsedUrl.pathname === PROXY_STATUS_PATH && method === "GET") {
+        const status = getStatus();
+        writeJsonResponse(
+          res,
+          200,
+          status as unknown as Record<string, unknown>,
+          {
+            ...corsHeaders,
+            [PROXY_TRANSPORT_HEADER]: status.transport,
+            "cache-control": "no-store",
+          },
+        );
+        return;
+      }
 
       // Handle local proxy token session login/logout locally when localToken is enabled
       if (localToken && parsedUrl.pathname === "/api/v1/auth/session") {
@@ -615,6 +1189,7 @@ export function createLocalRelayProxyServer(
             { ok: true },
             {
               ...corsHeaders,
+              [PROXY_TRANSPORT_HEADER]: activeTransport,
               "set-cookie": `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
             },
           );
@@ -648,6 +1223,7 @@ export function createLocalRelayProxyServer(
             { ok: true, expiresAt },
             {
               ...corsHeaders,
+              [PROXY_TRANSPORT_HEADER]: activeTransport,
               "set-cookie": `${SESSION_COOKIE_NAME}=${encodeURIComponent(signed)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_COOKIE_MAX_AGE_SEC}`,
             },
           );
@@ -662,6 +1238,24 @@ export function createLocalRelayProxyServer(
       ) {
         writeJsonResponse(res, 401, { error: "UNAUTHORIZED" }, corsHeaders);
         return;
+      }
+
+      const forwardPath = sanitizeForwardedHttpPath(rawPath, parsedUrl, Boolean(localToken));
+
+      // LAN-direct streaming reverse proxy path (zero full-body buffering + auto-failover to Relay)
+      if (activeTransport === "direct" && directEndpoint) {
+        const directOutcome = await forwardHttpDirect({
+          req,
+          res,
+          method,
+          forwardPath,
+          allowedOrigin,
+          endpoint: directEndpoint,
+        });
+        if (directOutcome === "completed") {
+          return;
+        }
+        // Idempotent pre-header failover -> fall through seamlessly to E2EE Relay below
       }
 
       const bodyRead = await readRequestBodyBounded(req);
@@ -691,8 +1285,6 @@ export function createLocalRelayProxyServer(
         if (typeof v === "string") reqHeaders[lower] = v;
         else if (Array.isArray(v)) reqHeaders[lower] = v.join(", ");
       }
-
-      const forwardPath = sanitizeForwardedHttpPath(rawPath, parsedUrl, Boolean(localToken));
 
       let clientAborted = false;
       const abortController = new AbortController();
@@ -739,9 +1331,14 @@ export function createLocalRelayProxyServer(
                 }
                 resHeaders[lower] = v;
               }
+              resHeaders[PROXY_TRANSPORT_HEADER] = "relay";
               if (allowedOrigin) {
                 resHeaders["access-control-allow-origin"] = allowedOrigin;
                 resHeaders["access-control-allow-credentials"] = "true";
+                resHeaders["access-control-expose-headers"] = mergeExposeHeaders(
+                  resHeaders["access-control-expose-headers"],
+                  PROXY_TRANSPORT_HEADER,
+                );
                 resHeaders["vary"] = mergeVaryOrigin(resHeaders["vary"]);
               }
               omitBody = shouldPreserveUpstreamContentLength(method, status);
@@ -814,10 +1411,20 @@ export function createLocalRelayProxyServer(
       }
       const msg = err instanceof Error ? err.message : String(err);
       if (isPerRequestTimeoutError(err)) {
-        writeJsonResponse(res, 504, { error: "GATEWAY_TIMEOUT", message: msg }, corsHeaders);
+        writeJsonResponse(
+          res,
+          504,
+          { error: "GATEWAY_TIMEOUT", message: msg },
+          { ...corsHeaders, [PROXY_TRANSPORT_HEADER]: activeTransport },
+        );
         return;
       }
-      writeJsonResponse(res, 502, { error: "RELAY_PROXY_ERROR", message: msg }, corsHeaders);
+      writeJsonResponse(
+        res,
+        502,
+        { error: "RELAY_PROXY_ERROR", message: msg },
+        { ...corsHeaders, [PROXY_TRANSPORT_HEADER]: activeTransport },
+      );
     }
   };
 
@@ -854,6 +1461,93 @@ export function createLocalRelayProxyServer(
       }
       throw err;
     }
+  };
+
+  const openDirectUpstreamWs = (
+    req: IncomingMessage,
+    parsedUrl: URL,
+    endpoint: ParsedDirectEndpoint,
+  ): Promise<{
+    upstreamWs: WebSocket;
+    bufferedFrames: Array<{ data: RawData; isBinary: boolean }>;
+  }> => {
+    const wsProto = endpoint.isHttps ? "wss:" : "ws:";
+    const forwardWsPath = sanitizeForwardedHttpPath(
+      `${parsedUrl.pathname}${parsedUrl.search}`,
+      parsedUrl,
+      Boolean(localToken),
+    );
+    const upstreamWsUrl = `${wsProto}//${endpoint.url.host}${endpoint.basePath}${forwardWsPath}`;
+    const wsHeaders: Record<string, string> = {};
+    const incomingAuth =
+      typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+    if (directToken && (localToken || !incomingAuth)) {
+      wsHeaders.authorization = `Bearer ${directToken}`;
+    } else if (!localToken && incomingAuth) {
+      wsHeaders.authorization = incomingAuth;
+    }
+
+    return new Promise((resolveOpen, rejectOpen) => {
+      let settled = false;
+      const bufferedFrames: Array<{ data: RawData; isBinary: boolean }> = [];
+      const upstreamWs = new WebSocket(upstreamWsUrl, {
+        headers: wsHeaders,
+        maxPayload: maxWsPayloadBytes,
+        handshakeTimeout: Math.min(timeoutMs, Math.max(1500, directProbeTimeoutMs * 3)),
+      });
+
+      const onEarlyMessage = (data: RawData, isBinary: boolean) => {
+        bufferedFrames.push({ data, isBinary });
+      };
+
+      const onOpen = () => {
+        if (settled) return;
+        settled = true;
+        upstreamWs.off("error", onEarlyError);
+        upstreamWs.off("unexpected-response", onUnexpectedResponse);
+        upstreamWs.off("close", onEarlyClose);
+        // Keep buffering until handleUpgrade finishes attaching the live message listener
+        resolveOpen({ upstreamWs, bufferedFrames });
+      };
+
+      const onEarlyError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        upstreamWs.off("message", onEarlyMessage);
+        upstreamWs.off("open", onOpen);
+        upstreamWs.off("unexpected-response", onUnexpectedResponse);
+        upstreamWs.off("close", onEarlyClose);
+        rejectOpen(err);
+      };
+
+      const onUnexpectedResponse = (_req: IncomingMessage, res: IncomingMessage) => {
+        res.resume();
+        if (settled) return;
+        settled = true;
+        upstreamWs.off("message", onEarlyMessage);
+        upstreamWs.off("open", onOpen);
+        upstreamWs.off("error", onEarlyError);
+        upstreamWs.off("close", onEarlyClose);
+        rejectOpen(new Error(`DIRECT_WS_UNEXPECTED_RESPONSE:${res.statusCode ?? 0}`));
+      };
+
+      const onEarlyClose = (code: number) => {
+        if (settled) return;
+        settled = true;
+        upstreamWs.off("message", onEarlyMessage);
+        upstreamWs.off("open", onOpen);
+        upstreamWs.off("error", onEarlyError);
+        upstreamWs.off("unexpected-response", onUnexpectedResponse);
+        rejectOpen(new Error(`DIRECT_WS_CLOSED_BEFORE_OPEN:${code}`));
+      };
+
+      // Attach listeners BEFORE open to prevent immediate hello-frame races
+      upstreamWs.on("message", onEarlyMessage);
+      upstreamWs.once("open", onOpen);
+      upstreamWs.once("error", onEarlyError);
+      upstreamWs.once("unexpected-response", onUnexpectedResponse);
+      upstreamWs.once("close", onEarlyClose);
+    });
   };
 
   const handleUpgrade = async (
@@ -904,6 +1598,212 @@ export function createLocalRelayProxyServer(
       socketAborted = true;
     };
     socket.once("close", onPreUpgradeClose);
+
+    // Direct LAN WebSocket bridge path with seamless failover to E2EE Relay
+    if (activeTransport === "direct" && directEndpoint) {
+      let openedDirect: {
+        upstreamWs: WebSocket;
+        bufferedFrames: Array<{ data: RawData; isBinary: boolean }>;
+      } | null = null;
+      try {
+        openedDirect = await openDirectUpstreamWs(req, parsedUrl, directEndpoint);
+      } catch {
+        // Direct LAN WebSocket failed -> failover to Relay cleanly
+        switchTransport("relay");
+      }
+
+      if (openedDirect) {
+        const { upstreamWs, bufferedFrames } = openedDirect;
+        socket.off("close", onPreUpgradeClose);
+        if (stopped || socketAborted || socket.destroyed || !wss) {
+          try {
+            upstreamWs.close(1001, "CLIENT_ABORTED");
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        let remoteClosed = upstreamWs.readyState === WebSocket.CLOSED || upstreamWs.readyState === WebSocket.CLOSING;
+        let remoteCloseCode = 1000;
+        let remoteCloseReason = "";
+        let localWsRef: WebSocket | null = null;
+        let entryRef: BridgedWsEntry | null = null;
+
+        const onUpstreamClose = (code: number, reasonBuf: Buffer) => {
+          remoteClosed = true;
+          const isAbnormalDirectDrop = code === 1006 || code === 1005;
+          if (isAbnormalDirectDrop && activeTransport === "direct" && !stopped) {
+            remoteCloseCode = 1012;
+            remoteCloseReason = "TRANSPORT_SWITCHED";
+            switchTransport("relay");
+            if (entryRef && activeBridgedWs.has(entryRef)) {
+              activeBridgedWs.delete(entryRef);
+              entryRef.cleanup();
+            }
+            if (
+              localWsRef &&
+              (localWsRef.readyState === WebSocket.OPEN ||
+                localWsRef.readyState === WebSocket.CONNECTING)
+            ) {
+              try {
+                localWsRef.close(1012, "TRANSPORT_SWITCHED");
+              } catch {
+                // ignore
+              }
+            }
+            return;
+          }
+          remoteCloseCode = code;
+          remoteCloseReason = reasonBuf.toString("utf8");
+          if (entryRef) {
+            activeBridgedWs.delete(entryRef);
+            entryRef.cleanup();
+          }
+          if (
+            localWsRef &&
+            (localWsRef.readyState === WebSocket.OPEN ||
+              localWsRef.readyState === WebSocket.CONNECTING)
+          ) {
+            try {
+              localWsRef.close(
+                sanitizeWsCloseCode(code),
+                sanitizeWsCloseReason(remoteCloseReason),
+              );
+            } catch {
+              // ignore
+            }
+          }
+        };
+
+        const onUpstreamError = () => {
+          if (activeTransport === "direct" && !stopped) {
+            switchTransport("relay");
+          }
+          if (entryRef) {
+            activeBridgedWs.delete(entryRef);
+            entryRef.cleanup();
+          }
+          if (
+            localWsRef &&
+            (localWsRef.readyState === WebSocket.OPEN ||
+              localWsRef.readyState === WebSocket.CONNECTING)
+          ) {
+            try {
+              localWsRef.close(1012, "TRANSPORT_SWITCHED");
+            } catch {
+              // ignore
+            }
+          }
+        };
+
+        upstreamWs.on("close", onUpstreamClose);
+        upstreamWs.on("error", onUpstreamError);
+
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          localWsRef = ws;
+          let cleaned = false;
+
+          const onUpstreamMessage = (data: RawData, isBinary: boolean) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(data, { binary: isBinary });
+              } catch {
+                // ignore
+              }
+            }
+          };
+
+          const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            upstreamWs.off("close", onUpstreamClose);
+            upstreamWs.off("error", onUpstreamError);
+            upstreamWs.off("message", onUpstreamMessage);
+          };
+
+          if (remoteClosed || stopped) {
+            cleanup();
+            try {
+              ws.close(
+                sanitizeWsCloseCode(remoteCloseCode),
+                sanitizeWsCloseReason(remoteCloseReason || "CLOSED"),
+              );
+            } catch {
+              // ignore
+            }
+            return;
+          }
+
+          const entry: BridgedWsEntry = {
+            transport: "direct",
+            localWs: ws,
+            closeRemote: (code, reason) => {
+              if (
+                upstreamWs.readyState === WebSocket.OPEN ||
+                upstreamWs.readyState === WebSocket.CONNECTING
+              ) {
+                upstreamWs.close(code, reason);
+              }
+            },
+            cleanup,
+          };
+          entryRef = entry;
+          activeBridgedWs.add(entry);
+
+          ws.on("message", (raw, isBinary) => {
+            if (upstreamWs.readyState === WebSocket.OPEN) {
+              try {
+                upstreamWs.send(raw, { binary: isBinary });
+              } catch {
+                activeBridgedWs.delete(entry);
+                cleanup();
+                try {
+                  ws.close(1011, "DIRECT_SEND_FAILED");
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          });
+
+          ws.on("close", (code, reasonBuf) => {
+            activeBridgedWs.delete(entry);
+            cleanup();
+            const reason =
+              reasonBuf && reasonBuf.length > 0 ? reasonBuf.toString("utf8") : "CLIENT_CLOSED";
+            try {
+              if (
+                upstreamWs.readyState === WebSocket.OPEN ||
+                upstreamWs.readyState === WebSocket.CONNECTING
+              ) {
+                upstreamWs.close(sanitizeWsCloseCode(code), sanitizeWsCloseReason(reason));
+              }
+            } catch {
+              // ignore
+            }
+          });
+
+          ws.on("error", () => {
+            activeBridgedWs.delete(entry);
+            cleanup();
+            try {
+              upstreamWs.terminate();
+            } catch {
+              // ignore
+            }
+          });
+
+          // Replace early buffering listener with live forwarding and flush buffered frames
+          upstreamWs.removeAllListeners("message");
+          upstreamWs.on("message", onUpstreamMessage);
+          for (const frame of bufferedFrames.splice(0)) {
+            onUpstreamMessage(frame.data, frame.isBinary);
+          }
+        });
+        return;
+      }
+    }
 
     let virtualWs: RelayVirtualWsChannel;
     try {
@@ -980,8 +1880,9 @@ export function createLocalRelayProxyServer(
       }
 
       const entry: BridgedWsEntry = {
+        transport: "relay",
         localWs: ws,
-        virtualWs,
+        closeRemote: (code, reason) => virtualWs.close(code, reason),
         cleanup,
       };
       entryRef = entry;
@@ -1048,13 +1949,24 @@ export function createLocalRelayProxyServer(
           wsUiUrl: `ws://${formattedHost}:${boundPort}/ws/ui`,
           relayUrl: options.relayUrl.trim(),
           peerFingerprint: options.peerIdentity.fingerprint,
+          hubFingerprint: expectedHubFingerprint,
+          transport: activeTransport,
+          directConfigured: Boolean(directEndpoint),
           localAuthEnabled: Boolean(localToken),
         };
       }
 
       stopped = false;
-      // Verify initial E2EE handshake before binding the local proxy port
-      await getConnectedClient();
+      if (directEndpoint) {
+        const directOk = await reprobeDirect();
+        if (!directOk) {
+          // Direct LAN unavailable or fingerprint mismatch -> verify E2EE Relay before binding
+          await getConnectedClient();
+        }
+      } else {
+        // Verify initial E2EE handshake before binding the local proxy port
+        await getConnectedClient();
+      }
 
       wss = new WebSocketServer({ noServer: true, maxPayload: maxWsPayloadBytes });
       server = createServer((req, res) => {
@@ -1080,6 +1992,12 @@ export function createLocalRelayProxyServer(
         throw err;
       }
 
+      if (directEndpoint && directProbeIntervalMs > 0) {
+        probeTimer = setInterval(() => {
+          void reprobeDirect();
+        }, directProbeIntervalMs);
+      }
+
       const addr = server.address();
       boundPort = typeof addr === "object" && addr ? addr.port : requestedPort;
       const formattedHost = formatHostForUrl(listenHost);
@@ -1090,13 +2008,20 @@ export function createLocalRelayProxyServer(
         wsUiUrl: `ws://${formattedHost}:${boundPort}/ws/ui`,
         relayUrl: options.relayUrl.trim(),
         peerFingerprint: options.peerIdentity.fingerprint,
+        hubFingerprint: expectedHubFingerprint,
+        transport: activeTransport,
+        directConfigured: Boolean(directEndpoint),
         localAuthEnabled: Boolean(localToken),
       };
     },
 
     async stop(): Promise<void> {
       stopped = true;
-      closeAllBridgedWs(1001, "PROXY_SHUTDOWN");
+      if (probeTimer) {
+        clearInterval(probeTimer);
+        probeTimer = null;
+      }
+      closeBridgedWs(1001, "PROXY_SHUTDOWN");
       resetActiveClient();
 
       const activeWss = wss;
@@ -1120,5 +2045,9 @@ export function createLocalRelayProxyServer(
     getActiveVirtualWsCount(): number {
       return activeBridgedWs.size;
     },
+
+    getStatus,
+
+    reprobeDirect,
   };
 }

@@ -84,6 +84,7 @@ import {
 import "../../styles/desktop-chrome-v2.css";
 import "../../styles/shell-craft3.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
+import type { HubTransportKind } from "../../lib/hub-endpoint-resolver.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { ProviderQuotaPopover } from "../ProviderQuotaPopover.js";
 import {
@@ -246,6 +247,10 @@ export interface CockpitSidebarProps {
   hubUrl: string;
   activeProfile: string;
   switchingHub: boolean;
+  hubTransport?: HubTransportKind | null;
+  reprobingLan?: boolean;
+  canReprobeLan?: boolean;
+  onReprobeLan?: () => Promise<unknown> | void;
   hubSwitcherOpen: boolean;
   onHubSwitcherOpenChange: (open: boolean) => void;
   localProfiles: LocalProfileSummary[];
@@ -312,6 +317,10 @@ function CockpitSidebarInner({
   hubUrl,
   activeProfile,
   switchingHub,
+  hubTransport = null,
+  reprobingLan = false,
+  canReprobeLan = false,
+  onReprobeLan,
   hubSwitcherOpen,
   onHubSwitcherOpenChange,
   localProfiles,
@@ -1023,6 +1032,10 @@ function CockpitSidebarInner({
           activeProfile={activeProfile}
           switchingHub={switchingHub}
           hubNetworkKind={hubNetworkKind}
+          hubTransport={hubTransport}
+          reprobingLan={reprobingLan}
+          canReprobeLan={canReprobeLan}
+          onReprobeLan={onReprobeLan}
           localProfiles={localProfiles}
           savedHubs={savedHubs}
           onConnectLocalProfile={onConnectLocalProfile}
