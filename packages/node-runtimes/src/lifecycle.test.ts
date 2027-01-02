@@ -18,8 +18,11 @@ import {
   backupSqliteOnline,
   buildDetachedLifecycleSpawnSpec,
   buildServiceControlPlan,
+  detectActiveServiceNames,
   executeLifecycleOperation,
   parseSha256Sums,
+  parseSystemdShowOutput,
+  pollHubHealth,
   readLifecycleStatusFile,
   restoreLifecycleBackup,
   createLifecycleBackup,
@@ -27,6 +30,7 @@ import {
   lifecycleLogFilePath,
   probeLinuxUserSystemdAvailable,
   type LifecycleServiceController,
+  type LinuxSystemdUnitInspection,
 } from "./platform/lifecycle.js";
 
 const tempRoots: string[] = [];
@@ -364,9 +368,11 @@ describe("@nous/node-runtimes lifecycle (v0.8.0 Wave 2)", () => {
     const sumsText = `${realDigest}  nous-runtime-v0.8.0.tar.gz\n`;
 
     let runningMarker = "ACTIVE_0_7_5";
+    let runningPid = 20_001;
     const serviceController: LifecycleServiceController = {
       restart: async () => {
         runningMarker = readFileSync(join(installDir, "apps", "hub", "dist", "marker.txt"), "utf-8");
+        runningPid += 1;
       },
       stop: async () => undefined,
       start: async () => undefined,
@@ -382,7 +388,7 @@ describe("@nous/node-runtimes lifecycle (v0.8.0 Wave 2)", () => {
         return Response.json({
           ok: true,
           version: runningMarker === "NEW_0_8_0" ? "0.8.0" : "0.7.5",
-          pid: process.pid,
+          pid: runningPid,
           uptimeMs: 120,
           timestamp: Date.now(),
           profile: "work",
@@ -631,5 +637,389 @@ describe("@nous/node-runtimes lifecycle (v0.8.0 Wave 2)", () => {
         else process.env[k] = v;
       }
     }
+  });
+
+  it("parses systemctl --user show output and ignores disabled/inactive template instances in favor of active nous-<profile>.service all-in-one", async () => {
+    const workDir = makeTempDir("nous-systemd-detect-");
+    const homeProfile = buildDefaultProfileConfig("home", { baseDir: workDir });
+
+    const parsedHome = parseSystemdShowOutput(
+      "nous-home.service",
+      [
+        "LoadState=loaded",
+        "ActiveState=active",
+        "SubState=running",
+        "UnitFileState=enabled",
+        "ExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node /opt/nous/apps/cli/dist/index.js all-in-one --profile home ; ignore_errors=no ; pid=4242 }",
+      ].join("\n"),
+    );
+    expect(parsedHome).toEqual({
+      unit: "nous-home.service",
+      loadState: "loaded",
+      activeState: "active",
+      subState: "running",
+      unitFileState: "enabled",
+      execStart:
+        "{ path=/usr/bin/node ; argv[]=/usr/bin/node /opt/nous/apps/cli/dist/index.js all-in-one --profile home ; ignore_errors=no ; pid=4242 }",
+    });
+
+    const units: Record<string, LinuxSystemdUnitInspection> = {
+      "nous-hub@home.service": parseSystemdShowOutput(
+        "nous-hub@home.service",
+        "LoadState=loaded\nActiveState=inactive\nSubState=dead\nUnitFileState=disabled\nExecStart=/usr/bin/env nous hub start --profile home\n",
+      ),
+      "nous-node@home.service": parseSystemdShowOutput(
+        "nous-node@home.service",
+        "LoadState=loaded\nActiveState=inactive\nSubState=dead\nUnitFileState=disabled\nExecStart=/usr/bin/env nous node start --profile home\n",
+      ),
+      "nous-all-in-one@home.service": parseSystemdShowOutput(
+        "nous-all-in-one@home.service",
+        "LoadState=loaded\nActiveState=failed\nSubState=failed\nUnitFileState=disabled\nExecStart=/usr/bin/env nous all-in-one --profile home\n",
+      ),
+      "nous-home.service": parsedHome,
+    };
+
+    const inspectLinuxUnit = async (unit: string) => units[unit] ?? null;
+
+    expect(
+      await detectActiveServiceNames(homeProfile, "all", "linux", { inspectLinuxUnit }),
+    ).toEqual(["nous-home.service"]);
+    expect(
+      await detectActiveServiceNames(homeProfile, "hub", "linux", { inspectLinuxUnit }),
+    ).toEqual(["nous-home.service"]);
+    expect(
+      await detectActiveServiceNames(homeProfile, "node", "linux", { inspectLinuxUnit }),
+    ).toEqual(["nous-home.service"]);
+  });
+
+  it("selects only nous-all-in-one@<profile>.service or custom all-in-one linuxUserUnit when template split instances are disabled", async () => {
+    const workDir = makeTempDir("nous-systemd-aio-");
+    const homeProfile = buildDefaultProfileConfig("home", { baseDir: workDir });
+
+    const aioUnits: Record<string, LinuxSystemdUnitInspection> = {
+      "nous-all-in-one@home.service": {
+        unit: "nous-all-in-one@home.service",
+        loadState: "loaded",
+        activeState: "active",
+        subState: "running",
+        unitFileState: "enabled",
+        execStart: "/usr/bin/env nous all-in-one --profile home",
+      },
+      "nous-hub@home.service": {
+        unit: "nous-hub@home.service",
+        loadState: "loaded",
+        activeState: "inactive",
+        subState: "dead",
+        unitFileState: "disabled",
+        execStart: "/usr/bin/env nous hub start --profile home",
+      },
+      "nous-node@home.service": {
+        unit: "nous-node@home.service",
+        loadState: "loaded",
+        activeState: "inactive",
+        subState: "dead",
+        unitFileState: "disabled",
+        execStart: "/usr/bin/env nous node start --profile home",
+      },
+    };
+    const inspectAio = async (unit: string) => aioUnits[unit] ?? null;
+
+    expect(
+      await detectActiveServiceNames(homeProfile, "all", "linux", { inspectLinuxUnit: inspectAio }),
+    ).toEqual(["nous-all-in-one@home.service"]);
+    expect(
+      await detectActiveServiceNames(homeProfile, "hub", "linux", { inspectLinuxUnit: inspectAio }),
+    ).toEqual(["nous-all-in-one@home.service"]);
+    expect(
+      await detectActiveServiceNames(homeProfile, "node", "linux", { inspectLinuxUnit: inspectAio }),
+    ).toEqual(["nous-all-in-one@home.service"]);
+
+    // Custom profile.deployment.linuxUserUnit running all-in-one
+    const customProfile = buildDefaultProfileConfig("home", { baseDir: workDir });
+    customProfile.deployment.linuxUserUnit = "nous-custom-stack.service";
+    const customUnits: Record<string, LinuxSystemdUnitInspection> = {
+      "nous-custom-stack.service": {
+        unit: "nous-custom-stack.service",
+        loadState: "loaded",
+        activeState: "active",
+        subState: "running",
+        unitFileState: "enabled",
+        execStart: "/usr/bin/node /opt/nous/apps/cli/dist/index.js all-in-one --profile home",
+      },
+      "nous-node@home.service": {
+        unit: "nous-node@home.service",
+        loadState: "loaded",
+        activeState: "inactive",
+        subState: "dead",
+        unitFileState: "disabled",
+        execStart: "/usr/bin/env nous node start --profile home",
+      },
+    };
+    const inspectCustom = async (unit: string) => customUnits[unit] ?? null;
+    expect(
+      await detectActiveServiceNames(customProfile, "all", "linux", {
+        inspectLinuxUnit: inspectCustom,
+      }),
+    ).toEqual(["nous-custom-stack.service"]);
+    expect(
+      await detectActiveServiceNames(customProfile, "node", "linux", {
+        inspectLinuxUnit: inspectCustom,
+      }),
+    ).toEqual(["nous-custom-stack.service"]);
+  });
+
+  it("handles standard Linux split-unit setup, prefers active units over inactive enabled units, and falls back when nothing is managed", async () => {
+    const workDir = makeTempDir("nous-systemd-split-");
+    const workProfile = buildDefaultProfileConfig("work", { baseDir: workDir });
+
+    const splitUnits: Record<string, LinuxSystemdUnitInspection> = {
+      "nous-hub@work.service": {
+        unit: "nous-hub@work.service",
+        loadState: "loaded",
+        activeState: "active",
+        subState: "running",
+        unitFileState: "enabled",
+        execStart: "/usr/bin/env nous hub start --profile work",
+      },
+      "nous-node@work.service": {
+        unit: "nous-node@work.service",
+        loadState: "loaded",
+        activeState: "active",
+        subState: "running",
+        unitFileState: "enabled",
+        execStart: "/usr/bin/env nous node start --profile work",
+      },
+      "nous-all-in-one@work.service": {
+        unit: "nous-all-in-one@work.service",
+        loadState: "loaded",
+        activeState: "inactive",
+        subState: "dead",
+        unitFileState: "disabled",
+        execStart: "/usr/bin/env nous all-in-one --profile work",
+      },
+    };
+    const inspectSplit = async (unit: string) => splitUnits[unit] ?? null;
+
+    expect(
+      await detectActiveServiceNames(workProfile, "all", "linux", {
+        inspectLinuxUnit: inspectSplit,
+      }),
+    ).toEqual(["nous-hub@work.service", "nous-node@work.service"]);
+    expect(
+      await detectActiveServiceNames(workProfile, "hub", "linux", {
+        inspectLinuxUnit: inspectSplit,
+      }),
+    ).toEqual(["nous-hub@work.service"]);
+    expect(
+      await detectActiveServiceNames(workProfile, "node", "linux", {
+        inspectLinuxUnit: inspectSplit,
+      }),
+    ).toEqual(["nous-node@work.service"]);
+
+    // Active all-in-one preferred over inactive enabled all-in-one
+    const preferActiveUnits: Record<string, LinuxSystemdUnitInspection> = {
+      "nous-all-in-one@work.service": {
+        unit: "nous-all-in-one@work.service",
+        loadState: "loaded",
+        activeState: "inactive",
+        subState: "dead",
+        unitFileState: "enabled",
+        execStart: "/usr/bin/env nous all-in-one --profile work",
+      },
+      "nous-work.service": {
+        unit: "nous-work.service",
+        loadState: "loaded",
+        activeState: "active",
+        subState: "running",
+        unitFileState: "enabled",
+        execStart: "/usr/bin/env nous all-in-one --profile work",
+      },
+    };
+    expect(
+      await detectActiveServiceNames(workProfile, "all", "linux", {
+        inspectLinuxUnit: async (u) => preferActiveUnits[u] ?? null,
+      }),
+    ).toEqual(["nous-work.service"]);
+
+    // All template instances disabled + inactive -> returns undefined (preserving buildServiceControlPlan fallback)
+    const disabledOnly: Record<string, LinuxSystemdUnitInspection> = {
+      "nous-hub@work.service": {
+        unit: "nous-hub@work.service",
+        loadState: "loaded",
+        activeState: "inactive",
+        subState: "dead",
+        unitFileState: "disabled",
+        execStart: "/usr/bin/env nous hub start --profile work",
+      },
+      "nous-node@work.service": {
+        unit: "nous-node@work.service",
+        loadState: "loaded",
+        activeState: "inactive",
+        subState: "dead",
+        unitFileState: "disabled",
+        execStart: "/usr/bin/env nous node start --profile work",
+      },
+    };
+    expect(
+      await detectActiveServiceNames(workProfile, "all", "linux", {
+        inspectLinuxUnit: async (u) => disabledOnly[u] ?? null,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("verifies Hub PID changes across restart: fails on stale PID timeout, succeeds when new PID answers on attempt 2, and preserves compatibility when pid is omitted", async () => {
+    const workDir = makeTempDir("nous-pid-check-");
+    const profile = buildDefaultProfileConfig("work", { baseDir: join(workDir, "profiles") });
+    mkdirSync(profile.paths.logsDir, { recursive: true });
+
+    const noopController: LifecycleServiceController = {
+      restart: async () => undefined,
+      stop: async () => undefined,
+      start: async () => undefined,
+    };
+
+    // 1. Stale PID: /api/v1/health keeps returning the same pre-restart PID -> MUST fail on timeout, NOT false-green!
+    const stalePidFetch: typeof fetch = async () =>
+      Response.json({
+        ok: true,
+        version: "0.8.0",
+        pid: 41001,
+        uptimeMs: 60_000,
+        timestamp: Date.now(),
+        profile: "work",
+        nodes: { total: 1, online: 1, onlineIds: ["node-work-local"] },
+      });
+
+    const staleRes = await executeLifecycleOperation({
+      operationId: "lcr_stale_pid_fail",
+      action: "restart",
+      target: "all",
+      profile,
+      fromVersion: "0.8.0",
+      healthTimeoutSec: 1,
+      pollIntervalMs: 50,
+      fetchImpl: stalePidFetch,
+      serviceController: noopController,
+    });
+    expect(staleRes.ok).toBe(false);
+    expect(staleRes.status).toBe("failed");
+    expect(staleRes.error).toContain("still serving previous pid 41001");
+
+    // 2. Old PID on post-restart attempt 1, new PID on attempt 2 -> succeeds cleanly on attempt 2!
+    let postRestartCalls = 0;
+    let restarted = false;
+    const transitioningFetch: typeof fetch = async () => {
+      if (!restarted) {
+        return Response.json({
+          ok: true,
+          version: "0.8.0",
+          pid: 42001,
+          uptimeMs: 90_000,
+          timestamp: Date.now(),
+          profile: "work",
+          nodes: { total: 1, online: 1, onlineIds: ["node-work-local"] },
+        });
+      }
+      postRestartCalls += 1;
+      const currentPid = postRestartCalls === 1 ? 42001 : 42099;
+      return Response.json({
+        ok: true,
+        version: "0.8.0",
+        pid: currentPid,
+        uptimeMs: postRestartCalls === 1 ? 90_050 : 120,
+        timestamp: Date.now(),
+        profile: "work",
+        nodes: { total: 1, online: 1, onlineIds: ["node-work-local"] },
+      });
+    };
+
+    const okRes = await executeLifecycleOperation({
+      operationId: "lcr_pid_change_ok",
+      action: "restart",
+      target: "hub",
+      profile,
+      fromVersion: "0.8.0",
+      healthTimeoutSec: 2,
+      pollIntervalMs: 50,
+      fetchImpl: transitioningFetch,
+      serviceController: {
+        restart: async () => {
+          restarted = true;
+        },
+        stop: async () => undefined,
+        start: async () => undefined,
+      },
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.status).toBe("succeeded");
+    expect(postRestartCalls).toBe(2);
+    expect(readLifecycleStatusFile(profile.paths.logsDir, "lcr_pid_change_ok")?.healthChecksAttempted).toBe(2);
+
+    // Direct pollHubHealth check exposes pid & uptimeMs and waits for PID change
+    let directPollCalls = 0;
+    const directPoll = await pollHubHealth({
+      hubBaseUrl: "http://127.0.0.1:8787",
+      timeoutMs: 1000,
+      pollIntervalMs: 50,
+      previousPid: 55001,
+      fetchImpl: async () => {
+        directPollCalls += 1;
+        return Response.json({
+          ok: true,
+          version: "0.8.0",
+          pid: directPollCalls === 1 ? 55001 : 55002,
+          uptimeMs: directPollCalls === 1 ? 5000 : 15,
+          timestamp: Date.now(),
+          profile: "work",
+          nodes: { total: 1, online: 1, onlineIds: ["node-work-local"] },
+        });
+      },
+    });
+    expect(directPoll.healthy).toBe(true);
+    expect(directPoll.attempts).toBe(2);
+    expect(directPoll.pid).toBe(55002);
+    expect(directPoll.uptimeMs).toBe(15);
+
+    // 3. Backward compatibility: mock /api/v1/health omitting `pid` still passes cleanly on attempt 1
+    const noPidRes = await executeLifecycleOperation({
+      operationId: "lcr_no_pid_compat",
+      action: "restart",
+      target: "all",
+      profile,
+      fromVersion: "0.8.0",
+      healthTimeoutSec: 1,
+      pollIntervalMs: 50,
+      fetchImpl: async () => Response.json({ ok: true, version: "0.8.0" }),
+      serviceController: noopController,
+    });
+    expect(noPidRes.ok).toBe(true);
+    expect(noPidRes.status).toBe("succeeded");
+
+    // Direct pollHubHealth with previousPid set also tolerates mock payloads omitting pid
+    const noPidDirect = await pollHubHealth({
+      hubBaseUrl: "http://127.0.0.1:8787",
+      timeoutMs: 500,
+      pollIntervalMs: 50,
+      previousPid: 99999,
+      fetchImpl: async () => Response.json({ ok: true, version: "0.8.0" }),
+    });
+    expect(noPidDirect.healthy).toBe(true);
+    expect(noPidDirect.attempts).toBe(1);
+    expect(noPidDirect.pid).toBeUndefined();
+
+    // 4. target="node" restart does not fail when Hub PID stays unchanged
+    const nodeOnlyRes = await executeLifecycleOperation({
+      operationId: "lcr_node_only_restart",
+      action: "restart",
+      target: "node",
+      profile,
+      fromVersion: "0.8.0",
+      healthTimeoutSec: 1,
+      pollIntervalMs: 50,
+      fetchImpl: stalePidFetch,
+      serviceController: noopController,
+    });
+    expect(nodeOnlyRes.ok).toBe(true);
+    expect(nodeOnlyRes.status).toBe("succeeded");
   });
 });
