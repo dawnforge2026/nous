@@ -422,6 +422,157 @@
   word-break: break-word;
 }
 
+/* In-Host L2 Plugin Action Approval Banner */
+.nous-plugin-l2-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  background: var(--status-warn-bg);
+  border-bottom: 1px solid var(--border-strong);
+  border-left: 3px solid var(--status-warn);
+  color: var(--text-primary);
+}
+
+.nous-plugin-l2-banner-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.nous-plugin-l2-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.nous-plugin-l2-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.nous-plugin-l2-banner-title code {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.nous-plugin-l2-banner-prompt {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.nous-plugin-l2-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+/* Needs You home.widget Collapsible Cards */
+.nous-home-widgets-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.nous-home-widgets-heading {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nous-home-widget-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.nous-home-widget-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
+}
+
+.nous-home-widget-card[data-collapsed="true"] .nous-home-widget-header {
+  border-bottom-color: transparent;
+}
+
+.nous-home-widget-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 180px;
+  flex-wrap: wrap;
+}
+
+.nous-home-widget-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nous-home-widget-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.nous-home-widget-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nous-home-widget-body {
+  height: 280px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  transition: height 160ms ease;
+}
+
+.nous-home-widget-body[data-collapsed="true"] {
+  height: 0;
+}
+
 /* Mobile Responsive Overrides (MUST stay at bottom of this stylesheet) */
 @media (max-width: 768px) {
   .nous-plugin-host-header {

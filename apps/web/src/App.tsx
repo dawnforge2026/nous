@@ -508,6 +508,8 @@ function AppShell() {
           if (ok) nav.setLastBotSubTab("knowledge");
         });
       }}
+      onNavigateNeedsYou={() => nav.navigateAndCloseDrawer({ kind: "inbox" })}
+      onRefreshWorkstreams={conn.refreshWorkstreams}
       onRefresh={() => {
         void conn.refreshSessions();
         void conn.refreshInbox();

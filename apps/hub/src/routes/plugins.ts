@@ -1,6 +1,7 @@
 import type { Hono } from "hono";
 import { GuardrailError } from "@nous/core-engine";
 import {
+  PluginActionInvokeRequestSchema,
   PluginApproveRequestSchema,
   PluginKvPutRequestSchema,
   PluginSourceTestRequestSchema,
@@ -13,16 +14,27 @@ function mapPluginErrorStatus(err: GuardrailError): 400 | 403 | 404 | 409 | 503 
   if (
     err.code === "PLUGIN_NOT_FOUND" ||
     err.code === "PLUGIN_SOURCE_NOT_FOUND" ||
-    err.code === "PLUGIN_SURFACE_NOT_FOUND"
+    err.code === "PLUGIN_SURFACE_NOT_FOUND" ||
+    err.code === "PLUGIN_ACTION_NOT_FOUND" ||
+    err.code === "PLUGIN_APPROVAL_NOT_FOUND" ||
+    err.code === "APPROVAL_NOT_FOUND"
   ) {
     return 404;
   }
-  if (err.code === "PLUGIN_PERMISSIONS_HASH_MISMATCH") {
+  if (
+    err.code === "PLUGIN_PERMISSIONS_HASH_MISMATCH" ||
+    err.code === "PLUGIN_APPROVAL_ALREADY_USED" ||
+    err.code === "PLUGIN_APPROVAL_EXPIRED" ||
+    err.code === "APPROVAL_ALREADY_RESOLVED"
+  ) {
     return 409;
   }
   if (
     err.code === "PLUGIN_NOT_APPROVED" ||
+    err.code === "PLUGIN_DISABLED" ||
     err.code === "PLUGIN_PERMISSION_DENIED" ||
+    err.code === "PLUGIN_APPROVAL_MISMATCH" ||
+    err.code === "PLUGIN_APPROVAL_REJECTED" ||
     err.code === "SSRF_URL_BLOCKED" ||
     err.code === "INVALID_TOKEN_FILE_PATH"
   ) {
@@ -39,6 +51,7 @@ function mapPluginErrorStatus(err: GuardrailError): 400 | 403 | 404 | 409 | 503 
  * - `PATCH /api/v1/plugins/:id/state`
  * - `GET /api/v1/plugins/:id/sources/:sourceId`
  * - `POST /api/v1/plugins/:id/sources/:sourceId/test`
+ * - `POST /api/v1/plugins/:id/actions/:actionId`
  * - `GET /api/v1/plugins/:id/surfaces/:surfaceId/bundle`
  * - `GET/PUT/DELETE /api/v1/plugins/:id/kv/:key`
  */
@@ -123,6 +136,25 @@ export function registerPluginRoutes(app: Hono, ctx: HubContext): void {
         allowUnapprovedByAdmin: isAdmin,
       });
       return c.json(result);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, mapPluginErrorStatus(err));
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/plugins/:id/actions/:actionId", async (c) => {
+    try {
+      const id = c.req.param("id");
+      const actionId = c.req.param("actionId");
+      const raw = (await c.req.json().catch(() => ({}))) as unknown;
+      const body = PluginActionInvokeRequestSchema.parse(raw ?? {});
+      const result = await ctx.services.plugins.invokeAction(id, actionId, body);
+      return c.json(result, result.status === "pending_approval" ? 202 : 200);
     } catch (err) {
       if (err instanceof GuardrailError) {
         return c.json({ error: err.code, message: err.message }, mapPluginErrorStatus(err));

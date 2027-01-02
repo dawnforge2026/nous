@@ -2,6 +2,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   canonicalizePluginPermissionsPayload,
+  PluginActionInvokeRequestSchema,
+  PluginActionInvokeResponseSchema,
   PluginManifestSchema,
   validatePluginRelativePath,
   type PluginManifestInput,
@@ -335,5 +337,45 @@ describe("Plugin System Layer 0 Protocol & Profile Isolation", () => {
     const report = assertProfilesPhysicallyIsolated([work, collidingHome]);
     expect(report.isolated).toBe(false);
     expect(report.violations.some((v) => v.includes("pluginsDir"))).toBe(true);
+  });
+
+  it("validates PluginActionInvokeRequestSchema and PluginActionInvokeResponseSchema for L1 and L2", () => {
+    expect(PluginActionInvokeRequestSchema.parse({})).toEqual({});
+    expect(
+      PluginActionInvokeRequestSchema.parse({
+        args: { branch: "main", target: "staging" },
+        approvalId: "plg_appr_123456",
+      }),
+    ).toEqual({
+      args: { branch: "main", target: "staging" },
+      approvalId: "plg_appr_123456",
+    });
+    expect(PluginActionInvokeRequestSchema.safeParse({ args: { n: 123 } }).success).toBe(false);
+    expect(PluginActionInvokeRequestSchema.safeParse({ approvalId: "   " }).success).toBe(false);
+
+    const l1Ok = PluginActionInvokeResponseSchema.parse({
+      ok: true,
+      status: "ok",
+      pluginId: "sample-monitor",
+      actionId: "sync-now",
+      level: "L1",
+      payload: { synced: true },
+      durationMs: 42,
+      error: null,
+    });
+    expect(l1Ok.level).toBe("L1");
+    expect(l1Ok.status).toBe("ok");
+
+    const l2Pending = PluginActionInvokeResponseSchema.parse({
+      ok: false,
+      status: "pending_approval",
+      pluginId: "sample-monitor",
+      actionId: "deploy-prod",
+      level: "L2",
+      approvalId: "plg_appr_abc123",
+      confirmPrompt: "Confirm production deployment?",
+    });
+    expect(l2Pending.status).toBe("pending_approval");
+    expect(l2Pending.approvalId).toBe("plg_appr_abc123");
   });
 });

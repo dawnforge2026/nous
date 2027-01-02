@@ -157,6 +157,8 @@ export interface NeedsYouTriageEngineProps {
   emptyStateSlot?: React.ReactNode;
   /** Optional slot rendered above the filter bar (e.g. 0-bot banner in full view). */
   topBannerSlot?: React.ReactNode;
+  /** Optional slot rendered below triage sections (e.g. `home.widget` plugin cards in full view). */
+  widgetsSlot?: React.ReactNode;
   /** Optional override handlers for unit tests / custom integrations. */
   onResolveApproval?: (
     approvalId: string,
@@ -210,6 +212,7 @@ export function NeedsYouTriageEngine({
   onQuickCapture,
   emptyStateSlot,
   topBannerSlot,
+  widgetsSlot,
   onResolveApproval,
   onAnswerDecision,
   onDismissDecision,
@@ -458,7 +461,7 @@ export function NeedsYouTriageEngine({
         const idx = focusedCardIdxRef.current >= 0 ? focusedCardIdxRef.current : 0;
         const card = cards[idx];
         const sid = card && "sessionId" in card ? card.sessionId : undefined;
-        if (sid) {
+        if (sid && !sid.startsWith("plugin:")) {
           const sidechatMeta =
             card?.kind === "approval"
               ? { edgeKind: card.approval.edgeKind, parentSessionId: card.approval.parentSessionId }
@@ -787,6 +790,8 @@ export function NeedsYouTriageEngine({
                 const commandPreview = item.commandPreview?.trim() || "";
                 const showSeparateCommand = Boolean(commandPreview && commandPreview !== snippet);
                 const isBusy = actions.busyId === `approval:${item.approvalId}`;
+                const isPluginApproval =
+                  item.source === "plugin" || item.sessionId.startsWith("plugin:");
 
                 if (isDrawer) {
                   return (
@@ -810,10 +815,16 @@ export function NeedsYouTriageEngine({
                         }}
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          <span className="ui-badge">
-                            <Bot size={10} />
-                            <span>{botLabel}</span>
-                          </span>
+                          {isPluginApproval ? (
+                            <span className="ui-badge ui-badge-accent" data-testid="needs-you-plugin-badge">
+                              Plugin
+                            </span>
+                          ) : (
+                            <span className="ui-badge">
+                              <Bot size={10} />
+                              <span>{botLabel}</span>
+                            </span>
+                          )}
                           {item.edgeKind === "sidechat" && (
                             <span className="ui-badge ui-badge-accent" data-testid="needs-you-sidechat-badge">
                               旁聊
@@ -825,19 +836,21 @@ export function NeedsYouTriageEngine({
                             </span>
                           )}
                         </span>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() =>
-                            openSessionClean(item.sessionId, {
-                              edgeKind: item.edgeKind,
-                              parentSessionId: item.parentSessionId,
-                            })
-                          }
-                        >
-                          <span>{item.edgeKind === "sidechat" && item.parentSessionId ? "打开旁聊" : "进入会话"}</span>
-                          <ArrowUpRight size={11} />
-                        </button>
+                        {!isPluginApproval && (
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                            onClick={() =>
+                              openSessionClean(item.sessionId, {
+                                edgeKind: item.edgeKind,
+                                parentSessionId: item.parentSessionId,
+                              })
+                            }
+                          >
+                            <span>{item.edgeKind === "sidechat" && item.parentSessionId ? "打开旁聊" : "进入会话"}</span>
+                            <ArrowUpRight size={11} />
+                          </button>
+                        )}
                       </div>
                       <StructuredApprovalCard
                         approval={toApprovalCardItem(item)}
@@ -876,7 +889,13 @@ export function NeedsYouTriageEngine({
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <strong style={{ fontSize: 13.5 }}>{item.toolName}</strong>
-                        <span className="ui-badge">{botLabel}</span>
+                        {isPluginApproval ? (
+                          <span className="ui-badge ui-badge-accent" data-testid="needs-you-plugin-badge">
+                            Plugin
+                          </span>
+                        ) : (
+                          <span className="ui-badge">{botLabel}</span>
+                        )}
                         {item.edgeKind === "sidechat" && (
                           <span className="ui-badge ui-badge-accent" data-testid="needs-you-sidechat-badge">
                             旁聊
@@ -895,19 +914,21 @@ export function NeedsYouTriageEngine({
                           {item.nodeId} · {formatRelativeTime(item.createdAt)}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-ghost ui-btn-xs"
-                        onClick={() =>
-                          openSessionClean(item.sessionId, {
-                            edgeKind: item.edgeKind,
-                            parentSessionId: item.parentSessionId,
-                          })
-                        }
-                      >
-                        <span>{item.edgeKind === "sidechat" && item.parentSessionId ? "打开旁聊" : "进入会话"}</span>
-                        <ArrowUpRight size={12} />
-                      </button>
+                      {!isPluginApproval && (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() =>
+                            openSessionClean(item.sessionId, {
+                              edgeKind: item.edgeKind,
+                              parentSessionId: item.parentSessionId,
+                            })
+                          }
+                        >
+                          <span>{item.edgeKind === "sidechat" && item.parentSessionId ? "打开旁聊" : "进入会话"}</span>
+                          <ArrowUpRight size={12} />
+                        </button>
+                      )}
                     </div>
 
                     {item.summary && <div style={{ fontSize: 13 }}>{item.summary}</div>}
@@ -1769,6 +1790,8 @@ export function NeedsYouTriageEngine({
               )}
             </section>
           )}
+
+          {widgetsSlot}
         </div>
       </div>
 

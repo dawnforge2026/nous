@@ -3,6 +3,7 @@ import type {
   DurableEventRecord,
   LiveStepUsage,
   NodeSummary,
+  PluginSummaryItem,
   ProjectSummary,
   RepoFileEntry,
   SessionSummary,
@@ -20,7 +21,25 @@ export type InspectorTab =
   | "terminal"
   | "files"
   | "web"
-  | "info";
+  | "info"
+  | `plugin:${string}:${string}`;
+
+export function makeInspectorPluginTabId(pluginId: string, surfaceId: string): InspectorTab {
+  return `plugin:${pluginId}:${surfaceId}`;
+}
+
+export function parseInspectorPluginTabId(
+  tab: InspectorTab,
+): { pluginId: string; surfaceId: string } | null {
+  if (!tab.startsWith("plugin:")) return null;
+  const rest = tab.slice("plugin:".length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  const pluginId = rest.slice(0, sep);
+  const surfaceId = rest.slice(sep + 1);
+  if (!pluginId || !surfaceId) return null;
+  return { pluginId, surfaceId };
+}
 export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "commits" | "checkpoint";
 
 export interface TraceAbortRecoveryInput {
@@ -150,6 +169,10 @@ export interface RightInspectorProps {
   }) => Promise<boolean>;
   onEditBotKnowledge: (botId: string) => void;
   onRefresh: () => void;
+  /** Optional deterministic plugins list override (for tests). */
+  pluginsOverride?: readonly PluginSummaryItem[];
+  onNavigateNeedsYou?: () => void;
+  onRefreshWorkstreams?: () => void | Promise<unknown>;
 }
 
 export const CHILD_REFRESH_FALLBACK_COOLDOWN_MS = 2000;
