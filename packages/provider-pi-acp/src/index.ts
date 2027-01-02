@@ -7,6 +7,13 @@ export {
   type ManagedTaskStatus,
 } from "./extensions/background-tasks.js";
 export {
+  createCodemodeWorkflowExtension,
+  WorkflowBudgetManager,
+  wrapCodemodeScriptWithWorkflowPrelude,
+  type CodemodeWorkflowExtensionOptions,
+  type WorkflowBudgetLimits,
+} from "./extensions/codemode-workflow.js";
+export {
   applyAtomicBatchEdits,
   createCoreErgonomicsExtension,
   PI_ACP_HARNESS_PROMPT,
@@ -15,6 +22,30 @@ export {
   type PiPlanEntryInput,
   type PiPlanEntryStatusInput,
 } from "./extensions/core-ergonomics.js";
+export {
+  BudgetExceededError,
+  createSubagentsExtension,
+  DEFAULT_SUBAGENT_MAX_CONCURRENT,
+  DEFAULT_SUBAGENT_MAX_DEPTH,
+  DEFAULT_SUBAGENT_MAX_TOTAL_SPAWNS_PER_TURN,
+  DEFAULT_SUBAGENT_TIMEOUT_MS,
+  extractJsonFromModelText,
+  SUBAGENT_READ_ONLY_ALLOWED_TOOLS,
+  SubagentManager,
+  validateJsonSchema,
+  type BudgetMetric,
+  type SubagentBudgetHook,
+  type SubagentManagerOptions,
+  type SubagentParentContext,
+  type SubagentPreset,
+  type SubagentResult,
+  type SubagentsExtensionOptions,
+  type SubagentStatus,
+  type SubagentSummary,
+  type SubagentTaskInput,
+  type SubagentUsageStats,
+  type SubagentWorkspaceMode,
+} from "./extensions/subagents.js";
 export {
   assertSafeFetchUrl,
   createWebAndDocsExtension,
@@ -54,7 +85,9 @@ export {
   isInternalDiscoveryTool,
   isPiFileToolName,
   isReadOnlyPlanShellCommand,
+  isReadOnlySubagentManageAction,
   isReadOnlyTaskManageAction,
+  isSubagentOrWorkflowTool,
   isVerifiedHubMcpServer,
   normalizeMcpServerNamespace,
   normalizeWindowsShellPath,

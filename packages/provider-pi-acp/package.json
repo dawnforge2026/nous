@@ -24,6 +24,7 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "2.15.0",
     "@earendil-works/pi-coding-agent": "1.12.0",
+    "@nous/git-workspace": "workspace:*",
     "@nous/node-runtimes": "workspace:*",
     "@nous/protocol": "workspace:*",
     "@nous/provider-acp": "workspace:*"
