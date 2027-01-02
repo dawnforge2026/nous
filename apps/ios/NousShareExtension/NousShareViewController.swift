@@ -12,6 +12,64 @@ private struct ExtractedSharePayload: Sendable {
 }
 
 @MainActor
+private final class ShareHandoffCompletionGuard {
+    private var completion: (() -> Void)?
+    private var fallbackTask: Task<Void, Never>?
+
+    init(_ completion: @escaping () -> Void) {
+        self.completion = completion
+    }
+
+    func armFallback(nanoseconds: UInt64 = 600_000_000) {
+        fallbackTask?.cancel()
+        fallbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            self.finishOnce()
+        }
+    }
+
+    func finishOnce() {
+        fallbackTask?.cancel()
+        fallbackTask = nil
+        guard let completion else { return }
+        self.completion = nil
+        completion()
+    }
+}
+
+/// Constructs Objective-C completion blocks and `NSExtensionContext.open` callbacks outside
+/// `@MainActor` isolation so Swift 6 never emits `_swift_task_checkIsolatedSwift` traps if
+/// UIKit or SpringBoard invokes the completion handler on a background queue.
+private enum ShareExtensionURLOpener {
+    nonisolated static func makeMainActorFinishHandler(
+        _ guardBox: ShareHandoffCompletionGuard
+    ) -> @Sendable () -> Void {
+        {
+            Task { @MainActor in
+                guardBox.finishOnce()
+            }
+        }
+    }
+
+    nonisolated static func makeObjCCompletionBlock(
+        onFinished: @escaping @Sendable () -> Void
+    ) -> @convention(block) (Bool) -> Void {
+        { _ in
+            onFinished()
+        }
+    }
+
+    nonisolated static func makeBoolCompletionHandler(
+        onFinished: @escaping @Sendable () -> Void
+    ) -> @Sendable (Bool) -> Void {
+        { _ in
+            onFinished()
+        }
+    }
+}
+
+@MainActor
 final class NousShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -19,14 +77,14 @@ final class NousShareViewController: UIViewController {
 
         let rootView = NousShareComposerView(
             extensionContext: extensionContext,
-            onOpenURL: { [weak self] url in
-                self?.openHostApp(url: url)
+            onOpenAndComplete: { [weak self] url in
+                guard let self else { return }
+                self.openHostApp(url: url) { [weak self] in
+                    self?.extensionContext?.completeRequest(returningItems: nil)
+                }
             },
             onCancel: { [weak self] in
                 self?.extensionContext?.cancelRequest(withError: NSError(domain: "NousShareExtension", code: 0))
-            },
-            onComplete: { [weak self] in
-                self?.extensionContext?.completeRequest(returningItems: nil)
             }
         )
 
@@ -43,27 +101,81 @@ final class NousShareViewController: UIViewController {
         hosting.didMove(toParent: self)
     }
 
-    /// Invokes modern `UIApplication.open(_:options:completionHandler:)` first on iOS 18+
-    /// before falling back to legacy `openURL:` responder chain and `extensionContext?.open`.
-    private func openHostApp(url: URL) {
+    /// Hands off `url` to the host app (`NousApp`) and invokes `completion` once handoff
+    /// completes (or after a 0.6s safety fallback timer so the extension never hangs).
+    ///
+    /// Responder-chain safety on iOS 17+:
+    /// - Pass 1 prefers `UIApplication` (`openURL:options:completionHandler:` takes `NSDictionary`).
+    /// - Pass 2 falls back to `UIScene` (`openURL:options:completionHandler:` takes
+    ///   `UIScene.OpenExternalURLOptions`, NOT `NSDictionary`).
+    /// - Pass 3 falls back to `extensionContext?.open(_:completionHandler:)`.
+    /// - Both `@convention(c)` thunks use an Objective-C `@convention(block)` completion handler.
+    private func openHostApp(url: URL, completion: @escaping () -> Void) {
         let modernSelector = NSSelectorFromString("openURL:options:completionHandler:")
         let legacySelector = NSSelectorFromString("openURL:")
+
+        let guardBox = ShareHandoffCompletionGuard(completion)
+        guardBox.armFallback(nanoseconds: 600_000_000)
+
+        let onFinished = ShareExtensionURLOpener.makeMainActorFinishHandler(guardBox)
+        let completionBlock = ShareExtensionURLOpener.makeObjCCompletionBlock(onFinished: onFinished)
+
+        // Pass 1: Prefer UIApplication responder (expects NSDictionary options).
         var responder: UIResponder? = self
         while let current = responder {
-            if current.responds(to: modernSelector),
-               let method = class_getInstanceMethod(type(of: current), modernSelector) {
-                typealias OpenURLFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, ((Bool) -> Void)?) -> Void
-                let impl = unsafeBitCast(method_getImplementation(method), to: OpenURLFunc.self)
-                impl(current, modernSelector, url as NSURL, [:], nil)
-                return
+            if current is UIApplication {
+                if current.responds(to: modernSelector),
+                   let method = class_getInstanceMethod(type(of: current), modernSelector) {
+                    typealias AppOpenURLFunc = @convention(c) (
+                        AnyObject,
+                        Selector,
+                        NSURL,
+                        NSDictionary,
+                        (@convention(block) (Bool) -> Void)?
+                    ) -> Void
+                    let impl = unsafeBitCast(method_getImplementation(method), to: AppOpenURLFunc.self)
+                    impl(current, modernSelector, url as NSURL, NSDictionary(), completionBlock)
+                    return
+                }
+                if current.responds(to: legacySelector) {
+                    _ = current.perform(legacySelector, with: url)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guardBox.finishOnce()
+                    }
+                    return
+                }
             }
-            if current.responds(to: legacySelector) {
-                _ = current.perform(legacySelector, with: url)
+            responder = current.next
+        }
+
+        // Pass 2: Fallback to UIScene responder (expects UIScene.OpenExternalURLOptions).
+        responder = self
+        while let current = responder {
+            if current is UIScene,
+               current.responds(to: modernSelector),
+               let method = class_getInstanceMethod(type(of: current), modernSelector) {
+                typealias SceneOpenURLFunc = @convention(c) (
+                    AnyObject,
+                    Selector,
+                    NSURL,
+                    UIScene.OpenExternalURLOptions,
+                    (@convention(block) (Bool) -> Void)?
+                ) -> Void
+                let impl = unsafeBitCast(method_getImplementation(method), to: SceneOpenURLFunc.self)
+                impl(current, modernSelector, url as NSURL, UIScene.OpenExternalURLOptions(), completionBlock)
                 return
             }
             responder = current.next
         }
-        extensionContext?.open(url, completionHandler: nil)
+
+        // Pass 3: Final fallback to NSExtensionContext.open(_:completionHandler:).
+        if let extensionContext {
+            let extCompletion = ShareExtensionURLOpener.makeBoolCompletionHandler(onFinished: onFinished)
+            extensionContext.open(url, completionHandler: extCompletion)
+        } else {
+            guardBox.finishOnce()
+        }
     }
 }
 
@@ -74,29 +186,27 @@ private struct ShareImageThumbnail: Identifiable {
 
 private struct NousShareComposerView: View {
     let extensionContext: NSExtensionContext?
-    let onOpenURL: (URL) -> Void
+    let onOpenAndComplete: (URL) -> Void
     let onCancel: () -> Void
-    let onComplete: () -> Void
 
     @State private var noteText: String = ""
     @State private var payload = ExtractedSharePayload()
     @State private var normalizedPost = NormalizedSharedPost(platform: .web, title: "")
     @State private var selectedAction: QuickForwardAction
     @State private var isLoading = true
+    @State private var isSubmitting = false
     @State private var thumbnails: [ShareImageThumbnail] = []
 
     private let isChinese: Bool
 
     init(
         extensionContext: NSExtensionContext?,
-        onOpenURL: @escaping (URL) -> Void,
-        onCancel: @escaping () -> Void,
-        onComplete: @escaping () -> Void
+        onOpenAndComplete: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void
     ) {
         self.extensionContext = extensionContext
-        self.onOpenURL = onOpenURL
+        self.onOpenAndComplete = onOpenAndComplete
         self.onCancel = onCancel
-        self.onComplete = onComplete
         self.isChinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
         let mirroredPrefs = QuickForwardPreferencesStore.loadMirroredOrDefault()
         let initialAction = QuickForwardAction.primaryChipActions.contains(mirroredPrefs.defaultAction)
@@ -259,8 +369,13 @@ private struct NousShareComposerView: View {
                                 handoffToNousApp(autoSend: true)
                             } label: {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "paperplane.fill")
-                                        .font(.subheadline.weight(.semibold))
+                                    if isSubmitting {
+                                        ProgressView()
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "paperplane.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
                                     Text(t("Send", "一键发送"))
                                         .font(.subheadline.weight(.semibold))
                                 }
@@ -271,6 +386,8 @@ private struct NousShareComposerView: View {
                                 .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .disabled(isSubmitting)
+                            .opacity(isSubmitting ? 0.65 : 1.0)
 
                             Button {
                                 handoffToNousApp(autoSend: false)
@@ -284,6 +401,8 @@ private struct NousShareComposerView: View {
                                     .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .disabled(isSubmitting)
+                            .opacity(isSubmitting ? 0.65 : 1.0)
                         }
                         .padding(.top, 2)
                     }
@@ -296,6 +415,7 @@ private struct NousShareComposerView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button(t("Cancel", "取消"), action: onCancel)
+                        .disabled(isSubmitting)
                 }
             }
             .task {
@@ -325,6 +445,9 @@ private struct NousShareComposerView: View {
     }
 
     private func handoffToNousApp(autoSend: Bool) {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+
         let trimmedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
         let handoffId = UUID().uuidString
         let item = NousSharedInboxItem(
@@ -345,8 +468,7 @@ private struct NousShareComposerView: View {
             action: selectedAction,
             autoSend: autoSend
         )
-        onOpenURL(deepLink)
-        onComplete()
+        onOpenAndComplete(deepLink)
     }
 }
 
