@@ -33,6 +33,7 @@ struct RootCockpitView: View {
     var notificationManager: MobileNotificationManager
     var initialModalRoute: String? = nil
     var startConversationAtTop: Bool = false
+    var enableClipboardCatchInShowcase: Bool = false
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -460,13 +461,14 @@ struct RootCockpitView: View {
     // MARK: - Zero-Permission-Prompt Clipboard Smart-Catch Pill
 
     private func checkClipboardForProbableURL() async {
-        guard !store.hubs.isEmpty, !store.isShowcaseMode else { return }
+        guard !store.hubs.isEmpty, (!store.isShowcaseMode || enableClipboardCatchInShowcase) else { return }
         #if canImport(UIKit)
         let currentChangeCount = UIPasteboard.general.changeCount
         if dismissedClipboardChangeCount == currentChangeCount {
             return
         }
-        let hasProbableURL = await Self.detectProbableWebURLInClipboard()
+        let pasteboardBox = SendablePasteboardBox(UIPasteboard.general)
+        let hasProbableURL = await ClipboardPatternDetector.detectProbableWebURL(in: pasteboardBox)
         guard hasProbableURL else {
             if showClipboardCatchPill {
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -529,22 +531,6 @@ struct RootCockpitView: View {
             presentSheetSafely(.shareComposer(handoff: handoff))
         }
     }
-
-    #if canImport(UIKit)
-    private static func detectProbableWebURLInClipboard() async -> Bool {
-        let patterns: Set<UIPasteboard.DetectionPattern> = [.probableWebURL]
-        return await withCheckedContinuation { continuation in
-            UIPasteboard.general.detectPatterns(for: patterns) { result in
-                switch result {
-                case .success(let detected):
-                    continuation.resume(returning: detected.contains(.probableWebURL))
-                case .failure:
-                    continuation.resume(returning: false)
-                }
-            }
-        }
-    }
-    #endif
 
     private func presentSheetSafely(_ next: RootModalSheet) {
         if activeSheet != nil {
@@ -766,3 +752,33 @@ private struct ClipboardSmartCatchPill: View {
         .accessibilityIdentifier("clipboard-smart-catch-pill")
     }
 }
+
+#if canImport(UIKit)
+private final class SendablePasteboardBox: @unchecked Sendable {
+    let pasteboard: UIPasteboard
+
+    init(_ pasteboard: UIPasteboard) {
+        self.pasteboard = pasteboard
+    }
+}
+
+private enum ClipboardPatternDetector {
+    /// Runs strictly `nonisolated` because UIKit invokes `UIPasteboard.detectPatterns(for:completionHandler:)`
+    /// on `com.apple.UIKit.pasteboard.completion-queue`. Defining this completion closure inside a
+    /// `@MainActor`-isolated SwiftUI `View` emits a Swift 6 runtime executor assertion
+    /// (`_swift_task_checkIsolatedSwift`) that immediately traps with `SIGTRAP` on launch.
+    nonisolated static func detectProbableWebURL(in box: SendablePasteboardBox) async -> Bool {
+        let keyPaths: Set<PartialKeyPath<UIPasteboard.DetectedValues>> = [\.probableWebURL]
+        return await withCheckedContinuation { continuation in
+            box.pasteboard.detectPatterns(for: keyPaths) { result in
+                switch result {
+                case .success(let detected):
+                    continuation.resume(returning: detected.contains(\.probableWebURL))
+                case .failure:
+                    continuation.resume(returning: false)
+                }
+            }
+        }
+    }
+}
+#endif

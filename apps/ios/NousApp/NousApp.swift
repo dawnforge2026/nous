@@ -17,6 +17,7 @@ struct NousApp: App {
     private let forcedThemeOverride: ColorScheme?
     private let initialModalRoute: String?
     private let startConversationAtTop: Bool
+    private let enableClipboardCatchInShowcase: Bool
 
     init() {
         let args = ProcessInfo.processInfo.arguments
@@ -32,6 +33,7 @@ struct NousApp: App {
         self.forcedThemeOverride = showcaseConfig.forcedTheme
         self.initialModalRoute = showcaseConfig.modalRoute
         self.startConversationAtTop = showcaseConfig.startConversationAtTop
+        self.enableClipboardCatchInShowcase = showcaseConfig.enableClipboardCatchInShowcase
 
         if showcaseConfig.isShowcaseEnabled {
             let ephemeralKeychain = KeychainStore(backing: InMemoryKeychainBacking())
@@ -51,6 +53,7 @@ struct NousApp: App {
         self.forcedThemeOverride = nil
         self.initialModalRoute = nil
         self.startConversationAtTop = false
+        self.enableClipboardCatchInShowcase = false
         #endif
 
         let liveStore = MultiHubStore()
@@ -76,7 +79,8 @@ struct NousApp: App {
                     store: store,
                     notificationManager: notificationManager,
                     initialModalRoute: initialModalRoute,
-                    startConversationAtTop: startConversationAtTop
+                    startConversationAtTop: startConversationAtTop,
+                    enableClipboardCatchInShowcase: enableClipboardCatchInShowcase
                 )
                     .task {
                         notificationManager.attach(store: store)
