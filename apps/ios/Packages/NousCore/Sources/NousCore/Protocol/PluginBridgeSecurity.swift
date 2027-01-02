@@ -799,7 +799,7 @@ public enum PluginBridgeSecurity {
 
     public static func safeInlineJson(_ value: JSONValue) -> String {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let data = try? encoder.encode(value),
               let raw = String(data: data, encoding: .utf8) else {
             return "null"
