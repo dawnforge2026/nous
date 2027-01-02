@@ -3440,7 +3440,9 @@ public final class MultiHubStore: SyncEngineDelegate {
             throw HubTransportError.disconnected("No active Hub connection")
         }
         let res = try await engine.uploadAttachment(data: data, mimeType: mimeType, sessionId: sessionId, filename: filename)
-        artifactCache.setObject(data as NSData, forKey: res.artifact.id as NSString, cost: data.count)
+        if data.count <= 8 * 1024 * 1024 {
+            artifactCache.setObject(data as NSData, forKey: res.artifact.id as NSString, cost: data.count)
+        }
         return ArtifactRef(
             artifactId: res.artifact.id,
             mime: res.artifact.mimeType,
@@ -3451,16 +3453,46 @@ public final class MultiHubStore: SyncEngineDelegate {
         )
     }
 
-    /// Loads raw artifact data via `HubTransport` (with in-memory `NSCache`), ensuring images render over BOTH Direct LAN and E2EE Relay.
-    public func fetchArtifactData(artifactId: String, downloadUrl: String? = nil) async throws -> Data {
+    /// Returns a fresh signed Direct LAN/VPN URL (`GET /api/v1/artifacts/:id/sign`) for native `AVPlayer` streaming,
+    /// or `nil` when running over E2EE Relay / showcase mode (caller falls back to `fetchArtifactData`).
+    public func resolveDirectSignedArtifactUrl(artifactId: String) async -> URL? {
+        #if DEBUG
+        if isShowcaseMode {
+            return nil
+        }
+        #endif
+        guard connectionStatus.badge != .e2eeRelay, let engine = activeEngine else {
+            return nil
+        }
+        return try? await engine.fetchSignedDirectArtifactUrl(artifactId: artifactId)
+    }
+
+    /// Loads raw artifact data via `HubTransport` (with in-memory `NSCache`), ensuring images and videos render over BOTH Direct LAN and E2EE Relay.
+    public func fetchArtifactData(
+        artifactId: String,
+        downloadUrl: String? = nil,
+        expectedByteSize: Int? = nil
+    ) async throws -> Data {
         if let cached = artifactCache.object(forKey: artifactId as NSString) {
             return cached as Data
         }
         guard let engine = activeEngine else {
             throw HubTransportError.disconnected("No active Hub connection")
         }
-        let data = try await engine.fetchArtifactData(artifactId: artifactId, downloadUrl: downloadUrl)
-        artifactCache.setObject(data as NSData, forKey: artifactId as NSString, cost: data.count)
+        let timeout: TimeInterval = {
+            if let expectedByteSize, expectedByteSize > 0 {
+                return ArtifactUploadTimeoutPolicy.timeoutSeconds(forByteCount: expectedByteSize)
+            }
+            return 25
+        }()
+        let data = try await engine.fetchArtifactData(
+            artifactId: artifactId,
+            downloadUrl: downloadUrl,
+            timeoutSeconds: timeout
+        )
+        if data.count <= 8 * 1024 * 1024 {
+            artifactCache.setObject(data as NSData, forKey: artifactId as NSString, cost: data.count)
+        }
         return data
     }
 

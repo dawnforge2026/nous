@@ -68,6 +68,8 @@
 		A13A00092C00000100000001 /* NousCore in Frameworks */ = {isa = PBXBuildFile; productRef = A63A00022C00000100000001 /* NousCore */; };
 		A13A000A2C00000100000001 /* NousWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A23A000A2C00000100000001 /* NousWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A13A000B2C00000100000001 /* NousShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A23A000B2C00000100000001 /* NousShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A14B00012C00000100000001 /* VideoAttachmentProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A24B00012C00000100000001 /* VideoAttachmentProcessor.swift */; };
+		A14B00022C00000100000001 /* VideoLightboxSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A24B00022C00000100000001 /* VideoLightboxSheet.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -174,6 +176,8 @@
 		A23A00092C00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A23A000A2C00000100000001 /* NousWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NousWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A23A000B2C00000100000001 /* NousShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NousShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A24B00012C00000100000001 /* VideoAttachmentProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoAttachmentProcessor.swift; sourceTree = "<group>"; };
+		A24B00022C00000100000001 /* VideoLightboxSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoLightboxSheet.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -251,6 +255,7 @@
 				A23A00012C00000100000001 /* NousAppDelegate.swift */,
 				A23A00022C00000100000001 /* LiveActivityCoordinator.swift */,
 				A20000252C00000100000001 /* MermaidDiagramRenderer.swift */,
+				A24B00012C00000100000001 /* VideoAttachmentProcessor.swift */,
 			);
 			path = Components;
 			sourceTree = "<group>";
@@ -294,6 +299,7 @@
 				A22700032C00000100000001 /* MemoryCardsSheetView.swift */,
 				A22800012C00000100000001 /* SelectableTextSheetView.swift */,
 				A23A00032C00000100000001 /* ShareHandoffSheetView.swift */,
+				A24B00022C00000100000001 /* VideoLightboxSheet.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -571,6 +577,8 @@
 				A10000172C00000100000001 /* NousAppIntents.swift in Sources */,
 				A1000F012C00000100000001 /* RaceArenaSheetView.swift in Sources */,
 				A1000F032C00000100000001 /* HubMaintenanceSectionView.swift in Sources */,
+				A14B00012C00000100000001 /* VideoAttachmentProcessor.swift in Sources */,
+				A14B00022C00000100000001 /* VideoLightboxSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

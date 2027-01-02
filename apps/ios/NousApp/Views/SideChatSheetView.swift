@@ -9,7 +9,14 @@ import UIKit
 
 // MARK: - Pending Attachment State (Upload Progress, Retry, Remove, Preview)
 
+private enum SideChatAttachmentKind: Equatable {
+    case image
+    case video(durationSeconds: Double?)
+    case file
+}
+
 private enum SideChatAttachmentUploadState: Equatable {
+    case processing
     case uploading
     case uploaded(ArtifactRef)
     case failed(String)
@@ -17,14 +24,25 @@ private enum SideChatAttachmentUploadState: Equatable {
 
 private struct SideChatPendingAttachment: Identifiable {
     let id: String
-    let filename: String
-    let mimeType: String
-    let rawData: Data
-    let isImage: Bool
+    var filename: String
+    var mimeType: String
+    var byteSize: Int
+    var rawData: Data?
+    var localTempFileURL: URL?
+    var kind: SideChatAttachmentKind
     #if canImport(UIKit)
-    let thumbnail: UIImage?
+    var thumbnail: UIImage?
     #endif
     var state: SideChatAttachmentUploadState
+
+    var isImage: Bool {
+        kind == .image
+    }
+
+    var isVideo: Bool {
+        if case .video = kind { return true }
+        return false
+    }
 
     var uploadedRef: ArtifactRef? {
         if case .uploaded(let ref) = state { return ref }
@@ -32,8 +50,10 @@ private struct SideChatPendingAttachment: Identifiable {
     }
 
     var isUploading: Bool {
-        if case .uploading = state { return true }
-        return false
+        switch state {
+        case .processing, .uploading: return true
+        case .uploaded, .failed: return false
+        }
     }
 }
 
@@ -391,12 +411,13 @@ struct SideChatSheetView: View {
         .onDisappear {
             stopActiveTurnTracking()
             cancelDictation()
+            cleanupSideChatPendingTempFiles()
         }
         .photosPicker(
             isPresented: $showPhotoPicker,
             selection: $selectedPhotoItems,
             maxSelectionCount: 5,
-            matching: .images
+            matching: .any(of: [.images, .videos])
         )
         .fileImporter(
             isPresented: $showFileImporter,
@@ -458,7 +479,11 @@ struct SideChatSheetView: View {
             )
         }
         .sheet(item: $lightboxArtifact) { artifact in
-            ImageLightboxSheet(artifact: artifact, store: store)
+            if artifact.isVideo {
+                VideoLightboxSheet(artifact: artifact, store: store)
+            } else {
+                ImageLightboxSheet(artifact: artifact, store: store)
+            }
         }
         .sheet(item: $inspectedToolCall) { call in
             ToolCallDetailSheet(call: call)
@@ -1212,7 +1237,7 @@ struct SideChatSheetView: View {
                         Haptics.light()
                         showPhotoPicker = true
                     } label: {
-                        Label(L10n.t("Photos (Multi-Select)", "相册图片（可多选）"), systemImage: "photo.on.rectangle.angled")
+                        Label(L10n.t("Photos & Videos", "相册照片 / 视频"), systemImage: "photo.on.rectangle.angled")
                     }
                     .accessibilityIdentifier("sidechat-menu-photos")
 
@@ -1369,7 +1394,8 @@ struct SideChatSheetView: View {
                 ForEach(pendingAttachments) { item in
                     ZStack(alignment: .topTrailing) {
                         Group {
-                            if item.isImage {
+                            switch item.kind {
+                            case .image:
                                 #if canImport(UIKit)
                                 if let thumb = item.thumbnail {
                                     Image(uiImage: thumb)
@@ -1383,7 +1409,62 @@ struct SideChatSheetView: View {
                                 #else
                                 fallbackImageTile
                                 #endif
-                            } else {
+
+                            case .video(let durationSeconds):
+                                ZStack {
+                                    #if canImport(UIKit)
+                                    if let thumb = item.thumbnail {
+                                        Image(uiImage: thumb)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 76, height: 58)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    } else {
+                                        fallbackVideoTile
+                                    }
+                                    #else
+                                    fallbackVideoTile
+                                    #endif
+
+                                    if case .uploaded = item.state {
+                                        Circle()
+                                            .fill(Color.black.opacity(0.58))
+                                            .frame(width: 24, height: 24)
+                                            .overlay(
+                                                Image(systemName: "play.fill")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .offset(x: 1)
+                                            )
+                                    }
+
+                                    VStack {
+                                        Spacer()
+                                        HStack {
+                                            if let secs = durationSeconds, secs > 0 {
+                                                Text(VideoUploadPolicy.formatDuration(secs))
+                                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 4)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.black.opacity(0.68), in: Capsule())
+                                            } else if item.byteSize > 0 {
+                                                Text(ByteCountFormatter.string(fromByteCount: Int64(item.byteSize), countStyle: .file))
+                                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 4)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.black.opacity(0.68), in: Capsule())
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(4)
+                                    }
+                                }
+                                .frame(width: 76, height: 58)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            case .file:
                                 HStack(spacing: 6) {
                                     Image(systemName: "doc.fill")
                                         .font(.caption)
@@ -1393,7 +1474,7 @@ struct SideChatSheetView: View {
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(NousTheme.inkPrimary)
                                             .lineLimit(1)
-                                        Text(ByteCountFormatter.string(fromByteCount: Int64(item.rawData.count), countStyle: .file))
+                                        Text(ByteCountFormatter.string(fromByteCount: Int64(item.byteSize), countStyle: .file))
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(NousTheme.inkTertiary)
                                     }
@@ -1410,6 +1491,20 @@ struct SideChatSheetView: View {
                         }
                         .overlay {
                             switch item.state {
+                            case .processing:
+                                ZStack {
+                                    Color.black.opacity(0.55)
+                                    VStack(spacing: 3) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                        Text(L10n.t("720p…", "压缩中"))
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
                             case .uploading:
                                 ZStack {
                                     Color.black.opacity(0.45)
@@ -1444,14 +1539,14 @@ struct SideChatSheetView: View {
                             }
                         }
                         .onTapGesture {
-                            if item.isImage, let ref = item.uploadedRef {
+                            if (item.isImage || item.isVideo), let ref = item.uploadedRef {
                                 lightboxArtifact = ref
                             }
                         }
 
                         Button {
                             Haptics.light()
-                            pendingAttachments.removeAll(where: { $0.id == item.id })
+                            removePendingAttachment(id: item.id)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
@@ -1481,6 +1576,26 @@ struct SideChatSheetView: View {
             .overlay(Image(systemName: "photo").foregroundStyle(NousTheme.inkSecondary))
     }
 
+    private var fallbackVideoTile: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color.black.opacity(0.75))
+            .frame(width: 76, height: 58)
+            .overlay(Image(systemName: "video.fill").foregroundStyle(.white.opacity(0.75)))
+    }
+
+    private func removePendingAttachment(id: String) {
+        if let idx = pendingAttachments.firstIndex(where: { $0.id == id }) {
+            VideoAttachmentProcessor.cleanupTempFile(pendingAttachments[idx].localTempFileURL)
+            pendingAttachments.remove(at: idx)
+        }
+    }
+
+    private func cleanupSideChatPendingTempFiles() {
+        for item in pendingAttachments {
+            VideoAttachmentProcessor.cleanupTempFile(item.localTempFileURL)
+        }
+    }
+
     // MARK: - Attachment Pipelines (Photos, Camera, Files, Clipboard, Retry)
 
     private func refreshClipboardImageState() {
@@ -1503,10 +1618,76 @@ struct SideChatSheetView: View {
     }
 
     private func attachPhotoPickerItem(_ item: PhotosPickerItem) async {
+        if VideoAttachmentProcessor.isVideoPickerItem(item) {
+            await attachPickedVideoItem(item)
+            return
+        }
         guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else {
             return
         }
         await attachRawImageData(rawData, filename: "photo-\(Int(Date().timeIntervalSince1970)).jpg")
+    }
+
+    private func attachPickedVideoItem(_ item: PhotosPickerItem) async {
+        let attachmentId = UUID().uuidString
+        let placeholderName = "video-\(Int(Date().timeIntervalSince1970)).mp4"
+        #if canImport(UIKit)
+        pendingAttachments.append(SideChatPendingAttachment(
+            id: attachmentId,
+            filename: placeholderName,
+            mimeType: "video/mp4",
+            byteSize: 0,
+            rawData: nil,
+            localTempFileURL: nil,
+            kind: .video(durationSeconds: nil),
+            thumbnail: nil,
+            state: .processing
+        ))
+        #else
+        pendingAttachments.append(SideChatPendingAttachment(
+            id: attachmentId,
+            filename: placeholderName,
+            mimeType: "video/mp4",
+            byteSize: 0,
+            rawData: nil,
+            localTempFileURL: nil,
+            kind: .video(durationSeconds: nil),
+            state: .processing
+        ))
+        #endif
+
+        do {
+            guard let picked = try await item.loadTransferable(type: PickedMovieTransferable.self) else {
+                throw VideoPreparationError.unreadableVideo
+            }
+            let prepared = try await VideoAttachmentProcessor.prepareVideo(
+                from: picked.url,
+                originalFilename: placeholderName,
+                ownsSourceFile: true
+            )
+            await finalizePreparedVideoAndUpload(attachmentId: attachmentId, prepared: prepared)
+        } catch {
+            removePendingAttachment(id: attachmentId)
+            errorMessage = (error as? VideoPreparationError)?.localizedBannerMessage ?? error.localizedDescription
+            Haptics.error()
+        }
+    }
+
+    private func finalizePreparedVideoAndUpload(attachmentId: String, prepared: PreparedVideoAttachment) async {
+        guard let idx = pendingAttachments.firstIndex(where: { $0.id == attachmentId }) else {
+            VideoAttachmentProcessor.cleanupTempFile(prepared.fileURL)
+            return
+        }
+        pendingAttachments[idx].filename = prepared.filename
+        pendingAttachments[idx].mimeType = prepared.mimeType
+        pendingAttachments[idx].byteSize = prepared.byteSize
+        pendingAttachments[idx].localTempFileURL = prepared.fileURL
+        pendingAttachments[idx].kind = .video(durationSeconds: prepared.durationSeconds)
+        #if canImport(UIKit)
+        pendingAttachments[idx].thumbnail = prepared.thumbnailImage
+        #endif
+        pendingAttachments[idx].state = .uploading
+        await uploadPendingAttachment(id: attachmentId)
     }
 
     private func attachRawImageData(_ rawData: Data, filename: String) async {
@@ -1524,8 +1705,10 @@ struct SideChatSheetView: View {
             id: attachmentId,
             filename: finalFilename,
             mimeType: processed.mimeType,
+            byteSize: processed.uploadData.count,
             rawData: processed.uploadData,
-            isImage: true,
+            localTempFileURL: nil,
+            kind: .image,
             thumbnail: thumb,
             state: .uploading
         )
@@ -1534,8 +1717,10 @@ struct SideChatSheetView: View {
             id: attachmentId,
             filename: finalFilename,
             mimeType: processed.mimeType,
+            byteSize: processed.uploadData.count,
             rawData: processed.uploadData,
-            isImage: true,
+            localTempFileURL: nil,
+            kind: .image,
             state: .uploading
         )
         #endif
@@ -1559,13 +1744,67 @@ struct SideChatSheetView: View {
     private func attachFileURL(_ url: URL) async {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        let filename = url.lastPathComponent
+        let utType = UTType(filenameExtension: url.pathExtension)
+        let mime = utType?.preferredMIMEType ?? "application/octet-stream"
+
+        if VideoAttachmentProcessor.isVideoFileURL(url, mimeType: mime) {
+            let attachmentId = UUID().uuidString
+            #if canImport(UIKit)
+            pendingAttachments.append(SideChatPendingAttachment(
+                id: attachmentId,
+                filename: filename,
+                mimeType: "video/mp4",
+                byteSize: 0,
+                rawData: nil,
+                localTempFileURL: nil,
+                kind: .video(durationSeconds: nil),
+                thumbnail: nil,
+                state: .processing
+            ))
+            #else
+            pendingAttachments.append(SideChatPendingAttachment(
+                id: attachmentId,
+                filename: filename,
+                mimeType: "video/mp4",
+                byteSize: 0,
+                rawData: nil,
+                localTempFileURL: nil,
+                kind: .video(durationSeconds: nil),
+                state: .processing
+            ))
+            #endif
+
+            do {
+                let prepared = try await VideoAttachmentProcessor.prepareVideo(
+                    from: url,
+                    originalFilename: filename,
+                    ownsSourceFile: false
+                )
+                await finalizePreparedVideoAndUpload(attachmentId: attachmentId, prepared: prepared)
+            } catch {
+                removePendingAttachment(id: attachmentId)
+                errorMessage = (error as? VideoPreparationError)?.localizedBannerMessage ?? error.localizedDescription
+                Haptics.error()
+            }
+            return
+        }
+
         guard let data = try? Data(contentsOf: url), !data.isEmpty else {
             errorMessage = L10n.t("Unable to read selected file.", "无法读取所选文件。")
             return
         }
-        let filename = url.lastPathComponent
-        let utType = UTType(filenameExtension: url.pathExtension)
-        let mime = utType?.preferredMIMEType ?? "application/octet-stream"
+        if case .exceedsMaxSize(let actual, let limit) = VideoUploadPolicy.validateFinalUploadSize(byteCount: data.count) {
+            let actualStr = ByteCountFormatter.string(fromByteCount: Int64(actual), countStyle: .file)
+            let limitStr = ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file)
+            errorMessage = L10n.t(
+                "File is \(actualStr), exceeding the \(limitStr) upload limit.",
+                "文件大小为 \(actualStr)，已超过 \(limitStr) 上传上限。"
+            )
+            Haptics.error()
+            return
+        }
         if mime.hasPrefix("image/") {
             await attachRawImageData(data, filename: filename)
             return
@@ -1576,8 +1815,10 @@ struct SideChatSheetView: View {
             id: attachmentId,
             filename: filename,
             mimeType: mime,
+            byteSize: data.count,
             rawData: data,
-            isImage: false,
+            localTempFileURL: nil,
+            kind: .file,
             thumbnail: nil,
             state: .uploading
         )
@@ -1586,8 +1827,10 @@ struct SideChatSheetView: View {
             id: attachmentId,
             filename: filename,
             mimeType: mime,
+            byteSize: data.count,
             rawData: data,
-            isImage: false,
+            localTempFileURL: nil,
+            kind: .file,
             state: .uploading
         )
         #endif
@@ -1604,13 +1847,25 @@ struct SideChatSheetView: View {
     private func uploadPendingAttachment(id: String) async {
         guard let item = pendingAttachments.first(where: { $0.id == id }) else { return }
         do {
+            let payloadData: Data
+            if let fileURL = item.localTempFileURL {
+                payloadData = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+            } else if let raw = item.rawData {
+                payloadData = raw
+            } else {
+                throw VideoPreparationError.unreadableVideo
+            }
+
             let ref = try await store.uploadAttachment(
-                data: item.rawData,
+                data: payloadData,
                 mimeType: item.mimeType,
                 sessionId: selectedSidechatId ?? parentSessionId,
                 filename: item.filename
             )
+            VideoAttachmentProcessor.cleanupTempFile(item.localTempFileURL)
             if let idx = pendingAttachments.firstIndex(where: { $0.id == id }) {
+                pendingAttachments[idx].localTempFileURL = nil
+                pendingAttachments[idx].rawData = nil
                 pendingAttachments[idx].state = .uploaded(ref)
             }
             Haptics.success()
@@ -1871,7 +2126,12 @@ struct SideChatSheetView: View {
 
     private func submitPrompt(_ rawPrompt: String) async {
         let refs = uploadedAttachmentRefs
-        let prompt = rawPrompt.isEmpty ? (refs.first?.isImage == true ? "[Attached image]" : "[Attached file]") : rawPrompt
+        let prompt: String = {
+            if !rawPrompt.isEmpty { return rawPrompt }
+            if refs.contains(where: \.isVideo) { return "[Attached video]" }
+            if refs.contains(where: \.isImage) { return "[Attached image]" }
+            return "[Attached file]"
+        }()
         isSending = true
         errorMessage = nil
         let previousAttachments = pendingAttachments

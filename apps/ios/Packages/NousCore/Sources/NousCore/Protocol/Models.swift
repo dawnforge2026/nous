@@ -1413,6 +1413,18 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct ArtifactRef: Codable, Sendable, Equatable, Identifiable {
+    public static let supportedVideoMimeTypes: Set<String> = [
+        "video/mp4",
+        "video/quicktime",
+        "video/webm",
+    ]
+
+    public static let supportedVideoExtensions: Set<String> = [
+        "mp4",
+        "mov",
+        "webm",
+    ]
+
     public var id: String { artifactId }
     public let artifactId: String
     public let mime: String
@@ -1421,8 +1433,45 @@ public struct ArtifactRef: Codable, Sendable, Equatable, Identifiable {
     public let filename: String?
     public let downloadUrl: String?
 
+    public var normalizedMimeBase: String {
+        let base = mime.split(separator: ";", maxSplits: 1).first.map(String.init) ?? mime
+        return base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     public var isImage: Bool {
-        mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("image/")
+        normalizedMimeBase.hasPrefix("image/")
+    }
+
+    public var isVideo: Bool {
+        let base = normalizedMimeBase
+        if Self.supportedVideoMimeTypes.contains(base) {
+            return true
+        }
+        guard base.isEmpty || base == "application/octet-stream" || base == "binary/octet-stream" else {
+            return false
+        }
+        guard let rawName = filename?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty else {
+            return false
+        }
+        let ext = (rawName as NSString).pathExtension.lowercased()
+        return Self.supportedVideoExtensions.contains(ext)
+    }
+
+    /// Preferred file extension (`mp4`, `mov`, `webm`) for local temporary playback/share files.
+    public var videoFileExtension: String {
+        switch normalizedMimeBase {
+        case "video/quicktime": return "mov"
+        case "video/webm": return "webm"
+        case "video/mp4": return "mp4"
+        default:
+            if let rawName = filename?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+                let ext = (rawName as NSString).pathExtension.lowercased()
+                if Self.supportedVideoExtensions.contains(ext) {
+                    return ext
+                }
+            }
+            return "mp4"
+        }
     }
 
     public init(
@@ -1438,6 +1487,34 @@ public struct ArtifactRef: Codable, Sendable, Equatable, Identifiable {
         self.byteSize = byteSize
         self.sha256 = sha256
         self.filename = filename
+        self.downloadUrl = downloadUrl
+    }
+}
+
+public struct ArtifactSignResponse: Codable, Sendable, Equatable {
+    public let artifactId: String
+    public let mime: String
+    public let byteSize: Int
+    public let sha256: String
+    public let token: String
+    public let relativeDownloadPath: String?
+    public let downloadUrl: String
+
+    public init(
+        artifactId: String,
+        mime: String,
+        byteSize: Int,
+        sha256: String,
+        token: String,
+        relativeDownloadPath: String? = nil,
+        downloadUrl: String
+    ) {
+        self.artifactId = artifactId
+        self.mime = mime
+        self.byteSize = byteSize
+        self.sha256 = sha256
+        self.token = token
+        self.relativeDownloadPath = relativeDownloadPath
         self.downloadUrl = downloadUrl
     }
 }

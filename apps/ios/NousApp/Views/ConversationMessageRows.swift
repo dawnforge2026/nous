@@ -199,6 +199,7 @@ struct PrecomputedUserRowData: Equatable {
     let systemEnvelope: SystemTurnEnvelope?
     let parsedUserMessage: ParsedUserMessage?
     let imageArtifacts: [ArtifactRef]
+    let videoArtifacts: [ArtifactRef]
     let fileArtifacts: [ArtifactRef]
 
     init(
@@ -206,12 +207,14 @@ struct PrecomputedUserRowData: Equatable {
         systemEnvelope: SystemTurnEnvelope?,
         parsedUserMessage: ParsedUserMessage?,
         imageArtifacts: [ArtifactRef],
+        videoArtifacts: [ArtifactRef] = [],
         fileArtifacts: [ArtifactRef] = []
     ) {
         self.rawText = rawText
         self.systemEnvelope = systemEnvelope
         self.parsedUserMessage = parsedUserMessage
         self.imageArtifacts = imageArtifacts
+        self.videoArtifacts = videoArtifacts
         self.fileArtifacts = fileArtifacts
     }
 
@@ -234,12 +237,14 @@ struct PrecomputedUserRowData: Equatable {
                 isDelegationSession: isFirstDelegationTurn
             )
             : nil
+        let partitioned = event.artifacts.partitioned()
         return PrecomputedUserRowData(
             rawText: rawText,
             systemEnvelope: envelope,
             parsedUserMessage: parsedUser,
-            imageArtifacts: event.artifacts.filter(\.isImage),
-            fileArtifacts: event.artifacts.filter { !$0.isImage }
+            imageArtifacts: partitioned.images,
+            videoArtifacts: partitioned.videos,
+            fileArtifacts: partitioned.files
         )
     }
 }
@@ -599,6 +604,8 @@ struct UserMessageRowView: View, Equatable {
                     parsed: parsed,
                     isSteer: event.kind == "user_steer",
                     imageArtifacts: precomputed.imageArtifacts,
+                    videoArtifacts: precomputed.videoArtifacts,
+                    fileArtifacts: precomputed.fileArtifacts,
                     store: store,
                     isFindMatch: isFindMatch,
                     isActiveFindMatch: isActiveFindMatch,
@@ -631,6 +638,12 @@ struct UserMessageRowView: View, Equatable {
                                     onTapArtifact(tapped)
                                 }
                                 .accessibilityIdentifier(compact ? "sidechat-user-image-strip-\(event.id)" : "user-image-strip-\(event.id)")
+                            }
+                            if !precomputed.videoArtifacts.isEmpty {
+                                VideoAttachmentStrip(artifacts: precomputed.videoArtifacts, store: store) { tapped in
+                                    onTapArtifact(tapped)
+                                }
+                                .accessibilityIdentifier(compact ? "sidechat-user-video-strip-\(event.id)" : "user-video-strip-\(event.id)")
                             }
                             if !precomputed.fileArtifacts.isEmpty {
                                 VStack(alignment: .trailing, spacing: 5) {

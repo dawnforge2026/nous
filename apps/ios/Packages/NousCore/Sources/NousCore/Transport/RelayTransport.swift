@@ -154,6 +154,7 @@ public actor RelayTransport: HubTransport {
     private struct PendingBlob {
         let continuation: CheckedContinuation<ArtifactUploadResponse, Error>
         var timeoutTask: Task<Void, Never>?
+        var sendTask: Task<Void, Never>?
     }
 
     private struct PendingPing {
@@ -829,6 +830,7 @@ public actor RelayTransport: HubTransport {
             let uploadId = envelope.payload["uploadId"]?.stringValue ?? id
             guard let pending = pendingBlobs.removeValue(forKey: uploadId) else { return }
             pending.timeoutTask?.cancel()
+            pending.sendTask?.cancel()
             do {
                 let raw = try JSONEncoder().encode(envelope.payload)
                 let parsed = try JSONDecoder().decode(RelayTunnelBlobResultPayload.self, from: raw)
@@ -845,6 +847,7 @@ public actor RelayTransport: HubTransport {
             let uploadId = envelope.payload["uploadId"]?.stringValue ?? id
             if let pending = pendingBlobs.removeValue(forKey: uploadId) {
                 pending.timeoutTask?.cancel()
+                pending.sendTask?.cancel()
                 let errCode = envelope.payload["error"]?.stringValue ?? "BLOB_ERROR"
                 let message = envelope.payload["message"]?.stringValue ?? ""
                 pending.continuation.resume(throwing: HubTransportError.uploadFailed("\(errCode): \(message)"))
@@ -894,6 +897,7 @@ public actor RelayTransport: HubTransport {
 
         for (_, b) in pendingBlobs {
             b.timeoutTask?.cancel()
+            b.sendTask?.cancel()
             b.continuation.resume(throwing: err)
         }
         pendingBlobs.removeAll()
@@ -1115,74 +1119,108 @@ public actor RelayTransport: HubTransport {
         let uploadId = "blob_\(UUID().uuidString.prefix(12))"
         let sha256 = NousIdentity.sha256Hex(data)
         let chunkSize = Self.blobChunkSizeBytes
+        let uploadTimeoutSeconds = ArtifactUploadTimeoutPolicy.timeoutSeconds(forByteCount: data.count)
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 let timeout = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    try? await Task.sleep(nanoseconds: UInt64(uploadTimeoutSeconds * 1_000_000_000))
                     guard !Task.isCancelled else { return }
                     await self?.timeoutBlob(uploadId: uploadId)
                 }
-                pendingBlobs[uploadId] = PendingBlob(continuation: cont, timeoutTask: timeout)
-
-                do {
-                    var initPayload: [String: JSONValue] = [
-                        "uploadId": .string(uploadId),
-                        "mimeType": .string(mimeType),
-                        "totalBytes": .number(Double(data.count)),
-                        "sha256": .string(sha256),
-                    ]
-                    if let sessionId { initPayload["sessionId"] = .string(sessionId) }
-                    if let filename { initPayload["filename"] = .string(filename) }
-
-                    try sendEncryptedEnvelope(CloudPortEnvelope(type: "blob_init", id: uploadId, payload: .object(initPayload)))
-
-                    var seq = 0
-                    var offset = 0
-                    while offset < data.count {
-                        let end = min(data.count, offset + chunkSize)
-                        let slice = data.subdata(in: offset..<end)
-                        try sendEncryptedEnvelope(
-                            CloudPortEnvelope(
-                                type: "blob_chunk",
-                                id: uploadId,
-                                payload: .object([
-                                    "uploadId": .string(uploadId),
-                                    "seq": .number(Double(seq)),
-                                    "dataB64": .string(slice.base64EncodedString()),
-                                ])
-                            )
-                        )
-                        seq += 1
-                        offset = end
-                    }
-
-                    try sendEncryptedEnvelope(
-                        CloudPortEnvelope(
-                            type: "blob_done",
-                            id: uploadId,
-                            payload: .object([
-                                "uploadId": .string(uploadId),
-                                "totalChunks": .number(Double(seq)),
-                                "sha256": .string(sha256),
-                            ])
-                        )
+                let sendTask = Task { [weak self] in
+                    guard let self else { return }
+                    await self.streamBlobUploadFrames(
+                        uploadId: uploadId,
+                        data: data,
+                        mimeType: mimeType,
+                        sessionId: sessionId,
+                        filename: filename,
+                        sha256: sha256,
+                        chunkSize: chunkSize
                     )
-                } catch {
-                    if let removed = pendingBlobs.removeValue(forKey: uploadId) {
-                        removed.timeoutTask?.cancel()
-                        removed.continuation.resume(throwing: error)
-                    }
                 }
+                pendingBlobs[uploadId] = PendingBlob(
+                    continuation: cont,
+                    timeoutTask: timeout,
+                    sendTask: sendTask
+                )
             }
         } onCancel: {
             Task { await self.cancelBlob(uploadId: uploadId) }
         }
     }
 
+    private func streamBlobUploadFrames(
+        uploadId: String,
+        data: Data,
+        mimeType: String,
+        sessionId: String?,
+        filename: String?,
+        sha256: String,
+        chunkSize: Int
+    ) async {
+        guard pendingBlobs[uploadId] != nil, !Task.isCancelled else { return }
+        do {
+            var initPayload: [String: JSONValue] = [
+                "uploadId": .string(uploadId),
+                "mimeType": .string(mimeType),
+                "totalBytes": .number(Double(data.count)),
+                "sha256": .string(sha256),
+            ]
+            if let sessionId { initPayload["sessionId"] = .string(sessionId) }
+            if let filename { initPayload["filename"] = .string(filename) }
+
+            try sendEncryptedEnvelope(CloudPortEnvelope(type: "blob_init", id: uploadId, payload: .object(initPayload)))
+
+            var seq = 0
+            var offset = 0
+            while offset < data.count {
+                guard pendingBlobs[uploadId] != nil, !Task.isCancelled else { return }
+                let end = min(data.count, offset + chunkSize)
+                let slice = data.subdata(in: offset..<end)
+                try sendEncryptedEnvelope(
+                    CloudPortEnvelope(
+                        type: "blob_chunk",
+                        id: uploadId,
+                        payload: .object([
+                            "uploadId": .string(uploadId),
+                            "seq": .number(Double(seq)),
+                            "dataB64": .string(slice.base64EncodedString()),
+                        ])
+                    )
+                )
+                seq += 1
+                offset = end
+                // Cooperatively yield between 256 KiB chunks so tunnel keepalives, WS deltas,
+                // and UI interactions remain responsive during multi-megabyte video uploads.
+                await Task.yield()
+            }
+
+            guard pendingBlobs[uploadId] != nil, !Task.isCancelled else { return }
+            try sendEncryptedEnvelope(
+                CloudPortEnvelope(
+                    type: "blob_done",
+                    id: uploadId,
+                    payload: .object([
+                        "uploadId": .string(uploadId),
+                        "totalChunks": .number(Double(seq)),
+                        "sha256": .string(sha256),
+                    ])
+                )
+            )
+        } catch {
+            if let removed = pendingBlobs.removeValue(forKey: uploadId) {
+                removed.timeoutTask?.cancel()
+                removed.continuation.resume(throwing: error)
+            }
+        }
+    }
+
     private func timeoutBlob(uploadId: String) {
         if let removed = pendingBlobs.removeValue(forKey: uploadId) {
             removed.timeoutTask?.cancel()
+            removed.sendTask?.cancel()
             removed.continuation.resume(throwing: HubTransportError.timeout("BLOB_UPLOAD_TIMEOUT"))
         }
     }
@@ -1190,6 +1228,7 @@ public actor RelayTransport: HubTransport {
     private func cancelBlob(uploadId: String) {
         if let removed = pendingBlobs.removeValue(forKey: uploadId) {
             removed.timeoutTask?.cancel()
+            removed.sendTask?.cancel()
             removed.continuation.resume(throwing: CancellationError())
         }
     }

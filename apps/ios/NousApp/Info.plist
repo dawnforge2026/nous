@@ -51,9 +51,9 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Nous uses the microphone for on-device voice-to-task dispatch.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Nous saves images from agent sessions to your photo library when you choose Save Image.</string>
+	<string>Nous saves photos and videos from agent sessions to your photo library when you choose Save.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Nous accesses your photo library so you can attach images to agent sessions.</string>
+	<string>Nous accesses your photo library so you can attach photos and videos to agent sessions.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Nous uses on-device speech recognition to transcribe voice instructions for your agents.</string>
 	<key>NSSupportsLiveActivities</key>
