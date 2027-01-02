@@ -14,7 +14,8 @@ import { computePublicKeyFingerprint, type IdentityKeyPair } from "./crypto.js";
 
 const DEFAULT_MAX_HTTP_REQUEST_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_WS_PAYLOAD_BYTES = 1 * 1024 * 1024;
-const DEFAULT_MAX_VIRTUAL_WS_CONNECTIONS = 8;
+const DEFAULT_MAX_BROWSER_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_VIRTUAL_WS_CONNECTIONS = 12;
 const DEFAULT_DIRECT_PROBE_TIMEOUT_MS = 800;
 const DEFAULT_DIRECT_PROBE_INTERVAL_MS = 10_000;
 const MAX_PROBE_RESPONSE_BYTES = 512 * 1024;
@@ -95,14 +96,109 @@ export function sanitizeForwardedHttpPath(
   parsedUrl: URL,
   stripLocalTokenQuery: boolean,
 ): string {
-  if (!stripLocalTokenQuery || !parsedUrl.searchParams.has("token")) {
+  const hasLocalToken = parsedUrl.searchParams.has("localToken");
+  const shouldStripToken = stripLocalTokenQuery && parsedUrl.searchParams.has("token");
+  if (!shouldStripToken && !hasLocalToken) {
     return rawPath;
   }
   const sanitizedParams = new URLSearchParams(parsedUrl.searchParams);
-  sanitizedParams.delete("token");
+  if (shouldStripToken) {
+    sanitizedParams.delete("token");
+  }
+  if (hasLocalToken) {
+    sanitizedParams.delete("localToken");
+  }
   const sanitizedQuery = sanitizedParams.toString();
   const sanitizedSearch = sanitizedQuery ? `?${sanitizedQuery}` : "";
   return `${parsedUrl.pathname}${sanitizedSearch}`;
+}
+
+export type LocalProxyWsTarget =
+  | { ok: true; kind: "ui" }
+  | { ok: true; kind: "browser"; nodeId: string; profileId: string }
+  | { ok: false; status: 400 | 404; statusText: "Bad Request" | "Not Found"; code: string };
+
+function isSafeBrowserWsSegment(decoded: string): boolean {
+  if (!decoded || !decoded.trim() || decoded.length > 256) return false;
+  if (decoded === "." || decoded === "..") return false;
+  if (decoded.includes("/") || decoded.includes("\\")) return false;
+  if (/[\x00-\x1f\x7f]/.test(decoded)) return false;
+  return true;
+}
+
+/**
+ * Strictly validates virtual WebSocket upgrade paths accepted by `local-proxy`.
+ * Supports `/ws/ui` and `/ws/browser/:nodeId/:profileId` (exact 2 non-empty segments,
+ * valid `decodeURIComponent`, no path traversal or control characters).
+ */
+export function parseLocalProxyWsPath(rawUrl: string, pathname: string): LocalProxyWsTarget {
+  const rawPathname = rawUrl.split("?")[0]?.split("#")[0] ?? "";
+  if (rawPathname.includes("\\") || rawPathname.split("/").some((seg) => seg === "." || seg === "..")) {
+    if (rawPathname.startsWith("/ws/browser")) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        code: "INVALID_BROWSER_WS_PATH",
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      statusText: "Not Found",
+      code: "UNSUPPORTED_VIRTUAL_WS_PATH",
+    };
+  }
+
+  if (pathname === "/ws/ui") {
+    return { ok: true, kind: "ui" };
+  }
+
+  if (pathname === "/ws/browser" || pathname.startsWith("/ws/browser/")) {
+    const match = /^\/ws\/browser\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (!match) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        code: "INVALID_BROWSER_WS_PATH",
+      };
+    }
+    let nodeId: string;
+    let profileId: string;
+    try {
+      nodeId = decodeURIComponent(match[1]!);
+      profileId = decodeURIComponent(match[2]!);
+    } catch {
+      return {
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        code: "INVALID_BROWSER_WS_PATH",
+      };
+    }
+    if (!isSafeBrowserWsSegment(nodeId) || !isSafeBrowserWsSegment(profileId)) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        code: "INVALID_BROWSER_WS_PATH",
+      };
+    }
+    return { ok: true, kind: "browser", nodeId, profileId };
+  }
+
+  return {
+    ok: false,
+    status: 404,
+    statusText: "Not Found",
+    code: "UNSUPPORTED_VIRTUAL_WS_PATH",
+  };
+}
+
+export function sanitizeForwardedWsPath(parsedUrl: URL, stripTokenQuery: boolean): string {
+  const rawPath = `${parsedUrl.pathname}${parsedUrl.search}`;
+  return sanitizeForwardedHttpPath(rawPath, parsedUrl, stripTokenQuery);
 }
 
 export interface LocalRelayProxyOptions {
@@ -125,15 +221,17 @@ export interface LocalRelayProxyOptions {
   /** Additional trusted browser origins permitted by the proxy CORS & WS Origin guard. */
   allowedOrigins?: string[];
   /**
-   * Optional local bearer/cookie access token protecting `/api/*`, `/mcp/*`, and `/ws/ui`
-   * on the local proxy port. Never forwarded over the E2EE relay wire.
+   * Optional local bearer/cookie access token protecting `/api/*`, `/mcp/*`, `/ws/ui`,
+   * and `/ws/browser/*` on the local proxy port. Never forwarded over the E2EE relay wire.
    */
   localToken?: string;
   /** Maximum buffered incoming HTTP request body size in bytes (default 16 MiB). */
   maxHttpRequestBytes?: number;
-  /** Maximum incoming WebSocket frame payload in bytes (default 1 MiB). */
+  /** Maximum incoming WebSocket frame payload in bytes for `/ws/ui` (default 1 MiB). */
   maxWsPayloadBytes?: number;
-  /** Maximum concurrent local `/ws/ui` WebSocket connections bridged through this proxy (default 8). */
+  /** Maximum WebSocket frame payload in bytes for `/ws/browser/*` (default 4 MiB). */
+  maxBrowserWsPayloadBytes?: number;
+  /** Maximum concurrent local virtual WebSocket connections bridged through this proxy (default 12). */
   maxVirtualWsConnections?: number;
   /** Optional direct LAN Hub HTTP(S) base URL for LAN-direct-first auto-failover. */
   directUrl?: string;
@@ -702,6 +800,11 @@ export function createLocalRelayProxyServer(
     1024,
     Math.trunc(options.maxWsPayloadBytes ?? DEFAULT_MAX_WS_PAYLOAD_BYTES),
   );
+  const maxBrowserWsPayloadBytes = Math.max(
+    DEFAULT_MAX_BROWSER_WS_PAYLOAD_BYTES,
+    maxWsPayloadBytes,
+    Math.trunc(options.maxBrowserWsPayloadBytes ?? DEFAULT_MAX_BROWSER_WS_PAYLOAD_BYTES),
+  );
   const maxVirtualWsConnections = Math.max(
     1,
     Math.trunc(options.maxVirtualWsConnections ?? DEFAULT_MAX_VIRTUAL_WS_CONNECTIONS),
@@ -727,7 +830,8 @@ export function createLocalRelayProxyServer(
   );
 
   let server: Server | null = null;
-  let wss: WebSocketServer | null = null;
+  let uiWss: WebSocketServer | null = null;
+  let browserWss: WebSocketServer | null = null;
   let boundPort = requestedPort;
   let activeClient: E2eeRelayPeerClient | null = null;
   let connectPromise: Promise<E2eeRelayPeerClient> | null = null;
@@ -1467,16 +1571,13 @@ export function createLocalRelayProxyServer(
     req: IncomingMessage,
     parsedUrl: URL,
     endpoint: ParsedDirectEndpoint,
+    upstreamMaxPayload: number,
   ): Promise<{
     upstreamWs: WebSocket;
     bufferedFrames: Array<{ data: RawData; isBinary: boolean }>;
   }> => {
     const wsProto = endpoint.isHttps ? "wss:" : "ws:";
-    const forwardWsPath = sanitizeForwardedHttpPath(
-      `${parsedUrl.pathname}${parsedUrl.search}`,
-      parsedUrl,
-      Boolean(localToken),
-    );
+    const forwardWsPath = sanitizeForwardedWsPath(parsedUrl, Boolean(localToken));
     const upstreamWsUrl = `${wsProto}//${endpoint.url.host}${endpoint.basePath}${forwardWsPath}`;
     const wsHeaders: Record<string, string> = {};
     const incomingAuth =
@@ -1492,7 +1593,7 @@ export function createLocalRelayProxyServer(
       const bufferedFrames: Array<{ data: RawData; isBinary: boolean }> = [];
       const upstreamWs = new WebSocket(upstreamWsUrl, {
         headers: wsHeaders,
-        maxPayload: maxWsPayloadBytes,
+        maxPayload: upstreamMaxPayload,
         handshakeTimeout: Math.min(timeoutMs, Math.max(1500, directProbeTimeoutMs * 3)),
       });
 
@@ -1570,20 +1671,31 @@ export function createLocalRelayProxyServer(
       return;
     }
 
+    const rawReqUrl = req.url || "/";
     let parsedUrl: URL;
     try {
-      parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+      parsedUrl = new URL(rawReqUrl, "http://127.0.0.1");
     } catch {
       rejectRawUpgrade(socket, 400, "Bad Request", "INVALID_WS_URL");
       return;
     }
 
-    if (parsedUrl.pathname !== "/ws/ui") {
-      rejectRawUpgrade(socket, 404, "Not Found", "UNSUPPORTED_VIRTUAL_WS_PATH");
+    const wsTarget = parseLocalProxyWsPath(rawReqUrl, parsedUrl.pathname);
+    if (!wsTarget.ok) {
+      rejectRawUpgrade(socket, wsTarget.status, wsTarget.statusText, wsTarget.code);
       return;
     }
 
-    if (!isLocalRequestAuthorized(req, parsedUrl.searchParams.get("token"))) {
+    const targetWss = wsTarget.kind === "browser" ? browserWss : uiWss;
+    const upstreamMaxPayload =
+      wsTarget.kind === "browser" ? maxBrowserWsPayloadBytes : maxWsPayloadBytes;
+
+    if (
+      !isLocalRequestAuthorized(
+        req,
+        parsedUrl.searchParams.get("token") ?? parsedUrl.searchParams.get("localToken"),
+      )
+    ) {
       rejectRawUpgrade(socket, 401, "Unauthorized", "UNAUTHORIZED");
       return;
     }
@@ -1606,7 +1718,12 @@ export function createLocalRelayProxyServer(
         bufferedFrames: Array<{ data: RawData; isBinary: boolean }>;
       } | null = null;
       try {
-        openedDirect = await openDirectUpstreamWs(req, parsedUrl, directEndpoint);
+        openedDirect = await openDirectUpstreamWs(
+          req,
+          parsedUrl,
+          directEndpoint,
+          upstreamMaxPayload,
+        );
       } catch {
         // Direct LAN WebSocket failed -> failover to Relay cleanly
         switchTransport("relay");
@@ -1615,7 +1732,7 @@ export function createLocalRelayProxyServer(
       if (openedDirect) {
         const { upstreamWs, bufferedFrames } = openedDirect;
         socket.off("close", onPreUpgradeClose);
-        if (stopped || socketAborted || socket.destroyed || !wss) {
+        if (stopped || socketAborted || socket.destroyed || !targetWss) {
           try {
             upstreamWs.close(1001, "CLIENT_ABORTED");
           } catch {
@@ -1700,7 +1817,7 @@ export function createLocalRelayProxyServer(
         upstreamWs.on("close", onUpstreamClose);
         upstreamWs.on("error", onUpstreamError);
 
-        wss.handleUpgrade(req, socket, head, (ws) => {
+        targetWss.handleUpgrade(req, socket, head, (ws) => {
           localWsRef = ws;
           let cleaned = false;
 
@@ -1724,6 +1841,11 @@ export function createLocalRelayProxyServer(
 
           if (remoteClosed || stopped) {
             cleanup();
+            if (!stopped) {
+              for (const frame of bufferedFrames.splice(0)) {
+                onUpstreamMessage(frame.data, frame.isBinary);
+              }
+            }
             try {
               ws.close(
                 sanitizeWsCloseCode(remoteCloseCode),
@@ -1805,9 +1927,10 @@ export function createLocalRelayProxyServer(
       }
     }
 
+    const relayWsPath = sanitizeForwardedWsPath(parsedUrl, true);
     let virtualWs: RelayVirtualWsChannel;
     try {
-      virtualWs = await openVirtualWsWithRetry("/ws/ui");
+      virtualWs = await openVirtualWsWithRetry(relayWsPath);
     } catch (err) {
       socket.off("close", onPreUpgradeClose);
       if (!socket.destroyed) {
@@ -1822,7 +1945,7 @@ export function createLocalRelayProxyServer(
     }
 
     socket.off("close", onPreUpgradeClose);
-    if (stopped || socketAborted || socket.destroyed || !wss) {
+    if (stopped || socketAborted || socket.destroyed || !targetWss) {
       virtualWs.close(1001, "CLIENT_ABORTED");
       return;
     }
@@ -1854,7 +1977,7 @@ export function createLocalRelayProxyServer(
       }
     });
 
-    wss.handleUpgrade(req, socket, head, (ws) => {
+    targetWss.handleUpgrade(req, socket, head, (ws) => {
       localWsRef = ws;
       let unsubRemoteMsg: (() => void) | null = null;
       let cleaned = false;
@@ -1867,6 +1990,18 @@ export function createLocalRelayProxyServer(
       };
 
       if (remoteClosed || stopped) {
+        if (!stopped) {
+          const flushUnsub = virtualWs.onMessage((data) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(data);
+              } catch {
+                // ignore
+              }
+            }
+          });
+          flushUnsub();
+        }
         cleanup();
         try {
           ws.close(
@@ -1968,7 +2103,8 @@ export function createLocalRelayProxyServer(
         await getConnectedClient();
       }
 
-      wss = new WebSocketServer({ noServer: true, maxPayload: maxWsPayloadBytes });
+      uiWss = new WebSocketServer({ noServer: true, maxPayload: maxWsPayloadBytes });
+      browserWss = new WebSocketServer({ noServer: true, maxPayload: maxBrowserWsPayloadBytes });
       server = createServer((req, res) => {
         void handleHttpRequest(req, res);
       });
@@ -1986,8 +2122,10 @@ export function createLocalRelayProxyServer(
         });
       } catch (err) {
         resetActiveClient();
-        wss.close();
-        wss = null;
+        uiWss.close();
+        uiWss = null;
+        browserWss.close();
+        browserWss = null;
         server = null;
         throw err;
       }
@@ -2024,11 +2162,19 @@ export function createLocalRelayProxyServer(
       closeBridgedWs(1001, "PROXY_SHUTDOWN");
       resetActiveClient();
 
-      const activeWss = wss;
-      wss = null;
-      if (activeWss) {
+      const activeUiWss = uiWss;
+      uiWss = null;
+      if (activeUiWss) {
         await new Promise<void>((resolveWss) => {
-          activeWss.close(() => resolveWss());
+          activeUiWss.close(() => resolveWss());
+        });
+      }
+
+      const activeBrowserWss = browserWss;
+      browserWss = null;
+      if (activeBrowserWss) {
+        await new Promise<void>((resolveWss) => {
+          activeBrowserWss.close(() => resolveWss());
         });
       }
 

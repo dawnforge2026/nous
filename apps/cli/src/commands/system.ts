@@ -1266,7 +1266,7 @@ export function registerSystemCommands(ctx: CliContext): void {
   relayCmd
     .command("proxy")
     .description(
-      "Start a local loopback HTTP + /ws/ui bridge forwarding Web/Desktop/CLI traffic to a remote NAT/intranet Hub over an E2EE Blind Relay (with optional LAN-direct-first auto-failover)",
+      "Start a local loopback HTTP + /ws/ui + /ws/browser bridge forwarding Web/Desktop/CLI traffic to a remote NAT/intranet Hub over an E2EE Blind Relay (with optional LAN-direct-first auto-failover)",
     )
     .requiredOption("--relay-url <url>", "Blind relay WebSocket URL (wss://... or loopback ws:// with --allow-local-insecure-ws)")
     .option("--hub-pubkey-pem <pem>", "Pinned remote Hub Ed25519 public key PEM")
@@ -1292,11 +1292,11 @@ export function registerSystemCommands(ctx: CliContext): void {
     )
     .option(
       "--local-token <token>",
-      "Optional local access token protecting /api/* and /ws/ui on the local proxy port",
+      "Optional local access token protecting /api/*, /ws/ui, and /ws/browser/* on the local proxy port",
     )
     .option(
       "--generate-local-token",
-      "Generate a random local access token at startup to protect /api/* and /ws/ui on the local proxy port",
+      "Generate a random local access token at startup to protect /api/*, /ws/ui, and /ws/browser/* on the local proxy port",
       false,
     )
     .option(

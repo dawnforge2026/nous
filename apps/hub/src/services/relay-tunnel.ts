@@ -12,6 +12,8 @@ import {
   RelayTunnelWsClosePayloadSchema,
   RelayTunnelWsFramePayloadSchema,
   RelayTunnelWsOpenPayloadSchema,
+  type BrowserStreamMode,
+  type ClientDeviceScope,
   type CloudPortEnvelope,
   type PairingTunnelReplyFn,
   type RelayTunnelBodyEncoding,
@@ -78,7 +80,7 @@ export function isCompressibleRelayTunnelContentType(
   }
   return mime.endsWith("+json") || mime.endsWith("+xml");
 }
-export const MAX_VIRTUAL_WS_PER_PEER = 4;
+export const MAX_VIRTUAL_WS_PER_PEER = 12;
 export const MAX_PENDING_BLOBS_PER_PEER = 4;
 export const MAX_PENDING_BLOBS_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB
 export const PENDING_BLOB_TTL_MS = 5 * 60_000;
@@ -337,6 +339,7 @@ export class RelayTunnelService {
 
   public disconnectPeerChannels(peerId: string, reason = "PEER_REVOKED"): void {
     this.ctx.uiSockets.disconnectPeer(peerId, 4001, reason);
+    this.ctx.browserStream?.disconnectPeer(peerId, 4001, reason);
     this.purgePeerChannelsLocal(peerId, reason);
   }
 
@@ -378,6 +381,7 @@ export class RelayTunnelService {
     peerId: string;
     fingerprint: string;
     deviceId?: string;
+    scopes: ClientDeviceScope[];
   } | null {
     const peer = this.ctx.orchestrator.getRelayPeer(peerId);
     if (!peer || peer.status !== "active") {
@@ -387,10 +391,16 @@ export class RelayTunnelService {
     if (device && device.status !== "active") {
       return null;
     }
+    const scopes: ClientDeviceScope[] = device
+      ? device.scopes
+      : peer.scopes && peer.scopes.length > 0
+        ? peer.scopes
+        : ["full"];
     return {
       peerId: peer.peerId,
       fingerprint: peer.fingerprint,
       ...(device ? { deviceId: device.deviceId } : {}),
+      scopes,
     };
   }
 
@@ -1072,7 +1082,7 @@ export class RelayTunnelService {
   }
 
   private async handleVirtualWsOpen(
-    identity: { peerId: string; fingerprint: string; deviceId?: string },
+    identity: { peerId: string; fingerprint: string; deviceId?: string; scopes: ClientDeviceScope[] },
     envelope: CloudPortEnvelope,
   ): Promise<void> {
     const channelId = envelope.id?.trim() || "";
@@ -1087,8 +1097,52 @@ export class RelayTunnelService {
       return;
     }
 
-    const path = parsed.data.path.split("?")[0] ?? "";
-    if (path !== "/ws/ui") {
+    const rawPath = parsed.data.path;
+    const rawPathname = rawPath.split("?")[0]?.split("#")[0] ?? "";
+    if (!rawPath.startsWith("/") || rawPath.startsWith("//")) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "ws_close",
+        id: channelId,
+        payload: { code: 1008, reason: "INVALID_WS_OPEN" },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    if (
+      rawPathname.includes("\\") ||
+      rawPathname.split("/").some((seg) => seg === "." || seg === "..")
+    ) {
+      const reason = rawPathname.startsWith("/ws/browser")
+        ? "INVALID_BROWSER_WS_PATH"
+        : "UNSUPPORTED_VIRTUAL_WS_PATH";
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "ws_close",
+        id: channelId,
+        payload: { code: 1008, reason },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawPath, "http://127.0.0.1");
+    } catch {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "ws_close",
+        id: channelId,
+        payload: { code: 1008, reason: "INVALID_WS_OPEN" },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const pathname = parsedUrl.pathname;
+    const isUiPath = pathname === "/ws/ui";
+    const isBrowserCandidate = pathname === "/ws/browser" || pathname.startsWith("/ws/browser/");
+
+    if (!isUiPath && !isBrowserCandidate) {
       await this.ctx.cloudPort.sendToPeer(identity.peerId, {
         type: "ws_close",
         id: channelId,
@@ -1098,6 +1152,89 @@ export class RelayTunnelService {
       return;
     }
 
+    let browserTarget:
+      | {
+          nodeId: string;
+          profileId: string;
+          maxFps: number;
+          mode: BrowserStreamMode;
+          forceSpectate: boolean;
+          leaseId?: string;
+          takeoverId?: string;
+        }
+      | undefined;
+
+    if (isBrowserCandidate) {
+      const browserMatch = /^\/ws\/browser\/([^/]+)\/([^/]+)$/.exec(pathname);
+      if (!browserMatch) {
+        await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+          type: "ws_close",
+          id: channelId,
+          payload: { code: 1008, reason: "INVALID_BROWSER_WS_PATH" },
+          timestamp: Date.now(),
+        });
+        return;
+      }
+      let nodeId: string;
+      let profileId: string;
+      try {
+        nodeId = decodeURIComponent(browserMatch[1]!);
+        profileId = decodeURIComponent(browserMatch[2]!);
+      } catch {
+        await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+          type: "ws_close",
+          id: channelId,
+          payload: { code: 1008, reason: "INVALID_BROWSER_WS_PATH" },
+          timestamp: Date.now(),
+        });
+        return;
+      }
+      const validSeg = (seg: string) =>
+        Boolean(seg && seg.trim() && seg.length <= 256) &&
+        seg !== "." &&
+        seg !== ".." &&
+        !seg.includes("/") &&
+        !seg.includes("\\") &&
+        !/[\x00-\x1f\x7f]/.test(seg);
+      if (!validSeg(nodeId) || !validSeg(profileId)) {
+        await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+          type: "ws_close",
+          id: channelId,
+          payload: { code: 1008, reason: "INVALID_BROWSER_WS_PATH" },
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      const forceSpectate =
+        !identity.scopes.includes("full") && !identity.scopes.includes("admin");
+      const rawMaxFps = Number(parsedUrl.searchParams.get("maxFps") ?? 15);
+      const maxFps = Number.isFinite(rawMaxFps)
+        ? Math.max(1, Math.min(30, Math.trunc(rawMaxFps)))
+        : 15;
+      const rawMode = parsedUrl.searchParams.get("mode")?.trim().toLowerCase();
+      const mode: BrowserStreamMode =
+        forceSpectate || rawMode === "spectate" ? "spectate" : "interactive";
+      const leaseId =
+        parsedUrl.searchParams.get("lease")?.trim() ||
+        parsedUrl.searchParams.get("leaseId")?.trim() ||
+        undefined;
+      const takeoverId =
+        parsedUrl.searchParams.get("takeover")?.trim() ||
+        parsedUrl.searchParams.get("takeoverId")?.trim() ||
+        undefined;
+
+      browserTarget = {
+        nodeId,
+        profileId,
+        maxFps,
+        mode,
+        forceSpectate,
+        ...(leaseId ? { leaseId } : {}),
+        ...(takeoverId ? { takeoverId } : {}),
+      };
+    }
+
     const mapKey = `${identity.peerId}:${channelId}`;
     const existing = this.virtualWsByKey.get(mapKey);
     if (existing) {
@@ -1105,7 +1242,7 @@ export class RelayTunnelService {
       this.virtualWsByKey.delete(mapKey);
     }
 
-    // Cap virtual /ws/ui channels per peer (max 4, evicting oldest)
+    // Cap virtual WS channels per peer (evicting oldest)
     const peerChannels = [...this.virtualWsByKey.entries()]
       .filter(([, entry]) => entry.peerId === identity.peerId)
       .sort((a, b) => a[1].openedAt - b[1].openedAt);
@@ -1122,9 +1259,71 @@ export class RelayTunnelService {
     await this.ctx.cloudPort.sendToPeer(identity.peerId, {
       type: "ws_opened",
       id: channelId,
-      payload: { path },
+      payload: { path: pathname },
       timestamp: Date.now(),
     });
+
+    if (browserTarget) {
+      let attachedRef: { detach: () => void } | null = null;
+      const closeRemote = (code = 1000, reason = "CLOSED") => {
+        if (closed) return;
+        closed = true;
+        this.virtualWsByKey.delete(mapKey);
+        attachedRef?.detach();
+        void this.ctx.cloudPort.sendToPeer(identity.peerId, {
+          type: "ws_close",
+          id: channelId,
+          payload: { code, reason },
+          timestamp: Date.now(),
+        });
+      };
+
+      const attached = this.ctx.browserStream.attachVirtualViewer(
+        {
+          id: mapKey,
+          peerId: identity.peerId,
+          ...(identity.deviceId ? { deviceId: identity.deviceId } : {}),
+          isOpen: () => !closed && this.ctx.cloudPort.isEnabled(),
+          bufferedAmount: () => this.ctx.cloudPort.getBufferedAmount(),
+          send: (raw: string) => {
+            if (closed) return;
+            void this.ctx.cloudPort.sendToPeer(identity.peerId, {
+              type: "ws_frame",
+              id: channelId,
+              payload: { data: raw },
+              timestamp: Date.now(),
+            });
+          },
+          close: closeRemote,
+        },
+        browserTarget.nodeId,
+        browserTarget.profileId,
+        {
+          maxFps: browserTarget.maxFps,
+          mode: browserTarget.mode,
+          ...(browserTarget.forceSpectate ? { forceSpectate: true } : {}),
+          ...(identity.deviceId ? { deviceId: identity.deviceId } : {}),
+          ...(browserTarget.leaseId ? { leaseId: browserTarget.leaseId } : {}),
+          ...(browserTarget.takeoverId ? { takeoverId: browserTarget.takeoverId } : {}),
+        },
+      );
+      attachedRef = attached;
+
+      if (!closed) {
+        this.virtualWsByKey.set(mapKey, {
+          peerId: identity.peerId,
+          channelId,
+          openedAt: Date.now(),
+          handleInboundText: attached.handleInboundText,
+          detach: () => {
+            closed = true;
+            attached.detach();
+          },
+          closeRemote,
+        });
+      }
+      return;
+    }
 
     const closeRemote = (code = 1000, reason = "CLOSED") => {
       if (closed) return;

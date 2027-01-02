@@ -14,7 +14,9 @@ import {
   isLoopbackBindHost,
   isPerRequestTimeoutError,
   isTransportDisconnectError,
+  parseLocalProxyWsPath,
   sanitizeForwardedHttpPath,
+  sanitizeForwardedWsPath,
   shouldPreserveUpstreamContentLength,
   type BlindRelayServerHandle,
   type LocalRelayProxyServer,
@@ -146,6 +148,67 @@ describe("@nous/cloud-relay local relay proxy security guards", () => {
     const urlWithOnlyToken = new URL("/api/v1/bots?token=secret", "http://127.0.0.1");
     expect(sanitizeForwardedHttpPath("/api/v1/bots?token=secret", urlWithOnlyToken, true)).toBe(
       "/api/v1/bots",
+    );
+
+    // Browser WS path validation & query sanitization
+    expect(parseLocalProxyWsPath("/ws/ui", "/ws/ui")).toEqual({ ok: true, kind: "ui" });
+    expect(
+      parseLocalProxyWsPath("/ws/browser/node-1/work-sso?mode=interactive", "/ws/browser/node-1/work-sso"),
+    ).toEqual({
+      ok: true,
+      kind: "browser",
+      nodeId: "node-1",
+      profileId: "work-sso",
+    });
+    expect(
+      parseLocalProxyWsPath("/ws/browser/node%201/my%20profile", "/ws/browser/node%201/my%20profile"),
+    ).toEqual({
+      ok: true,
+      kind: "browser",
+      nodeId: "node 1",
+      profileId: "my profile",
+    });
+
+    for (const badBrowserPath of [
+      "/ws/browser",
+      "/ws/browser/",
+      "/ws/browser/node-1",
+      "/ws/browser/node-1/",
+      "/ws/browser/node-1/prof-1/extra",
+      "/ws/browser/%ZZ/default",
+      "/ws/browser/node-1/%ZZ",
+      "/ws/browser/node-1/..",
+      "/ws/browser/node-1/%2e%2e",
+      "/ws/browser/a%2Fb/prof-1",
+      "/ws/browser/a%5Cb/prof-1",
+      "/ws/browser/foo/../bar/prof-1",
+    ]) {
+      const normalized = new URL(badBrowserPath, "http://127.0.0.1").pathname;
+      const res = parseLocalProxyWsPath(badBrowserPath, normalized);
+      expect(res.ok, badBrowserPath).toBe(false);
+      if (!res.ok) {
+        expect(res.status, badBrowserPath).toBe(400);
+        expect(res.code, badBrowserPath).toBe("INVALID_BROWSER_WS_PATH");
+      }
+    }
+
+    const otherRes = parseLocalProxyWsPath("/ws/other", "/ws/other");
+    expect(otherRes).toEqual({
+      ok: false,
+      status: 404,
+      statusText: "Not Found",
+      code: "UNSUPPORTED_VIRTUAL_WS_PATH",
+    });
+
+    const browserQueryUrl = new URL(
+      "/ws/browser/node-1/work-sso?mode=interactive&maxFps=15&lease=ls_1&token=locTok&localToken=secret2",
+      "http://127.0.0.1",
+    );
+    expect(sanitizeForwardedWsPath(browserQueryUrl, true)).toBe(
+      "/ws/browser/node-1/work-sso?mode=interactive&maxFps=15&lease=ls_1",
+    );
+    expect(sanitizeForwardedWsPath(browserQueryUrl, false)).toBe(
+      "/ws/browser/node-1/work-sso?mode=interactive&maxFps=15&lease=ls_1&token=locTok",
     );
   });
 });
@@ -1471,5 +1534,199 @@ describe("@nous/cloud-relay LAN-direct-first auto-failover & anti-spoofing", () 
     };
     expect(finalStatus.transport).toBe("direct");
     expect(finalStatus.directHealthy).toBe(true);
+  });
+
+  it("forwards /ws/browser/:nodeId/:profileId in both direct (with >=4MiB payload) and relay modes, strips localToken, never synthesizes acks, and rejects malformed/unsupported paths", async () => {
+    const hubIdentity = generateIdentityKeyPair();
+    const peerIdentity = generateIdentityKeyPair();
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0, maxFrameBytes: 4 * 1024 * 1024 });
+    activeRelays.push(relay);
+    const relayInfo = await relay.start();
+
+    const peerRecord = makePeerRecord("peer_browser_ws", peerIdentity);
+    const relayOpenedPaths: string[] = [];
+    const relayInboundFrames: string[] = [];
+    const cloudPort = new E2eeRelayCloudPort({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      identity: hubIdentity,
+      resolvePeer: (idOrFp) =>
+        idOrFp === peerRecord.peerId || idOrFp === peerRecord.fingerprint ? peerRecord : null,
+      listPeers: () => [peerRecord],
+    });
+    activePorts.push(cloudPort);
+    cloudPort.onPeerMessage((peerId, envelope) => {
+      if (envelope.type === "ws_open") {
+        const path = String((envelope.payload as { path?: unknown })?.path ?? "");
+        relayOpenedPaths.push(path);
+        void cloudPort.sendToPeer(peerId, {
+          type: "ws_opened",
+          id: envelope.id,
+          payload: { path },
+          timestamp: Date.now(),
+        });
+        void cloudPort.sendToPeer(peerId, {
+          type: "ws_frame",
+          id: envelope.id,
+          payload: { data: JSON.stringify({ type: "stream_ready", via: "relay", path }) },
+          timestamp: Date.now(),
+        });
+        void cloudPort.sendToPeer(peerId, {
+          type: "ws_frame",
+          id: envelope.id,
+          payload: { data: JSON.stringify({ type: "frame", seq: 1, data: "relay-jpeg-1" }) },
+          timestamp: Date.now(),
+        });
+        return;
+      }
+      if (envelope.type === "ws_frame") {
+        const raw = String((envelope.payload as { data?: unknown })?.data ?? "");
+        relayInboundFrames.push(raw);
+        const parsed = JSON.parse(raw) as { type?: string; seq?: number };
+        if (parsed.type === "ack" && parsed.seq === 1) {
+          void cloudPort.sendToPeer(peerId, {
+            type: "ws_frame",
+            id: envelope.id,
+            payload: { data: JSON.stringify({ type: "frame", seq: 2, data: "relay-jpeg-2" }) },
+            timestamp: Date.now(),
+          });
+        }
+      }
+    });
+    await cloudPort.start();
+
+    // Custom LAN Hub mock capturing /ws/browser upgrade URL & forwarding large (>1.5 MiB) frame
+    const lanReceivedPaths: string[] = [];
+    const lanInboundFrames: string[] = [];
+    const largeJpegB64 = "A".repeat(1_600_000);
+    const lanWss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+    const lanServer = createServer((req, res) => {
+      const path = (req.url ?? "/").split("?")[0];
+      if (path === "/api/v1/relay/status") {
+        const payload = JSON.stringify({ ok: true, hubFingerprint: hubIdentity.fingerprint });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(payload);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    lanServer.on("upgrade", (req, socket, head) => {
+      lanReceivedPaths.push(req.url ?? "");
+      lanWss.handleUpgrade(req, socket, head, (ws) => {
+        ws.send(JSON.stringify({ type: "stream_ready", via: "direct" }));
+        ws.send(JSON.stringify({ type: "frame", seq: 1, data: largeJpegB64 }));
+        ws.on("message", (raw) => {
+          const text = raw.toString("utf8");
+          lanInboundFrames.push(text);
+          const parsed = JSON.parse(text) as { type?: string; seq?: number };
+          if (parsed.type === "ack" && parsed.seq === 1) {
+            ws.send(JSON.stringify({ type: "frame", seq: 2, data: "direct-jpeg-2" }));
+          }
+        });
+      });
+    });
+    await new Promise<void>((resolveListen) => lanServer.listen(0, "127.0.0.1", resolveListen));
+    const lanAddr = lanServer.address() as { port: number };
+    const lanBaseUrl = `http://127.0.0.1:${lanAddr.port}`;
+    const closeLan = async () => {
+      await new Promise<void>((r) => lanWss.close(() => r()));
+      await new Promise<void>((r) => lanServer.close(() => r()));
+    };
+
+    try {
+      const proxy = createLocalRelayProxyServer({
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        peerIdentity,
+        hubPublicKeyPem: hubIdentity.publicKeyPem,
+        directUrl: lanBaseUrl,
+        directToken: "direct-hub-secret",
+        localToken: "proxy-local-secret",
+        directProbeTimeoutMs: 400,
+        directProbeIntervalMs: 0,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      activeProxies.push(proxy);
+      const info = await proxy.start();
+      expect(info.transport).toBe("direct");
+
+      // Negative path checks on upgrade: malformed %ZZ -> 400, unsupported /ws/other -> 404
+      const expectUpgradeRejected = (wsPath: string, expectedStatus: number) =>
+        new Promise<void>((resolveCheck, rejectCheck) => {
+          const badWs = new WebSocket(`ws://127.0.0.1:${info.port}${wsPath}`);
+          activeSockets.push(badWs);
+          badWs.once("unexpected-response", (_req, res) => {
+            res.resume();
+            try {
+              expect(res.statusCode).toBe(expectedStatus);
+              resolveCheck();
+            } catch (err) {
+              rejectCheck(err);
+            }
+          });
+          badWs.once("open", () => rejectCheck(new Error(`Expected ${expectedStatus} for ${wsPath}`)));
+          badWs.once("error", () => {});
+        });
+
+      await expectUpgradeRejected("/ws/browser/%ZZ/default?token=proxy-local-secret", 400);
+      await expectUpgradeRejected("/ws/other?token=proxy-local-secret", 404);
+
+      // 1. Direct mode: forwards /ws/browser + large >1.5MiB frame + strips local token + real-ack only
+      const directWs = await connectWs(
+        `ws://127.0.0.1:${info.port}/ws/browser/node-lan/work-sso?mode=interactive&maxFps=15&lease=ls_1&token=proxy-local-secret&localToken=secret2`,
+      );
+      expect(await directWs.waitForMessage((m) => m.type === "stream_ready")).toMatchObject({
+        type: "stream_ready",
+        via: "direct",
+      });
+      const frame1 = await directWs.waitForMessage((m) => m.type === "frame" && m.seq === 1);
+      expect((frame1.data as string).length).toBe(largeJpegB64.length);
+      expect(lanReceivedPaths[0]).toBe("/ws/browser/node-lan/work-sso?mode=interactive&maxFps=15&lease=ls_1");
+      // Strictly zero synthetic acks before client sends real ack!
+      await new Promise((r) => setTimeout(r, 40));
+      expect(lanInboundFrames).toHaveLength(0);
+
+      directWs.ws.send(JSON.stringify({ type: "ack", seq: 1 }));
+      const frame2 = await directWs.waitForMessage((m) => m.type === "frame" && m.seq === 2);
+      expect(frame2.data).toBe("direct-jpeg-2");
+      expect(lanInboundFrames).toEqual([JSON.stringify({ type: "ack", seq: 1 })]);
+      directWs.ws.close();
+
+      // 2. Relay mode: shut down LAN Hub, reprobe -> switch to relay -> verify /ws/browser over E2EE tunnel
+      await closeLan();
+      expect(await proxy.reprobeDirect()).toBe(false);
+      expect(proxy.getStatus().transport).toBe("relay");
+
+      const relayWs = await connectWs(
+        `ws://127.0.0.1:${info.port}/ws/browser/node-rel/work-sso?mode=interactive&maxFps=12&leaseId=ls_2&token=proxy-local-secret`,
+      );
+      expect(await relayWs.waitForMessage((m) => m.type === "stream_ready")).toMatchObject({
+        type: "stream_ready",
+        via: "relay",
+        path: "/ws/browser/node-rel/work-sso?mode=interactive&maxFps=12&leaseId=ls_2",
+      });
+      expect(relayOpenedPaths).toContain(
+        "/ws/browser/node-rel/work-sso?mode=interactive&maxFps=12&leaseId=ls_2",
+      );
+      expect(await relayWs.waitForMessage((m) => m.type === "frame" && m.seq === 1)).toMatchObject({
+        type: "frame",
+        seq: 1,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(relayInboundFrames).toHaveLength(0);
+
+      relayWs.ws.send(JSON.stringify({ type: "ack", seq: 1 }));
+      expect(await relayWs.waitForMessage((m) => m.type === "frame" && m.seq === 2)).toMatchObject({
+        type: "frame",
+        seq: 2,
+        data: "relay-jpeg-2",
+      });
+      expect(relayInboundFrames).toEqual([JSON.stringify({ type: "ack", seq: 1 })]);
+      relayWs.ws.close();
+    } finally {
+      await closeLan().catch(() => undefined);
+    }
   });
 });

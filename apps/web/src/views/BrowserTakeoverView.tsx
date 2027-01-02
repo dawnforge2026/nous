@@ -136,6 +136,41 @@ export function drawBrowserFrameToCanvas(params: {
   return true;
 }
 
+export const NON_RETRYABLE_BROWSER_WS_CLOSE_CODES = new Set<number>([1008, 4001, 4003, 4404]);
+
+export function isNonRetryableBrowserWsClose(code: number, reason?: string): boolean {
+  if (NON_RETRYABLE_BROWSER_WS_CLOSE_CODES.has(code)) {
+    return true;
+  }
+  const normalizedReason = (reason ?? "").trim().toUpperCase();
+  return (
+    normalizedReason === "UNSUPPORTED_VIRTUAL_WS_PATH" ||
+    normalizedReason === "INVALID_BROWSER_WS_PATH" ||
+    normalizedReason === "DEVICE_REVOKED" ||
+    normalizedReason === "PEER_REVOKED" ||
+    normalizedReason === "FORBIDDEN_SCOPE"
+  );
+}
+
+export function formatNonRetryableBrowserWsCloseMessage(code: number, reason?: string): string {
+  const cleanReason = (reason ?? "").trim();
+  const upperReason = cleanReason.toUpperCase();
+  if (code === 4001 || upperReason === "DEVICE_REVOKED" || upperReason === "PEER_REVOKED") {
+    return `远程画面连接已被拒绝或设备授权已吊销（code ${code}${cleanReason ? `: ${cleanReason}` : ""}），已停止自动重连，请重新配对或检查访问凭据。`;
+  }
+  if (code === 4003 || upperReason === "FORBIDDEN_SCOPE") {
+    return `当前设备无权建立浏览器画面流（code ${code}${cleanReason ? `: ${cleanReason}` : ""}），已停止自动重连，请联系管理员检查权限范围。`;
+  }
+  if (
+    code === 4404 ||
+    upperReason === "UNSUPPORTED_VIRTUAL_WS_PATH" ||
+    upperReason === "INVALID_BROWSER_WS_PATH"
+  ) {
+    return `远程 Hub 或中继代理不支持当前浏览器画面通道（code ${code}${cleanReason ? `: ${cleanReason}` : ""}），已停止自动重连，请检查服务版本或节点档案参数。`;
+  }
+  return `远程画面连接因策略或协议限制已关闭（code ${code}${cleanReason ? `: ${cleanReason}` : ""}），已停止自动重连，请检查权限或节点状态后手动重试。`;
+}
+
 export function BrowserTakeoverView({
   hubUrl,
   nodes,
@@ -456,7 +491,11 @@ export function BrowserTakeoverView({
         setStreaming(true);
         setConnecting(false);
         setStatusMsg((prev) =>
-          prev && (prev.includes("意外断开") || prev.includes("正在重连") || prev.includes("重连当前画面"))
+          prev &&
+          (prev.includes("意外断开") ||
+            prev.includes("正在重连") ||
+            prev.includes("重连当前画面") ||
+            prev.includes("已停止自动重连"))
             ? null
             : prev,
         );
@@ -616,11 +655,19 @@ export function BrowserTakeoverView({
         setConnecting(false);
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
         setStreaming(false);
         setConnecting(false);
         if (!closedManuallyRef.current && lastStreamOptsRef.current) {
+          const closeCode = typeof ev?.code === "number" ? ev.code : 1006;
+          const closeReason = typeof ev?.reason === "string" ? ev.reason : "";
+          if (isNonRetryableBrowserWsClose(closeCode, closeReason)) {
+            clearReconnectTimer();
+            reconnectAttemptRef.current = 0;
+            setStatusMsg(formatNonRetryableBrowserWsCloseMessage(closeCode, closeReason));
+            return;
+          }
           const attempt = reconnectAttemptRef.current;
           const maxAttempts = 4;
           if (attempt < maxAttempts) {
