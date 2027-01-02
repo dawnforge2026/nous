@@ -393,7 +393,8 @@ export class OrchestratorContext {
         row.edge_kind === "delegation" ||
         row.edge_kind === "rollover" ||
         row.edge_kind === "fork" ||
-        row.edge_kind === "sidechat"
+        row.edge_kind === "sidechat" ||
+        row.edge_kind === "room_lane"
           ? row.edge_kind
           : "root",
       logicalLaneId:

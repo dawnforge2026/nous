@@ -706,10 +706,11 @@ export class SleepReflectionService {
             promptsBySession.set(ev.sessionId, list);
           }
           if (list.length < 10) list.push(clean);
-          // Exclude delegated child sessions and sidechat sessions from repeated human correction mining
+          // Exclude delegated child sessions, sidechat sessions, and room_lane sessions from repeated human correction mining
           if (
             ev.parentSessionId == null &&
             ev.edgeKind !== "sidechat" &&
+            ev.edgeKind !== "room_lane" &&
             matchesExplicitUserCorrectionCue(clean)
           ) {
             userCorrectionsBySession.push({

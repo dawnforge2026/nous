@@ -207,7 +207,7 @@ export class TraceService {
         sessionId: s.id,
         botId: s.botId,
         nodeId: s.nodeId,
-        edgeKind: s.edgeKind,
+        edgeKind: s.edgeKind === "room_lane" ? "sidechat" : s.edgeKind,
         title: s.title,
         status: s.status,
         provider: s.provider,
@@ -740,7 +740,7 @@ export class TraceService {
         parentSessionId: s.parentSessionId,
         rootSessionId: s.rootSessionId,
         logicalLaneId: s.logicalLaneId || s.id,
-        edgeKind: s.edgeKind,
+        edgeKind: s.edgeKind === "room_lane" ? "sidechat" : s.edgeKind,
         generationIndex: genIndexBySessionId.get(s.id) ?? 1,
         title: s.title,
         ...(s.stageTag ? { stageTag: s.stageTag } : { stageTag: null }),
@@ -1109,7 +1109,7 @@ export class TraceService {
     if (!seed) {
       throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${rootSessionId}`);
     }
-    if (seed.edgeKind === "sidechat") {
+    if (seed.edgeKind === "sidechat" || seed.edgeKind === "room_lane") {
       const laneId = seed.logicalLaneId || seed.id;
       const rows = this.ctx.coreDb.db
         .prepare(

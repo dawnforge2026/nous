@@ -38,6 +38,8 @@ export * from "./migrations/v48-browser-takeover-handoff.js";
 export * from "./migrations/v49-workstream-creator.js";
 export * from "./migrations/v50-delegation-parent-wakeup-control.js";
 export * from "./migrations/v51-plugins.js";
+export * from "./migrations/v52-collab-rooms.js";
+export * from "./orchestrator/collab-rooms.js";
 export * from "./orchestrator/knowledge-v2.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";

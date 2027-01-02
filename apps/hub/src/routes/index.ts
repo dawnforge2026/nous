@@ -32,6 +32,7 @@ import { registerProjectsAndWorkstreamsRoutes } from "./projects-workstreams.js"
 import { registerPluginRoutes } from "./plugins.js";
 import { registerProviderRoutes } from "./providers.js";
 import { registerRaceRoutes } from "./races.js";
+import { registerCollabRoomRoutes } from "./collab-rooms.js";
 import { registerRecipeRoutes } from "./recipes.js";
 import { registerRelayRoutes } from "./relay.js";
 import { registerSessionRoutes } from "./sessions.js";
@@ -71,6 +72,7 @@ export const ROUTE_REGISTRARS: readonly HubRouteRegistrarEntry[] = [
   // Phase 2: Sessions, races, workstreams, workspaces & file previews
   { id: "sessions", phase: "api", register: registerSessionRoutes },
   { id: "races", phase: "api", register: registerRaceRoutes },
+  { id: "collab-rooms", phase: "api", register: registerCollabRoomRoutes },
   { id: "projects-workstreams", phase: "api", register: registerProjectsAndWorkstreamsRoutes },
   { id: "worktrees-git-pty", phase: "api", register: registerWorktreesGitPtyRoutes },
   { id: "files-preview", phase: "api", register: registerFilesPreviewRoutes },

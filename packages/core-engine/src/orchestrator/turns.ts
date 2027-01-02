@@ -45,6 +45,7 @@ import {
   GuardrailError,
   IdempotencyConflictError,
   type BotRecord,
+  type CoreSessionEdgeKind,
   type JobWakeupInfo,
   type JobsAutoDismissedNotification,
   type LiveStepUsage,
@@ -165,7 +166,12 @@ export class TurnService {
   ) {}
 
   private isDelegationLaneInTx(sess: SessionRecord): boolean {
-    if (sess.edgeKind === "sidechat" || sess.edgeKind === "fork" || sess.edgeKind === "root") {
+    if (
+      sess.edgeKind === "sidechat" ||
+      sess.edgeKind === "room_lane" ||
+      sess.edgeKind === "fork" ||
+      sess.edgeKind === "root"
+    ) {
       return false;
     }
     const visited = new Set<string>([sess.id]);
@@ -231,7 +237,7 @@ export class TurnService {
          FROM jobs j
          JOIN sessions s ON s.id = j.session_id
          WHERE j.session_id = ?
-            OR (s.logical_lane_id = ? AND s.edge_kind NOT IN ('fork', 'sidechat'))
+            OR (s.logical_lane_id = ? AND s.edge_kind NOT IN ('fork', 'sidechat', 'room_lane'))
          ORDER BY j.created_at DESC, j.rowid DESC
          LIMIT 1`,
       )
@@ -2290,11 +2296,12 @@ export class TurnService {
         const p = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
         const approvalId = String(row.approval_id ?? p.approvalId ?? "");
         if (!approvalId) continue;
-        const edgeKind: SessionEdgeKind =
+        const edgeKind: CoreSessionEdgeKind =
           row.edge_kind === "delegation" ||
           row.edge_kind === "rollover" ||
           row.edge_kind === "fork" ||
-          row.edge_kind === "sidechat"
+          row.edge_kind === "sidechat" ||
+          row.edge_kind === "room_lane"
             ? row.edge_kind
             : "root";
         out.push({

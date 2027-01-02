@@ -1849,6 +1849,8 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         const finalText = payload.finalText ?? "";
         const completedSess = this.ctx.orchestrator.getSession(evt.sessionId);
         const isSidechatSession = completedSess?.edgeKind === "sidechat";
+        const isRoomLaneSession = completedSess?.edgeKind === "room_lane";
+        const isIsolatedAuxSession = isSidechatSession || isRoomLaneSession;
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
 
         // 0. Closed-Loop Utility Attribution outcome update for completed turn (strict mode-aware semantics)
@@ -2004,7 +2006,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
           if (
             evt.turnIndex > 1 &&
-            !isSidechatSession &&
+            !isIsolatedAuxSession &&
             !completedSess?.parentSessionId &&
             userPromptText &&
             !isSyntheticOrAutomatedPrompt(userPromptText) &&
@@ -2021,7 +2023,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // 1. Deliver final assistant reply back to bound IM channels (STRICT NO_REPLY sentinel filter!)
-        const handledStreamingBindings = !isSidechatSession
+        const handledStreamingBindings = !isIsolatedAuxSession
           ? this.channelStreaming.finalizeTurn({
               sessionId: evt.sessionId,
               generation: evt.generation,
@@ -2029,7 +2031,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
               finalText,
             })
           : new Set<string>();
-        if (!isSidechatSession && finalText.trim() && !isSilentNoReply(finalText)) {
+        if (!isIsolatedAuxSession && finalText.trim() && !isSilentNoReply(finalText)) {
           for (const b of bindings) {
             if (!this.ctx.channels.getAdapter(b.channelId)) continue;
             if (handledStreamingBindings.has(`${b.channelId}::${b.externalKey}`)) continue;
@@ -2049,7 +2051,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // 1b. Native cross-Hub Target-Hub terminal completion callback via SQLite Outbox
-        if (!isSidechatSession) {
+        if (!isIsolatedAuxSession) {
           this.enqueueFederationTerminalCallback({
             sessionId: evt.sessionId,
             generation: evt.generation,
@@ -2064,7 +2066,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         const isReadOnlyOrNonOwner = this.ctx.orchestrator.isReadOnlyOrNonOwnerSession(evt.sessionId);
         const memoryConsolidatorEnabled = this.ctx.services.memoryConsolidator.isEnabled();
         const sleepReflectionEnabled = Boolean(this.ctx.services.sleepReflection?.isEnabled());
-        if (!isSidechatSession && effPerm !== "L0" && !isReadOnlyOrNonOwner && hasExplicitFrictionHeading(finalText)) {
+        if (!isIsolatedAuxSession && effPerm !== "L0" && !isReadOnlyOrNonOwner && hasExplicitFrictionHeading(finalText)) {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
           const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
           const existingSkills = this.ctx.knowledge.listSkillIndex(target);
@@ -2082,7 +2084,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             this.ctx.services.knowledge.pushDraftCardToBoundChannels(evt.sessionId, draft);
           }
         } else if (
-          !isSidechatSession &&
+          !isIsolatedAuxSession &&
           !memoryConsolidatorEnabled &&
           !sleepReflectionEnabled &&
           effPerm !== "L0" &&
@@ -2139,12 +2141,28 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // 2c. Diff-First Background State Memory Consolidation (high-signal gated, read-only L0 ephemeral ACP)
-        if (memoryConsolidatorEnabled && !(isSidechatSession && effPerm === "L0")) {
+        if (
+          memoryConsolidatorEnabled &&
+          !isRoomLaneSession &&
+          !(isSidechatSession && effPerm === "L0")
+        ) {
           this.ctx.services.memoryConsolidator.schedulePostTurnConsolidation({
             sessionId: evt.sessionId,
             turnIndex: evt.turnIndex,
             finalText,
           });
+        }
+
+        // 2d. Unified CollabRoom completion hook (handles BOTH private `room_lane` wakes AND dispatched task execution sessions)
+        try {
+          this.ctx.services.collabRooms.handleSessionTurnFinished(evt.sessionId, {
+            kind: "assistant_final",
+            finalText,
+            turnIndex: evt.turnIndex,
+            stepCount: completedSess?.stepCount,
+          });
+        } catch {
+          // Isolate CollabRoom callback errors
         }
 
         // 3. Browser Takeover async handoff: flush any takeover resolved while turn was finishing,
@@ -2154,7 +2172,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // 4. Parent-child async wakeup + drain any recovered steers / child reports / deferred one-shot wakeups queued while running
-        if (!isSidechatSession) {
+        if (!isIsolatedAuxSession) {
           this.ctx.services.delegation.handleChildSessionTerminalEvent(
             evt.sessionId,
             "succeeded",
@@ -2171,8 +2189,10 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         const msg = payload.message ?? payload.code ?? "Turn failed";
         const erroredSess = this.ctx.orchestrator.getSession(evt.sessionId);
         const isSidechatErr = erroredSess?.edgeKind === "sidechat";
+        const isRoomLaneErr = erroredSess?.edgeKind === "room_lane";
+        const isIsolatedAuxErr = isSidechatErr || isRoomLaneErr;
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
-        const handledErrStreaming = !isSidechatErr
+        const handledErrStreaming = !isIsolatedAuxErr
           ? this.channelStreaming.finalizeTurn({
               sessionId: evt.sessionId,
               generation: evt.generation,
@@ -2180,7 +2200,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
               errorMessage: msg,
             })
           : new Set<string>();
-        if (!isSidechatErr) {
+        if (!isIsolatedAuxErr) {
           for (const b of bindings) {
             if (!this.ctx.channels.getAdapter(b.channelId)) continue;
             if (handledErrStreaming.has(`${b.channelId}::${b.externalKey}`)) continue;
@@ -2200,7 +2220,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // Native cross-Hub Target-Hub terminal failure callback via SQLite Outbox
-        if (!isSidechatErr && payload.source !== "child_wakeup") {
+        if (!isIsolatedAuxErr && payload.source !== "child_wakeup") {
           this.enqueueFederationTerminalCallback({
             sessionId: evt.sessionId,
             generation: evt.generation,
@@ -2209,11 +2229,23 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           });
         }
 
+        // Unified CollabRoom error hook (handles BOTH private `room_lane` wakes AND dispatched task execution sessions)
+        try {
+          this.ctx.services.collabRooms.handleSessionTurnFinished(evt.sessionId, {
+            kind: "error",
+            errorMessage: msg,
+            turnIndex: evt.turnIndex,
+            stepCount: erroredSess?.stepCount,
+          });
+        } catch {
+          // Isolate CollabRoom callback errors
+        }
+
         // Safety Guardrail: NEVER blindly cascade queued follow-up turns after a failed/budget-exceeded turn
         this.pauseSessionQueueOnAbnormalExit(evt.sessionId, msg);
 
         // [BE-P0-1] CRITICAL RECURSION GUARD: never re-trigger child wakeup from a child_wakeup or budget error!
-        if (!isSidechatErr && payload.source !== "child_wakeup") {
+        if (!isIsolatedAuxErr && payload.source !== "child_wakeup") {
           this.ctx.services.delegation.handleChildSessionTerminalEvent(
             evt.sessionId,
             "failed",

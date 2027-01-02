@@ -253,6 +253,9 @@ importers:
       '@nous/cloud-relay':
         specifier: workspace:*
         version: link:../../packages/cloud-relay
+      '@nous/collab-core':
+        specifier: workspace:*
+        version: link:../../packages/collab-core
       '@nous/core-engine':
         specifier: workspace:*
         version: link:../../packages/core-engine
@@ -547,6 +550,9 @@ importers:
 
   packages/core-engine:
     dependencies:
+      '@nous/collab-core':
+        specifier: workspace:*
+        version: link:../collab-core
       '@nous/protocol':
         specifier: workspace:*
         version: link:../protocol

@@ -204,8 +204,10 @@ nous races eliminate <raceId> <laneId> [--reason "too slow"] [--cleanup-worktree
 nous races reveal <raceId> --json
 nous races diffs <raceId> [--base-ref main] [--mode working_tree|staged|vs_base] --json
 nous races winner <raceId> <laneId> [--no-archive-losers] [--no-cleanup-worktrees] --json
+nous races promote-to-council <raceId> [--title "<title>"] [--chair <handle>] [--auto-wake-critique] [--no-diffs] --json
 # Mid-session Fork-to-Race from Turn N into isolated CoW/Git worktree lanes without mutating the source session
 nous session fork-race --session <sessionId> --at-turn <n> --target <bot>:claude:claude-opus-4-6:high --target <bot>:codex:gpt-5.4:high --prompt "Try lock-free variant" --json
+nous session promote-to-room [sessionId] [--session <sessionId>] [--kind group|council] [--title "<title>"] [--floor-policy directed|council|open] [--bots <csv>] [--objective "<text>"] --json
 
 # Non-intrusive contextual Side Chat (旁聊) attached to a parent session (unlisted by default; dynamically inherits parent SessionPermissionMode clamped monotonically)
 nous sidechat list <parentSessionId> --json
@@ -299,6 +301,35 @@ nous recipes run pr-audit-pipeline --input target="feat/my-pr" --input focus="se
 nous recipes runs [--recipe pr-audit-pipeline] [--limit 20] --json
 nous recipes approve-gate <runId> [--note "LGTM"] --json
 nous recipes cancel <runId> [--reason "Superseded"] --json
+```
+
+## Multi-Bot Collaboration Rooms (`nous rooms`)
+```bash
+# List, create, inspect, and update collaboration rooms (swarm | group | council)
+nous rooms list [--status active|paused|review|done|archived|all] [--kind swarm|group|council] [--workstream <id>] [--project <id>] [--parent-session <id>] [--limit <n>] --json
+nous rooms create --title "Architecture Council" [--kind group|council|swarm] [--floor-policy directed|council|open] [--workstream <id>] [--project <id>] [--parent-session <id>] [--objective "<text>"] [--member alice:bot_a:researcher:gpt-5.4] [--bot bot_b] --json
+nous rooms get <roomId> [--include-unrevealed] --json
+nous rooms update <roomId> [--title "<title>"] [--floor-policy directed|council|open] [--status active|paused|review|done|archived] --json
+
+# Post messages, inspect board history, and manage room members
+nous rooms post <roomId> (--content "<text>" | --message "<text>") [--channel main] [--kind chat|brief|finding|critique|decision|handoff|synthesis|task_report|system] [--author <memberId>] [--no-wake] --json
+nous rooms posts <roomId> [--channel main] [--after-seq <n>] [--limit <n>] [--include-unrevealed] --json
+nous rooms members list <roomId> --json
+nous rooms members add <roomId> --handle reviewer [--bot <botId>] [--display-name "Reviewer"] [--role reviewer] [--runtime nous_bot] [--node <id>] [--peer <id>] [--model <m>] [--workspace-mode inherit|readonly|worktree_cow] --json
+nous rooms members remove <roomId> <memberId> --json
+
+# Council blind/reveal/synthesis/decide workflow, shared Goal Blackboard, and DAG task dispatch
+nous rooms council <roomId> --action start_blind|reveal|start_synthesis|decide|reset [--round-id <id>] [--participants alice,bob] [--chair alice] [--summary "<text>"] [--decided-by alice] [--prompt "<text>"] [--no-wake] --json
+nous rooms goal <roomId> [--title "<title>"] [--objective "<text>"] [--acceptance "crit1,crit2"] [--decision "<summary>" [--decided-by owner]] [--resolve-question <id>] [--expected-revision <n>] --json
+nous rooms task <roomId> --task-id t1 --title "Implement API" [--assignee coder] [--depends-on t0] [--status todo|running|review|done|failed|cancelled] [--verify-command "pnpm test"] [--verify-passed] [--summary "<text>"] --json
+nous rooms dispatch <roomId> [--tasks t1,t2] [--cwd <dir>] [--sandbox|--no-sandbox] --json
+nous rooms pause <roomId> --json
+nous rooms resume <roomId> --json
+nous rooms archive <roomId> --json
+
+# Promote an existing session or Multi-Lane Race into a Collaboration Room / Council
+nous session promote-to-room --session <sessionId> [--kind group|council] [--title "<title>"] [--floor-policy directed|council|open] [--bots bot_a,bot_b] [--objective "<text>"] --json
+nous races promote-to-council <raceId> [--title "<title>"] [--chair <handle>] [--auto-wake-critique] [--no-diffs] --json
 ```
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)

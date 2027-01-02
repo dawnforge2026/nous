@@ -21,6 +21,7 @@
     "@nous/channel-sdk": "workspace:*",
     "@nous/channel-webhook": "workspace:*",
     "@nous/cloud-relay": "workspace:*",
+    "@nous/collab-core": "workspace:*",
     "@nous/core-engine": "workspace:*",
     "@nous/knowledge": "workspace:*",
     "@nous/node-runtimes": "workspace:*",

@@ -751,7 +751,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
         if (!next) break;
         target = next;
       }
-      if (!target || target.edgeKind === "sidechat") return null;
+      if (!target || target.edgeKind === "sidechat" || target.edgeKind === "room_lane") return null;
       return target;
     };
 
@@ -795,6 +795,8 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
             if (activeParent && !upsertedSessionsById.has(activeParent.id)) {
               upsertedSessionsById.set(activeParent.id, activeParent);
             }
+          } else if (sess.edgeKind === "room_lane") {
+            // Never leak unlisted private CollabRoom lane sessions into mobile root session sync
           } else {
             upsertedSessionsById.set(sess.id, sess);
           }

@@ -229,6 +229,11 @@ import { TurnLifecycleService } from "./services/turn-lifecycle.js";
 import { SessionForkService } from "./services/session-fork-service.js";
 import { RaceService } from "./services/race-service.js";
 import {
+  CollabRoomService,
+  DEFAULT_COLLAB_ROOM_WATCHDOG_INTERVAL_MS,
+  type CollabRoomWatchdogSweepResult,
+} from "./services/collab-room-service.js";
+import {
   interpolateRecipePrompt,
   RecipeRunnerService,
   validateAndNormalizeRecipeInputs,
@@ -293,6 +298,9 @@ export {
   BrowserLeaseRegistry,
   buildMobilePushDeepLink,
   classifyDesktopCuaError,
+  CollabRoomService,
+  DEFAULT_COLLAB_ROOM_WATCHDOG_INTERVAL_MS,
+  type CollabRoomWatchdogSweepResult,
   compareSemver,
   ContextCompilerService,
   createApnsJwt,
@@ -1298,6 +1306,11 @@ export class HubServer {
     });
     services.sessionFork = new SessionForkService(this.ctx);
     services.race = new RaceService(this.ctx);
+    services.collabRooms = new CollabRoomService(this.ctx, {
+      ...(opts.collabRoomWatchdogIntervalMs !== undefined
+        ? { watchdogIntervalMs: opts.collabRoomWatchdogIntervalMs }
+        : {}),
+    });
     const resolvedApnsProvider: ApnsPushProvider | undefined =
       opts.apnsProvider ??
       (opts.apnsConfig
@@ -1906,6 +1919,7 @@ export class HubServer {
     this.ctx.services.memoryConsolidator.startGcScheduler();
     this.ctx.services.sleepReflection.startScheduler();
     this.ctx.services.plugins.start();
+    this.ctx.services.collabRooms.startWatchdog();
 
     return {
       host: this.host,
@@ -1953,6 +1967,7 @@ export class HubServer {
     this.unsubscribeUiBridges();
     this.ctx.services.mobilePush.stop();
     this.ctx.services.cliQuota.stopBackgroundRefresh();
+    this.ctx.services.collabRooms.dispose();
     this.ctx.services.plugins.dispose();
     this.ctx.services.relayTunnel.dispose();
     await this.hooks.dispose();
@@ -2170,5 +2185,13 @@ export class HubServer {
 
   public getUpdateCacheSize(): number {
     return this.updater.getUpdateCacheSize();
+  }
+
+  public runCollabRoomWatchdogSweep(nowMs?: number): Promise<CollabRoomWatchdogSweepResult> {
+    return this.ctx.services.collabRooms.runStallWatchdogSweep(nowMs);
+  }
+
+  public ingestExternalRoomEvent(sessionId: string, envelope: unknown) {
+    return this.ctx.services.collabRooms.ingestExternalRoomEvent(sessionId, envelope);
   }
 }

@@ -210,7 +210,7 @@ export class SessionCompletionCallbackService {
       .prepare(
         `SELECT id FROM sessions
          WHERE id = ?
-            OR (logical_lane_id = ? AND edge_kind NOT IN ('fork', 'sidechat'))`,
+            OR (logical_lane_id = ? AND edge_kind NOT IN ('fork', 'sidechat', 'room_lane'))`,
       )
       .all(sess.id, laneId) as Array<{ id: string }>;
     const ids = new Set<string>([sess.id]);

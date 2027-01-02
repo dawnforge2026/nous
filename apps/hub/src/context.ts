@@ -139,6 +139,16 @@ import type {
 import type { ApnsPushProvider, MobilePushService } from "./services/mobile-push.js";
 import type { RelayTunnelService } from "./services/relay-tunnel.js";
 import type { RecipeRunnerService } from "./services/recipe-runner.js";
+import type {
+  AdvanceCouncilRequest,
+  CollabRoomWatchdogSweepResult,
+  CreateCollabRoomRequest,
+  DispatchedRoomTaskSummary,
+  PromoteRaceToCouncilRequest,
+  PromoteSessionToRoomRequest,
+  SkippedRoomTaskSummary,
+  UpdateCollabRoomRequest,
+} from "./services/collab-room-service.js";
 import type { PluginService } from "./services/plugin-service.js";
 import type { OutboundDnsLookup } from "./utils/outbound-url.js";
 import type { BrowserLeaseRegistry } from "./utils/browser-lease-registry.js";
@@ -473,6 +483,8 @@ export interface HubServerOptions {
   globalSearchCacheTtlMs?: number;
   /** Optional clock for deterministic global search cache TTL tests. */
   globalSearchCacheNow?: () => number;
+  /** Interval (ms) for periodic 0-LLM CollabRoom stall watchdog sweeps (default 60_000ms; 0 disables timer). */
+  collabRoomWatchdogIntervalMs?: number;
 }
 
 export interface WorkstreamClosureReport {
@@ -1324,6 +1336,148 @@ export interface ControlAuthResult {
   scopes: ClientDeviceScope[];
 }
 
+export interface CollabRoomServiceFacade {
+  startWatchdog(): void;
+  stopWatchdog(): void;
+  dispose(): void;
+  listRooms(filter?: import("@nous/core-engine").ListCollabRoomsFilter): import("@nous/core-engine").CollabRoomSummary[];
+  getRoomDetail(
+    roomId: string,
+    opts?: { viewerMemberId?: string; includeUnrevealed?: boolean },
+  ): {
+    room: import("@nous/protocol").CollabRoomRecord;
+    members: import("@nous/protocol").CollabMemberRecord[];
+    posts: import("@nous/protocol").CollabBoardPost[];
+    tasks: import("@nous/protocol").CollabTaskNode[];
+    usageTotals: import("@nous/collab-core").RoomUsageTotals;
+  } | null;
+  createRoom(rawInput: CreateCollabRoomRequest): {
+    room: import("@nous/protocol").CollabRoomRecord;
+    members: import("@nous/protocol").CollabMemberRecord[];
+  };
+  updateRoom(
+    roomId: string,
+    patch: UpdateCollabRoomRequest,
+  ): import("@nous/protocol").CollabRoomRecord;
+  pauseRoom(roomId: string): import("@nous/protocol").CollabRoomRecord;
+  resumeRoom(roomId: string): import("@nous/protocol").CollabRoomRecord;
+  archiveRoom(roomId: string, reason?: string): import("@nous/protocol").CollabRoomRecord;
+  addMemberToRoom(
+    roomId: string,
+    rawInput: import("@nous/protocol").AddCollabMemberInput,
+  ): import("@nous/protocol").CollabMemberRecord;
+  removeMemberFromRoom(
+    roomId: string,
+    memberIdOrHandle: string,
+    reason?: string,
+  ): import("@nous/protocol").CollabMemberRecord;
+  listPosts(
+    roomId: string,
+    filter?: import("@nous/core-engine").ListCollabPostsFilter,
+  ): import("@nous/protocol").CollabBoardPost[];
+  postToBoard(
+    roomId: string,
+    rawInput: import("@nous/protocol").PostCollabBoardInput,
+    opts?: {
+      duplicateOutcome?: "suppressed" | "held";
+      skipWakes?: boolean;
+      jitter01?: number;
+    },
+  ): Promise<{
+    accepted: boolean;
+    post?: import("@nous/protocol").CollabBoardPost;
+    wakeTargetHandles: string[];
+    commitGate?: import("@nous/collab-core").OpenCommitGateResult;
+    blockedByCircuitBreaker?: import("@nous/collab-core").CircuitBreakerKind;
+    room: import("@nous/protocol").CollabRoomRecord;
+  }>;
+  wakeMember(
+    roomId: string,
+    memberIdOrHandle: string,
+    opts?: {
+      channel?: string;
+      postKind?: import("@nous/protocol").CollabBoardPostKind;
+      blindRoundId?: string;
+      stageInstruction?: string;
+      heldMissedPosts?: import("@nous/protocol").CollabBoardPost[];
+      heldRetryCount?: number;
+      allowWhenReview?: boolean;
+    },
+  ): Promise<{ sessionId?: string; runId?: string; delegated?: boolean } | null>;
+  markInFlightWakePostedExplicitly(sessionId: string): void;
+  handleSessionTurnFinished(
+    sessionId: string,
+    info: {
+      kind: "assistant_final" | "error";
+      finalText?: string;
+      errorMessage?: string;
+      turnIndex?: number;
+      stepCount?: number;
+    },
+  ): void;
+  advanceCouncil(
+    roomId: string,
+    input: AdvanceCouncilRequest,
+  ): Promise<{
+    room: import("@nous/protocol").CollabRoomRecord;
+    councilStage: import("@nous/protocol").CollabCouncilStage;
+    wakeTargetHandles: string[];
+    revealedSeqs?: number[];
+    instruction?: string;
+  }>;
+  updateRoomGoal(
+    roomId: string,
+    rawInput: import("@nous/protocol").UpdateCollabGoalInput,
+  ): {
+    room: import("@nous/protocol").CollabRoomRecord;
+    goal: import("@nous/protocol").CollabGoalBlackboard;
+  };
+  upsertRoomTaskById(
+    roomId: string,
+    rawInput: import("@nous/protocol").UpsertCollabTaskInput,
+  ): {
+    room: import("@nous/protocol").CollabRoomRecord;
+    task: import("@nous/protocol").CollabTaskNode;
+    readyTasks: import("@nous/protocol").CollabTaskNode[];
+    transitionedToReview: boolean;
+  };
+  dispatchReadyTasks(
+    roomId: string,
+    opts?: { taskIds?: string[] },
+  ): Promise<{
+    room: import("@nous/protocol").CollabRoomRecord;
+    dispatched: DispatchedRoomTaskSummary[];
+    skipped: SkippedRoomTaskSummary[];
+  }>;
+  runStallWatchdogSweep(nowMs?: number): Promise<CollabRoomWatchdogSweepResult>;
+  promoteSessionToRoom(
+    sessionId: string,
+    rawInput?: PromoteSessionToRoomRequest,
+  ): {
+    room: import("@nous/protocol").CollabRoomRecord;
+    members: import("@nous/protocol").CollabMemberRecord[];
+    sourceSessionId: string;
+    briefPost: import("@nous/protocol").CollabBoardPost;
+  };
+  promoteRaceToCouncil(
+    raceId: string,
+    rawInput?: PromoteRaceToCouncilRequest,
+  ): Promise<{
+    room: import("@nous/protocol").CollabRoomRecord;
+    members: import("@nous/protocol").CollabMemberRecord[];
+    seededPosts: import("@nous/protocol").CollabBoardPost[];
+    raceId: string;
+  }>;
+  ingestExternalRoomEvent(
+    sessionId: string,
+    rawEnvelope: unknown,
+  ): { roomId: string; event: import("@nous/protocol").CollabRoomEvent };
+  resolveCallerMemberForRoom(
+    roomId: string,
+    callerSess: SessionRecord,
+  ): import("@nous/protocol").CollabMemberRecord | null;
+}
+
 export interface HubServices {
   turnLifecycle: TurnLifecycleServiceFacade;
   failover: FailoverServiceFacade;
@@ -1344,6 +1498,7 @@ export interface HubServices {
   outboxAndEvents: OutboxAndEventsServiceFacade;
   sessionFork: SessionForkServiceFacade;
   race: RaceServiceFacade;
+  collabRooms: CollabRoomServiceFacade;
   mobilePush: MobilePushService;
   relayTunnel: RelayTunnelService;
   cliQuota: HubCliQuotaService;

@@ -428,7 +428,10 @@ export class SessionForkService implements SessionForkServiceFacade {
       }
 
       return {
-        session: safeSession,
+        session: {
+          ...safeSession,
+          edgeKind: safeSession.edgeKind === "room_lane" ? "fork" : safeSession.edgeKind,
+        },
         ...(worktreeRecord ? { worktree: worktreeRecord } : {}),
         ...(worktreeInfo ? { worktreeInfo } : {}),
         strategy: forkResult.strategy,

@@ -843,6 +843,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       sess.status === "closed" ||
       sess.rolledOverTo !== null ||
       sess.edgeKind === "sidechat" ||
+      sess.edgeKind === "room_lane" ||
       this.ctx.orchestrator.isSessionBusy(sess.id) ||
       /^\/compact(?:\s|$)/i.test(userPrompt.trimStart())
     ) {
@@ -931,7 +932,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     if (!sess || params.skipContextPack === true) return false;
     if (sess.turnCount !== 0) return false;
     if (sess.status === "closed" || sess.rolledOverTo !== null) return false;
-    if (sess.edgeKind === "sidechat") return false;
+    if (sess.edgeKind === "sidechat" || sess.edgeKind === "room_lane") return false;
     return (
       sess.edgeKind === "delegation" ||
       params.callerId.startsWith("delegate:") ||

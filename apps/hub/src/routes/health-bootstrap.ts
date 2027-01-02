@@ -249,6 +249,8 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     });
     const rawWorkstreams = ctx.orchestrator.listWorkstreams({ status: "all" });
     const workstreams = mobileView ? rawWorkstreams.map(trimWorkstreamForMobile) : rawWorkstreams;
+    const rooms = ctx.orchestrator.listCollabRooms({ status: "active", limit: 100 });
+    const activeRoomCount = rooms.length;
     const inbox = buildInboxPayload(ctx);
     const { latestSyncSeq } = ctx.orchestrator.getSyncWatermarks();
     let webBundleId: string | null = null;
@@ -278,6 +280,8 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
       sessions,
       projects,
       workstreams,
+      rooms,
+      activeRoomCount,
       inbox,
     });
   });

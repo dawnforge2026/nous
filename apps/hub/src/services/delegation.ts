@@ -1034,7 +1034,7 @@ export class DelegationService implements DelegationServiceFacade {
     opts?: { runId?: string },
   ): void {
     const childCheck = this.ctx.orchestrator.getSession(childSessionId);
-    if (!childCheck || childCheck.edgeKind === "sidechat") {
+    if (!childCheck || childCheck.edgeKind === "sidechat" || childCheck.edgeKind === "room_lane") {
       return;
     }
     // [BE-P1-1] Match both 'open' and already-'flushed' batches so post-error wait_all_or_error
