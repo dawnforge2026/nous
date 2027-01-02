@@ -491,5 +491,18 @@ describe("Full Workspace Anchor Strip & Craft 3.0 CSS/Security Invariants", () =
       expect(css).not.toContain("--shadow-color");
       expect(css).not.toContain("--shadow-lg");
     }
+
+    // Regression guard: mobile (<=768px) Workstreams overrides MUST live in views-v2.css
+    // AFTER desktop .v2-ws-* rules so Vite CSS bundle order never shadows them.
+    const desktopMobilePillsIdx = viewsCss.indexOf(".v2-ws-mobile-phase-pills {\n  display: none;");
+    const desktopSheetHandleIdx = viewsCss.indexOf(".v2-ws-peek-sheet-handle {\n  display: none;");
+    const mobileBlockIdx = viewsCss.lastIndexOf("@media (max-width: 768px)");
+    expect(desktopMobilePillsIdx).toBeGreaterThan(-1);
+    expect(desktopSheetHandleIdx).toBeGreaterThan(-1);
+    expect(mobileBlockIdx).toBeGreaterThan(desktopMobilePillsIdx);
+    expect(mobileBlockIdx).toBeGreaterThan(desktopSheetHandleIdx);
+    expect(viewsCss.slice(mobileBlockIdx)).toContain(".v2-ws-mobile-phase-pills");
+    expect(viewsCss.slice(mobileBlockIdx)).toContain(".v2-ws-peek-sheet-handle");
+    expect(mobileCss).not.toContain(".v2-ws-mobile-phase-pills");
   });
 });
