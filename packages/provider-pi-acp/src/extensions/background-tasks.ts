@@ -114,11 +114,12 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
 function spawnShellProcess(command: string, cwd: string): ChildProcess {
   if (process.platform === "win32") {
     const comspec = process.env.ComSpec || "cmd.exe";
-    return spawn(comspec, ["/d", "/s", "/c", command], {
+    return spawn(comspec, ["/d", "/s", "/c", `"${command}"`], {
       cwd,
       env: process.env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      windowsVerbatimArguments: true,
       detached: false,
     });
   }
