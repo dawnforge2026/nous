@@ -47,6 +47,20 @@ export {
   type SubagentWorkspaceMode,
 } from "./extensions/subagents.js";
 export {
+  buildSwarmCoordinatorActivationPrompt,
+  createSwarmExtension,
+  DEFAULT_SWARM_MAX_CONCURRENT,
+  DEFAULT_SWARM_STALL_THRESHOLD_MS,
+  DEFAULT_SWARM_WAIT_TIMEOUT_MS,
+  parseLeadingSwarmSlashCommand,
+  PiSwarmCoordinator,
+  SWARM_TOOL_NAMES,
+  SWARM_WORKER_TOOL_NAMES,
+  type PiSwarmCoordinatorOptions,
+  type SwarmExtensionOptions,
+  type SwarmParentContext,
+} from "./extensions/swarm.js";
+export {
   assertSafeFetchUrl,
   createWebAndDocsExtension,
   decodeHtmlEntities,
@@ -88,6 +102,7 @@ export {
   isReadOnlySubagentManageAction,
   isReadOnlyTaskManageAction,
   isSubagentOrWorkflowTool,
+  isSwarmTool,
   isVerifiedHubMcpServer,
   normalizeMcpServerNamespace,
   normalizeWindowsShellPath,

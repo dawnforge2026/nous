@@ -1984,6 +1984,8 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         "compact",
         "context",
         "mcp",
+        "swarm",
+        "teamwork",
       ]);
 
       // 2. Plan mode read-only enforcement + restore on "default" + native /compact & /context & /mcp

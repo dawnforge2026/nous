@@ -39,6 +39,7 @@ import {
   type MainRoute,
   type SidebarSection,
 } from "../../lib/app-routing.js";
+import type { HubTransportKind } from "../../lib/hub-endpoint-resolver.js";
 import { resolveWorkstreamsNavRoute, useHubPlugins } from "../../lib/plugin-store.js";
 import { dispatchOpenWorkstreamsRecipes } from "../../views/workstream/helpers.js";
 import { macDragRegionProps } from "../../lib/platform.js";
@@ -156,6 +157,10 @@ const EMPTY_PENDING_DRAFTS: NonNullable<InboxPayload["pendingDrafts"]> = [];
 export interface CenterStageProps {
   hubUrl: string;
   activeProfile: string;
+  hubTransport?: HubTransportKind | null;
+  reprobingLan?: boolean;
+  canReprobeLan?: boolean;
+  onReprobeLan?: () => Promise<unknown> | void;
   themePref: ThemePreference;
   resolvedTheme: ResolvedTheme;
   isMacOverlay: boolean;
@@ -270,6 +275,10 @@ export interface CenterStageProps {
 export function CenterStage({
   hubUrl,
   activeProfile,
+  hubTransport = null,
+  reprobingLan = false,
+  canReprobeLan = false,
+  onReprobeLan,
   themePref,
   resolvedTheme,
   isMacOverlay,
@@ -1622,6 +1631,10 @@ export function CenterStage({
             <SettingsView
               hubUrl={hubUrl}
               activeProfile={activeProfile}
+              hubTransport={hubTransport}
+              reprobingLan={reprobingLan}
+              canReprobeLan={canReprobeLan}
+              onReprobeLan={onReprobeLan}
               themePreference={themePref}
               resolvedTheme={resolvedTheme}
               isDesktop={isTauriDesktop()}
@@ -1636,7 +1649,16 @@ export function CenterStage({
               onUpdateHubUrl={onUpdateHubUrl}
               onConnectLocalProfile={onConnectLocalProfile}
               onConnectSavedHub={onConnectSavedHub}
-              onSaveHubBookmark={(name, url) => onSetSavedHubs(saveSavedHub({ name, hubUrl: url }))}
+              onSaveHubBookmark={(name, url, extra) =>
+                onSetSavedHubs(
+                  saveSavedHub({
+                    name,
+                    hubUrl: url,
+                    ...(extra?.lanUrl ? { lanUrl: extra.lanUrl } : {}),
+                    ...(extra?.fallbackUrl ? { fallbackUrl: extra.fallbackUrl } : {}),
+                  }),
+                )
+              }
               onRemoveHubBookmark={(id) => onSetSavedHubs(removeSavedHub(id))}
               onDisconnect={onDisconnect}
               onCheckUpdates={onCheckUpdates}

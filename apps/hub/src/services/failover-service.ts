@@ -288,6 +288,19 @@ export class HubFailoverService implements FailoverServiceFacade {
       return { accepted: true };
     }
 
+    if (enrichedEvent.type === "collab_room_event") {
+      const sess = this.ctx.orchestrator.getSession(params.sessionId);
+      if (!sess) return { accepted: false, reason: "session_not_found" };
+      if (params.generation < sess.generation) {
+        return { accepted: false, reason: "stale_generation" };
+      }
+      this.ctx.services.turnLifecycle.projectExternalCollabRoomEvent(
+        params.sessionId,
+        enrichedEvent,
+      );
+      return { accepted: true };
+    }
+
     if (enrichedEvent.type === "acp_extension" && enrichedEvent.kind === "quota_status") {
       const sess = this.ctx.orchestrator.getSession(params.sessionId);
       if (sess) {

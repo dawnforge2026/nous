@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { generateIdentityKeyPair } from "@nous/cloud-relay";
 import { HubServer } from "@nous/hub";
 import { CLOUD_PORT_FORBIDDEN_BY_BOUNDARY } from "@nous/protocol";
+import { parseDirectTokenFromFileContent, readDirectTokenFromFile } from "./commands/system.js";
 import { buildCli } from "./index.js";
 
 const activeHubs: HubServer[] = [];
@@ -66,6 +67,31 @@ describe("@nous/cli Wave 3B: `nous hooks` and `nous relay` commands", () => {
     expect(proxyFlags).toContain("--local-token");
     expect(proxyFlags).toContain("--generate-local-token");
     expect(proxyFlags).toContain("--allow-non-loopback");
+    expect(proxyFlags).toContain("--direct-url");
+    expect(proxyFlags).toContain("--direct-token-file");
+    expect(proxyFlags).toContain("--direct-token-env");
+    expect(proxyFlags).toContain("--direct-probe-timeout-ms");
+    expect(proxyFlags).toContain("--direct-probe-interval-ms");
+
+    // Parse .env and raw single-line token files cleanly
+    expect(parseDirectTokenFromFileContent('# comment\nNOUS_API_TOKEN="tok_env_123"\n')).toBe(
+      "tok_env_123",
+    );
+    expect(parseDirectTokenFromFileContent("export NOUS_API_TOKEN=tok_export_456 # inline")).toBe(
+      "tok_export_456",
+    );
+    expect(parseDirectTokenFromFileContent("\uFEFF# raw token\ntok_raw_789\n")).toBe("tok_raw_789");
+    expect(parseDirectTokenFromFileContent("  # only comments\n\n")).toBeNull();
+
+    const tokDir = join(tmpdir(), `nous-cli-direct-tok-${Date.now()}`);
+    mkdirSync(tokDir, { recursive: true });
+    tempDirs.push(tokDir);
+    const envFile = join(tokDir, "credentials.env");
+    writeFileSync(envFile, "NOUS_API_TOKEN=nous_file_secret_ok\n", { mode: 0o600 });
+    expect(readDirectTokenFromFile(envFile)).toBe("nous_file_secret_ok");
+    expect(() => readDirectTokenFromFile(join(tokDir, "missing.env"))).toThrow(
+      /Direct token file not found/,
+    );
   });
 
   it("queries Hub hooks and home-domain relay endpoints cleanly and respects work-domain 403 boundary", async () => {

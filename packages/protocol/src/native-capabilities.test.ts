@@ -369,9 +369,26 @@ describe("@nous/protocol native ACP slash commands, modes, and config options", 
     expect(pi!.supportsCompact).toBe(true);
     expect(pi!.currentModeId).toBe("default");
     expect(pi!.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
-    expect(pi!.availableCommands.map((c) => c.name)).toEqual(["plan", "compact", "context", "mcp"]);
+    expect(pi!.availableCommands.map((c) => c.name)).toEqual([
+      "plan",
+      "compact",
+      "context",
+      "mcp",
+      "swarm",
+      "teamwork",
+    ]);
     expect(pi!.availableCommands.find((c) => c.name === "plan")?.action).toBe("mode_toggle");
     expect(pi!.availableCommands.find((c) => c.name === "compact")?.action).toBe("immediate");
+    expect(pi!.availableCommands.find((c) => c.name === "swarm")).toMatchObject({
+      tier: "workflow",
+      action: "prompt_prefix",
+      inputHint: "<goal>",
+    });
+    expect(pi!.availableCommands.find((c) => c.name === "teamwork")).toMatchObject({
+      tier: "workflow",
+      action: "prompt_prefix",
+      inputHint: "<goal>",
+    });
     expect(getBuiltinProviderNativeCapabilitiesFallback("pi")?.source).toBe("fallback");
     expect(getBuiltinProviderNativeCapabilitiesFallback("claude")?.source).toBe("fallback");
     expect(getBuiltinProviderNativeCapabilitiesFallback("claude-code-acp")?.source).toBe("fallback");

@@ -7,6 +7,7 @@ import {
   Loader2,
   Plus,
   QrCode,
+  Radio,
   RefreshCw,
   Server,
   Shield,
@@ -22,6 +23,11 @@ import {
   type PairingTicketResponse,
   type SavedHubBookmark,
 } from "../../lib/api.js";
+import {
+  bookmarkMatchesHubUrl,
+  isDualEndpointBookmark,
+  type HubTransportKind,
+} from "../../lib/hub-endpoint-resolver.js";
 import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
 import { FederationDashboardPanel } from "../../components/FederationDashboardPanel.js";
 import { HubMaintenancePanel } from "../../components/HubMaintenancePanel.js";
@@ -31,6 +37,10 @@ import { getScopeBadgeClass, normalizePeerScopes } from "./helpers.js";
 export interface HubAndFederationSettingsSectionProps {
   hubUrl: string;
   activeProfile: string;
+  hubTransport?: HubTransportKind | null;
+  reprobingLan?: boolean;
+  canReprobeLan?: boolean;
+  onReprobeLan?: () => Promise<unknown> | void;
   networkKind: string;
   urlDraft: string;
   normalizedCurrentHub: string;
@@ -68,6 +78,10 @@ export interface HubAndFederationSettingsSectionProps {
 export function HubAndFederationSettingsSection({
   hubUrl,
   activeProfile,
+  hubTransport = null,
+  reprobingLan = false,
+  canReprobeLan = false,
+  onReprobeLan,
   networkKind,
   urlDraft,
   normalizedCurrentHub,
@@ -113,14 +127,46 @@ export function HubAndFederationSettingsSection({
 
         <section className="v2-settings-card nous-studio-card">
           <div className="nous-studio-section-head">
-            <div className="nous-studio-section-title" style={{ fontSize: 14 }}>
+            <div className="nous-studio-section-title" style={{ fontSize: 14, flexWrap: "wrap" }}>
               <Server size={15} color="var(--accent-primary)" />
               <span>当前 Hub 连接</span>
               <span className="ui-badge mono">{activeProfile}</span>
-              {networkKind === "private_lan" && (
+              {hubTransport === "lan" ? (
+                <span
+                  data-testid="settings-hub-transport-badge"
+                  data-transport="lan"
+                  className="ui-badge mono"
+                  style={{ color: "var(--status-ok, #16a34a)" }}
+                  title="局域网直连传输 (LAN Direct)"
+                >
+                  <Wifi size={11} /> LAN
+                </span>
+              ) : hubTransport === "relay" ? (
+                <span
+                  data-testid="settings-hub-transport-badge"
+                  data-transport="relay"
+                  className="ui-badge mono"
+                  style={{ color: "var(--status-warn, #d97706)" }}
+                  title="端到端加密中继传输 (E2EE Relay)"
+                >
+                  <Radio size={11} /> Relay
+                </span>
+              ) : networkKind === "private_lan" ? (
                 <span className="ui-badge" title="RFC1918 局域网 / Tailscale 私有网络直连">
                   <Wifi size={11} style={{ color: "var(--accent-teal)" }} /> 局域网直连
                 </span>
+              ) : null}
+              {hubTransport === "relay" && canReprobeLan && onReprobeLan && (
+                <button
+                  type="button"
+                  data-testid="settings-reprobe-lan-btn"
+                  className="ui-btn ui-btn-subtle ui-btn-xs"
+                  disabled={reprobingLan}
+                  onClick={() => void onReprobeLan()}
+                >
+                  <RefreshCw size={11} className={reprobingLan ? "nous-spin" : undefined} />
+                  <span>{reprobingLan ? "探测中..." : "重新探测 LAN"}</span>
+                </button>
               )}
             </div>
           </div>
@@ -201,7 +247,8 @@ export function HubAndFederationSettingsSection({
             {savedHubs.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {savedHubs.map((bm) => {
-                  const isCurrent = bm.hubUrl === hubUrl;
+                  const isCurrent = bookmarkMatchesHubUrl(bm, hubUrl);
+                  const dual = isDualEndpointBookmark(bm);
                   return (
                     <div
                       key={bm.id}
@@ -217,12 +264,15 @@ export function HubAndFederationSettingsSection({
                       }}
                     >
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           <span>{bm.name}</span>
+                          {dual && <span className="ui-badge mono" style={{ fontSize: 10 }}>LAN/Relay</span>}
                           {isCurrent && <span className="ui-badge ui-badge-ok">当前连接</span>}
                         </div>
                         <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {bm.hubUrl}
+                          {bm.lanUrl && bm.fallbackUrl
+                            ? `LAN: ${bm.lanUrl} · Relay: ${bm.fallbackUrl}`
+                            : bm.hubUrl}
                         </div>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>

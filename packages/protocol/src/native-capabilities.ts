@@ -592,6 +592,16 @@ export function getBuiltinProviderNativeCapabilitiesFallback(
         },
         { name: "context", description: "Inspect current context window usage breakdown" },
         { name: "mcp", description: "List connected MCP servers and tools" },
+        {
+          name: "swarm",
+          description: "Coordinate a multi-agent swarm on a shared board",
+          inputHint: "<goal>",
+        },
+        {
+          name: "teamwork",
+          description: "Launch a team of autonomous agents on a large task",
+          inputHint: "<goal>",
+        },
       ]),
       availableModes: DEFAULT_FALLBACK_MODES.map((m) => ({ ...m })),
       currentModeId: "default",

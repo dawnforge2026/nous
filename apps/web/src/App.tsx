@@ -282,6 +282,7 @@ function AppShell() {
   const sidebarContent = (
     <CockpitSidebar
       hubUrl={conn.hubUrl} activeProfile={conn.activeProfile} switchingHub={conn.switchingHub}
+      hubTransport={conn.hubTransport} reprobingLan={conn.reprobingLan} canReprobeLan={conn.canReprobeLan} onReprobeLan={conn.handleReprobeLan}
       hubSwitcherOpen={hubSwitcherOpen} onHubSwitcherOpenChange={setHubSwitcherOpen}
       localProfiles={conn.localProfiles} savedHubs={conn.savedHubs}
       isMacOverlay={isMacOverlay} isMobileViewport={isMobileViewport} resolvedTheme={resolvedTheme}
@@ -328,8 +329,8 @@ function AppShell() {
 
   const centerStage = (
     <CenterStage
-      hubUrl={conn.hubUrl}
-      activeProfile={conn.activeProfile}
+      hubUrl={conn.hubUrl} activeProfile={conn.activeProfile} hubTransport={conn.hubTransport}
+      reprobingLan={conn.reprobingLan} canReprobeLan={conn.canReprobeLan} onReprobeLan={conn.handleReprobeLan}
       themePref={themePref}
       resolvedTheme={resolvedTheme}
       isMacOverlay={isMacOverlay}
