@@ -1075,17 +1075,22 @@ describe("provider-pi-acp native /swarm & /teamwork extension + ACP _meta.nousCo
       expect((await listWorktrees(repoDir)).length).toBeGreaterThanOrEqual(2);
 
       // Cancel mid-flight!
+      const beforeCancelWts = await listWorktrees(repoDir);
+      expect(beforeCancelWts.length).toBeGreaterThanOrEqual(2);
+      const provisionedWtPaths = beforeCancelWts
+        .map((w) => w.path)
+        .filter((p) => p !== resolve(repoDir));
+
       cancelAc.abort();
       await cancelTurn.catch(() => undefined);
 
-      // Guaranteed zero orphan worktrees after cancel!
-      const deadline = Date.now() + 5_000;
-      let afterCancelWts = await listWorktrees(repoDir);
-      while (afterCancelWts.length > 1 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 80));
-        afterCancelWts = await listWorktrees(repoDir);
-      }
+      // Guaranteed zero orphan worktrees AND zero temp dirs IMMEDIATELY after session/prompt resolves (no polling!)
+      const afterCancelWts = await listWorktrees(repoDir);
       expect(afterCancelWts).toHaveLength(1);
+      for (const wtPath of provisionedWtPaths) {
+        expect(existsSync(wtPath)).toBe(false);
+        expect(existsSync(dirname(wtPath))).toBe(false);
+      }
     } finally {
       await adapter.dispose();
     }

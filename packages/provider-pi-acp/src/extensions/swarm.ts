@@ -243,6 +243,7 @@ interface SwarmWorkerRuntime {
   parkedInWaitTool: boolean;
   killed: boolean;
   disposed: boolean;
+  disposePromise: Promise<void> | null;
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -743,6 +744,9 @@ export class PiSwarmCoordinator {
   private readonly pendingNotifies: Promise<void>[] = [];
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private active = false;
+  private deactivating = false;
+  private deactivationPromise: Promise<void> | null = null;
+  private readonly pendingProvisions = new Set<Promise<void>>();
   private disposed = false;
 
   constructor(options: PiSwarmCoordinatorOptions) {
@@ -1139,36 +1143,75 @@ export class PiSwarmCoordinator {
 
       let worktree: ProvisionedSwarmWorktree | null = null;
       let workerCwd = resolve(parent.cwd);
+      let releaseProvisionGuard: (() => void) | null = null;
       if (effectiveWorkspace === "worktree_cow") {
-        worktree = await provisionSwarmWorktree(workerCwd, this.state!.room.id, handle);
-        if (worktree) {
-          workerCwd = worktree.worktreePath;
+        let resolveGuard!: () => void;
+        const guardPromise = new Promise<void>((r) => {
+          resolveGuard = r;
+        });
+        this.pendingProvisions.add(guardPromise);
+        releaseProvisionGuard = () => {
+          this.pendingProvisions.delete(guardPromise);
+          resolveGuard();
+        };
+        try {
+          worktree = await provisionSwarmWorktree(workerCwd, this.state!.room.id, handle);
+          if (worktree && (!this.active || this.disposed || this.deactivating)) {
+            await cleanupSwarmWorktree(worktree);
+            worktree = null;
+            throw new Error("Swarm cancelled while provisioning worker worktree");
+          }
+          if (worktree) {
+            workerCwd = worktree.worktreePath;
+          }
+        } catch (err) {
+          releaseProvisionGuard();
+          releaseProvisionGuard = null;
+          throw err;
         }
       }
 
-      const subagentId = `swarm_${this.state!.room.id.slice(-8)}_${handle}_${randomUUID().slice(0, 6)}`;
+      if (!this.active || this.disposed || this.deactivating || !this.state) {
+        if (worktree) {
+          await cleanupSwarmWorktree(worktree);
+          worktree = null;
+        }
+        releaseProvisionGuard?.();
+        throw new Error("Swarm is no longer active");
+      }
+
+      const subagentId = `swarm_${this.state.room.id.slice(-8)}_${handle}_${randomUUID().slice(0, 6)}`;
       const brief = typeof rawParams.brief === "string" ? rawParams.brief.trim() : "";
       const now = Date.now();
 
-      const added = CollabRoomEngine.addMember(
-        this.state!,
-        {
-          memberId: `member_${handle}_${randomUUID().slice(0, 6)}`,
-          handle,
-          displayName,
-          role,
-          runtimeKind: "pi_inproc",
-          privateSessionId: subagentId,
-          ...(model?.provider ? { provider: model.provider } : {}),
-          ...(modelLabel ? { model: modelLabel } : {}),
-          ...(effort ? { effort: effort as EffortLevel } : {}),
-          workspaceMode: effectiveWorkspace,
-          ...(worktree ? { worktreeBranch: worktree.branch } : {}),
-          channels,
-          state: brief ? "working" : "waiting",
-        },
-        { nowMs: now },
-      );
+      let added;
+      try {
+        added = CollabRoomEngine.addMember(
+          this.state,
+          {
+            memberId: `member_${handle}_${randomUUID().slice(0, 6)}`,
+            handle,
+            displayName,
+            role,
+            runtimeKind: "pi_inproc",
+            privateSessionId: subagentId,
+            ...(model?.provider ? { provider: model.provider } : {}),
+            ...(modelLabel ? { model: modelLabel } : {}),
+            ...(effort ? { effort: effort as EffortLevel } : {}),
+            workspaceMode: effectiveWorkspace,
+            ...(worktree ? { worktreeBranch: worktree.branch } : {}),
+            channels,
+            state: brief ? "working" : "waiting",
+          },
+          { nowMs: now },
+        );
+      } catch (err) {
+        if (worktree) {
+          await cleanupSwarmWorktree(worktree);
+        }
+        releaseProvisionGuard?.();
+        throw err;
+      }
       this.state = added.state;
       this.persistMembersAndPlan();
       this.emitCollabEvents(added.events);
@@ -1198,8 +1241,10 @@ export class PiSwarmCoordinator {
         parkedInWaitTool: false,
         killed: false,
         disposed: false,
+        disposePromise: null,
       };
       this.workers.set(handle, worker);
+      releaseProvisionGuard?.();
 
       try {
         worker.session = await this.createWorkerSession({
@@ -1207,18 +1252,26 @@ export class PiSwarmCoordinator {
           model,
           effort,
         });
+        if (!this.active || this.disposed || this.deactivating) {
+          await this.disposeWorkerRuntime(worker, true);
+          this.workers.delete(handle);
+          throw new Error("Swarm cancelled while initializing worker session");
+        }
       } catch (err) {
         // Clean up worktree & mark member error if session creation failed
         await this.disposeWorkerRuntime(worker, true);
-        const errUpdate = CollabRoomEngine.updateMemberState(
-          this.state!,
-          worker.memberId,
-          { state: "error" },
-          { nowMs: Date.now() },
-        );
-        this.state = errUpdate.state;
-        this.persistMembersAndPlan();
-        this.emitCollabEvents(errUpdate.events);
+        this.workers.delete(handle);
+        if (this.state) {
+          const errUpdate = CollabRoomEngine.updateMemberState(
+            this.state,
+            worker.memberId,
+            { state: "error" },
+            { nowMs: Date.now() },
+          );
+          this.state = errUpdate.state;
+          this.persistMembersAndPlan();
+          this.emitCollabEvents(errUpdate.events);
+        }
         throw err;
       }
 
@@ -1745,44 +1798,85 @@ export class PiSwarmCoordinator {
 
   /**
    * Cleanly finishes an active Swarm turn: stops watchdog timer, shuts down all in-process workers,
-   * cleans up every CoW worktree, flushes pending ACP notifications, and marks the room done if open.
+   * cleans up every CoW worktree (including any concurrent provisions), flushes pending ACP notifications,
+   * and marks the room done if open.
+   *
+   * Strictly single-flight: concurrent callers (e.g. `session/cancel` + `session/prompt` finally)
+   * await the exact same teardown promise so `session/prompt` NEVER resolves with an orphan worktree.
    */
   public async deactivateAfterTurn(opts?: { cancelled?: boolean }): Promise<void> {
-    this.stopWatchdog();
-    this.closeAllWaiters(opts?.cancelled ? "aborted" : "closed");
+    this.deactivating = true;
+    this.active = false;
 
-    const allWorkers = [...this.workers.values()];
-    await Promise.allSettled(
-      allWorkers.map((w) => this.disposeWorkerRuntime(w, opts?.cancelled === true)),
-    );
-    this.workers.clear();
-
-    if (this.state && this.state.room.status !== "done" && this.state.room.status !== "archived") {
-      const now = Date.now();
-      const closedStatus: "done" | "archived" = opts?.cancelled ? "archived" : "done";
-      const nextRoom = {
-        ...this.state.room,
-        status: closedStatus,
-        updatedAt: now,
-      };
-      this.state = {
-        ...this.state,
-        room: nextRoom,
-      };
-      this.persistMembersAndPlan();
-      this.emitCollabEvents([
-        {
-          type: "room_closed",
-          roomId: nextRoom.id,
-          status: closedStatus,
-          reason: opts?.cancelled ? "Swarm turn cancelled" : "Swarm turn completed",
-          timestamp: now,
-        },
-      ]);
+    if (this.deactivationPromise) {
+      return this.deactivationPromise;
     }
 
-    this.active = false;
-    await this.flushPendingNotifications();
+    const cancelled = opts?.cancelled === true;
+    const runTeardown = async (): Promise<void> => {
+      try {
+        this.stopWatchdog();
+        this.closeAllWaiters(cancelled ? "aborted" : "closed");
+
+        // Drain both registered workers AND any concurrent in-flight worktree provisions
+        for (let pass = 0; pass < 4; pass += 1) {
+          const snapshotWorkers = [...this.workers.values()];
+          const snapshotProvisions = [...this.pendingProvisions];
+          if (snapshotWorkers.length === 0 && snapshotProvisions.length === 0) {
+            break;
+          }
+          if (snapshotWorkers.length > 0) {
+            await Promise.allSettled(
+              snapshotWorkers.map((w) => this.disposeWorkerRuntime(w, cancelled)),
+            );
+            for (const w of snapshotWorkers) {
+              if (this.workers.get(w.handle) === w) {
+                this.workers.delete(w.handle);
+              }
+            }
+          }
+          if (snapshotProvisions.length > 0) {
+            await Promise.allSettled(snapshotProvisions);
+          }
+        }
+
+        if (
+          this.state &&
+          this.state.room.status !== "done" &&
+          this.state.room.status !== "archived"
+        ) {
+          const now = Date.now();
+          const closedStatus: "done" | "archived" = cancelled ? "archived" : "done";
+          const nextRoom = {
+            ...this.state.room,
+            status: closedStatus,
+            updatedAt: now,
+          };
+          this.state = {
+            ...this.state,
+            room: nextRoom,
+          };
+          this.persistMembersAndPlan();
+          this.emitCollabEvents([
+            {
+              type: "room_closed",
+              roomId: nextRoom.id,
+              status: closedStatus,
+              reason: cancelled ? "Swarm turn cancelled" : "Swarm turn completed",
+              timestamp: now,
+            },
+          ]);
+        }
+
+        await this.flushPendingNotifications();
+      } finally {
+        this.deactivationPromise = null;
+        this.deactivating = false;
+      }
+    };
+
+    this.deactivationPromise = runTeardown();
+    return this.deactivationPromise;
   }
 
   /**
@@ -2618,83 +2712,91 @@ export class PiSwarmCoordinator {
     worker: SwarmWorkerRuntime,
     cancelled: boolean,
   ): Promise<void> {
-    worker.killed = true;
-    worker.wakeRequested = false;
-    this.wakeWaitersForHandle(worker.handle, "aborted");
-
-    try {
-      worker.activeAbort?.abort(new Error(`Swarm worker "@${worker.handle}" stopped`));
-    } catch {
-      // ignore
+    if (worker.disposePromise) {
+      return worker.disposePromise;
     }
 
-    if (worker.session) {
+    worker.disposePromise = (async () => {
+      worker.killed = true;
+      worker.wakeRequested = false;
+      this.wakeWaitersForHandle(worker.handle, "aborted");
+
       try {
-        await worker.session.abort();
+        worker.activeAbort?.abort(new Error(`Swarm worker "@${worker.handle}" stopped`));
       } catch {
         // ignore
       }
-    }
 
-    if (worker.runningLoop) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          worker.runningLoop.catch(() => undefined),
-          new Promise<void>((r) => {
-            timer = setTimeout(r, 3_000);
-            timer.unref?.();
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
+      if (worker.session) {
+        try {
+          await worker.session.abort();
+        } catch {
+          // ignore
+        }
       }
-    }
 
-    // Kill child background tasks BEFORE removing worktree (Windows EBUSY safety)
-    try {
-      await worker.backgroundTasks.dispose();
-    } catch {
-      // ignore
-    }
+      if (worker.runningLoop) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            worker.runningLoop.catch(() => undefined),
+            new Promise<void>((r) => {
+              timer = setTimeout(r, 3_000);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
 
-    if (worker.session) {
-      const sess = worker.session;
-      worker.session = null;
+      // Kill child background tasks BEFORE removing worktree (Windows EBUSY safety)
       try {
-        await sess.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        await worker.backgroundTasks.dispose();
       } catch {
         // ignore
       }
-      try {
-        sess.dispose();
-      } catch {
-        // ignore
+
+      if (worker.session) {
+        const sess = worker.session;
+        worker.session = null;
+        try {
+          await sess.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        } catch {
+          // ignore
+        }
+        try {
+          sess.dispose();
+        } catch {
+          // ignore
+        }
       }
-    }
 
-    worker.disposed = true;
+      worker.disposed = true;
 
-    this.emitAcpSessionUpdate({
-      sessionUpdate: "subagent_update",
-      sessionId: worker.subagentId,
-      title: `${worker.handle} (${worker.role})`,
-      cwd: worker.cwd,
-      state: { state: cancelled ? "cancelled" : "completed" },
-      _meta: {
-        subagentId: worker.subagentId,
-        role: worker.handle,
-        agentType: "swarm",
-        ...(this.state ? { roomId: this.state.room.id } : {}),
-        ...(worker.modelLabel ? { model: worker.modelLabel } : {}),
-      },
-    });
+      this.emitAcpSessionUpdate({
+        sessionUpdate: "subagent_update",
+        sessionId: worker.subagentId,
+        title: `${worker.handle} (${worker.role})`,
+        cwd: worker.cwd,
+        state: { state: cancelled ? "cancelled" : "completed" },
+        _meta: {
+          subagentId: worker.subagentId,
+          role: worker.handle,
+          agentType: "swarm",
+          ...(this.state ? { roomId: this.state.room.id } : {}),
+          ...(worker.modelLabel ? { model: worker.modelLabel } : {}),
+        },
+      });
 
-    if (worker.worktree) {
-      const wt = worker.worktree;
-      worker.worktree = null;
-      await cleanupSwarmWorktree(wt);
-    }
+      if (worker.worktree) {
+        const wt = worker.worktree;
+        worker.worktree = null;
+        await cleanupSwarmWorktree(wt);
+      }
+    })();
+
+    return worker.disposePromise;
   }
 }
 
