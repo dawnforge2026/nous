@@ -854,16 +854,16 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     });
     expect(lastCmd()).toEqual(["upload", "input[type=file]", "/tmp/a.txt", "/tmp/b.pdf"]);
 
-    // Verified Step 0 quirk #4: `wait` subcommand `--timeout` (clamped <= 30000), never `--fn`
+    // Verified Step 0 quirk #4: `wait` subcommand `--timeout` (clamped <= 180000), never `--fn`
     await bridge.executeAction({
       leaseId: lease.leaseId,
       action: "wait",
       waitMode: "selector",
       target: "#ready",
       waitState: "visible",
-      timeoutMs: 99_999,
+      timeoutMs: 250_000,
     });
-    expect(lastCmd()).toEqual(["wait", "#ready", "--state", "visible", "--timeout", "30000"]);
+    expect(lastCmd()).toEqual(["wait", "#ready", "--state", "visible", "--timeout", "180000"]);
 
     await bridge.executeAction({
       leaseId: lease.leaseId,

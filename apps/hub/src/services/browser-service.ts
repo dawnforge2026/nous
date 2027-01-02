@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
 import { ChannelGateway, sanitizeTakeoverUrl } from "@nous/channel-sdk";
 import { GuardrailError, type NodeRecord } from "@nous/core-engine";
-import { redactSecrets } from "@nous/knowledge";
-import { detectBrowserChallenge } from "@nous/node-runtimes";
+import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
+import {
+  BROWSER_DOWNLOAD_TRANSFER_CHUNK_BYTES,
+  detectBrowserChallenge,
+  sanitizeBrowserDownloadFilename,
+} from "@nous/node-runtimes";
 import {
   BrowserActionParamsSchema,
+  BrowserDownloadReadChunkResultSchema,
   BrowserEscalateModeParamsSchema,
   BrowserEscalateModeResultSchema,
   BrowserFocusWindowParamsSchema,
@@ -14,6 +20,7 @@ import {
   BrowserSsoProbeParamsSchema,
   DesktopCuaScreenshotResultSchema,
   type ArtifactRef,
+  type BrowserDownloadResult,
   type BrowserEscalateModeParams,
   type BrowserEscalateModeResult,
   type BrowserFocusWindowParams,
@@ -34,6 +41,7 @@ import {
   type InteractiveProfileLock,
 } from "../browser-takeover-helpers.js";
 import type { BrowserServiceFacade, HubContext } from "../context.js";
+import { MCP_INLINE_IMAGE_MAX_BYTES } from "../controlled-tools.js";
 import {
   DESKTOP_CUA_MAX_SCREENSHOT_BYTES,
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
@@ -1464,6 +1472,274 @@ export class BrowserService implements BrowserServiceFacade {
       };
     }
     return safeBase;
+  }
+
+  private async materializeBrowserDownloadPayload(
+    rawDownload: Record<string, unknown>,
+    opts: { nodeId: string; sessionId?: string; baseUrl?: string },
+  ): Promise<{
+    download: BrowserDownloadResult;
+    artifact?: ArtifactRef;
+    inlineImage?: { base64: string; mimeType: string; byteSize: number };
+  }> {
+    const suggestedFilename = sanitizeBrowserDownloadFilename(
+      typeof rawDownload.suggestedFilename === "string" ? rawDownload.suggestedFilename : undefined,
+      "download.bin",
+    );
+    const mimeType =
+      typeof rawDownload.mimeType === "string" && rawDownload.mimeType.trim().length > 0
+        ? rawDownload.mimeType.trim()
+        : "application/octet-stream";
+    const reportedByteSize =
+      typeof rawDownload.byteSize === "number" && Number.isFinite(rawDownload.byteSize)
+        ? Math.max(0, Math.trunc(rawDownload.byteSize))
+        : 0;
+    const reportedSha256 =
+      typeof rawDownload.sha256 === "string" && /^[a-f0-9]{64}$/i.test(rawDownload.sha256)
+        ? rawDownload.sha256.toLowerCase()
+        : "";
+    const localPath =
+      typeof rawDownload.localPath === "string" && rawDownload.localPath.trim().length > 0
+        ? rawDownload.localPath
+        : undefined;
+    const inlineBase64 =
+      typeof rawDownload.inlineBase64 === "string" ? rawDownload.inlineBase64 : undefined;
+    const transferId =
+      typeof rawDownload.transferId === "string" && rawDownload.transferId.trim().length > 0
+        ? rawDownload.transferId.trim()
+        : undefined;
+
+    const cleanupTransferBestEffort = async (id: string) => {
+      await this.ctx.nodeBridge
+        .callNodeRpc(opts.nodeId, "browser.download_cleanup", { transferId: id }, {
+          priority: "control",
+          timeoutMs: 10_000,
+        })
+        .catch(() => undefined);
+    };
+
+    let fileBytes: Buffer | null = null;
+    if (inlineBase64 !== undefined) {
+      fileBytes = Buffer.from(inlineBase64, "base64");
+      if (fileBytes.byteLength > this.ctx.maxArtifactUploadBytes) {
+        throw new Error(
+          `DOWNLOAD_FILE_TOO_LARGE: Downloaded file (${fileBytes.byteLength} bytes) exceeds Hub maxArtifactUploadBytes (${this.ctx.maxArtifactUploadBytes} bytes)`,
+        );
+      }
+    } else if (transferId) {
+      if (reportedByteSize > this.ctx.maxArtifactUploadBytes) {
+        await cleanupTransferBestEffort(transferId);
+        throw new Error(
+          `DOWNLOAD_FILE_TOO_LARGE: Downloaded file (${reportedByteSize} bytes) exceeds Hub maxArtifactUploadBytes (${this.ctx.maxArtifactUploadBytes} bytes)`,
+        );
+      }
+      const chunks: Buffer[] = [];
+      let offset = 0;
+      let totalReceived = 0;
+      let completedEof = false;
+      try {
+        while (true) {
+          const rawChunk = await this.ctx.nodeBridge.callNodeRpc<unknown>(
+            opts.nodeId,
+            "browser.download_read_chunk",
+            {
+              transferId,
+              offset,
+              length: BROWSER_DOWNLOAD_TRANSFER_CHUNK_BYTES,
+            },
+            { priority: "normal", timeoutMs: 30_000 },
+          );
+          const chunk = BrowserDownloadReadChunkResultSchema.parse(rawChunk);
+          const buf = Buffer.from(chunk.chunkBase64, "base64");
+          totalReceived += buf.byteLength;
+          if (totalReceived > this.ctx.maxArtifactUploadBytes) {
+            throw new Error(
+              `DOWNLOAD_FILE_TOO_LARGE: Downloaded file exceeds Hub maxArtifactUploadBytes (${this.ctx.maxArtifactUploadBytes} bytes)`,
+            );
+          }
+          if (buf.byteLength > 0) {
+            chunks.push(buf);
+          }
+          offset += buf.byteLength;
+          if (chunk.eof || buf.byteLength === 0) {
+            completedEof = chunk.eof;
+            break;
+          }
+        }
+      } finally {
+        if (!completedEof) {
+          await cleanupTransferBestEffort(transferId);
+        }
+      }
+      fileBytes = chunks.length > 0 ? Buffer.concat(chunks, totalReceived) : Buffer.alloc(0);
+    }
+
+    if (fileBytes === null) {
+      // materializeArtifact === false: return metadata-only download summary without storing blob
+      const download: BrowserDownloadResult = {
+        suggestedFilename,
+        mimeType,
+        byteSize: reportedByteSize,
+        sha256: reportedSha256 || createHash("sha256").update(Buffer.alloc(0)).digest("hex"),
+        ...(localPath ? { localPath } : {}),
+      };
+      return { download };
+    }
+
+    const actualSha256 = createHash("sha256").update(fileBytes).digest("hex");
+    if (reportedSha256 && actualSha256 !== reportedSha256) {
+      throw new Error(
+        `DOWNLOAD_INTEGRITY_ERROR: SHA-256 mismatch during browser download transfer (expected ${reportedSha256}, got ${actualSha256})`,
+      );
+    }
+
+    const stored = this.ctx.artifacts.put({
+      data: fileBytes,
+      mimeType,
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      ttlMs: BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+    });
+    const token = this.ctx.artifacts.signToken(stored.id, BROWSER_SCREENSHOT_ARTIFACT_TTL_MS);
+    const effectiveBaseUrl = opts.baseUrl ?? this.ctx.getBaseUrl();
+    const downloadUrl = `${effectiveBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`;
+    const artifactRef: ArtifactRef = {
+      artifactId: stored.id,
+      mime: stored.mimeType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      filename: suggestedFilename,
+      downloadUrl,
+    };
+    const download: BrowserDownloadResult = {
+      suggestedFilename,
+      mimeType: stored.mimeType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      ...(localPath ? { localPath } : {}),
+      artifact: artifactRef,
+      downloadUrl,
+    };
+
+    const inlineImage =
+      stored.mimeType.toLowerCase().startsWith("image/") &&
+      stored.byteSize > 0 &&
+      stored.byteSize <= MCP_INLINE_IMAGE_MAX_BYTES
+        ? {
+            base64: fileBytes.toString("base64"),
+            mimeType: stored.mimeType,
+            byteSize: stored.byteSize,
+          }
+        : undefined;
+
+    return { download, artifact: artifactRef, ...(inlineImage ? { inlineImage } : {}) };
+  }
+
+  public async materializeBrowserActionResultAsync(
+    result: unknown,
+    opts: { nodeId: string; sessionId?: string; baseUrl?: string },
+  ): Promise<{
+    payload: Record<string, unknown>;
+    inlineImage?: { base64: string; mimeType: string; byteSize: number };
+  }> {
+    const raw =
+      result && typeof result === "object" && !Array.isArray(result)
+        ? (result as Record<string, unknown>)
+        : null;
+    const rawDownload =
+      raw && raw.download && typeof raw.download === "object" && !Array.isArray(raw.download)
+        ? (raw.download as Record<string, unknown>)
+        : null;
+
+    if (!rawDownload) {
+      return {
+        payload: this.materializeBrowserActionResult(result, {
+          sessionId: opts.sessionId,
+          baseUrl: opts.baseUrl,
+        }),
+      };
+    }
+
+    // Materialize download payload FIRST (stripping raw inlineBase64 / transferId before any redaction)
+    const { download, artifact, inlineImage } = await this.materializeBrowserDownloadPayload(
+      rawDownload,
+      opts,
+    );
+    const cleanedRaw: Record<string, unknown> = { ...raw };
+    delete cleanedRaw.download;
+    const base = this.materializeBrowserActionResult(cleanedRaw, {
+      sessionId: opts.sessionId,
+      baseUrl: opts.baseUrl,
+    });
+    const payload: Record<string, unknown> = {
+      ...base,
+      ok: true,
+      download,
+      ...(artifact
+        ? {
+            artifact,
+            artifactId: artifact.artifactId,
+            downloadUrl: artifact.downloadUrl,
+            mime: artifact.mime,
+          }
+        : { mime: download.mimeType }),
+      byteSize: download.byteSize,
+      suggestedFilename: download.suggestedFilename,
+    };
+    return { payload, ...(inlineImage ? { inlineImage } : {}) };
+  }
+
+  public async materializeBrowserFlowResultAsync(
+    result: unknown,
+    opts: { nodeId: string; sessionId?: string; baseUrl?: string },
+  ): Promise<Record<string, unknown>> {
+    if (!result || typeof result !== "object" || Array.isArray(result)) {
+      return redactUnknownPayload(result) as Record<string, unknown>;
+    }
+    const raw = { ...(result as Record<string, unknown>) };
+    const rawOutputs =
+      raw.outputs && typeof raw.outputs === "object" && !Array.isArray(raw.outputs)
+        ? { ...(raw.outputs as Record<string, unknown>) }
+        : null;
+
+    // Materialize download payloads BEFORE redaction so we strip inlineBase64/transferId first,
+    // then attach the signed ArtifactRef downloadUrl AFTER redactUnknownPayload so `?token=...`
+    // is never clobbered by secret redaction.
+    const materializedDownloads = new Map<string, BrowserDownloadResult>();
+    if (rawOutputs) {
+      for (const [key, val] of Object.entries(rawOutputs)) {
+        if (
+          val &&
+          typeof val === "object" &&
+          !Array.isArray(val) &&
+          ((val as Record<string, unknown>).__nousDownloadPayload === true ||
+            (typeof (val as Record<string, unknown>).suggestedFilename === "string" &&
+              (typeof (val as Record<string, unknown>).inlineBase64 === "string" ||
+                typeof (val as Record<string, unknown>).transferId === "string")))
+        ) {
+          const { download } = await this.materializeBrowserDownloadPayload(
+            val as Record<string, unknown>,
+            opts,
+          );
+          materializedDownloads.set(key, download);
+          delete rawOutputs[key];
+        }
+      }
+      raw.outputs = rawOutputs;
+    }
+
+    const redacted = redactUnknownPayload(raw) as Record<string, unknown>;
+    if (materializedDownloads.size > 0) {
+      const redactedOutputs =
+        redacted.outputs && typeof redacted.outputs === "object" && !Array.isArray(redacted.outputs)
+          ? { ...(redacted.outputs as Record<string, unknown>) }
+          : {};
+      for (const [key, download] of materializedDownloads) {
+        redactedOutputs[key] = download;
+      }
+      redacted.outputs = redactedOutputs;
+    }
+
+    return redacted;
   }
 
   public materializeDesktopCuaScreenshot(

@@ -1,6 +1,17 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -12,9 +23,15 @@ import {
   BrowserNetworkRequestSummarySchema,
   BrowserScreenshotCropSchema,
   BrowserScreenshotFormatSchema,
+  DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS,
+  MAX_BROWSER_DOWNLOAD_BYTES,
+  MAX_BROWSER_DOWNLOAD_CHUNK_BYTES,
+  MAX_BROWSER_LONG_ACTION_TIMEOUT_MS,
   type BrowserAcquireResult,
   type BrowserActionParams,
   type BrowserChallengeInfo,
+  type BrowserDownloadReadChunkParams,
+  type BrowserDownloadReadChunkResult,
   type BrowserEscalateModeParams,
   type BrowserEscalateModeResult,
   type BrowserExtractField,
@@ -83,6 +100,17 @@ import {
   type BrowserScriptOpName,
 } from "./browser-script-runner.js";
 import { detectBrowserChallenge } from "./browser-challenge.js";
+import {
+  BROWSER_DOWNLOAD_INLINE_MAX_BYTES,
+  BROWSER_DOWNLOAD_TRANSFER_TTL_MS,
+  computeFileSha256AndSize,
+  copyDownloadToValidatedPath,
+  detectBrowserDownloadMimeType,
+  readFileHeaderBytes,
+  removePathBestEffort,
+  sanitizeBrowserDownloadFilename,
+  type BrowserNodeDownloadPayload,
+} from "./browser-download.js";
 import { resolveAgentBrowserBinary } from "./doctor.js";
 import {
   focusNativeBrowserWindow,
@@ -199,6 +227,10 @@ export interface BrowserBridgeOptions {
   createCdpSocket?: (url: string) => WebSocket;
   /** Optional idle timeout for pooled CDP hot-channel WebSocket connections. */
   cdpIdleTimeoutMs?: number;
+  /** Optional Node-side upload file path security guard (enforced on `browser.action` and `browser.flow_run`). */
+  validateUploadFiles?: (files: string[]) => string[];
+  /** Optional Node-side download savePath security guard (enforced on `browser.action` and `browser.flow_run`). */
+  validateDownloadSavePath?: (savePath: string) => string;
   /** Optional observability hook invoked whenever a CLI subprocess / executor call is launched. */
   onCliSpawn?: (args: string[]) => void;
   /** Optional graphical desktop availability probe override (for deterministic testing). */
@@ -226,6 +258,7 @@ export interface BrowserActionResult {
   error?: string;
   screenshot?: BrowserScreenshotPayload;
   keyframes?: BrowserScreenshotPayload[];
+  download?: BrowserNodeDownloadPayload;
   networkRequests?: BrowserNetworkRequestSummary[];
   extracted?: Array<Record<string, string | null>>;
   logs?: string[];
@@ -296,6 +329,22 @@ interface InternalLease extends BrowserTabLease {
   autoEscalateHeaded?: boolean;
   autoEscalated?: boolean;
   challenge?: BrowserChallengeInfo;
+  /** Per-lease isolated temporary download directory (never user ~/Downloads; cleaned on release/evict/dispose). */
+  downloadDir?: string;
+  /** Tracks whether `Browser.setDownloadBehavior` was modified on an attached user Chrome. */
+  modifiedAttachDownloadBehavior?: boolean;
+}
+
+interface ActiveDownloadTransfer {
+  transferId: string;
+  leaseId: string;
+  filePath: string;
+  byteSize: number;
+  sha256: string;
+  mimeType: string;
+  suggestedFilename: string;
+  createdAt: number;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 interface ProfileRuntimeMode {
@@ -892,6 +941,8 @@ export class BrowserBridge {
   private readonly focusNativeWindowFn: (
     opts?: FocusNativeBrowserWindowOptions,
   ) => Promise<FocusNativeBrowserWindowResult>;
+  private validateUploadFilesFn?: (files: string[]) => string[];
+  private validateDownloadSavePathFn?: (savePath: string) => string;
 
   private readonly leases = new Map<string, InternalLease>();
   private readonly deadLeases = new Set<string>();
@@ -908,6 +959,8 @@ export class BrowserBridge {
   private readonly pausedLeases = new Map<string, { takeoverId?: string; pausedAt: number }>();
   private readonly activeLeasePauseListeners = new Map<string, Set<(takeoverId?: string) => void>>();
   private readonly leaseTrajectories = new Map<string, LeaseTrajectoryBuffer>();
+  private readonly downloadTransfers = new Map<string, ActiveDownloadTransfer>();
+  private readonly configuredDownloadPathByConn = new WeakMap<CdpBrowserConnection, string>();
   private readonly lastSsoHealth = new Map<string, BrowserSsoHealth>();
   private readonly activeSessionAborts = new Map<string, Set<AbortController>>();
   /** Tracks the currently focused tab label per daemon session to avoid redundant `tab <label>` calls that wipe `@eN` refs. */
@@ -935,6 +988,8 @@ export class BrowserBridge {
     this.onCliSpawn = opts.onCliSpawn;
     this.hasGraphicalDesktopFn = opts.hasGraphicalDesktop ?? (() => hasGraphicalDesktopSession());
     this.focusNativeWindowFn = opts.focusNativeWindow ?? focusNativeBrowserWindow;
+    this.validateUploadFilesFn = opts.validateUploadFiles;
+    this.validateDownloadSavePathFn = opts.validateDownloadSavePath;
 
     if (opts.executor) {
       this.executor = opts.executor;
@@ -953,6 +1008,115 @@ export class BrowserBridge {
 
   public hasGraphicalDesktop(): boolean {
     return this.hasGraphicalDesktopFn();
+  }
+
+  /**
+   * Registers Node-side upload/download path guards (used by NodeAgent so both `browser.action`
+   * and `browser.flow_run` enforce non-bypassable path confinement & sensitive-file checks).
+   */
+  public setSecurityGuards(guards: {
+    validateUploadFiles?: (files: string[]) => string[];
+    validateDownloadSavePath?: (savePath: string) => string;
+  }): void {
+    if (guards.validateUploadFiles) {
+      this.validateUploadFilesFn = guards.validateUploadFiles;
+    }
+    if (guards.validateDownloadSavePath) {
+      this.validateDownloadSavePathFn = guards.validateDownloadSavePath;
+    }
+  }
+
+  /**
+   * Reads a bounded base64 chunk from an active large-file browser download transfer handle
+   * (scoped strictly to the isolated lease temp file). Automatically cleans up the temp file
+   * once the final chunk (`eof: true`) is read.
+   */
+  public readDownloadTransferChunk(
+    params: BrowserDownloadReadChunkParams,
+  ): BrowserDownloadReadChunkResult {
+    const entry = this.downloadTransfers.get(params.transferId);
+    if (!entry) {
+      throw new Error(
+        `DOWNLOAD_TRANSFER_NOT_FOUND: Unknown or expired browser download transfer "${params.transferId}"`,
+      );
+    }
+    if (params.offset < 0 || params.offset > entry.byteSize) {
+      throw new Error(
+        `DOWNLOAD_TRANSFER_INVALID_OFFSET: Offset ${params.offset} out of range for size ${entry.byteSize}`,
+      );
+    }
+    const clampedLen = Math.max(
+      1,
+      Math.min(MAX_BROWSER_DOWNLOAD_CHUNK_BYTES, Math.trunc(params.length)),
+    );
+    const remaining = Math.max(0, entry.byteSize - params.offset);
+    const readLen = Math.min(clampedLen, remaining);
+
+    let chunkBuf: Buffer = Buffer.alloc(0);
+    if (readLen > 0) {
+      const fd = openSync(entry.filePath, "r");
+      try {
+        const buf = Buffer.alloc(readLen);
+        let filled = 0;
+        while (filled < readLen) {
+          const n = readSync(fd, buf, filled, readLen - filled, params.offset + filled);
+          if (n <= 0) break;
+          filled += n;
+        }
+        chunkBuf = filled === readLen ? buf : buf.subarray(0, filled);
+      } finally {
+        closeSync(fd);
+      }
+    }
+
+    const eof = params.offset + chunkBuf.byteLength >= entry.byteSize;
+    if (eof) {
+      this.cleanupDownloadTransfer(entry.transferId);
+    }
+
+    return {
+      transferId: entry.transferId,
+      offset: params.offset,
+      length: chunkBuf.byteLength,
+      totalBytes: entry.byteSize,
+      eof,
+      chunkBase64: chunkBuf.toString("base64"),
+    };
+  }
+
+  /**
+   * Explicitly deletes a staged large-file browser download transfer handle and its temp file.
+   */
+  public cleanupDownloadTransfer(transferId: string): { cleaned: boolean } {
+    const entry = this.downloadTransfers.get(transferId);
+    if (!entry) return { cleaned: false };
+    clearTimeout(entry.timer);
+    this.downloadTransfers.delete(transferId);
+    removePathBestEffort(entry.filePath);
+    return { cleaned: true };
+  }
+
+  private ensureLeaseDownloadDir(lease: InternalLease): string {
+    if (lease.downloadDir && existsSync(lease.downloadDir)) {
+      return lease.downloadDir;
+    }
+    const dir = mkdtempSync(join(tmpdir(), "nous-browser-dl-"));
+    lease.downloadDir = dir;
+    return dir;
+  }
+
+  private cleanupLeaseDownloads(lease: InternalLease): void {
+    for (const [transferId, entry] of [...this.downloadTransfers.entries()]) {
+      if (entry.leaseId === lease.leaseId) {
+        clearTimeout(entry.timer);
+        this.downloadTransfers.delete(transferId);
+        removePathBestEffort(entry.filePath);
+      }
+    }
+    if (lease.downloadDir) {
+      removePathBestEffort(lease.downloadDir);
+      lease.downloadDir = undefined;
+    }
   }
 
   /**
@@ -1345,10 +1509,21 @@ export class BrowserBridge {
               };
             },
             getCurrentUrl: () => lease.url,
-            isHardSecurityOrLifecycleError: (err) =>
-              err instanceof BrowserGuardError ||
-              err instanceof CdpNonLoopbackError ||
-              err instanceof BrowserFlowInputError,
+            isHardSecurityOrLifecycleError: (err) => {
+              if (
+                err instanceof BrowserGuardError ||
+                err instanceof CdpNonLoopbackError ||
+                err instanceof BrowserFlowInputError
+              ) {
+                return true;
+              }
+              if (err instanceof Error) {
+                return /\b(?:UPLOAD_|DOWNLOAD_SENSITIVE_PATH|DOWNLOAD_INVALID_SAVE_PATH|DOWNLOAD_FILE_TOO_LARGE|PATH_OUTSIDE_ALLOWED_ROOTS|SENSITIVE_FILE_BLOCKED)/.test(
+                  err.message,
+                );
+              }
+              return false;
+            },
             redactText: redactBrowserText,
             redactUrl: redactBrowserUrl,
             executeStep: (step, resolved, stepCtx) =>
@@ -1545,12 +1720,18 @@ export class BrowserBridge {
     lease: InternalLease,
     lockKey: string,
     step: BrowserFlowStep,
-    resolved: { url?: string; value?: string },
+    resolved: { url?: string; value?: string; files?: string[]; savePath?: string },
     ctx: FlowStepExecutionContext,
   ): Promise<{ output?: unknown; skipped?: boolean; matchedLocator?: string }> {
+    const maxStepCapMs =
+      step.op === "download" || step.op === "wait"
+        ? MAX_BROWSER_LONG_ACTION_TIMEOUT_MS
+        : DEFAULT_CLI_TIMEOUT_MS;
+    const defaultStepMs =
+      step.op === "download" ? DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS : ctx.remainingMs;
     const opTimeoutMs = Math.min(
-      DEFAULT_CLI_TIMEOUT_MS,
-      Math.max(500, step.timeoutMs ?? ctx.remainingMs),
+      maxStepCapMs,
+      Math.max(500, Math.min(ctx.remainingMs, step.timeoutMs ?? defaultStepMs)),
     );
     const cdpOpts = { signal: ctx.signal, timeoutMs: opTimeoutMs };
     const runOpts: BrowserCliRunOptions = { signal: ctx.signal, timeoutMs: opTimeoutMs };
@@ -1869,6 +2050,46 @@ export class BrowserBridge {
                   );
               return finishHot({ output: "OK", matchedLocator: scrolled.matchedLocator });
             }
+            case "download": {
+              const dl = await this.executeDownloadOnLeaseLocked(
+                lease,
+                {
+                  locators: step.locators,
+                  savePath: resolved.savePath,
+                  materializeArtifact: step.materializeArtifact,
+                  maxBytes: step.maxBytes,
+                  timeoutMs: opTimeoutMs,
+                  flowAllowedDomains: ctx.flowAllowedDomains,
+                  recordTrajectory: false,
+                },
+                { signal: ctx.signal, startedAt: Date.now() },
+              );
+              ctx.onHotOp();
+              return {
+                output: {
+                  ...dl.download,
+                  __nousDownloadPayload: true,
+                },
+                ...(dl.matchedLocator ? { matchedLocator: dl.matchedLocator } : {}),
+              };
+            }
+            case "upload": {
+              const rawFiles = resolved.files ?? step.files;
+              const guardedFiles = this.validateUploadFilesFn
+                ? this.validateUploadFilesFn(rawFiles ?? [])
+                : rawFiles;
+              if (!guardedFiles || guardedFiles.length === 0) {
+                throw new Error(
+                  "UPLOAD_INVALID_FILES: browser flow upload step requires non-empty files array",
+                );
+              }
+              if (guardedFiles.length > 10) {
+                throw new Error("UPLOAD_TOO_MANY_FILES: browser upload accepts at most 10 files");
+              }
+              assertNonFlagArg("upload file", guardedFiles[0]!);
+              // Use CLI fallback for upload so agent-browser handles file chooser/input cleanly
+              throw new CdpFallbackError("Flow op upload uses CLI upload handler");
+            }
             case "dialog": {
               const action = step.dialogAction ?? "status";
               const res = await this.cdpPool.dialog(
@@ -2040,6 +2261,50 @@ export class BrowserBridge {
           });
           await verifyCliPostContainment(preTabs);
           return { output: r.value, matchedLocator: r.matchedLocator };
+        }
+        case "upload": {
+          const rawFiles = resolved.files ?? step.files;
+          const guardedFiles = this.validateUploadFilesFn
+            ? this.validateUploadFilesFn(rawFiles ?? [])
+            : rawFiles;
+          if (!guardedFiles || guardedFiles.length === 0) {
+            throw new Error(
+              "UPLOAD_INVALID_FILES: browser flow upload step requires non-empty files array",
+            );
+          }
+          if (guardedFiles.length > 10) {
+            throw new Error("UPLOAD_TOO_MANY_FILES: browser upload accepts at most 10 files");
+          }
+          const validatedFiles = guardedFiles.map((f) => assertNonFlagArg("upload file", f));
+          const r = await tryCliLocators(step.locators ?? [], async (cliSel) => {
+            await this.runForLease(lease, ["upload", cliSel, ...validatedFiles], runOpts);
+            return "OK";
+          });
+          await verifyCliPostContainment(preTabs);
+          return { output: r.value, matchedLocator: r.matchedLocator };
+        }
+        case "download": {
+          const dl = await this.executeDownloadOnLeaseLocked(
+            lease,
+            {
+              locators: step.locators,
+              savePath: resolved.savePath,
+              materializeArtifact: step.materializeArtifact,
+              maxBytes: step.maxBytes,
+              timeoutMs: opTimeoutMs,
+              flowAllowedDomains: ctx.flowAllowedDomains,
+              recordTrajectory: false,
+            },
+            { signal: ctx.signal, startedAt: Date.now() },
+          );
+          await verifyCliPostContainment(preTabs);
+          return {
+            output: {
+              ...dl.download,
+              __nousDownloadPayload: true,
+            },
+            ...(dl.matchedLocator ? { matchedLocator: dl.matchedLocator } : {}),
+          };
         }
         case "wait": {
           const mode = step.waitMode ?? (step.loadState ? "load" : step.locators ? "selector" : "text");
@@ -2379,6 +2644,7 @@ export class BrowserBridge {
     this.leases.delete(lease.leaseId);
     this.pausedLeases.delete(lease.leaseId);
     this.leaseTrajectories.delete(lease.leaseId);
+    this.cleanupLeaseDownloads(lease);
     this.activeTabBySession.delete(lease.sessionName);
     if (lease.targetId) {
       this.cdpPool.invalidateTarget(lease.sessionName, lease.targetId);
@@ -3336,6 +3602,23 @@ export class BrowserBridge {
             }
           }
 
+          // Controlled file download action (CDP Browser.setDownloadBehavior + isolated lease temp dir)
+          if (params.action === "download") {
+            const dl = await this.executeDownloadOnLeaseLocked(
+              lease,
+              {
+                target: params.target ?? params.selector,
+                savePath: params.savePath,
+                materializeArtifact: params.materializeArtifact,
+                maxBytes: params.maxBytes,
+                timeoutMs: params.timeoutMs,
+                recordTrajectory: true,
+              },
+              { signal: controller.signal, startedAt: actionStartedAt },
+            );
+            return dl.actionResult;
+          }
+
           // Focus this lease's dedicated tab ONLY when switching away from another tab
           // (or when focus state is unknown). Redundant `tab <label>` calls on an already-focused
           // tab wipe agent-browser's `@eN` document ref map!
@@ -3586,20 +3869,26 @@ export class BrowserBridge {
             case "upload": {
               const target = params.target ?? params.selector;
               if (!target) throw new Error("browser.action upload requires `target` file input selector");
-              if (!params.files || params.files.length === 0) {
+              const guardedFiles = this.validateUploadFilesFn
+                ? this.validateUploadFilesFn(params.files ?? [])
+                : params.files;
+              if (!guardedFiles || guardedFiles.length === 0) {
                 throw new Error("browser.action upload requires non-empty `files` array");
               }
-              if (params.files.length > 10) {
+              if (guardedFiles.length > 10) {
                 throw new Error("browser.action upload accepts at most 10 files");
               }
               const safeTarget = assertNonFlagArg("upload target", target);
-              const validatedFiles = params.files.map((f) => assertNonFlagArg("upload file", f));
+              const validatedFiles = guardedFiles.map((f) => assertNonFlagArg("upload file", f));
               // Verified live on agent-browser@0.45.1: `upload` does NOT accept `--`
               args = ["upload", safeTarget, ...validatedFiles];
               break;
             }
             case "wait": {
-              const timeoutMs = Math.max(1, Math.min(30_000, Math.trunc(params.timeoutMs ?? 10_000)));
+              const timeoutMs = Math.max(
+                1,
+                Math.min(MAX_BROWSER_LONG_ACTION_TIMEOUT_MS, Math.trunc(params.timeoutMs ?? 10_000)),
+              );
               runOpts.timeoutMs = Math.max(DEFAULT_CLI_TIMEOUT_MS, timeoutMs + 10_000);
               const mode =
                 params.waitMode ??
@@ -3966,6 +4255,15 @@ export class BrowserBridge {
       this.leases.delete(leaseId);
       this.pausedLeases.delete(leaseId);
       this.leaseTrajectories.delete(leaseId);
+      if (lease.launchMode === "attach" && lease.modifiedAttachDownloadBehavior) {
+        const conn = this.cdpPool.getConnection(lease.sessionName);
+        if (conn?.isOpen) {
+          await this.cdpPool
+            .setDownloadBehavior(conn, { behavior: "default", timeoutMs: 2_000 })
+            .catch(() => undefined);
+        }
+      }
+      this.cleanupLeaseDownloads(lease);
       this.activeTabBySession.delete(lease.sessionName);
       if (lease.targetId) {
         this.cdpPool.invalidateTarget(lease.sessionName, lease.targetId);
@@ -4878,6 +5176,12 @@ export class BrowserBridge {
     }
     const profileModeSnapshot = new Map(this.profileModes);
     const ephemeralLeases = [...this.leases.values()].filter((l) => l.ephemeral);
+    for (const lease of this.leases.values()) {
+      this.cleanupLeaseDownloads(lease);
+    }
+    for (const transferId of [...this.downloadTransfers.keys()]) {
+      this.cleanupDownloadTransfer(transferId);
+    }
     this.leases.clear();
     this.deadLeases.clear();
     this.pausedLeases.clear();
@@ -5560,7 +5864,305 @@ export class BrowserBridge {
       signal: opts.signal,
       timeoutMs: opts.timeoutMs,
     });
+    // Proactively isolate downloads for managed (non-attach) leases so regular clicks
+    // triggering downloads never write into user ~/Downloads and can be captured by omit-target download.
+    if (lease.launchMode !== "attach") {
+      const downloadDir = this.ensureLeaseDownloadDir(lease);
+      if (this.configuredDownloadPathByConn.get(conn) !== downloadDir) {
+        this.configuredDownloadPathByConn.set(conn, downloadDir);
+        await this.cdpPool
+          .setDownloadBehavior(conn, {
+            behavior: "allowAndName",
+            downloadPath: downloadDir,
+            eventsEnabled: true,
+            sessionId,
+            signal: opts.signal,
+            timeoutMs: 3_000,
+          })
+          .catch(() => {
+            if (this.configuredDownloadPathByConn.get(conn) === downloadDir) {
+              this.configuredDownloadPathByConn.delete(conn);
+            }
+          });
+      }
+    }
     return { conn, sessionId, targetId: lease.targetId };
+  }
+
+  private async executeDownloadOnLeaseLocked(
+    lease: InternalLease,
+    params: {
+      target?: string;
+      locators?: readonly string[];
+      savePath?: string;
+      materializeArtifact?: boolean;
+      maxBytes?: number;
+      timeoutMs?: number;
+      flowAllowedDomains?: readonly string[];
+      recordTrajectory?: boolean;
+    },
+    opts: { signal: AbortSignal; startedAt: number },
+  ): Promise<{
+    download: BrowserNodeDownloadPayload;
+    matchedLocator?: string;
+    actionResult: BrowserActionResult;
+  }> {
+    const validatedSavePath =
+      params.savePath !== undefined
+        ? this.validateDownloadSavePathFn
+          ? this.validateDownloadSavePathFn(params.savePath)
+          : params.savePath
+        : undefined;
+
+    const effectiveMaxBytes = Math.max(
+      1,
+      Math.min(MAX_BROWSER_DOWNLOAD_BYTES, Math.trunc(params.maxBytes ?? MAX_BROWSER_DOWNLOAD_BYTES)),
+    );
+    const timeoutMs = Math.max(
+      1,
+      Math.min(
+        MAX_BROWSER_LONG_ACTION_TIMEOUT_MS,
+        Math.trunc(params.timeoutMs ?? DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS),
+      ),
+    );
+    const materializeArtifact = params.materializeArtifact !== false;
+
+    // Ensure targetId is populated if lease was acquired before CDP target tracking
+    if (!lease.targetId) {
+      const rawTabs = await this.tryListRawTabsForLease(lease, {
+        signal: opts.signal,
+        timeoutMs: 5_000,
+      });
+      const matched = rawTabs?.find((t) => t.label === lease.label) ?? rawTabs?.find((t) => t.active);
+      if (matched?.targetId) {
+        lease.targetId = matched.targetId;
+      }
+    }
+
+    const handle = await this.resolveHotTabHandle(lease, {
+      signal: opts.signal,
+      timeoutMs: Math.min(10_000, timeoutMs),
+    });
+    const downloadDir = this.ensureLeaseDownloadDir(lease);
+    if (lease.launchMode === "attach") {
+      lease.modifiedAttachDownloadBehavior = true;
+    }
+    this.configuredDownloadPathByConn.set(handle.conn, downloadDir);
+
+    const locatorsToClick: string[] = [];
+    if (params.locators && params.locators.length > 0) {
+      locatorsToClick.push(...params.locators);
+    } else if (params.target && params.target.trim().length > 0) {
+      locatorsToClick.push(params.target.trim());
+    }
+
+    let matchedLocator: string | undefined;
+    let recordedStableLocators: string[] = [];
+    let usedCliFallbackClick = false;
+
+    const trigger =
+      locatorsToClick.length > 0
+        ? async () => {
+            const clickTimeoutMs = Math.min(15_000, timeoutMs);
+            const firstTarget = locatorsToClick[0]!;
+            // 1. Cached @eN ref fast-path
+            if (locatorsToClick.length === 1 && isAgentBrowserRefTarget(firstTarget)) {
+              if (handle.conn.getRefBackendNodeId(handle.sessionId, firstTarget) !== undefined) {
+                try {
+                  const res = await this.cdpPool.pointerActionByRef(
+                    handle.conn,
+                    handle.sessionId,
+                    firstTarget,
+                    "click",
+                    {
+                      signal: opts.signal,
+                      timeoutMs: clickTimeoutMs,
+                      inputMode: lease.inputMode,
+                    },
+                  );
+                  recordedStableLocators = res.stableLocators ?? [];
+                  return;
+                } catch (err) {
+                  if (!(err instanceof CdpFallbackError)) throw err;
+                }
+              }
+            }
+
+            // 2. Direct CDP multi-candidate locator click (respecting lease.inputMode)
+            const hotLocators = locatorsToClick.filter((loc) => isHotEligibleLocator(loc));
+            if (hotLocators.length > 0) {
+              try {
+                const res = await this.cdpPool.pointerActionLocators(
+                  handle.conn,
+                  handle.sessionId,
+                  hotLocators,
+                  "click",
+                  {
+                    signal: opts.signal,
+                    timeoutMs: clickTimeoutMs,
+                    inputMode: lease.inputMode,
+                  },
+                );
+                matchedLocator = res.matchedLocator;
+                recordedStableLocators = res.stableLocators ?? [];
+                return;
+              } catch (err) {
+                if (!(err instanceof CdpFallbackError)) throw err;
+              }
+            }
+
+            // 3. CLI click fallback (CDP Browser.setDownloadBehavior is already armed)
+            usedCliFallbackClick = true;
+            await this.ensureLeaseTabFocusedOrEvict(lease, {
+              signal: opts.signal,
+              timeoutMs: clickTimeoutMs,
+            });
+            let lastErr: unknown;
+            for (const loc of locatorsToClick) {
+              const cliSel = assertNonFlagArg("download target", this.normalizeLocatorForCli(loc));
+              try {
+                await this.runForLease(lease, ["click", "--", cliSel], {
+                  signal: opts.signal,
+                  timeoutMs: clickTimeoutMs,
+                });
+                matchedLocator = loc;
+                return;
+              } catch (err) {
+                if (err instanceof BrowserGuardError) throw err;
+                lastErr = err;
+              }
+            }
+            throw lastErr instanceof Error
+              ? lastErr
+              : new Error(`Failed to click download target: ${locatorsToClick.join(" | ")}`);
+          }
+        : undefined;
+
+    const effectiveAllowedDomains = [
+      ...new Set([...lease.allowedDomains, ...(params.flowAllowedDomains ?? [])]),
+    ];
+    const checkDownloadUrl =
+      effectiveAllowedDomains.length > 0
+        ? (rawUrl: string) => {
+            const trimmed = rawUrl.trim();
+            if (!trimmed || /^blob:/i.test(trimmed) || /^data:/i.test(trimmed)) {
+              return;
+            }
+            const safeUrl = assertSafeBrowserUrl("download URL", trimmed);
+            assertAllowedDomain(safeUrl, effectiveAllowedDomains);
+          }
+        : undefined;
+
+    const captured = await this.cdpPool.captureDownload(handle.conn, {
+      downloadPath: downloadDir,
+      sessionId: handle.sessionId,
+      maxBytes: effectiveMaxBytes,
+      timeoutMs,
+      signal: opts.signal,
+      trigger,
+      checkDownloadUrl,
+    });
+
+    let keepTempForTransfer = false;
+    try {
+      const sanitizedFilename = sanitizeBrowserDownloadFilename(
+        captured.suggestedFilename,
+        "download.bin",
+      );
+      const headerBytes = readFileHeaderBytes(captured.filePath, 512);
+      const mimeType = detectBrowserDownloadMimeType(headerBytes, sanitizedFilename);
+      const { sha256, byteSize } = await computeFileSha256AndSize(captured.filePath);
+
+      if (byteSize > effectiveMaxBytes) {
+        throw new Error(
+          `DOWNLOAD_FILE_TOO_LARGE: Downloaded file (${byteSize} bytes) exceeds maxBytes limit (${effectiveMaxBytes} bytes)`,
+        );
+      }
+
+      let localPath: string | undefined;
+      if (validatedSavePath) {
+        copyDownloadToValidatedPath(captured.filePath, validatedSavePath);
+        localPath = validatedSavePath;
+      }
+
+      const payload: BrowserNodeDownloadPayload = {
+        suggestedFilename: sanitizedFilename,
+        mimeType,
+        byteSize,
+        sha256,
+        ...(localPath ? { localPath } : {}),
+      };
+
+      if (materializeArtifact) {
+        if (byteSize <= BROWSER_DOWNLOAD_INLINE_MAX_BYTES) {
+          payload.inlineBase64 = readFileSync(captured.filePath).toString("base64");
+        } else {
+          const transferId = `bdl_${randomUUID().replaceAll("-", "")}`;
+          const timer = setTimeout(() => {
+            this.cleanupDownloadTransfer(transferId);
+          }, BROWSER_DOWNLOAD_TRANSFER_TTL_MS);
+          timer.unref?.();
+          this.downloadTransfers.set(transferId, {
+            transferId,
+            leaseId: lease.leaseId,
+            filePath: captured.filePath,
+            byteSize,
+            sha256,
+            mimeType,
+            suggestedFilename: sanitizedFilename,
+            createdAt: Date.now(),
+            timer,
+          });
+          payload.transferId = transferId;
+          keepTempForTransfer = true;
+        }
+      }
+
+      if (params.recordTrajectory) {
+        this.recordLeaseTrajectory(lease.leaseId, {
+          op: "download",
+          ...(recordedStableLocators.length > 0 || locatorsToClick.length > 0
+            ? { locators: [...recordedStableLocators, ...locatorsToClick] }
+            : {}),
+          ...(params.target ? { rawTarget: params.target } : {}),
+          ...(params.savePath ? { savePath: params.savePath } : {}),
+          ...(params.materializeArtifact !== undefined
+            ? { materializeArtifact: params.materializeArtifact }
+            : {}),
+          ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+          ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+        });
+      }
+
+      const stateSummary: BrowserStateSummary = {
+        ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+        refsInvalidated: false,
+        paused: this.pausedLeases.has(lease.leaseId),
+        opsExecuted: 1,
+        hotChannelOps: usedCliFallbackClick ? 0 : 1,
+        cliFallbackOps: usedCliFallbackClick ? 1 : 0,
+        durationMs: Math.max(0, Date.now() - opts.startedAt),
+        launchMode: lease.launchMode,
+        inputMode: lease.inputMode,
+      };
+
+      return {
+        download: payload,
+        ...(matchedLocator ? { matchedLocator } : {}),
+        actionResult: {
+          leaseId: lease.leaseId,
+          action: "download",
+          ok: true,
+          output: `Downloaded ${sanitizedFilename} (${byteSize} bytes, ${mimeType})`,
+          download: payload,
+          stateSummary,
+        },
+      };
+    } finally {
+      if (!keepTempForTransfer) {
+        removePathBestEffort(captured.filePath);
+      }
+    }
   }
 
   private isHotEligibleTargetForLease(
@@ -5987,7 +6589,10 @@ export class BrowserBridge {
     }
 
     if (params.action === "wait") {
-      const timeoutMs = Math.max(1, Math.min(30_000, Math.trunc(params.timeoutMs ?? 10_000)));
+      const timeoutMs = Math.max(
+        1,
+        Math.min(MAX_BROWSER_LONG_ACTION_TIMEOUT_MS, Math.trunc(params.timeoutMs ?? 10_000)),
+      );
       const mode =
         params.waitMode ??
         (params.loadState ? "load" : params.target || params.selector ? "selector" : undefined);

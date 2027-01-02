@@ -12,6 +12,8 @@ import {
 import {
   BrowserActionParamsSchema,
   BrowserCloseTabParamsSchema,
+  BrowserDownloadCleanupParamsSchema,
+  BrowserDownloadReadChunkParamsSchema,
   BrowserEscalateModeParamsSchema,
   BrowserFlowCompileParamsSchema,
   BrowserFlowRunParamsSchema,
@@ -700,6 +702,8 @@ export const RpcMethodSchemas = {
   "pty.status_snapshot": PtyStatusSnapshotParamsSchema,
   "browser.acquire": BrowserLeaseRequestSchema,
   "browser.action": BrowserActionParamsSchema,
+  "browser.download_read_chunk": BrowserDownloadReadChunkParamsSchema,
+  "browser.download_cleanup": BrowserDownloadCleanupParamsSchema,
   "browser.flow_run": BrowserFlowRunParamsSchema,
   "browser.flow_compile": BrowserFlowCompileParamsSchema,
   "browser.release": BrowserReleaseParamsSchema,

@@ -76,7 +76,7 @@ describe("@nous/protocol Browser Efficiency PR-1 schemas", () => {
       }),
     ).toThrow();
 
-    // timeoutMs bounds (> 60_000 rejected for script; > 30_000 rejected for non-script)
+    // timeoutMs bounds (> 60_000 rejected for script; > 180_000 rejected for wait/download; > 30_000 rejected for standard actions)
     expect(() =>
       BrowserActionParamsSchema.parse({
         leaseId: "lease_1",
@@ -85,12 +85,64 @@ describe("@nous/protocol Browser Efficiency PR-1 schemas", () => {
         timeoutMs: 60_001,
       }),
     ).toThrow();
+    expect(
+      BrowserActionParamsSchema.parse({
+        leaseId: "lease_1",
+        action: "wait",
+        waitMode: "load",
+        timeoutMs: 180_000,
+      }).timeoutMs,
+    ).toBe(180_000);
     expect(() =>
       BrowserActionParamsSchema.parse({
         leaseId: "lease_1",
         action: "wait",
         waitMode: "load",
+        timeoutMs: 180_001,
+      }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({
+        leaseId: "lease_1",
+        action: "click",
+        target: "#btn",
         timeoutMs: 30_001,
+      }),
+    ).toThrow();
+
+    // download action bounds & options
+    expect(BrowserActionNameSchema.options).toContain("download");
+    const dlParsed = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "download",
+      target: "#export-btn",
+      savePath: "/tmp/out.mp4",
+      materializeArtifact: true,
+      maxBytes: 50 * 1024 * 1024,
+      timeoutMs: 180_000,
+    });
+    expect(dlParsed.action).toBe("download");
+    expect(dlParsed.maxBytes).toBe(50 * 1024 * 1024);
+    expect(dlParsed.timeoutMs).toBe(180_000);
+    expect(() =>
+      BrowserActionParamsSchema.parse({
+        leaseId: "lease_1",
+        action: "download",
+        timeoutMs: 180_001,
+      }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({
+        leaseId: "lease_1",
+        action: "download",
+        maxBytes: 50 * 1024 * 1024 + 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({
+        leaseId: "lease_1",
+        action: "download",
+        savePath: "/tmp/bad\0path.bin",
       }),
     ).toThrow();
 

@@ -114,14 +114,60 @@ describe("BrowserFlow Protocol Schemas (PR-3)", () => {
     expect(badExtractStep.success).toBe(false);
   });
 
-  it("rejects forbidden operations (upload, eval, cdp, script)", () => {
-    for (const forbidden of ["upload", "eval", "cdp", "script"]) {
+  it("rejects forbidden operations (eval, cdp, script) and validates controlled upload & download steps", () => {
+    for (const forbidden of ["eval", "cdp", "script"]) {
       const res = BrowserFlowStepSchema.safeParse({
         op: forbidden,
         locators: ["#btn"],
       });
       expect(res.success).toBe(false);
     }
+
+    // upload requires both locators and non-empty files
+    expect(
+      BrowserFlowStepSchema.safeParse({
+        op: "upload",
+        locators: ["input[type=file]"],
+      }).success,
+    ).toBe(false);
+    expect(
+      BrowserFlowStepSchema.safeParse({
+        op: "upload",
+        files: ["/tmp/demo.png"],
+      }).success,
+    ).toBe(false);
+    expect(
+      BrowserFlowStepSchema.safeParse({
+        op: "upload",
+        locators: ["input[type=file]"],
+        files: ["/tmp/demo.png"],
+      }).success,
+    ).toBe(true);
+
+    // download supports optional locators, saveAs, savePath, materializeArtifact, maxBytes, and timeoutMs <= 180_000
+    expect(
+      BrowserFlowStepSchema.safeParse({
+        op: "download",
+        saveAs: "exported_video",
+        timeoutMs: 180_000,
+        maxBytes: 50 * 1024 * 1024,
+      }).success,
+    ).toBe(true);
+    expect(
+      BrowserFlowStepSchema.safeParse({
+        op: "download",
+        locators: ["#download-btn"],
+        savePath: "{{inputs.outPath}}",
+        materializeArtifact: true,
+        saveAs: "report",
+      }).success,
+    ).toBe(true);
+    expect(
+      BrowserFlowStepSchema.safeParse({
+        op: "download",
+        timeoutMs: 180_001,
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects invalid slugs (path traversal, uppercase, spaces) and steps.length > 60", () => {

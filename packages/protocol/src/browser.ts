@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  ArtifactRefSchema,
   NodeCapabilitiesSchema,
   ObservatoryLatencyCategorySchema,
   ObservatoryRangeSchema,
@@ -147,6 +148,44 @@ export const BrowserAcquireResultSchema = z.object({
 });
 export type BrowserAcquireResult = z.infer<typeof BrowserAcquireResultSchema>;
 
+export const MAX_BROWSER_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
+export const DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS = 60_000;
+export const MAX_BROWSER_LONG_ACTION_TIMEOUT_MS = 180_000;
+export const MAX_BROWSER_DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap per chunk RPC
+
+export const BrowserDownloadResultSchema = z.object({
+  suggestedFilename: z.string().min(1),
+  mimeType: z.string().min(1),
+  byteSize: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  localPath: z.string().min(1).optional(),
+  artifact: ArtifactRefSchema.optional(),
+  downloadUrl: z.string().url().optional(),
+});
+export type BrowserDownloadResult = z.infer<typeof BrowserDownloadResultSchema>;
+
+export const BrowserDownloadReadChunkParamsSchema = z.object({
+  transferId: z.string().min(1).max(128),
+  offset: z.number().int().nonnegative(),
+  length: z.number().int().min(1).max(MAX_BROWSER_DOWNLOAD_CHUNK_BYTES),
+});
+export type BrowserDownloadReadChunkParams = z.infer<typeof BrowserDownloadReadChunkParamsSchema>;
+
+export const BrowserDownloadReadChunkResultSchema = z.object({
+  transferId: z.string().min(1),
+  offset: z.number().int().nonnegative(),
+  length: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+  eof: z.boolean(),
+  chunkBase64: z.string(),
+});
+export type BrowserDownloadReadChunkResult = z.infer<typeof BrowserDownloadReadChunkResultSchema>;
+
+export const BrowserDownloadCleanupParamsSchema = z.object({
+  transferId: z.string().min(1).max(128),
+});
+export type BrowserDownloadCleanupParams = z.infer<typeof BrowserDownloadCleanupParamsSchema>;
+
 export const BrowserActionNameSchema = z.enum([
   "open",
   "back",
@@ -168,6 +207,7 @@ export const BrowserActionNameSchema = z.enum([
   "select",
   "scroll",
   "upload",
+  "download",
   "wait",
   "frame",
   "dialog",
@@ -189,10 +229,13 @@ export const BrowserActionParamsSchema = z
     amount: z.number().int().min(1).max(20_000).optional(),
     by: z.enum(["value", "label"]).optional(),
     files: z.array(z.string().min(1)).min(1).max(10).optional(),
+    savePath: z.string().min(1).max(4096).optional(),
+    materializeArtifact: z.boolean().optional(),
+    maxBytes: z.number().int().min(1).max(MAX_BROWSER_DOWNLOAD_BYTES).optional(),
     waitMode: z.enum(["selector", "text", "url", "load"]).optional(),
     waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
     loadState: z.enum(["domcontentloaded", "load", "networkidle"]).optional(),
-    timeoutMs: z.number().int().min(1).max(60_000).optional(),
+    timeoutMs: z.number().int().min(1).max(MAX_BROWSER_LONG_ACTION_TIMEOUT_MS).optional(),
     dialogAction: z.enum(["status", "accept", "dismiss"]).optional(),
     filter: z.string().optional(),
     limit: z.number().int().min(1).max(50).optional(),
@@ -210,11 +253,36 @@ export const BrowserActionParamsSchema = z
     extract: BrowserExtractSpecSchema.optional(),
   })
   .superRefine((val, ctx) => {
-    if (val.timeoutMs !== undefined && val.action !== "script" && val.timeoutMs > 30_000) {
+    if (val.timeoutMs !== undefined) {
+      if (val.action === "download" || val.action === "wait") {
+        if (val.timeoutMs > MAX_BROWSER_LONG_ACTION_TIMEOUT_MS) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["timeoutMs"],
+            message: `timeoutMs must be <= ${MAX_BROWSER_LONG_ACTION_TIMEOUT_MS} for ${val.action} action`,
+          });
+        }
+      } else if (val.action === "script") {
+        if (val.timeoutMs > 60_000) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["timeoutMs"],
+            message: "timeoutMs must be <= 60000 for script action",
+          });
+        }
+      } else if (val.timeoutMs > 30_000) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["timeoutMs"],
+          message: "timeoutMs must be <= 30000 for standard browser actions",
+        });
+      }
+    }
+    if (val.savePath !== undefined && val.savePath.includes("\0")) {
       ctx.addIssue({
         code: "custom",
-        path: ["timeoutMs"],
-        message: "timeoutMs must be <= 30000 for non-script actions",
+        path: ["savePath"],
+        message: "savePath must not contain NUL bytes",
       });
     }
   });
@@ -702,6 +770,8 @@ export const BrowserFlowStepOpSchema = z.enum([
   "press",
   "select",
   "scroll",
+  "upload",
+  "download",
   "wait",
   "extract",
   "text",
@@ -722,13 +792,17 @@ export const BrowserFlowStepSchema = z
     by: z.enum(["value", "label"]).optional(),
     direction: z.enum(["up", "down", "left", "right"]).optional(),
     amount: z.number().int().min(1).max(20_000).optional(),
+    files: z.array(z.string().min(1).max(4096)).min(1).max(10).optional(),
+    savePath: z.string().min(1).max(4096).optional(),
+    materializeArtifact: z.boolean().optional(),
+    maxBytes: z.number().int().min(1).max(MAX_BROWSER_DOWNLOAD_BYTES).optional(),
     waitMode: z.enum(["selector", "text", "url", "load"]).optional(),
     waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
     loadState: z.enum(["domcontentloaded", "load", "networkidle"]).optional(),
     extract: BrowserExtractSpecSchema.optional(),
     dialogAction: z.enum(["status", "accept", "dismiss"]).optional(),
     optional: z.boolean().optional(),
-    timeoutMs: z.number().int().min(1).max(30_000).optional(),
+    timeoutMs: z.number().int().min(1).max(MAX_BROWSER_LONG_ACTION_TIMEOUT_MS).optional(),
     saveAs: z
       .string()
       .regex(
@@ -739,6 +813,37 @@ export const BrowserFlowStepSchema = z
   })
   .superRefine((step, ctx) => {
     const hasLocators = Boolean(step.locators && step.locators.length > 0);
+
+    if (
+      step.timeoutMs !== undefined &&
+      step.op !== "download" &&
+      step.op !== "wait" &&
+      step.timeoutMs > 30_000
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timeoutMs"],
+        message: "timeoutMs must be <= 30000 for non-download/non-wait flow steps",
+      });
+    }
+    if (step.savePath !== undefined && step.savePath.includes("\0")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["savePath"],
+        message: "savePath must not contain NUL bytes",
+      });
+    }
+    if (step.files) {
+      for (let i = 0; i < step.files.length; i += 1) {
+        if (step.files[i]!.includes("\0")) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["files", i],
+            message: "upload file path must not contain NUL bytes",
+          });
+        }
+      }
+    }
 
     if (step.extract && BROWSER_FLOW_EPHEMERAL_REF_REGEX.test(step.extract.selector.trim())) {
       ctx.addIssue({
@@ -770,6 +875,25 @@ export const BrowserFlowStepSchema = z
             message: `Flow step op "${step.op}" requires at least one stable locator in \`locators\``,
           });
         }
+        break;
+      case "upload":
+        if (!hasLocators) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["locators"],
+            message: 'Flow step op "upload" requires at least one stable locator in `locators`',
+          });
+        }
+        if (!step.files || step.files.length === 0) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["files"],
+            message: 'Flow step op "upload" requires non-empty `files` array',
+          });
+        }
+        break;
+      case "download":
+        // locators is optional: when provided, clicks to trigger download; when omitted, waits for active/upcoming download.
         break;
       case "fill":
       case "select":
@@ -957,7 +1081,7 @@ export const BrowserFlowRunParamsSchema = z.object({
   flow: BrowserFlowSchema,
   inputs: z.record(z.string(), BrowserFlowInputValueSchema).optional(),
   startStepIndex: z.number().int().min(0).max(59).default(0),
-  timeoutMs: z.number().int().min(1).max(120_000).default(45_000),
+  timeoutMs: z.number().int().min(1).max(300_000).default(45_000),
   finalObserve: BrowserFinalObserveSchema.default("none"),
 });
 export type BrowserFlowRunParams = z.infer<typeof BrowserFlowRunParamsSchema>;
@@ -1021,7 +1145,7 @@ export const BrowserFlowHealParamsSchema = z.object({
   nodeId: z.string().min(1).optional(),
   profileId: z.string().min(1).optional(),
   inputs: z.record(z.string(), BrowserFlowInputValueSchema).optional(),
-  timeoutMs: z.number().int().min(1).max(120_000).optional(),
+  timeoutMs: z.number().int().min(1).max(300_000).optional(),
   finalObserve: BrowserFinalObserveSchema.optional(),
   commitMessage: z.string().max(240).optional(),
 });

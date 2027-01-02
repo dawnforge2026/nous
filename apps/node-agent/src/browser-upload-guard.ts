@@ -1,6 +1,6 @@
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, posix, win32 } from "node:path";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { findBlockedSensitivePath, isSensitiveRepoFile } from "@nous/git-workspace";
 import { assertPathWithinAllowedRoots, resolveCanonicalPath } from "./allowed-roots.js";
 
@@ -196,4 +196,137 @@ export function validateBrowserUploadFiles(
   }
 
   return validated;
+}
+
+/**
+ * Resolves a possibly-nonexistent destination path by canonicalizing its deepest existing
+ * ancestor via `realpathSync` (and resolving the target itself if it is an existing symlink),
+ * preventing symlink escapes out of `allowedRoots` or into protected directories.
+ */
+function resolveDestinationCanonicalPath(rawPath: string, platform: NodeJS.Platform): string {
+  const absPath = resolve(rawPath);
+
+  // If the destination itself exists (even as a dangling symlink), inspect via lstatSync first
+  try {
+    const lst = lstatSync(absPath);
+    if (lst.isDirectory()) {
+      throw new Error("DOWNLOAD_INVALID_SAVE_PATH: browser download savePath must be a file path, not a directory");
+    }
+    if (lst.isSymbolicLink()) {
+      try {
+        return realpathSync(absPath);
+      } catch {
+        throw new Error(
+          "DOWNLOAD_SENSITIVE_PATH: browser download savePath cannot target a dangling symlink",
+        );
+      }
+    }
+    return realpathSync(absPath);
+  } catch (err) {
+    if (err instanceof Error && /^DOWNLOAD_/.test(err.message)) {
+      throw err;
+    }
+    // Destination does not exist yet — walk up to the deepest existing ancestor
+  }
+
+  const trailingSegments: string[] = [];
+  let cursor = absPath;
+  while (true) {
+    if (existsSync(cursor)) {
+      const realAncestor = realpathSync(cursor);
+      return trailingSegments.length > 0
+        ? join(realAncestor, ...trailingSegments.reverse())
+        : realAncestor;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return resolveCanonicalPath(absPath, { platform });
+    }
+    trailingSegments.push(basename(cursor));
+    cursor = parent;
+  }
+}
+
+/**
+ * Node-side security guard for `browser.action` (`action === "download"`, optional `savePath`)
+ * and `browser.flow_run` (`op === "download"`, optional `savePath`).
+ *
+ * Enforces:
+ * 1. Non-empty string with no NUL bytes and not starting with `-`.
+ * 2. When `allowedRoots` is non-empty, the canonical target path (after resolving existing
+ *    ancestors and symlinks) must lie strictly inside `allowedRoots`.
+ * 3. Blocks overwriting directories, dangling symlinks, `browserProfilesDir`, `profileRootDir`
+ *    sensitive subtrees, `/proc/`, `/sys/`, `/dev/`, `~/.nous*` / `.nous*`, `.git/`, `.ssh/`,
+ *    `.aws/`, `.gnupg/`, `.kube/`, third-party credential stores, and sensitive repo/credential
+ *    filenames via `isSensitiveRepoFile(..., { mode: "upload" })`.
+ */
+export function validateBrowserDownloadSavePath(
+  rawSavePath: string | undefined,
+  opts: BrowserUploadGuardOptions,
+): string {
+  if (typeof rawSavePath !== "string" || !rawSavePath.trim() || rawSavePath.includes("\0")) {
+    throw new Error(
+      "DOWNLOAD_INVALID_SAVE_PATH: browser download savePath must be a non-empty string without NUL bytes",
+    );
+  }
+  const trimmed = rawSavePath.trim();
+  if (trimmed.startsWith("-")) {
+    throw new Error("DOWNLOAD_INVALID_SAVE_PATH: browser download savePath must not start with '-'");
+  }
+
+  const platform = opts.platform ?? process.platform;
+  const rawHome = opts.homeDir ?? homedir();
+  const canonicalHomeDir = resolveCanonicalPath(rawHome, { platform });
+  const rawProfilesDir = opts.browserProfilesDir ?? join(rawHome, ".nous", "browser-profiles");
+  const canonicalProfilesDir = resolveCanonicalPath(rawProfilesDir, { platform });
+
+  const canonicalTarget = resolveDestinationCanonicalPath(trimmed, platform);
+  if (canonicalTarget.trimStart().startsWith("-")) {
+    throw new Error(
+      "DOWNLOAD_INVALID_SAVE_PATH: resolved browser download savePath must not start with '-'",
+    );
+  }
+
+  const cleanRoots = opts.allowedRoots.map((r) => r.trim()).filter(Boolean);
+  if (cleanRoots.length > 0) {
+    assertPathWithinAllowedRoots(canonicalTarget, cleanRoots, { platform });
+  }
+
+  const blockedSensitive =
+    findBlockedSensitivePath(trimmed, {
+      profileRootDir: opts.profileRootDir,
+      homeDir: rawHome,
+      platform,
+    }) ??
+    findBlockedSensitivePath(canonicalTarget, {
+      profileRootDir: opts.profileRootDir,
+      homeDir: rawHome,
+      platform,
+    });
+  if (blockedSensitive) {
+    throw new Error(
+      `DOWNLOAD_SENSITIVE_PATH: browser download cannot write inside protected path "${blockedSensitive}"`,
+    );
+  }
+
+  if (isPathInsideDir(canonicalTarget, canonicalProfilesDir, platform)) {
+    throw new Error(
+      "DOWNLOAD_SENSITIVE_PATH: browser download cannot write inside browserProfilesDir",
+    );
+  }
+
+  const forbiddenSeg = findForbiddenDirectorySegment(canonicalTarget, canonicalHomeDir, platform);
+  if (forbiddenSeg) {
+    throw new Error(
+      `DOWNLOAD_SENSITIVE_PATH: browser download cannot write inside protected directory "${forbiddenSeg}"`,
+    );
+  }
+
+  if (isSensitiveRepoFile(canonicalTarget, { mode: "upload" })) {
+    throw new Error(
+      `DOWNLOAD_SENSITIVE_PATH: browser download cannot overwrite sensitive file "${basename(canonicalTarget)}"`,
+    );
+  }
+
+  return canonicalTarget;
 }

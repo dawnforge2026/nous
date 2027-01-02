@@ -785,6 +785,17 @@ export interface BrowserServiceFacade {
     result: unknown,
     opts?: { sessionId?: string; baseUrl?: string },
   ): Record<string, unknown>;
+  materializeBrowserActionResultAsync(
+    result: unknown,
+    opts: { nodeId: string; sessionId?: string; baseUrl?: string },
+  ): Promise<{
+    payload: Record<string, unknown>;
+    inlineImage?: { base64: string; mimeType: string; byteSize: number };
+  }>;
+  materializeBrowserFlowResultAsync(
+    result: unknown,
+    opts: { nodeId: string; sessionId?: string; baseUrl?: string },
+  ): Promise<Record<string, unknown>>;
   materializeDesktopCuaScreenshot(
     rawResult: unknown,
     opts: { nodeId: string; sessionId?: string; baseUrl?: string; ttlMs?: number },

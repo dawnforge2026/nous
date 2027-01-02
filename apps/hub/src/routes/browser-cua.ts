@@ -28,6 +28,8 @@ import {
   BrowserSsoProbeParamsSchema,
   BrowserTakeoverCancelInputSchema,
   BrowserTakeoverCompleteInputSchema,
+  DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS,
+  MAX_BROWSER_DOWNLOAD_BYTES,
   type BrowserFlow,
   type BrowserFlowRunResult,
   type BrowserListProfilesResult,
@@ -856,14 +858,27 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
           400,
         );
       }
+      const rpcPayload: Record<string, unknown> = { ...body };
+      if (body.action === "download" && body.materializeArtifact !== false) {
+        const effectiveMaxBytes = Math.min(
+          body.maxBytes ?? ctx.maxArtifactUploadBytes,
+          ctx.maxArtifactUploadBytes,
+          MAX_BROWSER_DOWNLOAD_BYTES,
+        );
+        rpcPayload.maxBytes = Math.max(1, effectiveMaxBytes);
+      }
       const rpcTimeoutMs =
-        body.action === "script"
-          ? Math.max(45_000, (body.timeoutMs ?? 25_000) + 15_000)
-          : 45_000;
+        body.action === "download"
+          ? Math.max(75_000, (body.timeoutMs ?? DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS) + 20_000)
+          : body.action === "wait"
+            ? Math.max(45_000, (body.timeoutMs ?? 10_000) + 15_000)
+            : body.action === "script"
+              ? Math.max(45_000, (body.timeoutMs ?? 25_000) + 15_000)
+              : 45_000;
       const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
         nodeId,
         "browser.action",
-        body,
+        rpcPayload,
         { timeoutMs: rpcTimeoutMs },
       );
       const summaryObj =
@@ -899,10 +914,12 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
         host: c.req.header("host"),
         xForwardedProto: c.req.header("x-forwarded-proto"),
       });
-      const materialized = ctx.services.browser.materializeBrowserActionResult(rawRes, {
-        sessionId: tracked?.sessionId,
-        baseUrl: reqBaseUrl,
-      });
+      const { payload: materialized } =
+        await ctx.services.browser.materializeBrowserActionResultAsync(rawRes, {
+          nodeId,
+          sessionId: tracked?.sessionId,
+          baseUrl: reqBaseUrl,
+        });
       return c.json(materialized);
     } catch (err) {
       const mapped = classifyBrowserRpcError(err);
@@ -1313,9 +1330,16 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
           ? rawRes.stateSummary.currentUrl
           : undefined;
       ctx.browserLeases.touch(resolved.leaseId, currentUrl ? { url: currentUrl } : undefined);
-      const redacted = redactUnknownPayload(rawRes) as Record<string, unknown>;
+      const reqBaseUrl = ctx.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
+      const materialized = await ctx.services.browser.materializeBrowserFlowResultAsync(rawRes, {
+        nodeId: resolved.nodeId,
+        baseUrl: reqBaseUrl,
+      });
       return c.json({
-        ...redacted,
+        ...materialized,
         leaseId: resolved.leaseId,
         nodeId: resolved.nodeId,
         profileId: resolved.profileId,
@@ -1451,14 +1475,24 @@ export function registerBrowserCuaRoutes(app: Hono, ctx: HubContext): void {
           ? rawRes.stateSummary.currentUrl
           : undefined;
       ctx.browserLeases.touch(resolved.leaseId, currentUrl ? { url: currentUrl } : undefined);
-      const redactedReplay = redactUnknownPayload(rawRes) as Record<string, unknown>;
+      const reqBaseUrl = ctx.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
+      const materializedReplay = await ctx.services.browser.materializeBrowserFlowResultAsync(
+        rawRes,
+        {
+          nodeId: resolved.nodeId,
+          baseUrl: reqBaseUrl,
+        },
+      );
       return c.json({
         healed: true,
         flow: saved.flow,
         path: saved.path,
         commitOid: saved.commitOid,
         replay: {
-          ...redactedReplay,
+          ...materializedReplay,
           leaseId: resolved.leaseId,
           nodeId: resolved.nodeId,
           profileId: resolved.profileId,

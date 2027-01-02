@@ -33,7 +33,7 @@ const BROWSER_LAUNCH_MODES_DESC = "headless|headed|attach";
 const BROWSER_INPUT_MODES_DESC = "instant|smooth|human";
 const BROWSER_HANDOFF_KINDS_DESC = "canvas_stream|native_window";
 const BROWSER_ACTION_NAMES_DESC =
-  "open|back|forward|reload|get_url|snapshot|get_text|screenshot|errors|console|network|click|dblclick|hover|fill|insert_text|press|select|scroll|upload|wait|frame|dialog|script|extract";
+  "open|back|forward|reload|get_url|snapshot|get_text|screenshot|errors|console|network|click|dblclick|hover|fill|insert_text|press|select|scroll|upload|download|wait|frame|dialog|script|extract";
 
 function assertLoopbackCdpUrlOption(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -72,7 +72,7 @@ export function registerBrowserCommands(ctx: CliContext): void {
 
   const browserCmd = program
     .command("browser")
-    .description("Drive remote agent-browser profiles, tabs, takeovers, tab leases, 25 structured actions, and SSO probes");
+    .description("Drive remote agent-browser profiles, tabs, takeovers, tab leases, 26 structured actions, and SSO probes");
   const browserTakeoverStatusFilters = BROWSER_TAKEOVER_STATUS_FILTERS;
   const browserTakeoversCmd = browserCmd
     .command("takeovers")
@@ -594,21 +594,24 @@ export function registerBrowserCommands(ctx: CliContext): void {
     });
   browserCmd
     .command("action")
-    .description("Execute one of the 25 structured browser actions (including sandboxed script and read-only extract) on an active tab lease")
+    .description("Execute one of the 26 structured browser actions (including controlled download, sandboxed script, and read-only extract) on an active tab lease")
     .requiredOption("--node <nodeId>")
     .requiredOption("--lease <leaseId>")
     .requiredOption("--action <action>", BROWSER_ACTION_NAMES_DESC)
-    .option("--target <target>", "URL, @ref, CSS selector, key name, frame target, or wait target")
+    .option("--target <target>", "URL, @ref, CSS selector, key name, frame target, download trigger, or wait target")
     .option("--value <value>", "Text value for fill, insert_text, select, press, dialog, or wait")
     .option("--selector <selector>", "Optional CSS selector scope (for snapshot -s or scroll --selector)")
     .option("--direction <direction>", "Scroll direction: up|down|left|right")
     .option("--amount <px>", "Scroll amount in pixels (1..20000)")
     .option("--by <mode>", "Select match mode: value|label")
     .option("--files <paths>", "File path(s) to upload (comma-separated or repeatable; max 10)", collectBrowserFiles)
+    .option("--save-path <path>", "Optional validated local destination file path on the Node (for --action download)")
+    .option("--no-materialize-artifact", "Skip uploading downloaded file to Hub ArtifactStore (for --action download)")
+    .option("--max-bytes <bytes>", "Maximum downloaded file size in bytes (1..52428800; for --action download)")
     .option("--wait-mode <mode>", "Wait mode: selector|text|url|load")
     .option("--wait-state <state>", "Wait selector state: visible|hidden|attached|detached")
     .option("--load-state <state>", "Wait load state: domcontentloaded|load|networkidle")
-    .option("--timeout-ms <ms>", "Timeout in milliseconds (1..30000 for wait; 1..60000 for script)")
+    .option("--timeout-ms <ms>", "Timeout in milliseconds (1..30000 standard; 1..60000 script; 1..180000 wait/download)")
     .option("--dialog-action <action>", "Dialog action: status|accept|dismiss")
     .option("--filter <pattern>", "URL substring filter for network requests")
     .option("--limit <n>", "Maximum entries to return for network requests (1..50)")
@@ -681,7 +684,12 @@ export function registerBrowserCommands(ctx: CliContext): void {
         };
       }
 
-      const maxTimeout = opts.action === "script" ? 60_000 : 30_000;
+      const maxTimeout =
+        opts.action === "download" || opts.action === "wait"
+          ? 180_000
+          : opts.action === "script"
+            ? 60_000
+            : 30_000;
       const rawPayload: Record<string, unknown> = {
         leaseId: opts.lease,
         action: opts.action,
@@ -696,6 +704,11 @@ export function registerBrowserCommands(ctx: CliContext): void {
           : {}),
         ...(opts.by !== undefined ? { by: opts.by } : {}),
         ...(opts.files !== undefined ? { files: opts.files } : {}),
+        ...(opts.savePath !== undefined ? { savePath: String(opts.savePath) } : {}),
+        ...(opts.materializeArtifact === false ? { materializeArtifact: false } : {}),
+        ...(opts.maxBytes !== undefined
+          ? { maxBytes: parseBoundedIntOption(opts.maxBytes, "--max-bytes", 1, 50 * 1024 * 1024) }
+          : {}),
         ...(opts.waitMode !== undefined ? { waitMode: opts.waitMode } : {}),
         ...(opts.waitState !== undefined ? { waitState: opts.waitState } : {}),
         ...(opts.loadState !== undefined ? { loadState: opts.loadState } : {}),
@@ -736,11 +749,66 @@ export function registerBrowserCommands(ctx: CliContext): void {
           "Invalid browser action options: --action extract requires --extract-selector <css>",
         );
       }
+      const httpTimeoutMs =
+        parsed.data.action === "download"
+          ? Math.max(90_000, (parsed.data.timeoutMs ?? 60_000) + 30_000)
+          : parsed.data.action === "wait"
+            ? Math.max(60_000, (parsed.data.timeoutMs ?? 10_000) + 30_000)
+            : parsed.data.action === "script"
+              ? 90_000
+              : undefined;
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/action`, {
           method: "POST",
           body: JSON.stringify(parsed.data),
-          ...(parsed.data.action === "script" ? { signal: AbortSignal.timeout(90_000) } : {}),
+          ...(httpTimeoutMs !== undefined ? { signal: AbortSignal.timeout(httpTimeoutMs) } : {}),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("download")
+    .description(
+      "Capture a controlled browser file download into an isolated lease temp dir and materialize into Hub ArtifactStore",
+    )
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .requiredOption("--lease <leaseId>", "Active browser tab lease ID")
+    .option("--target <locator>", "Optional locator/@ref to click to trigger download (omit to wait for active/upcoming download)")
+    .option("--save-path <path>", "Optional validated local destination file path on the Node")
+    .option("--no-materialize-artifact", "Skip uploading downloaded file to Hub ArtifactStore")
+    .option("--max-bytes <bytes>", "Maximum downloaded file size in bytes (1..52428800)")
+    .option("--timeout-ms <ms>", "Download wait timeout in milliseconds (1..180000, default 60000)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      const rawPayload: Record<string, unknown> = {
+        leaseId: opts.lease,
+        action: "download",
+        ...(opts.target !== undefined ? { target: String(opts.target) } : {}),
+        ...(opts.savePath !== undefined ? { savePath: String(opts.savePath) } : {}),
+        ...(opts.materializeArtifact === false ? { materializeArtifact: false } : {}),
+        ...(opts.maxBytes !== undefined
+          ? { maxBytes: parseBoundedIntOption(opts.maxBytes, "--max-bytes", 1, 50 * 1024 * 1024) }
+          : {}),
+        ...(opts.timeoutMs !== undefined
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1, 180_000) }
+          : {}),
+      };
+      const { BrowserActionParamsSchema } = await import("@nous/protocol");
+      const parsed = BrowserActionParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser download options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const httpTimeoutMs = Math.max(90_000, (parsed.data.timeoutMs ?? 60_000) + 30_000);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/action`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+          signal: AbortSignal.timeout(httpTimeoutMs),
         }),
         g.json,
       );

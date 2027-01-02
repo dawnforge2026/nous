@@ -140,6 +140,8 @@ export interface BrowserFlowExecutionAdapter {
     resolved: {
       url?: string;
       value?: string;
+      files?: string[];
+      savePath?: string;
     },
     ctx: FlowStepExecutionContext,
   ) => Promise<{
@@ -196,7 +198,13 @@ function interpolateStep(
   step: BrowserFlowStep,
   resolvedInputs: ResolvedFlowInputs,
   stepIndex: number,
-): { url?: string; value?: string; extract?: BrowserExtractSpec } {
+): {
+  url?: string;
+  value?: string;
+  files?: string[];
+  savePath?: string;
+  extract?: BrowserExtractSpec;
+} {
   const label = `step[${stepIndex}] (${step.id ?? step.op})`;
   const url =
     step.url !== undefined ? interpolateFlowTemplate(step.url, resolvedInputs, `${label}.url`) : undefined;
@@ -204,7 +212,17 @@ function interpolateStep(
     step.value !== undefined
       ? interpolateFlowTemplate(step.value, resolvedInputs, `${label}.value`)
       : undefined;
-  return { url, value };
+  const files =
+    step.files !== undefined
+      ? step.files.map((f, fIdx) =>
+          interpolateFlowTemplate(f, resolvedInputs, `${label}.files[${fIdx}]`),
+        )
+      : undefined;
+  const savePath =
+    step.savePath !== undefined
+      ? interpolateFlowTemplate(step.savePath, resolvedInputs, `${label}.savePath`)
+      : undefined;
+  return { url, value, files, savePath };
 }
 
 /**
@@ -231,7 +249,7 @@ export async function executeBrowserFlow(
     );
   }
 
-  const totalTimeoutMs = Math.max(1, Math.min(120_000, Math.trunc(options.timeoutMs ?? DEFAULT_FLOW_TIMEOUT_MS)));
+  const totalTimeoutMs = Math.max(1, Math.min(300_000, Math.trunc(options.timeoutMs ?? DEFAULT_FLOW_TIMEOUT_MS)));
   const deadline = startedAt + totalTimeoutMs;
   const finalObserve: BrowserFinalObserve = options.finalObserve ?? "none";
 
@@ -334,7 +352,10 @@ export async function executeBrowserFlow(
 
   try {
     // 1. Pre-validate all template interpolations up-front so typos fail fast before mutating the page
-    const interpolatedByIndex = new Map<number, { url?: string; value?: string }>();
+    const interpolatedByIndex = new Map<
+      number,
+      { url?: string; value?: string; files?: string[]; savePath?: string }
+    >();
     for (let i = startStepIndex; i < flow.steps.length; i += 1) {
       interpolatedByIndex.set(i, interpolateStep(flow.steps[i]!, resolvedInputs, i));
     }

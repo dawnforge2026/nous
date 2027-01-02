@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   MAX_BROWSER_UPLOAD_FILE_BYTES,
   MAX_BROWSER_UPLOAD_FILES,
+  validateBrowserDownloadSavePath,
   validateBrowserUploadFiles,
 } from "./browser-upload-guard.js";
 
@@ -186,6 +187,130 @@ describe("validateBrowserUploadFiles (fail-closed browser upload security guard)
       const okAlias = join(allowed, "invoice-link.pdf");
       symlinkSync(okFile, okAlias);
       expect(validateBrowserUploadFiles([okAlias], opts)).toEqual([realpathSync(okFile)]);
+    }
+  });
+});
+
+describe("validateBrowserDownloadSavePath (fail-closed browser download savePath guard)", () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      fn();
+    }
+  });
+
+  function makeSandboxDirs() {
+    const raw = join(
+      tmpdir(),
+      `nous-download-guard-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+    mkdirSync(raw, { recursive: true });
+    const root = realpathSync(raw);
+    cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+
+    const allowed = join(root, "allowed");
+    const outside = join(root, "outside");
+    const fakeHome = join(root, "home");
+    const profilesDir = join(allowed, "browser-profiles");
+    mkdirSync(allowed, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(profilesDir, { recursive: true });
+    return { root, allowed, outside, fakeHome, profilesDir };
+  }
+
+  it("allows valid non-existent and nested savePath inside allowedRoots and with empty allowedRoots", () => {
+    const { allowed, profilesDir, fakeHome } = makeSandboxDirs();
+    const opts = { allowedRoots: [allowed], browserProfilesDir: profilesDir, homeDir: fakeHome };
+
+    const target1 = join(allowed, "video.mp4");
+    expect(validateBrowserDownloadSavePath(target1, opts)).toBe(join(realpathSync(allowed), "video.mp4"));
+
+    const nested = join(allowed, "exports", "2027", "report.csv");
+    expect(validateBrowserDownloadSavePath(nested, opts)).toBe(
+      join(realpathSync(allowed), "exports", "2027", "report.csv"),
+    );
+
+    // Empty allowedRoots still allows normal paths
+    expect(
+      validateBrowserDownloadSavePath(target1, {
+        allowedRoots: [],
+        browserProfilesDir: profilesDir,
+        homeDir: fakeHome,
+      }),
+    ).toBe(join(realpathSync(allowed), "video.mp4"));
+  });
+
+  it("blocks invalid, directory, outside-root, symlink-escape, and sensitive destination paths", () => {
+    const { allowed, outside, fakeHome, profilesDir } = makeSandboxDirs();
+    const opts = {
+      allowedRoots: [allowed, fakeHome],
+      browserProfilesDir: profilesDir,
+      homeDir: fakeHome,
+    };
+
+    expect(() => validateBrowserDownloadSavePath("", opts)).toThrow(/DOWNLOAD_INVALID_SAVE_PATH/);
+    expect(() => validateBrowserDownloadSavePath("   ", opts)).toThrow(/DOWNLOAD_INVALID_SAVE_PATH/);
+    expect(() => validateBrowserDownloadSavePath(join(allowed, "bad\0name.bin"), opts)).toThrow(
+      /DOWNLOAD_INVALID_SAVE_PATH/,
+    );
+    expect(() => validateBrowserDownloadSavePath("-evil.bin", opts)).toThrow(
+      /DOWNLOAD_INVALID_SAVE_PATH/,
+    );
+
+    const existingDir = join(allowed, "existing-dir");
+    mkdirSync(existingDir, { recursive: true });
+    expect(() => validateBrowserDownloadSavePath(existingDir, opts)).toThrow(
+      /DOWNLOAD_INVALID_SAVE_PATH/,
+    );
+
+    expect(() => validateBrowserDownloadSavePath(join(outside, "escape.mp4"), opts)).toThrow(
+      /PATH_OUTSIDE_ALLOWED_ROOTS/,
+    );
+
+    if (process.platform !== "win32") {
+      const outsideFile = join(outside, "target.txt");
+      writeFileSync(outsideFile, "outside", "utf-8");
+      const escapeLink = join(allowed, "escape-link.txt");
+      symlinkSync(outsideFile, escapeLink);
+      expect(() => validateBrowserDownloadSavePath(escapeLink, opts)).toThrow(
+        /PATH_OUTSIDE_ALLOWED_ROOTS/,
+      );
+
+      const dirEscapeLink = join(allowed, "dir-escape");
+      symlinkSync(outside, dirEscapeLink);
+      expect(() => validateBrowserDownloadSavePath(join(dirEscapeLink, "new.bin"), opts)).toThrow(
+        /PATH_OUTSIDE_ALLOWED_ROOTS/,
+      );
+
+      const danglingLink = join(allowed, "dangling.bin");
+      symlinkSync(join(outside, "nonexistent.bin"), danglingLink);
+      expect(() => validateBrowserDownloadSavePath(danglingLink, opts)).toThrow(
+        /DOWNLOAD_SENSITIVE_PATH/,
+      );
+    }
+
+    const blockedPaths = [
+      join(profilesDir, "default", "override.bin"),
+      join(fakeHome, ".nous", "state.json"),
+      join(fakeHome, ".nous-profiles", "work", "data", "hub.sqlite"),
+      join(allowed, ".git", "config"),
+      join(allowed, ".ssh", "authorized_keys"),
+      join(allowed, ".aws", "credentials"),
+      join(allowed, ".gnupg", "secring.gpg"),
+      join(allowed, ".kube", "config"),
+      join(allowed, ".env"),
+      join(allowed, ".env.local"),
+      join(allowed, "id_rsa"),
+      join(allowed, "private.pem"),
+      join(allowed, "Cookies"),
+      join(allowed, "vault.kdbx"),
+    ];
+    for (const p of blockedPaths) {
+      expect(() => validateBrowserDownloadSavePath(p, opts), `expected block on ${p}`).toThrow(
+        /DOWNLOAD_SENSITIVE_PATH/,
+      );
     }
   });
 });
