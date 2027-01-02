@@ -467,21 +467,6 @@ describe("InspectorSidechatPane Runtime Pagination, Scroll Anchor & WS Refresh I
   it("loads >120-event SideChat via turnsLimit, paginates upward via button & scroll-top with preserved scroll anchor, and survives WS refresh without losing Turn 1", async (ctx) => {
     const { chromium } = await import("playwright-core");
     const executablePath = findChromiumExecutable();
-    let browser;
-    try {
-      browser = await chromium.launch({
-        headless: true,
-        ...(executablePath ? { executablePath } : {}),
-        args: ["--no-sandbox", "--disable-setuid-sandbox"],
-      });
-    } catch (err) {
-      console.warn("[sidechat pagination runtime test] Chromium unavailable, skipping:", err);
-    }
-    if (!browser) {
-      ctx.skip();
-      return;
-    }
-    cleanups.push(() => browser.close());
 
     const cacheDir = mkdtempSync(join(tmpdir(), "nous-vite-sidechat-pg-"));
     cleanups.push(() => {
@@ -493,21 +478,54 @@ describe("InspectorSidechatPane Runtime Pagination, Scroll Anchor & WS Refresh I
     });
 
     const { createServer: createViteServer } = await import("vite");
-    const { default: reactPlugin } = await import("@vitejs/plugin-react");
 
-    const viteServer = await createViteServer({
-      root: WEB_ROOT,
-      mode: "development",
-      configFile: false,
-      cacheDir,
-      define: { "process.env.NODE_ENV": '"development"' },
-      optimizeDeps: {
-        holdUntilCrawlEnd: true,
-        esbuildOptions: { define: { "process.env.NODE_ENV": '"development"' } },
-      },
-      server: { port: 0, host: "127.0.0.1", strictPort: false },
-      logLevel: "error",
-      plugins: [
+    // Launch headless Chromium and Vite dev server in parallel.
+    // Use Vite's native esbuild JSX transform instead of @vitejs/plugin-react (Babel + Fast Refresh):
+    // when `cacheDir` lives in os.tmpdir() outside `node_modules/`, Babel parses every >500KB
+    // pre-bundled dep in `<cacheDir>/deps/` and burns ~35-45s on 2-core CI runners.
+    // Disabling chokidar file watching (`watch: null`) and keeping single-pass dep optimization
+    // eliminates mid-load browser reloads and keeps total runtime well under 10s even under load.
+    const launchBrowser = async () => {
+      try {
+        return await chromium.launch({
+          headless: true,
+          ...(executablePath ? { executablePath } : {}),
+          args: ["--no-sandbox", "--disable-setuid-sandbox"],
+        });
+      } catch (err) {
+        console.warn("[sidechat pagination runtime test] Chromium unavailable, skipping:", err);
+        return null;
+      }
+    };
+
+    const [browser, viteServer] = await Promise.all([
+      launchBrowser(),
+      createViteServer({
+        root: WEB_ROOT,
+        mode: "development",
+        configFile: false,
+        cacheDir,
+        define: { "process.env.NODE_ENV": '"development"' },
+        esbuild: {
+          jsx: "automatic",
+          jsxDev: false,
+          sourcemap: false,
+        },
+        optimizeDeps: {
+          // Scope dep scan strictly to InspectorSidechatPane instead of crawling root index.html
+          // (which otherwise pulls CodeMirror, @git-diff-view, and all cockpit views on every run),
+          // and skip unused dynamic `mermaid` + multi-MB dev sourcemaps.
+          entries: ["src/components/inspector/InspectorSidechatPane.tsx"],
+          exclude: ["mermaid"],
+          holdUntilCrawlEnd: true,
+          esbuildOptions: {
+            define: { "process.env.NODE_ENV": '"development"' },
+            sourcemap: false,
+          },
+        },
+        server: { port: 0, host: "127.0.0.1", strictPort: false, watch: null },
+        logLevel: "error",
+        plugins: [
         {
           name: "nous-sidechat-pagination-harness",
           enforce: "pre" as const,
@@ -749,11 +767,16 @@ describe("InspectorSidechatPane Runtime Pagination, Scroll Anchor & WS Refresh I
             `;
           },
         },
-        reactPlugin(),
       ],
-    });
-    await viteServer.listen();
+      }),
+    ]);
     cleanups.push(() => viteServer.close());
+    if (!browser) {
+      ctx.skip();
+      return;
+    }
+    cleanups.push(() => browser.close());
+    await viteServer.listen();
     const addr = viteServer.httpServer?.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
 

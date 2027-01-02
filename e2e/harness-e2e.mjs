@@ -68,6 +68,19 @@ async function verifyWorkflowsYamlAndStructure() {
     assertEqual(ciDispatchInputs[key].type, "boolean", `ci.yml input '${key}' must be boolean`);
   }
 
+  assert(
+    Array.isArray(ciDoc.on?.schedule) &&
+      ciDoc.on.schedule.some((entry) => entry && entry.cron === "0 20 * * *"),
+    "ci.yml must schedule daily Nightly 3-OS verification at cron '0 20 * * *'",
+  );
+  assert(
+    ciRaw.includes("Scheduled Nightly run: enforcing full 3-OS + Rust verification."),
+    "ci.yml schedule event must enforce full 3-OS + Rust verification",
+  );
+  assert(
+    !ciRaw.includes("plan_run_macos_swift"),
+    "ci.yml must NOT auto-enable verify-macos-swift on routine PRs from plan_run_macos_swift",
+  );
   assert(ciRaw.includes("run-cross-os-ci"), "ci.yml must support PR label opt-in 'run-cross-os-ci'");
   assert(
     ciRaw.includes("Non-PR event (${EVENT_NAME}): enforcing full 3-shard Ubuntu CI safety net."),
@@ -234,6 +247,10 @@ async function verifyWorkflowsYamlAndStructure() {
   assert(
     ciGateRun.includes("Non-PR event (${EVENT_NAME}) must enforce full 3-shard Ubuntu CI."),
     "ci-gate must enforce full 3-shard Ubuntu CI on non-PR events",
+  );
+  assert(
+    ciGateRun.includes("Scheduled Nightly CI must enforce full 3-OS verification"),
+    "ci-gate must enforce full 3-OS verification on scheduled Nightly runs",
   );
 
   // --- release.yml structural checks ---

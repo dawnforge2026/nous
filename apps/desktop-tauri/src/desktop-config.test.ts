@@ -277,6 +277,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     const ciDoc = yaml.parse(ciYml) as {
       on?: {
         pull_request?: { types?: string[] };
+        schedule?: Array<{ cron?: string }>;
         workflow_dispatch?: {
           inputs?: Record<string, { default?: unknown; type?: string }>;
         };
@@ -306,8 +307,15 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
       >;
     };
 
-    // CI workflow: fast Linux-only default on PR & push to main, opt-in cross-OS via workflow_dispatch or `run-cross-os-ci` label
+    // CI workflow: incremental Linux-only default on routine PRs (no auto macOS Swift queue wait),
+    // full 3-shard Ubuntu on push to main, daily Nightly 3-OS + Rust schedule, and opt-in cross-OS via workflow_dispatch or `run-cross-os-ci` label
     expect(ciYml).toContain("types: [opened, synchronize, reopened, ready_for_review, labeled]");
+    expect(ciDoc.on?.schedule).toEqual([{ cron: "0 20 * * *" }]);
+    expect(ciYml).toContain('if [ "${EVENT_NAME}" = "schedule" ]; then');
+    expect(ciYml).toContain("Scheduled Nightly run: enforcing full 3-OS + Rust verification.");
+    expect(ciYml).toContain("Scheduled Nightly CI must enforce full 3-OS verification");
+    expect(ciYml).not.toContain('plan_run_macos_swift');
+    expect(ciYml).not.toMatch(/apps\/ios\/\*\)\s*\n\s*run_macos_swift=true/);
     expect(ciYml).toContain("PR_DRAFT: ${{ github.event.pull_request.draft }}");
     expect(ciYml).toContain("PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}");
     expect(ciYml).toContain('index("run-cross-os-ci") != null');
