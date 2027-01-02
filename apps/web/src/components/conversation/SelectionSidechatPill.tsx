@@ -239,7 +239,14 @@ export function SelectionSidechatPill({
 
   useEffect(() => {
     if (typeof document === "undefined") return;
-    const schedule = () => {
+    const schedule = (ev?: Event) => {
+      const target = ev?.target;
+      if (
+        target instanceof Element &&
+        target.closest('[data-testid="sidechat-selection-pill"]')
+      ) {
+        return;
+      }
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(computeSelection, 40);
     };
@@ -248,7 +255,7 @@ export function SelectionSidechatPill({
       if (
         container &&
         pillScrollTopRef.current !== null &&
-        Math.abs(container.scrollTop - pillScrollTopRef.current) <= 2
+        Math.abs(container.scrollTop - pillScrollTopRef.current) <= 4
       ) {
         return;
       }

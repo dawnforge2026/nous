@@ -325,7 +325,7 @@ describe("verify-affected graph & affected planning", () => {
     assert.equal(webOnly.ciShards.apps.testFilters, "--filter @nous/web");
     assert.equal(webOnly.ciShards.apps.runWebBundleBudget, true);
 
-    // 2. Web + iOS PR -> identical fast @nous/web-only TS plan + macOS Swift lane
+    // 2. Web + iOS PR -> identical fast @nous/web-only Linux TS plan (touchedIos detected; macOS Swift stays off on routine PRs)
     const webIos = computeAffectedPlan({
       workspaces,
       changedFiles: [
@@ -337,28 +337,28 @@ describe("verify-affected graph & affected planning", () => {
     assert.deepEqual(webIos.affected, ["@nous/web"]);
     assert.equal(webIos.touchedIos, true);
     assert.equal(webIos.touchedMacosCua, false);
-    assert.equal(webIos.runMacosSwift, true);
+    assert.equal(webIos.runMacosSwift, false);
     assert.equal(webIos.ciShards.touchedIos, true);
     assert.equal(webIos.ciShards.touchedMacosCua, false);
-    assert.equal(webIos.ciShards.runMacosSwift, true);
+    assert.equal(webIos.ciShards.runMacosSwift, false);
     assert.equal(webIos.ciShards.packages.run, false);
     assert.equal(webIos.ciShards.nodeAgent.run, false);
     assert.equal(webIos.ciShards.apps.run, true);
     assert.equal(webIos.ciShards.apps.runWebBundleBudget, true);
 
-    // 3. Pure iOS / native macOS Swift / docs / skills / native Rust PR -> empty TS plan, all 3 TS shards skipped
+    // 3. Pure iOS / native macOS Swift / docs / skills / native Rust PR -> empty TS plan, all 3 TS shards skipped (macOS Swift never auto-enabled on routine PRs)
     for (const { files, touchedIos, touchedMacosCua, runMacosSwift } of [
       {
         files: ["apps/ios/NousApp/Views/SideChatSheetView.swift"],
         touchedIos: true,
         touchedMacosCua: false,
-        runMacosSwift: true,
+        runMacosSwift: false,
       },
       {
         files: ["native/nous-cua-macos/Sources/NousCuaMacos/main.swift"],
         touchedIos: false,
         touchedMacosCua: true,
-        runMacosSwift: true,
+        runMacosSwift: false,
       },
       {
         files: ["README.md", "docs/architecture.md"],

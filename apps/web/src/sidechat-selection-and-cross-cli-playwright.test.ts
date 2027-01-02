@@ -434,6 +434,24 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       TARGET_PHRASE,
       { timeout: 15_000 },
     );
+    // Wait for bootstrap + live session.native_meta + initial scroll placement to settle before
+    // scrolling & creating a text selection, so late header/composer layout updates never trigger
+    // ResizeObserver/scroll events that dismiss SelectionSidechatPill right before clicking it.
+    await page.waitForFunction(
+      () => {
+        const trigger = document.querySelector<HTMLElement>('[data-testid="composer-model-effort-trigger"]');
+        const container = document.querySelector<HTMLElement>(".nous-stage-scroll");
+        return Boolean(
+          trigger &&
+            trigger.getAttribute("data-provider") === "agy-acp" &&
+            container &&
+            container.scrollHeight > container.clientHeight &&
+            container.scrollTop > 0,
+        );
+      },
+      undefined,
+      { timeout: 15_000 },
+    );
 
     // 1. Verify overflow-anchor: none is preserved on .nous-stage-scroll
     const overflowAnchor = await stageScroll.evaluate(
@@ -443,7 +461,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
 
     // 2. Scroll mid-conversation (with real wheel intent) so TARGET_PHRASE is comfortably centered in .nous-stage-scroll.
     // Wait for fonts + scroll event + layout frames to settle BEFORE creating the selection so an async
-    // native `scroll` event on slower macOS runners never fires after the selection pill mounts and detaches it.
+    // native `scroll` event on slower Linux/macOS CI runners never fires after the selection pill mounts and detaches it.
     await page.evaluate(async (phrase: string) => {
       await document.fonts?.ready;
       const container = document.querySelector<HTMLElement>(".nous-stage-scroll")!;
@@ -458,51 +476,76 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       container.scrollTop += targetRect.top - containerRect.top - desiredOffset;
       container.dispatchEvent(new Event("scroll"));
       await new Promise<void>((r) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => r())),
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => r()),
+          ),
+        ),
       );
     }, TARGET_PHRASE);
-
-    const beforeMetrics = await page.evaluate((phrase: string) => {
-      const container = document.querySelector<HTMLElement>(".nous-stage-scroll")!;
-      const paragraphs = Array.from(container.querySelectorAll<HTMLElement>("[data-turn-index] p"));
-      const targetP = paragraphs.find((p) => p.textContent?.includes(phrase))!;
-
-      // Select the target phrase inside that paragraph after scroll has settled
-      const walker = document.createTreeWalker(targetP, NodeFilter.SHOW_TEXT);
-      let textNode: Text | null = null;
-      while (walker.nextNode()) {
-        const node = walker.currentNode as Text;
-        if (node.nodeValue?.includes(phrase)) {
-          textNode = node;
-          break;
+    // Ensure scrollTop has fully settled (no residual ResizeObserver/programmatic scroll drift)
+    await page.waitForFunction(
+      () => {
+        const container = document.querySelector<HTMLElement>(".nous-stage-scroll");
+        if (!container) return false;
+        const w = window as unknown as { __lastStableScrollTop?: number; __stableScrollTicks?: number };
+        const cur = Math.round(container.scrollTop);
+        if (w.__lastStableScrollTop === cur) {
+          w.__stableScrollTicks = (w.__stableScrollTicks ?? 0) + 1;
+        } else {
+          w.__lastStableScrollTop = cur;
+          w.__stableScrollTicks = 0;
         }
-      }
-      if (!textNode) throw new Error("Target text node not found");
-      const startOffset = textNode.nodeValue!.indexOf(phrase);
-      const range = document.createRange();
-      range.setStart(textNode, startOffset);
-      range.setEnd(textNode, startOffset + phrase.length);
-      const sel = window.getSelection()!;
-      sel.removeAllRanges();
-      sel.addRange(range);
-      document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+        return (w.__stableScrollTicks ?? 0) >= 2;
+      },
+      undefined,
+      { timeout: 5_000, polling: "raf" },
+    );
 
-      const updatedContainerRect = container.getBoundingClientRect();
-      const updatedRangeRect = range.getBoundingClientRect();
-      return {
-        containerWidth: container.clientWidth,
-        containerHeight: container.clientHeight,
-        rangeTopRel: updatedRangeRect.top - updatedContainerRect.top,
-        scrollTop: container.scrollTop,
-      };
-    }, TARGET_PHRASE);
+    const selectTargetPhrase = async () =>
+      page.evaluate((phrase: string) => {
+        const container = document.querySelector<HTMLElement>(".nous-stage-scroll")!;
+        const paragraphs = Array.from(container.querySelectorAll<HTMLElement>("[data-turn-index] p"));
+        const targetP = paragraphs.find((p) => p.textContent?.includes(phrase))!;
+
+        // Select the target phrase inside that paragraph after scroll has settled
+        const walker = document.createTreeWalker(targetP, NodeFilter.SHOW_TEXT);
+        let textNode: Text | null = null;
+        while (walker.nextNode()) {
+          const node = walker.currentNode as Text;
+          if (node.nodeValue?.includes(phrase)) {
+            textNode = node;
+            break;
+          }
+        }
+        if (!textNode) throw new Error("Target text node not found");
+        const startOffset = textNode.nodeValue!.indexOf(phrase);
+        const range = document.createRange();
+        range.setStart(textNode, startOffset);
+        range.setEnd(textNode, startOffset + phrase.length);
+        const sel = window.getSelection()!;
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+
+        const updatedContainerRect = container.getBoundingClientRect();
+        const updatedRangeRect = range.getBoundingClientRect();
+        return {
+          containerWidth: container.clientWidth,
+          containerHeight: container.clientHeight,
+          rangeTopRel: updatedRangeRect.top - updatedContainerRect.top,
+          scrollTop: container.scrollTop,
+        };
+      }, TARGET_PHRASE);
+
+    const beforeMetrics = await selectTargetPhrase();
     expect(beforeMetrics.rangeTopRel).toBeGreaterThan(50);
     expect(beforeMetrics.rangeTopRel).toBeLessThan(beforeMetrics.containerHeight * 0.7);
 
     // 3. Click floating `在旁聊中提问` pill to open docked 460px RightInspector
     const pill = page.getByTestId("sidechat-selection-pill");
     await pill.waitFor({ state: "visible", timeout: 8_000 });
-    // Wait for pill geometry to settle across two animation frames (eliminates macOS-15 transient detach/stability race)
+    // Wait for pill geometry to settle across two animation frames (eliminates CI transient detach/stability race)
     await page.waitForFunction(
       () => {
         const el = document.querySelector<HTMLElement>('[data-testid="sidechat-selection-pill"]');
@@ -519,7 +562,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
           requestAnimationFrame(() => requestAnimationFrame(() => r())),
         ),
     );
-    await pill.click();
+    await pill.click({ timeout: 10_000 });
 
     await page.getByTestId("sidechat-pane").waitFor({ state: "visible", timeout: 8_000 });
     await page.getByTestId("sidechat-cite-pill").waitFor({ state: "visible", timeout: 5_000 });
@@ -1037,6 +1080,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await page.getByTestId("composer-effort-btn-high").waitFor({ state: "visible" });
     expect(await page.getByTestId("composer-effort-btn-xhigh").count()).toBe(0);
     await page.keyboard.press("Escape");
+    await page.getByTestId("composer-model-effort-menu").waitFor({ state: "hidden", timeout: 5_000 });
 
     // 8. Verify real per-provider & per-model efforts across tabs:
     //    - Claude tab shows real `max` level (NOT hardcoded 4 levels!)
@@ -1107,15 +1151,19 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await modelUnsupportedNotice.waitFor({ state: "visible" });
     expect((await modelUnsupportedNotice.textContent()) ?? "").toContain("当前模型不支持调节推理深度");
     await page.keyboard.press("Escape");
+    await page.getByTestId("composer-model-effort-menu").waitFor({ state: "hidden", timeout: 5_000 });
 
     // 8d. SideChat popover also live-refreshes catalog & respects real per-provider/per-model efforts:
     //     - Inherits non-reasoning Pi model -> shows model-level unsupported notice
     //     - Switching SideChat to reasoning Pi model (`anthropic/claude-sonnet-4`) -> shows 5 levels (NO `xhigh`)
     //     - Claude tab shows `max`, Gemini CLI tab shows provider-level unsupported notice
     await page.getByTestId("sidechat-model-picker").click();
+    await page.getByTestId("sidechat-model-popover").waitFor({ state: "visible", timeout: 5_000 });
     await page.getByTestId("sidechat-effort-unsupported").waitFor({ state: "visible" });
     await page.getByTestId("sidechat-model-option-pi-acp:anthropic/claude-sonnet-4").click();
+    await page.getByTestId("sidechat-model-popover").waitFor({ state: "hidden", timeout: 5_000 });
     await page.getByTestId("sidechat-model-picker").click();
+    await page.getByTestId("sidechat-model-popover").waitFor({ state: "visible", timeout: 5_000 });
     await page.getByTestId("sidechat-effort-high").waitFor({ state: "visible" });
     expect(await page.getByTestId("sidechat-effort-xhigh").count()).toBe(0);
     await page.getByTestId("sidechat-provider-tab-claude-acp").click();
@@ -1124,6 +1172,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await page.getByTestId("sidechat-effort-unsupported").waitFor({ state: "visible" });
     expect(await page.getByTestId("sidechat-effort-bar").count()).toBe(0);
     await page.keyboard.press("Escape");
+    await page.getByTestId("sidechat-model-popover").waitFor({ state: "hidden", timeout: 5_000 });
 
     // 9. Verify ProviderQuotaPopover outdated-CLI banner + node switcher remain unclipped when 5+ quota cards overflow vertically
     const fulfillCrossOriginJson = async (
