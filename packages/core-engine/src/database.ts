@@ -39,8 +39,9 @@ import { applyMigrationV48 } from "./migrations/v48-browser-takeover-handoff.js"
 import { applyMigrationV49 } from "./migrations/v49-workstream-creator.js";
 import { applyMigrationV50 } from "./migrations/v50-delegation-parent-wakeup-control.js";
 import { applyMigrationV51 } from "./migrations/v51-plugins.js";
+import { applyMigrationV52 } from "./migrations/v52-collab-rooms.js";
 
-export const SCHEMA_VERSION = 51;
+export const SCHEMA_VERSION = 52;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -90,7 +91,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   node_id                  TEXT NOT NULL REFERENCES nodes(id),
   parent_session_id        TEXT,
   root_session_id          TEXT NOT NULL,
-  edge_kind                TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover', 'fork', 'sidechat')),
+  edge_kind                TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover', 'fork', 'sidechat', 'room_lane')),
   logical_lane_id          TEXT,
   delegation_depth         INTEGER NOT NULL DEFAULT 0,
   entity_key               TEXT,
@@ -834,18 +835,26 @@ export class CoreDatabase {
             "UPDATE sessions SET edge_kind = ?, logical_lane_id = ?, rolled_over_to = ? WHERE id = ?",
           );
           for (const s of allSessions) {
-            const expectedEdgeKind: "root" | "delegation" | "rollover" | "fork" | "sidechat" =
-              s.edge_kind === "sidechat"
-                ? "sidechat"
-                : s.edge_kind === "fork"
-                  ? "fork"
-                  : rolloverTargets.has(s.id)
-                    ? "rollover"
-                    : s.parent_session_id && s.parent_session_id.trim().length > 0
-                      ? "delegation"
-                      : "root";
+            const expectedEdgeKind:
+              | "root"
+              | "delegation"
+              | "rollover"
+              | "fork"
+              | "sidechat"
+              | "room_lane" =
+              s.edge_kind === "room_lane"
+                ? "room_lane"
+                : s.edge_kind === "sidechat"
+                  ? "sidechat"
+                  : s.edge_kind === "fork"
+                    ? "fork"
+                    : rolloverTargets.has(s.id)
+                      ? "rollover"
+                      : s.parent_session_id && s.parent_session_id.trim().length > 0
+                        ? "delegation"
+                        : "root";
             const expectedLaneId =
-              s.edge_kind === "fork" || s.edge_kind === "sidechat"
+              s.edge_kind === "fork" || s.edge_kind === "sidechat" || s.edge_kind === "room_lane"
                 ? (s.logical_lane_id?.trim() || s.id)
                 : resolveLogicalLaneId(s.id);
             const expectedRolledOverTo = s.rolled_over_to ?? rolloverTargetBySource.get(s.id) ?? null;
@@ -982,6 +991,8 @@ export class CoreDatabase {
     if (prevSchemaVersion < 50) applyMigrationV50(this.db);
     // Idempotent v51 migration: generic plugin_states, plugin_snapshots, plugin_kv
     if (prevSchemaVersion < 51) applyMigrationV51(this.db);
+    // Idempotent v52 migration: unified CollabRoom persistence + sessions edge_kind='room_lane'
+    if (prevSchemaVersion < 52) applyMigrationV52(this.db);
 
     if (prevSchemaVersion < SCHEMA_VERSION) {
       this.db

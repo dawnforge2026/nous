@@ -346,4 +346,45 @@ export function registerRaceCommands(ctx: CliContext): void {
         false,
       );
     });
+
+  racesCmd
+    .command("promote-to-council <raceId>")
+    .description("Promote a Multi-Lane Race into a Council collaboration room with seeded lane outputs")
+    .option("--title <title>", "Optional title for the created Council room")
+    .option("--chair <handle>", "Optional Council chair handle")
+    .option(
+      "--auto-wake-critique",
+      "Automatically wake council members for cross-critique after seeding",
+      false,
+    )
+    .option("--no-diffs", "Exclude lane Git diffs from seeded council posts")
+    .action(async (raceId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const body: Record<string, unknown> = {
+        ...(opts.title ? { title: String(opts.title).trim() } : {}),
+        ...(opts.chair ? { chairHandle: String(opts.chair).trim() } : {}),
+        ...(opts.autoWakeCritique ? { autoWakeCritique: true } : {}),
+        ...(opts.diffs === false ? { includeDiffs: false } : {}),
+      };
+      const res = (await hubApi(
+        `/api/v1/races/${encodeURIComponent(raceId.trim())}/promote-to-council`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+        },
+      )) as {
+        room?: { id?: string; title?: string; kind?: string; councilStage?: string };
+        members?: unknown[];
+        seededPosts?: unknown[];
+        raceId?: string;
+      };
+      if (g.json) {
+        printOut(res, true);
+        return;
+      }
+      printOut(
+        `Promoted race ${res.raceId ?? raceId} to council room ${res.room?.id ?? "?"} ("${res.room?.title ?? ""}") · members=${res.members?.length ?? 0}, seededPosts=${res.seededPosts?.length ?? 0}`,
+        false,
+      );
+    });
 }

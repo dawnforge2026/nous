@@ -36,6 +36,7 @@ import { registerProjectWorkstreamCommands } from "./commands/projects-workstrea
 import { registerPluginCommands } from "./commands/plugins.js";
 import { registerRaceCommands } from "./commands/races.js";
 import { registerRecipeCommands } from "./commands/recipes.js";
+import { registerRoomsCommands } from "./commands/rooms.js";
 import { registerRuntimeCommands } from "./commands/runtime.js";
 import { registerSessionCommands } from "./commands/sessions.js";
 import { registerSidechatCommands } from "./commands/sidechat.js";
@@ -328,6 +329,7 @@ export function buildCli(): Command {
   registerBotsCommands(ctx);
   registerSessionCommands(ctx);
   registerRaceCommands(ctx);
+  registerRoomsCommands(ctx);
   registerSidechatCommands(ctx);
   registerExecCommand(ctx);
   registerAuthSearchCommands(ctx);

@@ -694,6 +694,7 @@ describe("Hub Bounded State Memory (REST API, MCP Tools, L0 Hard-Block, Project 
       "memory",
       "delegation",
       "race",
+      "collab-rooms",
       "recipes",
       "workstream",
       "worktree",

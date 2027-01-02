@@ -334,6 +334,28 @@ import {
   type UpsertPluginSnapshotParams,
   type UpsertPluginStateParams,
 } from "./orchestrator/plugins.js";
+import {
+  CollabRoomStoreService,
+  type CollabRoomMemberLookup,
+  type CollabRoomSummary,
+  type CollabRoomTaskExecutionLookup,
+  type ListCollabPostsFilter,
+  type ListCollabRoomsFilter,
+  type UpdateCollabRoomPatch,
+} from "./orchestrator/collab-rooms.js";
+import type { CollabRoomState, StallWatchdogState } from "@nous/collab-core";
+import type {
+  CollabBoardPost,
+  CollabCouncilStage,
+  CollabGoalBlackboard,
+  CollabMemberRecord,
+  CollabMemberState,
+  CollabMemberUsage,
+  CollabRoomKind,
+  CollabRoomRecord,
+  CollabRoomStatus,
+  CollabTaskNode,
+} from "@nous/protocol";
 
 export * from "./orchestrator/types.js";
 export { classifyTurnWakeParentCaller };
@@ -407,6 +429,15 @@ export {
   type UpsertPluginSnapshotParams,
   type UpsertPluginStateParams,
 } from "./orchestrator/plugins.js";
+export {
+  CollabRoomStoreService,
+  type CollabRoomMemberLookup,
+  type CollabRoomSummary,
+  type CollabRoomTaskExecutionLookup,
+  type ListCollabPostsFilter,
+  type ListCollabRoomsFilter,
+  type UpdateCollabRoomPatch,
+} from "./orchestrator/collab-rooms.js";
 export {
   DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
   type FederationCallbackDeliveryBody,
@@ -516,6 +547,7 @@ export class CoreOrchestrator {
   private readonly bookmarksTags: BookmarksTagsService;
   private readonly workflowRuns: WorkflowRunService;
   private readonly plugins: PluginStoreService;
+  private readonly collabRooms: CollabRoomStoreService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
   private get liveStepUsageBySession() {
@@ -707,6 +739,7 @@ export class CoreOrchestrator {
     });
     this.workflowRuns = new WorkflowRunService(this.ctx);
     this.plugins = new PluginStoreService(this.ctx);
+    this.collabRooms = new CollabRoomStoreService(this.ctx);
     this.backfillAutoSessionTitles();
   }
 
@@ -1084,6 +1117,7 @@ export class CoreOrchestrator {
     botId: string;
     nodeId?: string;
     parentSessionId?: string;
+    edgeKind?: "room_lane";
     entityKey?: string;
     title?: string;
     titleLocked?: boolean;
@@ -1321,6 +1355,7 @@ export class CoreOrchestrator {
     workstreamId?: string;
     botId?: string;
     includeSidechats?: boolean;
+    includeRoomLanes?: boolean;
   }): SessionRecord[] {
     return this.sessions.listSessions(opts);
   }
@@ -3257,5 +3292,156 @@ export class CoreOrchestrator {
 
   public deletePluginKv(pluginId: string, key: string): boolean {
     return this.plugins.deletePluginKv(pluginId, key);
+  }
+
+  // ---------- Unified CollabRoom Store (v52) ----------
+
+  public createCollabRoom(
+    room: CollabRoomRecord,
+    opts?: {
+      members?: readonly CollabMemberRecord[];
+      watchdog?: StallWatchdogState;
+      memberLastSeenGoalRevision?: Record<string, number>;
+    },
+  ): CollabRoomRecord {
+    return this.collabRooms.createRoom(room, opts);
+  }
+
+  public getCollabRoom(roomId: string): CollabRoomRecord | null {
+    return this.collabRooms.getRoom(roomId);
+  }
+
+  public findCollabRoomByParentSessionId(
+    parentSessionId: string,
+    kind?: CollabRoomKind,
+  ): CollabRoomRecord | null {
+    return this.collabRooms.findRoomByParentSessionId(parentSessionId, kind);
+  }
+
+  public getCollabRoomState(roomId: string): CollabRoomState | null {
+    return this.collabRooms.getRoomState(roomId);
+  }
+
+  public listCollabRooms(filter?: ListCollabRoomsFilter): CollabRoomSummary[] {
+    return this.collabRooms.listRooms(filter);
+  }
+
+  public updateCollabRoom(roomId: string, patch: UpdateCollabRoomPatch): CollabRoomRecord {
+    return this.collabRooms.updateRoom(roomId, patch);
+  }
+
+  public listCollabRoomMembers(roomId: string): CollabMemberRecord[] {
+    return this.collabRooms.listMembers(roomId);
+  }
+
+  public getCollabRoomMember(roomId: string, memberIdOrHandle: string): CollabMemberRecord | null {
+    return this.collabRooms.getMember(roomId, memberIdOrHandle);
+  }
+
+  public findCollabRoomMemberByPrivateSessionId(sessionId: string): CollabRoomMemberLookup | null {
+    return this.collabRooms.findMemberByPrivateSessionId(sessionId);
+  }
+
+  public upsertCollabRoomMember(member: CollabMemberRecord, nowMs?: number): CollabMemberRecord {
+    return this.collabRooms.upsertMember(member, nowMs);
+  }
+
+  public removeCollabRoomMember(
+    roomId: string,
+    memberIdOrHandle: string,
+    nowMs?: number,
+  ): CollabMemberRecord | null {
+    return this.collabRooms.removeMember(roomId, memberIdOrHandle, nowMs);
+  }
+
+  public updateCollabRoomMemberReadCursor(
+    roomId: string,
+    memberId: string,
+    lastReadSeq: number,
+    lastSeenGoalRevision?: number,
+    nowMs?: number,
+  ): CollabMemberRecord {
+    return this.collabRooms.updateMemberReadCursor(
+      roomId,
+      memberId,
+      lastReadSeq,
+      lastSeenGoalRevision,
+      nowMs,
+    );
+  }
+
+  public updateCollabRoomMemberRecord(
+    roomId: string,
+    memberIdOrHandle: string,
+    patch: {
+      state?: CollabMemberState;
+      privateSessionId?: string;
+      lastReadSeq?: number;
+      lastPostSeq?: number;
+      lastActivityAt?: number;
+      provider?: string;
+      model?: string;
+      effort?: EffortLevel;
+      worktreeBranch?: string;
+      channels?: string[];
+      usage?: CollabMemberUsage;
+    },
+    nowMs?: number,
+  ): CollabMemberRecord {
+    return this.collabRooms.updateMemberRecord(roomId, memberIdOrHandle, patch, nowMs);
+  }
+
+  public appendCollabRoomPost(
+    roomId: string,
+    postInput: Omit<CollabBoardPost, "seq" | "roomId"> & { seq?: number },
+    roomCounters?: {
+      botTurnsSinceOwner?: number;
+      autoHopsSinceOwner?: number;
+      watchdog?: StallWatchdogState;
+      memberLastSeenGoalRevision?: Record<string, number>;
+      authorLastReadSeq?: number;
+      nowMs?: number;
+    },
+  ): CollabBoardPost {
+    return this.collabRooms.appendPostTransactional(roomId, postInput, roomCounters);
+  }
+
+  public listCollabRoomPosts(roomId: string, filter?: ListCollabPostsFilter): CollabBoardPost[] {
+    return this.collabRooms.listPosts(roomId, filter);
+  }
+
+  public revealCollabRoomBlindPosts(
+    roomId: string,
+    blindRoundId: string,
+    nextStage?: CollabCouncilStage,
+    nowMs?: number,
+  ): { revealedSeqs: number[]; room: CollabRoomRecord } {
+    return this.collabRooms.revealBlindPostsTransactional(roomId, blindRoundId, nextStage, nowMs);
+  }
+
+  public saveCollabRoomGoalAndTasks(
+    roomId: string,
+    goal: CollabGoalBlackboard,
+    opts?: { status?: CollabRoomStatus; nowMs?: number },
+  ): CollabRoomRecord {
+    return this.collabRooms.saveGoalAndTasksTransactional(roomId, goal, opts);
+  }
+
+  public listCollabRoomTasks(roomId: string): CollabTaskNode[] {
+    return this.collabRooms.listTasks(roomId);
+  }
+
+  public getCollabRoomTask(roomId: string, taskId: string): CollabTaskNode | null {
+    return this.collabRooms.getTask(roomId, taskId);
+  }
+
+  public findCollabRoomTaskByExecutionSessionId(
+    sessionId: string,
+  ): CollabRoomTaskExecutionLookup | null {
+    return this.collabRooms.findTaskByExecutionSessionId(sessionId);
+  }
+
+  public saveCollabRoomState(state: CollabRoomState): CollabRoomState {
+    return this.collabRooms.saveRoomStateTransactional(state);
   }
 }

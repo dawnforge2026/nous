@@ -1114,6 +1114,50 @@ export function registerSessionCommands(ctx: CliContext): void {
       printOut(result, g.json);
     });
   sessCmd
+    .command("promote-to-room [sessionId]")
+    .description("Promote an existing session into a multi-bot collaboration room (group or council)")
+    .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
+    .option("--kind <kind>", "Room kind: group|council")
+    .option("--title <title>", "Optional title for the created collaboration room")
+    .option("--floor-policy <policy>", "Floor policy: directed|council|open")
+    .option("--bots <csv>", "Comma-separated Bot IDs or names to invite into the room")
+    .option("--objective <text>", "Initial room goal objective")
+    .action(async (sessionId: string | undefined, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const resolvedId = resolveSessionIdArg(sessionId, opts.session, "promote-to-room");
+      const kind = opts.kind !== undefined ? String(opts.kind).trim() : undefined;
+      if (kind && kind !== "group" && kind !== "council") {
+        throw new CliError(`Invalid --kind "${kind}". Expected one of: group, council.`, {
+          code: "CLI_USAGE_ERROR",
+          exitCode: 2,
+        });
+      }
+      const floorPolicy =
+        opts.floorPolicy !== undefined ? String(opts.floorPolicy).trim() : undefined;
+      if (floorPolicy && !["directed", "council", "open"].includes(floorPolicy)) {
+        throw new CliError(
+          `Invalid --floor-policy "${floorPolicy}". Expected one of: directed, council, open.`,
+          { code: "CLI_USAGE_ERROR", exitCode: 2 },
+        );
+      }
+      const memberBots =
+        opts.bots !== undefined ? (splitCsv(String(opts.bots)) ?? []) : undefined;
+      const result = await hubApi(
+        `/api/v1/sessions/${encodeURIComponent(resolvedId)}/promote-to-room`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            ...(kind ? { kind } : {}),
+            ...(opts.title ? { title: String(opts.title).trim() } : {}),
+            ...(floorPolicy ? { floorPolicy } : {}),
+            ...(memberBots && memberBots.length > 0 ? { memberBots } : {}),
+            ...(opts.objective ? { objective: String(opts.objective).trim() } : {}),
+          }),
+        },
+      );
+      printOut(result, g.json);
+    });
+  sessCmd
     .command("export [sessionId]")
     .description(
       "Export a secret-redacted session transcript (Markdown, JSONL, Trace JSON bundle, or interactive HTML replay)",

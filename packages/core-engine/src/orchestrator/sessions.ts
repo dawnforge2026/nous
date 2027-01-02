@@ -32,6 +32,7 @@ import {
   type AffectedBatchParent,
   type BotRecord,
   type ChannelBindingRecord,
+  type CoreSessionEdgeKind,
   type NodeRecord,
   type SessionRecord,
 } from "./types.js";
@@ -73,6 +74,7 @@ export class SessionService {
     botId: string;
     nodeId?: string;
     parentSessionId?: string;
+    edgeKind?: "room_lane";
     entityKey?: string;
     title?: string;
     titleLocked?: boolean;
@@ -166,8 +168,19 @@ export class SessionService {
     }
 
     const cleanTitle = params.title?.trim() || null;
-    const cleanSource = params.source?.trim() || (params.parentSessionId ? "delegation" : null);
-    const edgeKind: SessionEdgeKind = params.parentSessionId ? "delegation" : "root";
+    const cleanSource =
+      params.source?.trim() ||
+      (params.edgeKind === "room_lane"
+        ? "room_lane"
+        : params.parentSessionId
+          ? "delegation"
+          : null);
+    const edgeKind: CoreSessionEdgeKind =
+      params.edgeKind === "room_lane"
+        ? "room_lane"
+        : params.parentSessionId
+          ? "delegation"
+          : "root";
     const logicalLaneId = id;
     const resolvedNodeId = params.nodeId ?? bot.defaultNodeId;
     const resolvedProvider = params.provider ?? bot.defaultProvider;
@@ -1420,11 +1433,15 @@ export class SessionService {
     workstreamId?: string;
     botId?: string;
     includeSidechats?: boolean;
+    includeRoomLanes?: boolean;
   }): SessionRecord[] {
     const conditions: string[] = [];
     const args: Array<string | number> = [];
     if (opts?.includeSidechats !== true) {
       conditions.push("edge_kind != 'sidechat'");
+    }
+    if (opts?.includeRoomLanes !== true) {
+      conditions.push("edge_kind != 'room_lane'");
     }
     if (opts?.archived !== undefined) {
       conditions.push("archived = ?");
@@ -1450,7 +1467,7 @@ export class SessionService {
 
   public listSessionsByWorkstream(workstreamId: string): SessionRecord[] {
     const rows = this.ctx.coreDb.db
-      .prepare("SELECT * FROM sessions WHERE workstream_id = ? AND edge_kind != 'sidechat' ORDER BY pinned DESC, updated_at DESC")
+      .prepare("SELECT * FROM sessions WHERE workstream_id = ? AND edge_kind NOT IN ('sidechat', 'room_lane') ORDER BY pinned DESC, updated_at DESC")
       .all(workstreamId) as Array<Record<string, unknown>>;
     const mapped = rows.map((r) => this.ctx.mapSessionRow(r));
     return this.deps.attachDerivedStates
@@ -1460,19 +1477,22 @@ export class SessionService {
 
   public listChildSessions(parentSessionId: string): SessionRecord[] {
     const rows = this.ctx.coreDb.db
-      .prepare("SELECT * FROM sessions WHERE parent_session_id = ? AND edge_kind != 'sidechat' ORDER BY created_at ASC")
+      .prepare("SELECT * FROM sessions WHERE parent_session_id = ? AND edge_kind NOT IN ('sidechat', 'room_lane') ORDER BY created_at ASC")
       .all(parentSessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.ctx.mapSessionRow(r));
   }
 
   public listSessionsByRoot(
     rootSessionId: string,
-    opts?: { includeSidechats?: boolean },
+    opts?: { includeSidechats?: boolean; includeRoomLanes?: boolean },
   ): SessionRecord[] {
+    const exclusions: string[] = [];
+    if (opts?.includeSidechats !== true) exclusions.push("'sidechat'");
+    if (opts?.includeRoomLanes !== true) exclusions.push("'room_lane'");
     const sql =
-      opts?.includeSidechats === true
+      exclusions.length === 0
         ? "SELECT * FROM sessions WHERE root_session_id = ? ORDER BY created_at ASC"
-        : "SELECT * FROM sessions WHERE root_session_id = ? AND edge_kind != 'sidechat' ORDER BY created_at ASC";
+        : `SELECT * FROM sessions WHERE root_session_id = ? AND edge_kind NOT IN (${exclusions.join(", ")}) ORDER BY created_at ASC`;
     const rows = this.ctx.coreDb.db
       .prepare(sql)
       .all(rootSessionId) as Array<Record<string, unknown>>;
@@ -1483,7 +1503,7 @@ export class SessionService {
     const row = this.ctx.coreDb.db
       .prepare(
         `SELECT COALESCE(SUM(MAX(0, total_input_tokens - total_cached_tokens) + CAST(total_cached_tokens * 0.1 AS INTEGER) + total_output_tokens), 0) AS total
-         FROM sessions WHERE root_session_id = ? AND edge_kind != 'sidechat'`,
+         FROM sessions WHERE root_session_id = ? AND edge_kind NOT IN ('sidechat', 'room_lane')`,
       )
       .get(rootSessionId) as { total: number };
     return row.total;

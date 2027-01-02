@@ -234,13 +234,15 @@ export interface SessionSearchHit {
   content: string;
 }
 
+export type CoreSessionEdgeKind = SessionEdgeKind | "room_lane";
+
 export interface PendingApprovalSummary {
   approvalId: string;
   sessionId: string;
   botId: string;
   nodeId: string;
   sessionTitle: string | null;
-  edgeKind?: SessionEdgeKind;
+  edgeKind?: CoreSessionEdgeKind;
   parentSessionId?: string | null;
   toolName: string;
   summary: string;
@@ -394,7 +396,7 @@ export interface SessionRecord {
   nodeId: string;
   parentSessionId: string | null;
   rootSessionId: string;
-  edgeKind: SessionEdgeKind;
+  edgeKind: CoreSessionEdgeKind;
   logicalLaneId: string;
   delegationDepth: number;
   entityKey: string | null;

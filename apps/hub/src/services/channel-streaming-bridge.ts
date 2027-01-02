@@ -147,7 +147,7 @@ export class ChannelStreamingBridge {
     opts: { resetIfExisting?: boolean } = {},
   ): ActiveStreamingTurn | null {
     const sess = this.ctx.orchestrator.getSession(sessionId);
-    if (sess?.edgeKind === "sidechat") {
+    if (sess?.edgeKind === "sidechat" || sess?.edgeKind === "room_lane") {
       return null;
     }
 

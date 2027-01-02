@@ -17,6 +17,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@nous/collab-core": "workspace:*",
     "@nous/protocol": "workspace:*"
   }
 }

@@ -1,6 +1,7 @@
 import type { HubContext } from "../context.js";
 import { registerBrowserCuaMcpTools } from "./browser-cua.js";
 import { registerChannelScheduleDecisionMcpTools } from "./channel-schedule-decision.js";
+import { registerCollabRoomMcpTools } from "./collab-rooms.js";
 import { registerDelegationMcpTools } from "./delegation.js";
 import { registerDesktopCuaMcpTools } from "./desktop-cua.js";
 import { registerKnowledgeCoreMcpTools } from "./knowledge-core.js";
@@ -33,9 +34,10 @@ export const MCP_REGISTRARS: readonly HubMcpRegistrarEntry[] = [
   { id: "knowledge-core", group: "core", register: registerKnowledgeCoreMcpTools },
   { id: "memory", group: "core", register: registerMemoryMcpTools },
 
-  // Delegation, multi-lane races & workflow recipes
+  // Delegation, multi-lane races, collab rooms & workflow recipes
   { id: "delegation", group: "delegation", register: registerDelegationMcpTools },
   { id: "race", group: "delegation", register: registerRaceMcpTools },
+  { id: "collab-rooms", group: "delegation", register: registerCollabRoomMcpTools },
   { id: "recipes", group: "delegation", register: registerRecipeMcpTools },
 
   // Workstreams & git worktrees
