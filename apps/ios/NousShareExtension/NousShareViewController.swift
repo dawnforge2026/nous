@@ -1,5 +1,6 @@
 import ImageIO
 import NousCore
+import ObjectiveC.runtime
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -7,9 +8,7 @@ import UniformTypeIdentifiers
 private struct ExtractedSharePayload: Sendable {
     var sharedText: String?
     var sharedUrl: String?
-    var imageData: Data?
-    var imageFilename: String?
-    var imageMimeType: String?
+    var attachments: [NousSharedAttachmentPayload] = []
 }
 
 @MainActor
@@ -44,18 +43,33 @@ final class NousShareViewController: UIViewController {
         hosting.didMove(toParent: self)
     }
 
+    /// Invokes modern `UIApplication.open(_:options:completionHandler:)` first on iOS 18+
+    /// before falling back to legacy `openURL:` responder chain and `extensionContext?.open`.
     private func openHostApp(url: URL) {
+        let modernSelector = NSSelectorFromString("openURL:options:completionHandler:")
+        let legacySelector = NSSelectorFromString("openURL:")
         var responder: UIResponder? = self
-        let openSelector = sel_registerName("openURL:")
         while let current = responder {
-            if current.responds(to: openSelector) {
-                _ = current.perform(openSelector, with: url)
+            if current.responds(to: modernSelector),
+               let method = class_getInstanceMethod(type(of: current), modernSelector) {
+                typealias OpenURLFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, ((Bool) -> Void)?) -> Void
+                let impl = unsafeBitCast(method_getImplementation(method), to: OpenURLFunc.self)
+                impl(current, modernSelector, url as NSURL, [:], nil)
+                return
+            }
+            if current.responds(to: legacySelector) {
+                _ = current.perform(legacySelector, with: url)
                 return
             }
             responder = current.next
         }
         extensionContext?.open(url, completionHandler: nil)
     }
+}
+
+private struct ShareImageThumbnail: Identifiable {
+    let id: Int
+    let image: UIImage
 }
 
 private struct NousShareComposerView: View {
@@ -66,98 +80,262 @@ private struct NousShareComposerView: View {
 
     @State private var noteText: String = ""
     @State private var payload = ExtractedSharePayload()
+    @State private var normalizedPost = NormalizedSharedPost(platform: .web, title: "")
+    @State private var selectedAction: QuickForwardAction
     @State private var isLoading = true
-    @State private var previewImage: UIImage? = nil
+    @State private var thumbnails: [ShareImageThumbnail] = []
+
+    private let isChinese: Bool
+
+    init(
+        extensionContext: NSExtensionContext?,
+        onOpenURL: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void,
+        onComplete: @escaping () -> Void
+    ) {
+        self.extensionContext = extensionContext
+        self.onOpenURL = onOpenURL
+        self.onCancel = onCancel
+        self.onComplete = onComplete
+        self.isChinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+        let mirroredPrefs = QuickForwardPreferencesStore.loadMirroredOrDefault()
+        let initialAction = QuickForwardAction.primaryChipActions.contains(mirroredPrefs.defaultAction)
+            ? mirroredPrefs.defaultAction
+            : .quickSummary
+        self._selectedAction = State(initialValue: initialAction)
+    }
+
+    private func t(_ en: String, _ zh: String) -> String {
+        isChinese ? zh : en
+    }
+
+    private var fileAttachments: [NousSharedAttachmentPayload] {
+        payload.attachments.filter { !$0.mimeType.hasPrefix("image/") }
+    }
 
     var body: some View {
         NavigationStack {
-            Form {
-                if isLoading {
-                    Section {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if isLoading {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Preparing shared content…")
+                            Text(t("Preparing shared content…", "正在解析分享内容…"))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
-                    }
-                } else {
-                    Section("Shared Content") {
-                        if let url = payload.sharedUrl, !url.isEmpty {
-                            Label(url, systemImage: "link")
-                                .font(.caption)
-                                .lineLimit(2)
-                        }
-                        if let text = payload.sharedText, !text.isEmpty, text != payload.sharedUrl {
-                            Text(text)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(4)
-                        }
-                        if let img = previewImage {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxHeight: 150)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        if payload.sharedUrl == nil && payload.sharedText == nil && previewImage == nil {
-                            Text("Ready to hand off a quick prompt into Nous.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    } else {
+                        // 1. Cleaned Post Preview Card with Platform Badge & Thumbnails
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Label(
+                                    normalizedPost.platform.badgeLabel(isChinese: isChinese),
+                                    systemImage: normalizedPost.platform.sfSymbolName
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
 
-                    Section("Quick Note for Nous") {
-                        TextField("Add instruction (optional)…", text: $noteText, axis: .vertical)
-                            .lineLimit(2...5)
-                            .font(.subheadline)
+                                if !payload.attachments.isEmpty {
+                                    Text(t("\(payload.attachments.count) attachment(s)", "\(payload.attachments.count) 个附件"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+
+                            if !normalizedPost.title.isEmpty {
+                                Text(normalizedPost.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                            }
+
+                            if let cleanUrl = normalizedPost.canonicalURL, !cleanUrl.isEmpty {
+                                Label(cleanUrl, systemImage: "link")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            } else if let snippet = normalizedPost.snippet, !snippet.isEmpty {
+                                Text(snippet)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(3)
+                            } else if normalizedPost.title.isEmpty && payload.attachments.isEmpty {
+                                Text(t("Ready to forward a quick note into Nous.", "可直接输入备注并发送至 Nous。"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if !thumbnails.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(thumbnails) { thumb in
+                                            Image(uiImage: thumb.image)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 68, height: 68)
+                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        }
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
+
+                            if !fileAttachments.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(Array(fileAttachments.enumerated()), id: \.offset) { _, file in
+                                        Label(file.filename, systemImage: file.mimeType == "application/pdf" ? "doc.richtext" : "doc.text")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        // 2. Four One-Tap Action Chips
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(t("Quick Action", "处理动作"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                                ForEach(QuickForwardAction.primaryChipActions) { action in
+                                    let isSelected = selectedAction == action
+                                    Button {
+                                        selectedAction = action
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Text(action.badgeEmoji)
+                                                .font(.subheadline)
+                                            Text(action.shortLabel(isChinese: isChinese))
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                            if isSelected {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.caption)
+                                            }
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                        .background(
+                                            isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        // 3. Optional 1-Line Note Field
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(t("Optional Note", "附言（可选）"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            TextField(t("Add a 1-line angle or question…", "补充一句关注点或提问…"), text: $noteText)
+                                .font(.subheadline)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+
+                        // 4. Primary One-Tap Send + Secondary Edit in Nous
+                        VStack(spacing: 10) {
+                            Button {
+                                handoffToNousApp(autoSend: true)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "paperplane.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(t("Send", "一键发送"))
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .contentShape(Rectangle())
+                                .foregroundStyle(.white)
+                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                handoffToNousApp(autoSend: false)
+                            } label: {
+                                Text(t("Edit in Nous", "在 Nous 中编辑"))
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                    .foregroundStyle(Color.accentColor)
+                                    .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.top, 2)
                     }
                 }
+                .padding(16)
             }
-            .navigationTitle("Send to Nous")
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(t("Forward to Nous", "转发至 Nous"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel", action: onCancel)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Open in Nous") {
-                        handoffToNousApp()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(isLoading)
+                    Button(t("Cancel", "取消"), action: onCancel)
                 }
             }
             .task {
                 let extracted = await Self.extractItems(from: extensionContext)
                 payload = extracted
-                if let imgData = extracted.imageData {
-                    previewImage = UIImage(data: imgData)
-                }
+                normalizedPost = SharedPostNormalizer.normalize(
+                    rawURL: extracted.sharedUrl,
+                    rawText: extracted.sharedText
+                )
+                thumbnails = extracted.attachments
+                    .filter { $0.mimeType.hasPrefix("image/") }
+                    .enumerated()
+                    .compactMap { idx, att in
+                        UIImage(data: att.data).map { ShareImageThumbnail(id: idx, image: $0) }
+                    }
                 isLoading = false
             }
         }
     }
 
-    private func handoffToNousApp() {
+    private func handoffToNousApp(autoSend: Bool) {
         let trimmedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
         let handoffId = UUID().uuidString
         let item = NousSharedInboxItem(
             id: handoffId,
             text: payload.sharedText,
-            url: payload.sharedUrl,
+            url: normalizedPost.canonicalURL ?? payload.sharedUrl,
             note: trimmedNote.isEmpty ? nil : trimmedNote,
-            imageFilename: payload.imageFilename,
-            imageMimeType: payload.imageMimeType
+            actionRaw: selectedAction.rawValue,
+            autoSend: autoSend
         )
-        _ = NousSharedContainerStore.enqueueSharedItem(item, imageData: payload.imageData)
+        _ = NousSharedContainerStore.enqueueSharedItem(item, attachments: payload.attachments)
 
         let deepLink = NousDeepLink.shareURL(
             text: payload.sharedText,
-            url: payload.sharedUrl,
+            url: normalizedPost.canonicalURL ?? payload.sharedUrl,
             note: trimmedNote.isEmpty ? nil : trimmedNote,
-            handoffId: handoffId
+            handoffId: handoffId,
+            action: selectedAction,
+            autoSend: autoSend
         )
         onOpenURL(deepLink)
         onComplete()
@@ -169,12 +347,29 @@ private struct NousShareComposerView: View {
             return result
         }
 
+        var imageCount = 0
+        var fileCount = 0
+        let maxImages = 9
+        let maxFiles = 3
+
         for item in inputItems {
+            if let attrText = item.attributedContentText?.string.trimmingCharacters(in: .whitespacesAndNewlines),
+               !attrText.isEmpty, result.sharedText == nil {
+                result.sharedText = attrText
+            }
             guard let attachments = item.attachments else { continue }
             for provider in attachments {
                 if result.sharedUrl == nil && provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                     if let url = await loadURL(from: provider) {
-                        result.sharedUrl = url.absoluteString
+                        if url.isFileURL {
+                            if fileCount < maxFiles,
+                               let filePayload = loadFileAttachment(from: url, index: fileCount + 1) {
+                                result.attachments.append(filePayload)
+                                fileCount += 1
+                            }
+                        } else {
+                            result.sharedUrl = url.absoluteString
+                        }
                     }
                 }
                 if result.sharedText == nil && provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
@@ -182,11 +377,30 @@ private struct NousShareComposerView: View {
                         result.sharedText = text
                     }
                 }
-                if result.imageData == nil && provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                if imageCount < maxImages && provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                     if let imageBytes = await loadDownsampledImageData(from: provider) {
-                        result.imageData = imageBytes
-                        result.imageMimeType = "image/jpeg"
-                        result.imageFilename = "shared-\(Int(Date().timeIntervalSince1970)).jpg"
+                        imageCount += 1
+                        result.attachments.append(NousSharedAttachmentPayload(
+                            data: imageBytes,
+                            filename: "shared-\(Int(Date().timeIntervalSince1970))-\(imageCount).jpg",
+                            mimeType: "image/jpeg"
+                        ))
+                    }
+                    continue
+                }
+                if fileCount < maxFiles && provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {
+                    if let filePayload = await loadFileFromProvider(provider, typeIdentifier: UTType.pdf.identifier, defaultMime: "application/pdf", defaultExt: "pdf", index: fileCount + 1) {
+                        result.attachments.append(filePayload)
+                        fileCount += 1
+                    }
+                    continue
+                }
+                if fileCount < maxFiles && provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                    if let fileURL = await loadURL(from: provider, typeIdentifier: UTType.fileURL.identifier),
+                       fileURL.isFileURL,
+                       let filePayload = loadFileAttachment(from: fileURL, index: fileCount + 1) {
+                        result.attachments.append(filePayload)
+                        fileCount += 1
                     }
                 }
             }
@@ -194,9 +408,9 @@ private struct NousShareComposerView: View {
         return result
     }
 
-    private static func loadURL(from provider: NSItemProvider) async -> URL? {
+    private static func loadURL(from provider: NSItemProvider, typeIdentifier: String = UTType.url.identifier) async -> URL? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
                 if let url = item as? URL {
                     continuation.resume(returning: url)
                 } else if let str = item as? String, let url = URL(string: str) {
@@ -222,14 +436,69 @@ private struct NousShareComposerView: View {
         }
     }
 
+    private static func loadFileFromProvider(
+        _ provider: NSItemProvider,
+        typeIdentifier: String,
+        defaultMime: String,
+        defaultExt: String,
+        index: Int
+    ) async -> NousSharedAttachmentPayload? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
+                let maxFileBytes = 12 * 1024 * 1024
+                if let url = item as? URL,
+                   let data = try? Data(contentsOf: url),
+                   !data.isEmpty, data.count <= maxFileBytes {
+                    let filename = url.lastPathComponent.isEmpty ? "file-\(index).\(defaultExt)" : url.lastPathComponent
+                    continuation.resume(returning: NousSharedAttachmentPayload(
+                        data: data,
+                        filename: filename,
+                        mimeType: defaultMime
+                    ))
+                } else if let data = item as? Data, !data.isEmpty, data.count <= maxFileBytes {
+                    continuation.resume(returning: NousSharedAttachmentPayload(
+                        data: data,
+                        filename: "file-\(index).\(defaultExt)",
+                        mimeType: defaultMime
+                    ))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func loadFileAttachment(from url: URL, index: Int) -> NousSharedAttachmentPayload? {
+        let maxFileBytes = 12 * 1024 * 1024
+        let ext = url.pathExtension.lowercased()
+        let mime: String
+        switch ext {
+        case "pdf": mime = "application/pdf"
+        case "md", "markdown": mime = "text/markdown"
+        case "txt", "log", "json", "csv": mime = "text/plain"
+        default: return nil
+        }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= maxFileBytes else {
+            return nil
+        }
+        let filename = url.lastPathComponent.isEmpty ? "shared-\(index).\(ext)" : url.lastPathComponent
+        return NousSharedAttachmentPayload(data: data, filename: filename, mimeType: mime)
+    }
+
     private static func loadDownsampledImageData(from provider: NSItemProvider) async -> Data? {
         await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
                 let rawData: Data?
                 if let url = item as? URL {
+                    // Use CGImageSourceCreateWithURL directly to avoid decoding full multi-MB images into RAM.
+                    if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                       let jpeg = downsampleImageSource(source, maxPixelSize: 1400) {
+                        continuation.resume(returning: jpeg)
+                        return
+                    }
                     rawData = try? Data(contentsOf: url)
                 } else if let img = item as? UIImage {
-                    rawData = img.jpegData(compressionQuality: 0.8)
+                    rawData = img.jpegData(compressionQuality: 0.78)
                 } else if let data = item as? Data {
                     rawData = data
                 } else {
@@ -239,24 +508,26 @@ private struct NousShareComposerView: View {
                     continuation.resume(returning: nil)
                     return
                 }
-                // Downsample via ImageIO to stay well below iOS Share Extension memory ceiling (~120MB).
-                guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
-                    continuation.resume(returning: rawData)
-                    return
-                }
-                let opts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 1600,
-                    kCGImageSourceShouldCacheImmediately: true,
-                ]
-                if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary),
-                   let jpeg = UIImage(cgImage: cg).jpegData(compressionQuality: 0.8) {
+                if let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+                   let jpeg = downsampleImageSource(source, maxPixelSize: 1400) {
                     continuation.resume(returning: jpeg)
                 } else {
                     continuation.resume(returning: rawData)
                 }
             }
         }
+    }
+
+    private static func downsampleImageSource(_ source: CGImageSource, maxPixelSize: Int) -> Data? {
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cg).jpegData(compressionQuality: 0.78)
     }
 }
