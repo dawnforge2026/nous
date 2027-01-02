@@ -23,9 +23,11 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileAudio,
   FileCode2,
   FileImage,
   FileText,
+  FileVideo,
   Folder,
   FolderOpen,
   Grid2x2,
@@ -35,8 +37,11 @@ import {
   Maximize,
   MessageSquarePlus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
+  SkipBack,
+  SkipForward,
   X,
   ZoomIn,
   ZoomOut,
@@ -44,6 +49,7 @@ import {
 import { Tooltip } from "../ui/Tooltip.js";
 import "../../styles/stage-composer-craft3.css";
 import {
+  buildFilePreviewMediaUrl,
   fetchFilePreview,
   fetchFilePreviewRawBlob,
   fetchRepoFile,
@@ -88,13 +94,20 @@ import {
   FILE_PREVIEW_LINE_HEIGHT_PX,
   FILE_PREVIEW_MAX_HIGHLIGHT_LINES,
   FILE_PREVIEW_OVERSCAN_LINES,
+  FILE_PREVIEW_PLAYBACK_RATES,
+  FILE_PREVIEW_VIDEO_FRAME_STEP_SECONDS,
+  appendDownloadQueryToMediaUrl,
+  clampVideoFrameStepTime,
   computeVirtualizedLineWindow,
   findMatchingSourceLines,
   formatFileQuoteReference,
+  formatMediaDuration,
   highlightSourceLines,
   parseHighlightedHtmlToLineTokens,
+  resolveAudioFormatBadge,
   resolveFileHighlightLanguage,
   resolveNextLineSelection,
+  type FilePreviewPlaybackRate,
   type HighlightedSourceToken,
   type VirtualizedLineWindow,
 } from "./file-preview-helpers.js";
@@ -111,13 +124,20 @@ export {
   FILE_PREVIEW_LINE_HEIGHT_PX,
   FILE_PREVIEW_MAX_HIGHLIGHT_LINES,
   FILE_PREVIEW_OVERSCAN_LINES,
+  FILE_PREVIEW_PLAYBACK_RATES,
+  FILE_PREVIEW_VIDEO_FRAME_STEP_SECONDS,
+  appendDownloadQueryToMediaUrl,
+  clampVideoFrameStepTime,
   computeVirtualizedLineWindow,
   findMatchingSourceLines,
   formatFileQuoteReference,
+  formatMediaDuration,
   highlightSourceLines,
   parseHighlightedHtmlToLineTokens,
+  resolveAudioFormatBadge,
   resolveFileHighlightLanguage,
   resolveNextLineSelection,
+  type FilePreviewPlaybackRate,
   type HighlightedSourceToken,
   type VirtualizedLineWindow,
 };
@@ -441,6 +461,22 @@ export function InspectorFilesPane({
     scrollTop: number;
   }>({ active: false, startX: 0, startY: 0, scrollLeft: 0, scrollTop: 0 });
 
+  const [videoMeta, setVideoMeta] = useState<{
+    width: number;
+    height: number;
+    duration: number | null;
+  } | null>(null);
+  const [audioDuration, setAudioDuration] = useState<number | null>(null);
+  const [mediaPlaybackRate, setMediaPlaybackRate] = useState<FilePreviewPlaybackRate>(1);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [mediaRefreshing, setMediaRefreshing] = useState(false);
+  const [videoLightboxOpen, setVideoLightboxOpen] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoLightboxRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mediaTokenRefreshCountRef = useRef(0);
+  const mediaTokenRefreshingRef = useRef(false);
+
   const [recentFiles, setRecentFiles] = useState<RecentPreviewFileItem[]>([]);
   const [recentPopoverOpen, setRecentPopoverOpen] = useState(false);
   const [quickOpenInput, setQuickOpenInput] = useState("");
@@ -497,6 +533,17 @@ export function InspectorFilesPane({
     setImageDims(null);
   }, []);
 
+  const resetMediaPreviewState = useCallback(() => {
+    setVideoMeta(null);
+    setAudioDuration(null);
+    setMediaPlaybackRate(1);
+    setMediaError(null);
+    setMediaRefreshing(false);
+    setVideoLightboxOpen(false);
+    mediaTokenRefreshCountRef.current = 0;
+    mediaTokenRefreshingRef.current = false;
+  }, []);
+
   const abortAllRequests = useCallback(() => {
     fileAbortRef.current?.abort();
     fileAbortRef.current = null;
@@ -518,6 +565,7 @@ export function InspectorFilesPane({
     targetScopeRef.current = targetKey;
     abortAllRequests();
     clearRawBlob();
+    resetMediaPreviewState();
     fileReqSeqRef.current += 1;
     const saved = getInspectorPaneState(currentFilesSessionId);
     restoredOpenFileForKeyRef.current = null;
@@ -542,8 +590,9 @@ export function InspectorFilesPane({
     return () => {
       abortAllRequests();
       clearRawBlob();
+      resetMediaPreviewState();
     };
-  }, [targetKey, currentFilesSessionId, abortAllRequests, clearRawBlob]);
+  }, [targetKey, currentFilesSessionId, abortAllRequests, clearRawBlob, resetMediaPreviewState]);
 
   const loadDirectory = useCallback(
     async (dirPath: string, opts?: { force?: boolean }) => {
@@ -722,6 +771,7 @@ export function InspectorFilesPane({
       const seq = ++fileReqSeqRef.current;
 
       clearRawBlob();
+      resetMediaPreviewState();
       setSelectedFilePath(targetPath);
       setHighlightRange(nextHighlight);
       setImageZoomPct("fit");
@@ -832,7 +882,18 @@ export function InspectorFilesPane({
         }
       }
     },
-    [hasNodeTarget, hasRepoTree, hubUrl, sessionId, nodeId, cwd, loadDirectory, clearRawBlob, loadRawBinaryPreview],
+    [
+      hasNodeTarget,
+      hasRepoTree,
+      hubUrl,
+      sessionId,
+      nodeId,
+      cwd,
+      loadDirectory,
+      clearRawBlob,
+      resetMediaPreviewState,
+      loadRawBinaryPreview,
+    ],
   );
 
   // Lazy-load repo root directory when Files tab becomes active and a repo cwd is bound
@@ -886,6 +947,7 @@ export function InspectorFilesPane({
     fileAbortRef.current = null;
     fileReqSeqRef.current += 1;
     clearRawBlob();
+    resetMediaPreviewState();
     selectedFilePathRef.current = null;
     previewRef.current = null;
     setSelectedFilePath(null);
@@ -902,7 +964,7 @@ export function InspectorFilesPane({
       openFilePath: null,
       ...(hasRepoTree ? { filesTreeCollapsed: false } : {}),
     });
-  }, [clearRawBlob, currentFilesSessionId, hasRepoTree]);
+  }, [clearRawBlob, resetMediaPreviewState, currentFilesSessionId, hasRepoTree]);
 
   const isSvgFile = useMemo(
     () => Boolean(preview && isSvgFilePreview(preview)),
@@ -1093,16 +1155,17 @@ export function InspectorFilesPane({
   }, [hasRepoTree, loadDirectory, openFilePreview, effectiveHighlight]);
 
   useEffect(() => {
-    if (!imageLightboxOpen || typeof window === "undefined") return;
+    if ((!imageLightboxOpen && !videoLightboxOpen) || typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         setImageLightboxOpen(false);
+        setVideoLightboxOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [imageLightboxOpen]);
+  }, [imageLightboxOpen, videoLightboxOpen]);
 
   const handleImageWheel = useCallback(
     (e: ReactWheelEvent<HTMLDivElement>) => {
@@ -1157,6 +1220,121 @@ export function InspectorFilesPane({
 
   const displayFullPath = preview?.path ?? selectedFilePath ?? "";
 
+  const mediaRawBaseUrl = useMemo(() => {
+    if (!preview || (preview.kind !== "video" && preview.kind !== "audio")) return null;
+    return buildFilePreviewMediaUrl(hubUrl, preview.streamUrl ?? preview.rawUrl);
+  }, [hubUrl, preview]);
+
+  const videoStreamUrl = useMemo(() => {
+    if (!preview || preview.kind !== "video") return null;
+    return buildFilePreviewMediaUrl(hubUrl, preview.streamUrl ?? preview.rawUrl, {
+      appendVideoPosterFragment: true,
+    });
+  }, [hubUrl, preview]);
+
+  const audioStreamUrl = useMemo(() => {
+    if (!preview || preview.kind !== "audio") return null;
+    return mediaRawBaseUrl;
+  }, [preview, mediaRawBaseUrl]);
+
+  const mediaDownloadUrl = useMemo(() => {
+    if (!preview || (preview.kind !== "video" && preview.kind !== "audio")) return null;
+    const directBase = buildFilePreviewMediaUrl(hubUrl, preview.streamUrl);
+    return directBase ? appendDownloadQueryToMediaUrl(directBase) : null;
+  }, [hubUrl, preview]);
+
+  const handleSetMediaPlaybackRate = useCallback((rate: FilePreviewPlaybackRate) => {
+    setMediaPlaybackRate(rate);
+    if (videoRef.current) {
+      videoRef.current.playbackRate = rate;
+    }
+    if (videoLightboxRef.current) {
+      videoLightboxRef.current.playbackRate = rate;
+    }
+    if (audioRef.current) {
+      audioRef.current.playbackRate = rate;
+    }
+  }, []);
+
+  const handleVideoFrameStep = useCallback(
+    (direction: -1 | 1) => {
+      const video = videoRef.current;
+      if (!video) return;
+      if (!video.paused && typeof video.pause === "function") {
+        video.pause();
+      }
+      const duration =
+        Number.isFinite(video.duration) && video.duration >= 0
+          ? video.duration
+          : (videoMeta?.duration ?? null);
+      video.currentTime = clampVideoFrameStepTime(
+        video.currentTime,
+        direction * FILE_PREVIEW_VIDEO_FRAME_STEP_SECONDS,
+        duration,
+      );
+    },
+    [videoMeta?.duration],
+  );
+
+  const handleMediaElementError = useCallback(async () => {
+    const currentPreview = previewRef.current;
+    if (!currentPreview || !hasNodeTarget) return;
+    if (currentPreview.kind !== "video" && currentPreview.kind !== "audio") return;
+    if (mediaTokenRefreshingRef.current) return;
+
+    const fallbackMessage =
+      currentPreview.kind === "video"
+        ? "当前浏览器无法解码或播放该视频格式（例如 MKV/AVI 等封装），请尝试重试、下载到本地或使用系统默认应用打开。"
+        : "当前浏览器无法解码或播放该音频格式，请尝试重试、下载到本地或使用系统默认应用打开。";
+
+    if (mediaTokenRefreshCountRef.current < 1) {
+      mediaTokenRefreshCountRef.current = 1;
+      mediaTokenRefreshingRef.current = true;
+      setMediaRefreshing(true);
+      const seq = fileReqSeqRef.current;
+      const scopeSnapshot = targetScopeRef.current;
+      const targetPath = currentPreview.path;
+      const prevUrl = currentPreview.streamUrl ?? currentPreview.rawUrl ?? "";
+      try {
+        const refreshed = await fetchFilePreview(
+          hubUrl,
+          { sessionId, nodeId },
+          targetPath,
+          { cwd: isAbsoluteFilePath(targetPath) ? undefined : cwd },
+        );
+        if (seq !== fileReqSeqRef.current || targetScopeRef.current !== scopeSnapshot) {
+          return;
+        }
+        const nextUrl = refreshed.streamUrl ?? refreshed.rawUrl ?? "";
+        if (!nextUrl) {
+          setMediaError(fallbackMessage);
+          return;
+        }
+        setPreview(refreshed);
+        setMediaError(null);
+        if (nextUrl === prevUrl) {
+          const el = currentPreview.kind === "video" ? videoRef.current : audioRef.current;
+          if (el && typeof el.load === "function") {
+            el.load();
+          }
+        }
+      } catch (err) {
+        if (seq !== fileReqSeqRef.current || targetScopeRef.current !== scopeSnapshot) {
+          return;
+        }
+        setMediaError(err instanceof Error ? err.message : fallbackMessage);
+      } finally {
+        mediaTokenRefreshingRef.current = false;
+        if (seq === fileReqSeqRef.current && targetScopeRef.current === scopeSnapshot) {
+          setMediaRefreshing(false);
+        }
+      }
+      return;
+    }
+
+    setMediaError(fallbackMessage);
+  }, [hasNodeTarget, hubUrl, sessionId, nodeId, cwd]);
+
   const handleQuoteSelectionToChat = useCallback(() => {
     if (!displayFullPath || !effectiveHighlight) return;
     const quote = formatFileQuoteReference(displayFullPath, effectiveHighlight, cwd);
@@ -1205,6 +1383,29 @@ export function InspectorFilesPane({
 
   const handleDownloadReadOnlyTempCopy = useCallback(async () => {
     if (!displayFullPath || !hasNodeTarget) return;
+    if (
+      preview &&
+      (preview.kind === "video" || preview.kind === "audio") &&
+      mediaDownloadUrl &&
+      (!isTauriDesktop() || preview.size > MAX_LOCAL_REMOTE_PREVIEW_BYTES)
+    ) {
+      const filename = preview.name || getPathBasename(displayFullPath);
+      if (isTauriDesktop()) {
+        await openExternalUrl(mediaDownloadUrl);
+        return;
+      }
+      if (typeof document !== "undefined") {
+        const anchor = document.createElement("a");
+        anchor.href = mediaDownloadUrl;
+        anchor.download = filename;
+        anchor.rel = "noopener noreferrer";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        toast.success("已开始下载媒体文件");
+        return;
+      }
+    }
     setOpeningApp("default");
     const line = effectiveHighlight?.startLine;
     try {
@@ -1264,7 +1465,29 @@ export function InspectorFilesPane({
     } finally {
       setOpeningApp(null);
     }
-  }, [displayFullPath, hasNodeTarget, hubUrl, sessionId, nodeId, node, cwd, effectiveHighlight, preview]);
+  }, [displayFullPath, hasNodeTarget, hubUrl, sessionId, nodeId, node, cwd, effectiveHighlight, preview, mediaDownloadUrl]);
+
+  const handleDownloadMediaFile = useCallback(async () => {
+    if (!displayFullPath) return;
+    const filename = preview?.name || getPathBasename(displayFullPath);
+    if (mediaDownloadUrl) {
+      if (isTauriDesktop()) {
+        await openExternalUrl(mediaDownloadUrl);
+        return;
+      }
+      if (typeof document !== "undefined") {
+        const anchor = document.createElement("a");
+        anchor.href = mediaDownloadUrl;
+        anchor.download = filename;
+        anchor.rel = "noopener noreferrer";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        return;
+      }
+    }
+    await handleDownloadReadOnlyTempCopy();
+  }, [displayFullPath, preview?.name, mediaDownloadUrl, handleDownloadReadOnlyTempCopy]);
 
   const handleOpenExternalApp = useCallback(
     async (app: "vscode" | "default") => {
@@ -1430,7 +1653,7 @@ export function InspectorFilesPane({
           未绑定目标节点
         </div>
         <div style={{ fontSize: 12.5, lineHeight: 1.65, maxWidth: 320 }}>
-          请先打开任意会话或项目，即可预览节点允许目录（<code className="mono">allowedRoots</code>）下的 Markdown、代码、图片与 PDF 文件。
+          请先打开任意会话或项目，即可预览节点允许目录（<code className="mono">allowedRoots</code>）下的 Markdown、代码、图片、视频、音频与 PDF 文件。
         </div>
       </div>
     );
@@ -1629,14 +1852,27 @@ export function InspectorFilesPane({
   const showTreePane = hasRepoTree && (!selectedFilePath || !treeCollapsed);
   const showPreviewPane = !hasRepoTree || maximized || Boolean(selectedFilePath);
 
-  const fileIcon =
-    preview?.kind === "image" ? (
-      <FileImage size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-    ) : preview?.kind === "markdown" || preview?.kind === "pdf" ? (
-      <FileText size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-    ) : (
-      <FileCode2 size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-    );
+  const renderFileKindIcon = (
+    kind?: FilePreviewKind,
+    size = 13,
+    color = "var(--accent-primary)",
+  ) => {
+    if (kind === "image") {
+      return <FileImage size={size} style={{ flexShrink: 0, color }} />;
+    }
+    if (kind === "video") {
+      return <FileVideo size={size} style={{ flexShrink: 0, color }} />;
+    }
+    if (kind === "audio") {
+      return <FileAudio size={size} style={{ flexShrink: 0, color }} />;
+    }
+    if (kind === "markdown" || kind === "pdf") {
+      return <FileText size={size} style={{ flexShrink: 0, color }} />;
+    }
+    return <FileCode2 size={size} style={{ flexShrink: 0, color }} />;
+  };
+
+  const fileIcon = renderFileKindIcon(preview?.kind);
 
   const renderSourceLinesTable = () => {
     if (codeLines.length === 0) {
@@ -1941,8 +2177,94 @@ export function InspectorFilesPane({
   const isImagePreviewActive = Boolean(
     selectedFilePath && preview?.kind === "image" && (!isSvgFile || svgViewMode === "preview"),
   );
+  const isMediaPreviewActive = Boolean(
+    selectedFilePath &&
+      preview &&
+      !preview.tooLarge &&
+      !mediaError &&
+      ((preview.kind === "video" && Boolean(videoStreamUrl)) ||
+        (preview.kind === "audio" && Boolean(audioStreamUrl))),
+  );
   const isTextOrMdPreviewActive = Boolean(
     selectedFilePath && preview && (preview.kind === "text" || preview.kind === "markdown"),
+  );
+
+  const renderMediaErrorFallback = (mediaKind: "video" | "audio") => (
+    <div
+      data-testid="file-preview-media-error"
+      style={{
+        flex: 1,
+        padding: 28,
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        textAlign: "center",
+        gap: 10,
+        color: "var(--text-muted)",
+        background: "var(--bg-subtle)",
+      }}
+    >
+      <div
+        style={{
+          width: 44,
+          height: 44,
+          borderRadius: "var(--radius-md)",
+          background: "var(--status-warn-bg)",
+          color: "var(--status-warn)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {mediaKind === "video" ? <FileVideo size={20} /> : <FileAudio size={20} />}
+      </div>
+      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)" }}>
+        {mediaKind === "video" ? "视频无法在当前浏览器内直接播放" : "音频无法在当前浏览器内直接播放"}
+      </div>
+      <div style={{ fontSize: 12, lineHeight: 1.6, maxWidth: 380 }}>
+        {mediaError ??
+          "可能是媒体令牌已失效或浏览器不支持该封装/编码格式，可尝试重试、下载到本地或使用系统默认应用打开。"}
+      </div>
+      {preview && (
+        <div className="mono" style={{ fontSize: 11.5 }}>
+          {preview.name} · {formatByteSize(preview.size)}
+        </div>
+      )}
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", justifyContent: "center", gap: 8, marginTop: 4 }}>
+        <button
+          type="button"
+          data-testid="file-preview-media-retry-btn"
+          className="ui-btn ui-btn-xs"
+          onClick={() => {
+            if (displayFullPath) {
+              void openFilePreview(displayFullPath, { force: true });
+            }
+          }}
+        >
+          <RotateCcw size={12} />
+          <span>重试</span>
+        </button>
+        <button
+          type="button"
+          data-testid="file-preview-media-error-download-btn"
+          className="ui-btn ui-btn-xs"
+          onClick={() => void handleDownloadMediaFile()}
+        >
+          <Download size={12} />
+          <span>下载</span>
+        </button>
+        <button
+          type="button"
+          data-testid="file-preview-media-error-open-btn"
+          className="ui-btn ui-btn-xs"
+          onClick={() => void handleOpenExternalApp("default")}
+        >
+          <ExternalLink size={12} />
+          <span>系统默认应用打开</span>
+        </button>
+      </div>
+    </div>
   );
 
   return (
@@ -2280,18 +2602,14 @@ export function InspectorFilesPane({
                                 overflow: "hidden",
                               }}
                             >
-                              <span
-                                className="mono"
-                                style={{
-                                  display: "block",
-                                  fontSize: 11.5,
-                                  fontWeight: isCur ? 600 : 500,
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {item.name}
+                              <span style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                                {renderFileKindIcon(item.kind, 11.5, isCur ? "var(--accent-primary)" : "var(--text-muted)")}
+                                <span
+                                  className="mono"
+                                  style={{ display: "block", minWidth: 0, flex: 1, fontSize: 11.5, fontWeight: isCur ? 600 : 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                >
+                                  {item.name}
+                                </span>
                               </span>
                               {parentDir && (
                                 <span
@@ -2428,7 +2746,7 @@ export function InspectorFilesPane({
             </Tooltip>
           )}
 
-          {selectedFilePath && !isImagePreviewActive && (
+          {selectedFilePath && !isImagePreviewActive && !isMediaPreviewActive && (
             <>
               <Tooltip content={copiedPath ? "已复制路径" : fileLocality.isLocal ? "复制完整路径" : "复制远端路径"}>
                 <button
@@ -2587,7 +2905,7 @@ export function InspectorFilesPane({
                   {hasRepoTree ? "点击目录树文件查看预览" : "点击对话中的文件链接即可在此预览"}
                 </div>
                 <div style={{ fontSize: 12, lineHeight: 1.6, maxWidth: 320 }}>
-                  支持 Markdown 渲染/源码切换、代码行号高亮（<code className="mono">#L12-L34</code>）、图片缩放与 PDF 内嵌预览；无需绑定 Git Worktree 也可使用。
+                  支持 Markdown 渲染/源码切换、代码行号高亮（<code className="mono">#L12-L34</code>）、图片缩放、视频/音频流式播放与 PDF 内嵌预览；无需绑定 Git Worktree 也可使用。
                 </div>
               </div>
             ) : (
@@ -3080,6 +3398,475 @@ export function InspectorFilesPane({
                         </>
                       ) : null}
                     </div>
+                  ) : preview?.kind === "video" ? (
+                    mediaError || !videoStreamUrl ? (
+                      renderMediaErrorFallback("video")
+                    ) : (
+                      <div
+                        data-testid="file-preview-video-container"
+                        style={{
+                          flex: 1,
+                          minHeight: 0,
+                          display: "flex",
+                          flexDirection: "column",
+                          overflow: "hidden",
+                          background: "var(--bg-subtle)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            flex: 1,
+                            minHeight: 0,
+                            position: "relative",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            background: "#090a0d",
+                            overflow: "hidden",
+                          }}
+                        >
+                          <video
+                            ref={videoRef}
+                            src={videoStreamUrl}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            data-testid="file-preview-video-player"
+                            onLoadedMetadata={(e) => {
+                              const el = e.currentTarget;
+                              el.playbackRate = mediaPlaybackRate;
+                              setVideoMeta({
+                                width: el.videoWidth || 0,
+                                height: el.videoHeight || 0,
+                                duration:
+                                  Number.isFinite(el.duration) && el.duration >= 0
+                                    ? el.duration
+                                    : null,
+                              });
+                              setMediaError(null);
+                            }}
+                            onError={() => {
+                              void handleMediaElementError();
+                            }}
+                            style={{
+                              maxWidth: "100%",
+                              maxHeight: "100%",
+                              width: "100%",
+                              height: "100%",
+                              objectFit: "contain",
+                              display: "block",
+                            }}
+                          />
+                          {mediaRefreshing && (
+                            <div
+                              data-testid="file-preview-media-refreshing"
+                              style={{
+                                position: "absolute",
+                                top: 12,
+                                left: "50%",
+                                transform: "translateX(-50%)",
+                                padding: "4px 10px",
+                                borderRadius: 999,
+                                background: "rgba(9, 10, 13, 0.78)",
+                                color: "#e2e8f0",
+                                fontSize: 11.5,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
+                              <Loader2 size={12} className="animate-spin" />
+                              <span>正在刷新播放令牌...</span>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Compact Video Info & Controls Bottom Bar */}
+                        <div
+                          data-testid="file-preview-video-toolbar"
+                          style={{
+                            padding: "6px 10px",
+                            borderTop: "1px solid var(--border-hairline)",
+                            background: "var(--bg-surface)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            flexWrap: "wrap",
+                            gap: 8,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              flexWrap: "wrap",
+                              minWidth: 0,
+                            }}
+                          >
+                            {videoMeta && videoMeta.width > 0 && videoMeta.height > 0 && (
+                              <span
+                                data-testid="file-preview-video-resolution"
+                                className="ui-badge mono"
+                                style={{ fontSize: 10.5, padding: "1px 6px" }}
+                              >
+                                {videoMeta.width} × {videoMeta.height}
+                              </span>
+                            )}
+                            <span
+                              data-testid="file-preview-video-duration"
+                              className="ui-badge mono"
+                              style={{ fontSize: 10.5, padding: "1px 6px" }}
+                            >
+                              {formatMediaDuration(videoMeta?.duration)}
+                            </span>
+                            <span
+                              data-testid="file-preview-video-size"
+                              className="ui-badge mono"
+                              style={{ fontSize: 10.5, padding: "1px 6px" }}
+                            >
+                              {formatByteSize(preview.size)}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div
+                              role="group"
+                              aria-label="视频播放倍速"
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                border: "1px solid var(--border-hairline)",
+                                borderRadius: "var(--radius-sm)",
+                                padding: 1,
+                                background: "var(--bg-subtle)",
+                              }}
+                            >
+                              {FILE_PREVIEW_PLAYBACK_RATES.map((rate) => (
+                                <button
+                                  key={rate}
+                                  type="button"
+                                  data-testid={`file-preview-video-rate-${rate}`}
+                                  aria-pressed={mediaPlaybackRate === rate}
+                                  className={`ui-btn ui-btn-xs mono ${
+                                    mediaPlaybackRate === rate ? "ui-btn-selected" : "ui-btn-ghost"
+                                  }`}
+                                  style={{ height: 20, padding: "0 5px", border: "none", fontSize: 10.5 }}
+                                  onClick={() => handleSetMediaPlaybackRate(rate)}
+                                >
+                                  {rate}x
+                                </button>
+                              ))}
+                            </div>
+
+                            <Tooltip content="上一帧 (-1/30s)">
+                              <button
+                                type="button"
+                                data-testid="file-preview-video-step-back"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                aria-label="上一帧 (-1/30s)"
+                                style={{ width: 24, padding: 0 }}
+                                onClick={() => handleVideoFrameStep(-1)}
+                              >
+                                <SkipBack size={12} />
+                              </button>
+                            </Tooltip>
+                            <Tooltip content="下一帧 (+1/30s)">
+                              <button
+                                type="button"
+                                data-testid="file-preview-video-step-forward"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                aria-label="下一帧 (+1/30s)"
+                                style={{ width: 24, padding: 0 }}
+                                onClick={() => handleVideoFrameStep(1)}
+                              >
+                                <SkipForward size={12} />
+                              </button>
+                            </Tooltip>
+
+                            <Tooltip content="全屏灯箱播放">
+                              <button
+                                type="button"
+                                data-testid="file-preview-video-lightbox-btn"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                aria-label="全屏灯箱播放"
+                                style={{ width: 24, padding: 0 }}
+                                onClick={() => {
+                                  if (
+                                    videoRef.current &&
+                                    !videoRef.current.paused &&
+                                    typeof videoRef.current.pause === "function"
+                                  ) {
+                                    videoRef.current.pause();
+                                  }
+                                  setVideoLightboxOpen(true);
+                                }}
+                              >
+                                <Maximize size={12} />
+                              </button>
+                            </Tooltip>
+
+                            <Tooltip content={copiedPath ? "已复制路径" : "复制路径"}>
+                              <button
+                                type="button"
+                                data-testid={
+                                  fileLocality.isLocal
+                                    ? "file-copy-path-btn"
+                                    : "file-copy-remote-path-btn"
+                                }
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                aria-label="复制路径"
+                                style={{ width: 24, padding: 0 }}
+                                onClick={() => void handleCopyPath()}
+                              >
+                                {copiedPath ? (
+                                  <Check size={12} color="var(--status-ok)" />
+                                ) : (
+                                  <Copy size={12} />
+                                )}
+                              </button>
+                            </Tooltip>
+
+                            <Tooltip content="下载视频">
+                              <button
+                                type="button"
+                                data-testid="file-preview-video-download-btn"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                aria-label="下载视频"
+                                style={{ width: 24, padding: 0 }}
+                                onClick={() => void handleDownloadMediaFile()}
+                              >
+                                <Download size={12} />
+                              </button>
+                            </Tooltip>
+
+                            {renderOpenInMenu(
+                              fileLocality.isLocal
+                                ? "file-local-open-menu-trigger"
+                                : "file-remote-open-menu-trigger",
+                              true,
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  ) : preview?.kind === "audio" ? (
+                    mediaError || !audioStreamUrl ? (
+                      renderMediaErrorFallback("audio")
+                    ) : (
+                      <div
+                        style={{
+                          flex: 1,
+                          minHeight: 0,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          padding: 24,
+                          background: "var(--bg-subtle)",
+                        }}
+                      >
+                        <div
+                          data-testid="file-preview-audio-card"
+                          style={{
+                            width: "100%",
+                            maxWidth: 520,
+                            padding: 20,
+                            borderRadius: "var(--radius-md)",
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-surface)",
+                            boxShadow: "var(--shadow-sm)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 14,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                            <div
+                              style={{
+                                width: 42,
+                                height: 42,
+                                borderRadius: "var(--radius-md)",
+                                background: "var(--accent-soft)",
+                                color: "var(--accent-primary)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                flexShrink: 0,
+                              }}
+                            >
+                              <FileAudio size={20} />
+                            </div>
+                            <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
+                              <div
+                                className="mono"
+                                title={preview.path}
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: 600,
+                                  color: "var(--text-primary)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {preview.name}
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span
+                                  data-testid="file-preview-audio-format-badge"
+                                  className="ui-badge ui-badge-accent mono"
+                                  style={{ fontSize: 10, padding: "1px 6px" }}
+                                >
+                                  {resolveAudioFormatBadge(preview.ext, preview.mimeType, preview.name)}
+                                </span>
+                                <span
+                                  data-testid="file-preview-audio-duration"
+                                  className="ui-badge mono"
+                                  style={{ fontSize: 10, padding: "1px 6px" }}
+                                >
+                                  {formatMediaDuration(audioDuration)}
+                                </span>
+                                <span
+                                  data-testid="file-preview-audio-size"
+                                  className="ui-badge mono"
+                                  style={{ fontSize: 10, padding: "1px 6px" }}
+                                >
+                                  {formatByteSize(preview.size)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <audio
+                            ref={audioRef}
+                            src={audioStreamUrl}
+                            controls
+                            preload="metadata"
+                            data-testid="file-preview-audio-player"
+                            onLoadedMetadata={(e) => {
+                              const el = e.currentTarget;
+                              el.playbackRate = mediaPlaybackRate;
+                              setAudioDuration(
+                                Number.isFinite(el.duration) && el.duration >= 0
+                                  ? el.duration
+                                  : null,
+                              );
+                              setMediaError(null);
+                            }}
+                            onError={() => {
+                              void handleMediaElementError();
+                            }}
+                            style={{ width: "100%" }}
+                          />
+
+                          {mediaRefreshing && (
+                            <div
+                              data-testid="file-preview-media-refreshing"
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-muted)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
+                              <Loader2 size={12} className="animate-spin" />
+                              <span>正在刷新播放令牌...</span>
+                            </div>
+                          )}
+
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              flexWrap: "wrap",
+                              gap: 8,
+                              paddingTop: 6,
+                              borderTop: "1px solid var(--border-hairline)",
+                            }}
+                          >
+                            <div
+                              role="group"
+                              aria-label="音频播放倍速"
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                border: "1px solid var(--border-hairline)",
+                                borderRadius: "var(--radius-sm)",
+                                padding: 1,
+                                background: "var(--bg-subtle)",
+                              }}
+                            >
+                              {FILE_PREVIEW_PLAYBACK_RATES.map((rate) => (
+                                <button
+                                  key={rate}
+                                  type="button"
+                                  data-testid={`file-preview-audio-rate-${rate}`}
+                                  aria-pressed={mediaPlaybackRate === rate}
+                                  className={`ui-btn ui-btn-xs mono ${
+                                    mediaPlaybackRate === rate ? "ui-btn-selected" : "ui-btn-ghost"
+                                  }`}
+                                  style={{ height: 22, padding: "0 6px", border: "none", fontSize: 11 }}
+                                  onClick={() => handleSetMediaPlaybackRate(rate)}
+                                >
+                                  {rate}x
+                                </button>
+                              ))}
+                            </div>
+
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              <Tooltip content={copiedPath ? "已复制路径" : "复制路径"}>
+                                <button
+                                  type="button"
+                                  data-testid={
+                                    fileLocality.isLocal
+                                      ? "file-copy-path-btn"
+                                      : "file-copy-remote-path-btn"
+                                  }
+                                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                                  aria-label="复制路径"
+                                  style={{ width: 24, padding: 0 }}
+                                  onClick={() => void handleCopyPath()}
+                                >
+                                  {copiedPath ? (
+                                    <Check size={12} color="var(--status-ok)" />
+                                  ) : (
+                                    <Copy size={12} />
+                                  )}
+                                </button>
+                              </Tooltip>
+                              <Tooltip content="下载音频">
+                                <button
+                                  type="button"
+                                  data-testid="file-preview-audio-download-btn"
+                                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                                  aria-label="下载音频"
+                                  style={{ width: 24, padding: 0 }}
+                                  onClick={() => void handleDownloadMediaFile()}
+                                >
+                                  <Download size={12} />
+                                </button>
+                              </Tooltip>
+                              {renderOpenInMenu(
+                                fileLocality.isLocal
+                                  ? "file-local-open-menu-trigger"
+                                  : "file-remote-open-menu-trigger",
+                                true,
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )
                   ) : preview?.kind === "binary" ? (
                     <div
                       style={{
@@ -3191,6 +3978,91 @@ export function InspectorFilesPane({
           </div>
         )}
       </div>
+
+      {/* Fullscreen Video Lightbox */}
+      {videoLightboxOpen &&
+        videoStreamUrl &&
+        preview?.kind === "video" &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`视频全屏预览: ${preview.name}`}
+            data-testid="file-preview-video-lightbox"
+            onClick={() => setVideoLightboxOpen(false)}
+            style={{
+              position: "fixed",
+              inset: 0,
+              zIndex: "var(--z-lightbox, 1200)" as unknown as number,
+              background: "rgba(9, 10, 13, 0.88)",
+              backdropFilter: "blur(8px)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 28,
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: "fixed",
+                top: 16,
+                right: 18,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <span
+                className="mono"
+                style={{
+                  fontSize: 12,
+                  color: "#e2e8f0",
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "rgba(255,255,255,0.1)",
+                }}
+              >
+                {preview.name}
+                {videoMeta && videoMeta.width > 0 && videoMeta.height > 0
+                  ? ` · ${videoMeta.width}×${videoMeta.height}`
+                  : ""}
+              </span>
+              <button
+                type="button"
+                data-testid="file-preview-video-lightbox-close"
+                className="ui-btn ui-btn-xs"
+                onClick={() => setVideoLightboxOpen(false)}
+                aria-label="关闭视频全屏灯箱"
+                style={{ borderRadius: 999 }}
+              >
+                <X size={13} />
+                <span>关闭</span>
+              </button>
+            </div>
+            <video
+              ref={videoLightboxRef}
+              src={videoStreamUrl}
+              controls
+              playsInline
+              autoPlay
+              onClick={(e) => e.stopPropagation()}
+              onLoadedMetadata={(e) => {
+                e.currentTarget.playbackRate = mediaPlaybackRate;
+              }}
+              style={{
+                maxWidth: "92vw",
+                maxHeight: "86vh",
+                borderRadius: "var(--radius-md)",
+                boxShadow: "var(--shadow-float)",
+                background: "#000",
+              }}
+            />
+          </div>,
+          document.body,
+        )}
 
       {/* Fullscreen Image Lightbox */}
       {imageLightboxOpen &&

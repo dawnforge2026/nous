@@ -205,7 +205,7 @@ import {
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots, resolveAuthorizedSymlinkRoots } from "./allowed-roots.js";
 import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
-import { openFileExternally, readFilePreview } from "./file-preview.js";
+import { openFileExternally, readFileChunk, readFilePreview } from "./file-preview.js";
 import { executeLocalHttpProxy } from "./http-proxy.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 import {
@@ -3896,6 +3896,16 @@ export class NodeAgent {
             profileRootDir: this.profileRootDir,
           });
           replyOk(preview);
+          return;
+        }
+
+        case "fs.read_chunk": {
+          const chunk = readFileChunk(params, {
+            allowedRoots: this.allowedRoots,
+            browserProfilesDir: this.browserProfilesDir,
+            profileRootDir: this.profileRootDir,
+          });
+          replyOk(chunk);
           return;
         }
 

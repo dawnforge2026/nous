@@ -317,6 +317,12 @@ struct WorkspaceFilesBrowserView: View {
         if lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") || lower.hasSuffix(".svg") {
             return "photo.fill"
         }
+        if lower.hasSuffix(".mp4") || lower.hasSuffix(".m4v") || lower.hasSuffix(".webm") || lower.hasSuffix(".mov") || lower.hasSuffix(".mkv") || lower.hasSuffix(".avi") {
+            return "film.fill"
+        }
+        if lower.hasSuffix(".mp3") || lower.hasSuffix(".wav") || lower.hasSuffix(".m4a") || lower.hasSuffix(".ogg") || lower.hasSuffix(".aac") || lower.hasSuffix(".flac") {
+            return "waveform"
+        }
         if lower.hasSuffix(".swift") || lower.hasSuffix(".ts") || lower.hasSuffix(".tsx") || lower.hasSuffix(".rs") || lower.hasSuffix(".py") || lower.hasSuffix(".go") {
             return "chevron.left.forwardslash.chevron.right"
         }
@@ -332,6 +338,12 @@ struct WorkspaceFilesBrowserView: View {
         if lower.hasSuffix(".md") || lower.hasSuffix(".markdown") || lower.hasSuffix(".mdx") { return NousTheme.ok }
         if lower.hasSuffix(".pdf") { return NousTheme.danger }
         if lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") || lower.hasSuffix(".svg") {
+            return NousTheme.delegation
+        }
+        if lower.hasSuffix(".mp4") || lower.hasSuffix(".m4v") || lower.hasSuffix(".webm") || lower.hasSuffix(".mov") || lower.hasSuffix(".mkv") || lower.hasSuffix(".avi") {
+            return NousTheme.accent
+        }
+        if lower.hasSuffix(".mp3") || lower.hasSuffix(".wav") || lower.hasSuffix(".m4a") || lower.hasSuffix(".ogg") || lower.hasSuffix(".aac") || lower.hasSuffix(".flac") {
             return NousTheme.delegation
         }
         return NousTheme.inkSecondary

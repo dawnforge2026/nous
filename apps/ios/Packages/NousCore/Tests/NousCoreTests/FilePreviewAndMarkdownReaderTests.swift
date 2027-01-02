@@ -245,6 +245,8 @@ final class FilePreviewAndMarkdownReaderTests: XCTestCase {
             ("text", .text),
             ("image", .image),
             ("pdf", .pdf),
+            ("video", .video),
+            ("audio", .audio),
             ("binary", .binary),
             ("unknown_future_kind", .binary),
         ]
@@ -273,7 +275,114 @@ final class FilePreviewAndMarkdownReaderTests: XCTestCase {
             XCTAssertEqual(decoded.nodeId, "node_mac_studio")
             XCTAssertEqual(decoded.size, 2048)
             XCTAssertEqual(decoded.lineCount, 42)
+            XCTAssertNil(decoded.streamUrl)
+            XCTAssertFalse(decoded.streamable)
         }
+    }
+
+    func testDecodesStreamableVideoAndAudioPreviewWithBackwardCompatibility() throws {
+        let videoJson = """
+        {
+          "nodeId": "node_mac_studio",
+          "path": "/workspace/nous/demo.mp4",
+          "name": "demo.mp4",
+          "ext": ".mp4",
+          "kind": "video",
+          "mimeType": "video/mp4",
+          "size": 10485760,
+          "truncated": false,
+          "tooLarge": false,
+          "maxBytes": 536870912,
+          "rawUrl": "/api/v1/nodes/node_mac_studio/files/raw?path=%2Fworkspace%2Fnous%2Fdemo.mp4",
+          "streamUrl": "/api/v1/nodes/node_mac_studio/files/raw?path=%2Fworkspace%2Fnous%2Fdemo.mp4&mediaToken=sig_abc123",
+          "streamable": true
+        }
+        """
+        let video = try JSONDecoder().decode(FilePreviewResponse.self, from: Data(videoJson.utf8))
+        XCTAssertEqual(video.kind, .video)
+        XCTAssertTrue(video.streamable)
+        XCTAssertEqual(
+            video.streamUrl,
+            "/api/v1/nodes/node_mac_studio/files/raw?path=%2Fworkspace%2Fnous%2Fdemo.mp4&mediaToken=sig_abc123"
+        )
+        XCTAssertEqual(video.mediaFileExtension, "mp4")
+
+        let legacyAudioJson = """
+        {
+          "nodeId": "node_mac_studio",
+          "path": "/workspace/nous/podcast",
+          "name": "podcast",
+          "ext": "",
+          "kind": "audio",
+          "mimeType": "audio/mp4; codecs=mp4a.40.2",
+          "size": 4096
+        }
+        """
+        let audio = try JSONDecoder().decode(FilePreviewResponse.self, from: Data(legacyAudioJson.utf8))
+        XCTAssertEqual(audio.kind, .audio)
+        XCTAssertFalse(audio.streamable)
+        XCTAssertNil(audio.streamUrl)
+        XCTAssertEqual(audio.mediaFileExtension, "m4a")
+    }
+
+    func testMediaFileExtensionAndParseContentRangeTotalBytes() {
+        let byExt = FilePreviewResponse(
+            nodeId: "n1",
+            path: "/workspace/clip.MOV",
+            name: "clip.MOV",
+            ext: ".MOV",
+            kind: .video,
+            mimeType: "application/octet-stream"
+        )
+        XCTAssertEqual(byExt.mediaFileExtension, "mov")
+
+        let byMimeVideo = FilePreviewResponse(
+            nodeId: "n1",
+            path: "/workspace/stream",
+            name: "stream",
+            ext: "",
+            kind: .video,
+            mimeType: "video/webm; codecs=vp9"
+        )
+        XCTAssertEqual(byMimeVideo.mediaFileExtension, "webm")
+
+        let byMimeAudio = FilePreviewResponse(
+            nodeId: "n1",
+            path: "/workspace/voice",
+            name: "voice",
+            ext: "",
+            kind: .audio,
+            mimeType: "audio/flac"
+        )
+        XCTAssertEqual(byMimeAudio.mediaFileExtension, "flac")
+
+        let fallbackVideo = FilePreviewResponse(
+            nodeId: "n1",
+            path: "/workspace/blob",
+            name: "blob",
+            ext: "",
+            kind: .video,
+            mimeType: "application/octet-stream"
+        )
+        XCTAssertEqual(fallbackVideo.mediaFileExtension, "mp4")
+
+        let fallbackAudio = FilePreviewResponse(
+            nodeId: "n1",
+            path: "/workspace/blob",
+            name: "blob",
+            ext: "",
+            kind: .audio,
+            mimeType: "application/octet-stream"
+        )
+        XCTAssertEqual(fallbackAudio.mediaFileExtension, "mp3")
+
+        XCTAssertEqual(FilePreviewResponse.parseContentRangeTotalBytes("bytes 0-1048575/5242880"), 5_242_880)
+        XCTAssertEqual(FilePreviewResponse.parseContentRangeTotalBytes("BYTES */2048"), 2048)
+        XCTAssertEqual(FilePreviewResponse.parseContentRangeTotalBytes("bytes 0-0/1"), 1)
+        XCTAssertNil(FilePreviewResponse.parseContentRangeTotalBytes("bytes 0-99/*"))
+        XCTAssertNil(FilePreviewResponse.parseContentRangeTotalBytes(nil))
+        XCTAssertNil(FilePreviewResponse.parseContentRangeTotalBytes(""))
+        XCTAssertNil(FilePreviewResponse.parseContentRangeTotalBytes("items 0-9/10"))
     }
 
     func testDecodesFractionalMtimeMsAndNumericFieldsFromNodeHub() throws {
@@ -409,4 +518,260 @@ final class FilePreviewAndMarkdownReaderTests: XCTestCase {
             XCTAssertEqual((error as? FilePreviewError)?.code, .missingTarget)
         }
     }
+
+    // MARK: - 5. Direct Stream URL Resolution & Chunked Range Download
+
+    func testSyncEngineResolveDirectUrlHandlesRelativeTrailingSlashesAndAbsoluteUrls() throws {
+        let baseNoSlash = try XCTUnwrap(URL(string: "http://127.0.0.1:8787"))
+        let baseWithSlash = try XCTUnwrap(URL(string: "https://hub.example.test/nous/"))
+
+        let relLeading = SyncEngine.resolveDirectUrl(
+            baseUrl: baseNoSlash,
+            relativeOrAbsolute: "/api/v1/nodes/n1/files/raw?path=%2Fvideo.mp4&mediaToken=tok123"
+        )
+        XCTAssertEqual(
+            relLeading?.absoluteString,
+            "http://127.0.0.1:8787/api/v1/nodes/n1/files/raw?path=%2Fvideo.mp4&mediaToken=tok123"
+        )
+
+        let relNoLeading = SyncEngine.resolveDirectUrl(
+            baseUrl: baseWithSlash,
+            relativeOrAbsolute: "api/v1/nodes/n1/files/raw?path=%2Faudio.mp3&mediaToken=tok456"
+        )
+        XCTAssertEqual(
+            relNoLeading?.absoluteString,
+            "https://hub.example.test/nous/api/v1/nodes/n1/files/raw?path=%2Faudio.mp3&mediaToken=tok456"
+        )
+
+        let relDoubleSlashNormalized = SyncEngine.resolveDirectUrl(
+            baseUrl: baseWithSlash,
+            relativeOrAbsolute: "/api/v1/nodes/n1/files/raw?path=a.mp4"
+        )
+        XCTAssertEqual(
+            relDoubleSlashNormalized?.absoluteString,
+            "https://hub.example.test/nous/api/v1/nodes/n1/files/raw?path=a.mp4"
+        )
+
+        let absUrl = SyncEngine.resolveDirectUrl(
+            baseUrl: baseNoSlash,
+            relativeOrAbsolute: "https://cdn.example.test/media/clip.mp4?token=xyz"
+        )
+        XCTAssertEqual(absUrl?.absoluteString, "https://cdn.example.test/media/clip.mp4?token=xyz")
+
+        XCTAssertNil(SyncEngine.resolveDirectUrl(baseUrl: baseNoSlash, relativeOrAbsolute: "   "))
+        XCTAssertNil(SyncEngine.resolveDirectUrl(baseUrl: baseNoSlash, relativeOrAbsolute: "javascript:alert(1)"))
+    }
+
+    func testDownloadFileChunkedToURLAssemblesMultiChunk206AndCleansUpOnError() async throws {
+        // 160 KiB synthetic payload fetched in 64 KiB chunks (3 chunks: 64K + 64K + 32K).
+        let totalSize = 160 * 1024
+        let expectedBytes = Data((0..<totalSize).map { UInt8($0 & 0xFF) })
+        let chunkSize = 64 * 1024
+
+        let transport = FilePreviewRangeMockTransport(kind: .e2eeRelay) { _, _, headers in
+            guard let rangeVal = headers.first(where: { $0.key.lowercased() == "range" })?.value,
+                  rangeVal.hasPrefix("bytes=") else {
+                return HubHttpResponse(status: 400, headers: [:], body: Data())
+            }
+            let parts = rangeVal.dropFirst("bytes=".count).split(separator: "-")
+            guard parts.count == 2,
+                  let start = Int(parts[0]),
+                  let requestedEnd = Int(parts[1]),
+                  start >= 0, start < expectedBytes.count else {
+                return HubHttpResponse(status: 416, headers: ["Content-Range": "bytes */\(expectedBytes.count)"], body: Data())
+            }
+            let end = min(requestedEnd, expectedBytes.count - 1)
+            let slice = expectedBytes.subdata(in: start..<(end + 1))
+            return HubHttpResponse(
+                status: 206,
+                headers: ["Content-Range": "bytes \(start)-\(end)/\(expectedBytes.count)"],
+                body: slice
+            )
+        }
+
+        let engine = makeFilePreviewTestSyncEngine(transport: transport)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nous-chunked-download-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let destURL = tmpDir.appendingPathComponent("demo.mp4")
+
+        let progressRecorder = ProgressRecorder()
+        let resultURL = try await engine.downloadFileChunkedToURL(
+            target: FilePreviewTarget(nodeId: "node_1"),
+            path: "/workspace/demo.mp4",
+            expectedByteSize: nil,
+            destinationURL: destURL,
+            chunkSizeBytes: chunkSize,
+            onProgress: { value in
+                progressRecorder.record(value)
+            }
+        )
+
+        XCTAssertEqual(resultURL, destURL)
+        let assembled = try Data(contentsOf: resultURL)
+        XCTAssertEqual(assembled, expectedBytes)
+        XCTAssertEqual(
+            transport.recordedRanges,
+            [
+                "bytes=0-65535",
+                "bytes=65536-131071",
+                "bytes=131072-163839",
+            ]
+        )
+        let recordedProgress = progressRecorder.values
+        XCTAssertEqual(recordedProgress.count, 3)
+        XCTAssertEqual(recordedProgress.last ?? 0, 1.0, accuracy: 0.0001)
+
+        // Relay active transport must return nil from resolveDirectFileStreamUrl (AVPlayer cannot dial Relay directly).
+        let relayPreview = FilePreviewResponse(
+            nodeId: "node_1",
+            path: "/workspace/demo.mp4",
+            name: "demo.mp4",
+            ext: ".mp4",
+            kind: .video,
+            mimeType: "video/mp4",
+            size: totalSize,
+            streamUrl: "/api/v1/nodes/node_1/files/raw?path=%2Fworkspace%2Fdemo.mp4&mediaToken=sig",
+            streamable: true
+        )
+        let directUrlOverRelay = await engine.resolveDirectFileStreamUrl(preview: relayPreview)
+        XCTAssertNil(directUrlOverRelay)
+
+        // Error case: fail on second chunk and assert partial temp file is removed.
+        let failingTransport = FilePreviewRangeMockTransport(kind: .e2eeRelay) { callIndex, _, _ in
+            if callIndex == 1 {
+                return HubHttpResponse(
+                    status: 206,
+                    headers: ["Content-Range": "bytes 0-65535/\(expectedBytes.count)"],
+                    body: expectedBytes.subdata(in: 0..<chunkSize)
+                )
+            }
+            return HubHttpResponse(
+                status: 503,
+                headers: [:],
+                body: Data(#"{"error":"NODE_OFFLINE","message":"Node went offline mid-stream"}"#.utf8)
+            )
+        }
+
+        let failingEngine = makeFilePreviewTestSyncEngine(transport: failingTransport)
+        let failedDestURL = tmpDir.appendingPathComponent("broken.mp4")
+        do {
+            _ = try await failingEngine.downloadFileChunkedToURL(
+                target: FilePreviewTarget(nodeId: "node_1"),
+                path: "/workspace/broken.mp4",
+                expectedByteSize: expectedBytes.count,
+                destinationURL: failedDestURL,
+                chunkSizeBytes: chunkSize
+            )
+            XCTFail("Expected chunked download to throw when second chunk returns 503")
+        } catch let err as FilePreviewError {
+            XCTAssertEqual(err.code, .nodeOffline)
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: failedDestURL.path),
+            "Partial temp file must be removed when chunked download fails"
+        )
+    }
+
+    private func makeFilePreviewTestSyncEngine(transport: any HubTransport) -> SyncEngine {
+        let hub = HubProfile(
+            id: "hub_file_media_test",
+            name: "Media Test Hub",
+            profileName: "home",
+            networkBoundary: .lan,
+            directUrls: ["http://127.0.0.1:8787"],
+            relay: nil,
+            deviceId: "dev_media_01",
+            deviceFingerprint: "dev_fp_media",
+            hubFingerprint: "hub_fp_media",
+            storagePolicy: .memoryOnly
+        )
+        let router = SmartRouter(
+            hub: hub,
+            deviceToken: "tok_media_test",
+            identity: nil,
+            enablePathMonitor: false,
+            directFactory: { _, _, _ in transport }
+        )
+        let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nous-media-sync-cache-\(UUID().uuidString)", isDirectory: true)
+        let cache = EncryptedCacheStore(baseDirectory: tmpDir, keychain: keychain)
+        return SyncEngine(hub: hub, router: router, cacheStore: cache)
+    }
+}
+
+private final class ProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _values: [Double] = []
+
+    var values: [Double] {
+        lock.withLock { _values }
+    }
+
+    func record(_ value: Double) {
+        lock.withLock {
+            _values.append(value)
+        }
+    }
+}
+
+private final class FilePreviewRangeMockTransport: HubTransport, @unchecked Sendable {
+    let transportKind: ConnectionBadge
+    let endpointDescription: String = "http://127.0.0.1:8787"
+
+    private let lock = NSLock()
+    private var callCount = 0
+    private var _recordedRanges: [String] = []
+    private let handler: @Sendable (Int, String, [String: String]) throws -> HubHttpResponse
+
+    var recordedRanges: [String] {
+        lock.withLock { _recordedRanges }
+    }
+
+    init(
+        kind: ConnectionBadge,
+        handler: @escaping @Sendable (Int, String, [String: String]) throws -> HubHttpResponse
+    ) {
+        self.transportKind = kind
+        self.handler = handler
+    }
+
+    func request(
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data?,
+        timeoutSeconds: TimeInterval
+    ) async throws -> HubHttpResponse {
+        let index: Int = lock.withLock {
+            callCount += 1
+            if let range = headers.first(where: { $0.key.lowercased() == "range" })?.value {
+                _recordedRanges.append(range)
+            }
+            return callCount
+        }
+        return try handler(index, path, headers)
+    }
+
+    func openUiEventStream(
+        activeSessionId: String?,
+        ephemeralMode: UiWsEphemeralMode,
+        onFrame: @escaping @Sendable (UiWsFrame) -> Void,
+        onClose: @escaping @Sendable (Int, String) -> Void
+    ) async throws -> UiEventStreamHandle {
+        UiEventStreamHandle(updateSubscription: { _, _ in }, close: {})
+    }
+
+    func uploadArtifact(
+        data: Data,
+        mimeType: String,
+        sessionId: String?,
+        filename: String?
+    ) async throws -> ArtifactUploadResponse {
+        throw HubTransportError.uploadFailed("Unused in range mock")
+    }
+
+    func ping(timeoutSeconds: TimeInterval) async throws -> Int { 5 }
+    func close() async {}
 }

@@ -6,7 +6,11 @@ import { HubServer } from "@nous/hub";
 import { resolveAuthorizedSymlinkRoots } from "./allowed-roots.js";
 import {
   FilePreviewError,
+  MAX_FILE_CHUNK_BYTES,
+  MAX_MEDIA_STREAM_BYTES,
+  MAX_RAW_PREVIEW_BYTES,
   openFileExternally,
+  readFileChunk,
   readFilePreview,
 } from "./file-preview.js";
 import { NodeAgent } from "./node-agent.js";
@@ -702,5 +706,242 @@ describe("@nous/node-agent Wave B1: file-preview & open_external security and ki
         }
       }
     }
+  });
+
+  it("detects video/audio kinds (even with NUL bytes), lifts 10 MiB tooLarge cap for media preview, and enforces fs.read_chunk bounds & security", () => {
+    const base = makeDir("media-chunk");
+    const allowed = join(base, "allowed");
+    const outside = join(base, "outside");
+    mkdirSync(allowed, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    const binaryMediaPayload = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    const mediaCases: Array<{ file: string; kind: "video" | "audio"; mime: string }> = [
+      { file: "clip.mp4", kind: "video", mime: "video/mp4" },
+      { file: "clip.m4v", kind: "video", mime: "video/mp4" },
+      { file: "clip.webm", kind: "video", mime: "video/webm" },
+      { file: "clip.mov", kind: "video", mime: "video/quicktime" },
+      { file: "clip.mkv", kind: "video", mime: "video/x-matroska" },
+      { file: "clip.avi", kind: "video", mime: "video/x-msvideo" },
+      { file: "track.mp3", kind: "audio", mime: "audio/mpeg" },
+      { file: "track.wav", kind: "audio", mime: "audio/wav" },
+      { file: "track.m4a", kind: "audio", mime: "audio/mp4" },
+      { file: "track.ogg", kind: "audio", mime: "audio/ogg" },
+      { file: "track.aac", kind: "audio", mime: "audio/aac" },
+      { file: "track.flac", kind: "audio", mime: "audio/flac" },
+    ];
+    for (const tc of mediaCases) {
+      const p = join(allowed, tc.file);
+      writeFileSync(p, binaryMediaPayload);
+      const res = readFilePreview({ path: p }, { allowedRoots: [allowed] });
+      expect(res.kind).toBe(tc.kind);
+      expect(res.mimeType).toBe(tc.mime);
+      expect(res.tooLarge).toBe(false);
+      expect(res.streamable).toBe(true);
+      expect(res.maxBytes).toBe(MAX_MEDIA_STREAM_BYTES);
+    }
+
+    // > 10 MiB video file must NOT be marked tooLarge in preview mode and must cap single-call readFileChunk at 2 MiB
+    const largeSize = MAX_RAW_PREVIEW_BYTES + 1024 * 1024; // 11 MiB
+    const largeBuf = Buffer.alloc(largeSize, 0);
+    // Write deterministic markers at offset 0, 2 MiB, and tail
+    largeBuf.write("HEAD-MP4", 0, "ascii");
+    largeBuf.write("MID-2MIB", MAX_FILE_CHUNK_BYTES, "ascii");
+    largeBuf.write("TAIL-END", largeSize - 8, "ascii");
+    const largeMp4 = join(allowed, "large-11mb.mp4");
+    writeFileSync(largeMp4, largeBuf);
+
+    const previewRes = readFilePreview({ path: largeMp4 }, { allowedRoots: [allowed] });
+    expect(previewRes.kind).toBe("video");
+    expect(previewRes.mimeType).toBe("video/mp4");
+    expect(previewRes.size).toBe(largeSize);
+    expect(previewRes.tooLarge).toBe(false);
+    expect(previewRes.streamable).toBe(true);
+    expect(previewRes.maxBytes).toBe(MAX_MEDIA_STREAM_BYTES);
+
+    // Asking for 10 MiB in one readFileChunk call must hard-cap at MAX_FILE_CHUNK_BYTES (2 MiB)
+    const firstChunk = readFileChunk(
+      { path: largeMp4, offset: 0, length: 10 * 1024 * 1024 },
+      { allowedRoots: [allowed] },
+    );
+    expect(firstChunk.offset).toBe(0);
+    expect(firstChunk.length).toBe(MAX_FILE_CHUNK_BYTES);
+    expect(firstChunk.size).toBe(largeSize);
+    const firstBytes = Buffer.from(firstChunk.chunkBase64, "base64");
+    expect(firstBytes.byteLength).toBe(MAX_FILE_CHUNK_BYTES);
+    expect(firstBytes.subarray(0, 8).toString("ascii")).toBe("HEAD-MP4");
+
+    // Offset at 2 MiB reads next slice accurately
+    const midChunk = readFileChunk(
+      { path: largeMp4, offset: MAX_FILE_CHUNK_BYTES, length: 16 },
+      { allowedRoots: [allowed] },
+    );
+    expect(Buffer.from(midChunk.chunkBase64, "base64").subarray(0, 8).toString("ascii")).toBe("MID-2MIB");
+
+    // Tail read truncates cleanly at EOF
+    const tailChunk = readFileChunk(
+      { path: largeMp4, offset: largeSize - 8, length: 1024 },
+      { allowedRoots: [allowed] },
+    );
+    expect(tailChunk.length).toBe(8);
+    expect(Buffer.from(tailChunk.chunkBase64, "base64").toString("ascii")).toBe("TAIL-END");
+
+    // Out-of-bounds / negative offset or length rejected with INVALID_RANGE
+    expect(() =>
+      readFileChunk({ path: largeMp4, offset: largeSize, length: 16 }, { allowedRoots: [allowed] }),
+    ).toThrow(FilePreviewError);
+    try {
+      readFileChunk({ path: largeMp4, offset: -1, length: 16 }, { allowedRoots: [allowed] });
+      expect.unreachable("should throw INVALID_RANGE");
+    } catch (err) {
+      expect(err).toBeInstanceOf(FilePreviewError);
+      expect((err as FilePreviewError).code).toBe("INVALID_RANGE");
+    }
+
+    // Security invariants on readFileChunk: outside allowedRoots, symlink escape, .env, .git
+    const outsideVideo = join(outside, "secret.mp4");
+    const symlinkEscape = join(allowed, "escape.mp4");
+    const envFile = join(allowed, ".env");
+    const gitDir = join(allowed, ".git");
+    mkdirSync(gitDir, { recursive: true });
+    const gitConfig = join(gitDir, "config");
+    writeFileSync(outsideVideo, binaryMediaPayload);
+    symlinkSync(outsideVideo, symlinkEscape);
+    writeFileSync(envFile, "API_KEY=secret\n");
+    writeFileSync(gitConfig, "[core]\n");
+
+    for (const [targetPath, expectedCode] of [
+      [outsideVideo, "PATH_OUTSIDE_ALLOWED_ROOTS"],
+      [symlinkEscape, "PATH_OUTSIDE_ALLOWED_ROOTS"],
+      [envFile, "SENSITIVE_FILE_BLOCKED"],
+      [gitConfig, "SENSITIVE_FILE_BLOCKED"],
+    ] as const) {
+      try {
+        readFileChunk({ path: targetPath, offset: 0, length: 8 }, { allowedRoots: [allowed] });
+        expect.unreachable(`Expected ${expectedCode} for ${targetPath}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(FilePreviewError);
+        expect((err as FilePreviewError).code).toBe(expectedCode);
+      }
+    }
+  });
+
+  it("streams >10 MiB MP4 end-to-end through live HubServer <-> NodeAgent via fs.read_chunk, Range 206, HEAD, and signed mediaToken", async () => {
+    const base = makeDir("live-media-e2e");
+    const allowed = join(base, "allowed");
+    const keyDir = join(base, "keys");
+    mkdirSync(allowed, { recursive: true });
+
+    const videoSize = MAX_RAW_PREVIEW_BYTES + 512 * 1024; // 10.5 MiB
+    const videoBuf = Buffer.alloc(videoSize, 0x5a);
+    videoBuf.write("MP4START", 0, "ascii");
+    videoBuf.write("MP4CHUNK2", MAX_FILE_CHUNK_BYTES, "ascii");
+    videoBuf.write("MP4EOF!!", videoSize - 8, "ascii");
+    const videoFile = join(allowed, "demo-1080p.mp4");
+    writeFileSync(videoFile, videoBuf);
+
+    const audioBuf = Buffer.from("ID3-SYNTHETIC-MP3-PAYLOAD", "ascii");
+    const audioFile = join(allowed, "voice-note.mp3");
+    writeFileSync(audioFile, audioBuf);
+
+    const apiToken = "live-media-stream-token";
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(base, "hub.sqlite"),
+      artifactDir: join(base, "artifacts"),
+      knowledgeDir: join(base, "knowledge"),
+      apiToken,
+      allowAutoEnroll: true,
+      requireNodeEnrollToken: false,
+      outboxPollMs: 50,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    const hubInfo = await hub.start();
+    asyncCleanups.push(() => hub.stop());
+
+    const node = new NodeAgent({
+      nodeId: "node-media-live",
+      hubWsUrl: hubInfo.wsNodeUrl,
+      keyDir,
+      allowedRoots: [allowed],
+      herdrStatusWatcherOptions: { enabled: false },
+      pingIntervalMs: 0,
+      heartbeatIntervalMs: 60_000,
+    });
+    await node.start(10_000);
+    asyncCleanups.push(() => node.stop());
+
+    const authHeaders = { authorization: `Bearer ${apiToken}` };
+
+    // 1. Preview returns video metadata + signed streamUrl (without tooLarge despite >10 MiB)
+    const previewRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/nodes/node-media-live/files/preview?path=${encodeURIComponent(videoFile)}`,
+      { headers: authHeaders },
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      kind: string;
+      mimeType: string;
+      size: number;
+      tooLarge: boolean;
+      streamable?: boolean;
+      streamUrl?: string;
+    };
+    expect(previewJson.kind).toBe("video");
+    expect(previewJson.mimeType).toBe("video/mp4");
+    expect(previewJson.size).toBe(videoSize);
+    expect(previewJson.tooLarge).toBe(false);
+    expect(previewJson.streamable).toBe(true);
+    expect(previewJson.streamUrl).toContain("mediaToken=");
+
+    // 2. HEAD streamUrl without Bearer auth returns 200 + Accept-Ranges + full Content-Length + inline + security headers
+    const headRes = await fetch(`${hubInfo.baseUrl}${previewJson.streamUrl}`, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("accept-ranges")).toBe("bytes");
+    expect(headRes.headers.get("content-length")).toBe(String(videoSize));
+    expect(headRes.headers.get("content-type")).toBe("video/mp4");
+    expect(headRes.headers.get("content-disposition")).toContain("inline;");
+    expect(headRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(headRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+
+    // 3. Open-ended Range: bytes=0- without Bearer auth returns capped 2 MiB 206 Partial Content
+    const range0Res = await fetch(`${hubInfo.baseUrl}${previewJson.streamUrl}`, {
+      headers: { range: "bytes=0-" },
+    });
+    expect(range0Res.status).toBe(206);
+    expect(range0Res.headers.get("content-range")).toBe(
+      `bytes 0-${MAX_FILE_CHUNK_BYTES - 1}/${videoSize}`,
+    );
+    const chunk0 = Buffer.from(await range0Res.arrayBuffer());
+    expect(chunk0.byteLength).toBe(MAX_FILE_CHUNK_BYTES);
+    expect(chunk0.subarray(0, 8).toString("ascii")).toBe("MP4START");
+
+    // 4. Seek to chunk 2 and suffix tail via Range 206
+    const seekRes = await fetch(`${hubInfo.baseUrl}${previewJson.streamUrl}`, {
+      headers: { range: `bytes=${MAX_FILE_CHUNK_BYTES}-${MAX_FILE_CHUNK_BYTES + 15}` },
+    });
+    expect(seekRes.status).toBe(206);
+    const seekBytes = Buffer.from(await seekRes.arrayBuffer());
+    expect(seekBytes.subarray(0, 9).toString("ascii")).toBe("MP4CHUNK2");
+
+    const suffixRes = await fetch(`${hubInfo.baseUrl}${previewJson.streamUrl}`, {
+      headers: { range: "bytes=-8" },
+    });
+    expect(suffixRes.status).toBe(206);
+    expect(Buffer.from(await suffixRes.arrayBuffer()).toString("ascii")).toBe("MP4EOF!!");
+
+    // 5. Tampering path with valid video mediaToken is rejected with 401
+    const parsedStream = new URL(`${hubInfo.baseUrl}${previewJson.streamUrl}`);
+    const videoToken = parsedStream.searchParams.get("mediaToken")!;
+    const tamperedRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/nodes/node-media-live/files/raw?path=${encodeURIComponent(realpathSync(audioFile))}&mediaToken=${encodeURIComponent(videoToken)}`,
+    );
+    expect(tamperedRes.status).toBe(401);
   });
 });

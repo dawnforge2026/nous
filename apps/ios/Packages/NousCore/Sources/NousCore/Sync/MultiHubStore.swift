@@ -3647,6 +3647,70 @@ public final class MultiHubStore: SyncEngineDelegate {
         return data
     }
 
+    public func resolveDirectFileStreamUrl(for preview: FilePreviewResponse) async -> URL? {
+        #if DEBUG
+        if isShowcaseMode {
+            return nil
+        }
+        #endif
+        guard connectionStatus.badge != .e2eeRelay, let engine = activeEngine else {
+            return nil
+        }
+        return await engine.resolveDirectFileStreamUrl(preview: preview)
+    }
+
+    public func downloadFilePreviewToTempURL(
+        target: FilePreviewTarget,
+        preview: FilePreviewResponse,
+        directory: URL,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> URL {
+        let ext = preview.mediaFileExtension
+        let rawStem = (preview.name as NSString).deletingPathExtension
+        let safeStem = rawStem
+            .replacingOccurrences(of: #"[^A-Za-z0-9._\-\u{4E00}-\u{9FFF}]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".-_ "))
+        let stem = safeStem.isEmpty ? "nous-media" : String(safeStem.prefix(40))
+        let filename = "\(stem)-\(UUID().uuidString.prefix(8)).\(ext)"
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destinationURL = directory.appendingPathComponent(filename)
+
+        #if DEBUG
+        if isShowcaseMode {
+            let normalized = preview.path.hasPrefix("./") ? String(preview.path.dropFirst(2)) : preview.path
+            if let data = showcaseFileRawDataByPath[preview.path]
+                ?? showcaseFileRawDataByPath[normalized]
+                ?? showcaseFileRawDataByPath.first(where: { key, _ in
+                    key == normalized || key.hasSuffix("/\(normalized)")
+                })?.value {
+                try data.write(to: destinationURL, options: [.atomic])
+                onProgress?(1.0)
+                return destinationURL
+            }
+            throw FilePreviewError(
+                code: .fileNotFound,
+                status: 404,
+                message: "Raw showcase media unavailable for \(preview.path)"
+            )
+        }
+        #endif
+
+        guard let engine = activeEngine else {
+            throw FilePreviewError(
+                code: .nodeOffline,
+                status: 503,
+                message: "No active Hub connection"
+            )
+        }
+        return try await engine.downloadFileChunkedToURL(
+            target: target,
+            path: preview.path,
+            expectedByteSize: preview.size > 0 ? preview.size : nil,
+            destinationURL: destinationURL,
+            onProgress: onProgress
+        )
+    }
+
     public func openFileExternally(
         target: FilePreviewTarget,
         path: String,

@@ -2992,6 +2992,8 @@ public enum FilePreviewKind: String, Codable, Sendable, Equatable, CaseIterable 
     case text
     case image
     case pdf
+    case video
+    case audio
     case binary
 
     public init(from decoder: Decoder) throws {
@@ -3017,6 +3019,8 @@ public struct FilePreviewResponse: Codable, Sendable, Equatable {
     public let lineCount: Int?
     public let content: String?
     public let rawUrl: String?
+    public let streamUrl: String?
+    public let streamable: Bool
 
     public init(
         nodeId: String,
@@ -3033,7 +3037,9 @@ public struct FilePreviewResponse: Codable, Sendable, Equatable {
         maxBytes: Int = 0,
         lineCount: Int? = nil,
         content: String? = nil,
-        rawUrl: String? = nil
+        rawUrl: String? = nil,
+        streamUrl: String? = nil,
+        streamable: Bool = false
     ) {
         self.nodeId = nodeId
         self.path = path
@@ -3050,11 +3056,13 @@ public struct FilePreviewResponse: Codable, Sendable, Equatable {
         self.lineCount = lineCount
         self.content = content
         self.rawUrl = rawUrl
+        self.streamUrl = streamUrl
+        self.streamable = streamable
     }
 
     enum CodingKeys: String, CodingKey {
         case nodeId, path, name, ext, kind, mimeType, language, size, mtimeMs
-        case truncated, tooLarge, maxBytes, lineCount, content, rawUrl
+        case truncated, tooLarge, maxBytes, lineCount, content, rawUrl, streamUrl, streamable
     }
 
     public init(from decoder: Decoder) throws {
@@ -3075,6 +3083,70 @@ public struct FilePreviewResponse: Codable, Sendable, Equatable {
         lineCount = c.decodeResilientIntIfPresent(forKey: .lineCount)
         content = try c.decodeIfPresent(String.self, forKey: .content)
         rawUrl = try c.decodeIfPresent(String.self, forKey: .rawUrl)
+        streamUrl = try c.decodeIfPresent(String.self, forKey: .streamUrl)
+        streamable = try c.decodeIfPresent(Bool.self, forKey: .streamable) ?? false
+    }
+
+    /// Best-effort lowercase media file extension (without leading dot) for AVPlayer temp files and UI format badges.
+    public var mediaFileExtension: String {
+        let normalizedExt = ext
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        let knownMediaExts: Set<String> = [
+            "mp4", "m4v", "webm", "mov", "mkv", "avi",
+            "mp3", "wav", "m4a", "ogg", "aac", "flac",
+        ]
+        if knownMediaExts.contains(normalizedExt) {
+            return normalizedExt
+        }
+        if normalizedExt.isEmpty {
+            let pathExt = (path as NSString).pathExtension.lowercased()
+            if knownMediaExts.contains(pathExt) {
+                return pathExt
+            }
+        }
+        let baseMime = mimeType
+            .split(separator: ";", maxSplits: 1)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            ?? ""
+        switch baseMime {
+        case "video/mp4": return "mp4"
+        case "video/x-m4v": return "m4v"
+        case "video/webm": return "webm"
+        case "video/quicktime": return "mov"
+        case "video/x-matroska": return "mkv"
+        case "video/x-msvideo", "video/avi": return "avi"
+        case "audio/mpeg", "audio/mp3": return "mp3"
+        case "audio/wav", "audio/x-wav", "audio/wave": return "wav"
+        case "audio/mp4", "audio/x-m4a", "audio/m4a": return "m4a"
+        case "audio/ogg", "application/ogg": return "ogg"
+        case "audio/aac", "audio/x-aac": return "aac"
+        case "audio/flac", "audio/x-flac": return "flac"
+        default:
+            break
+        }
+        if !normalizedExt.isEmpty,
+           normalizedExt.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            return normalizedExt
+        }
+        return kind == .audio ? "mp3" : "mp4"
+    }
+
+    /// Parses total byte length from an HTTP `Content-Range` header (`bytes <start>-<end>/<total>` or `bytes */<total>`).
+    public static func parseContentRangeTotalBytes(_ headerValue: String?) -> Int? {
+        guard let raw = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        guard let slashIdx = raw.lastIndex(of: "/") else { return nil }
+        let prefix = raw[..<slashIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard prefix.hasPrefix("bytes ") else { return nil }
+        let totalStr = raw[raw.index(after: slashIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !totalStr.isEmpty, totalStr != "*", let total = Int(totalStr), total >= 0 else {
+            return nil
+        }
+        return total
     }
 }
 

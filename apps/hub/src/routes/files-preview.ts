@@ -1,10 +1,20 @@
+import { createHmac } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { NodeRecord } from "@nous/core-engine";
+import { timingSafeTokenEqual } from "../auth.js";
 import type { HubContext } from "../context.js";
 import {
+  INTERNAL_RELAY_DEVICE_HEADER,
+  INTERNAL_RELAY_PEER_HEADER,
+  INTERNAL_RELAY_SECRET_HEADER,
+} from "../services/relay-tunnel.js";
+import {
+  INLINE_SAFE_AUDIO_MIMES,
+  INLINE_SAFE_VIDEO_ARTIFACT_MIMES,
   normalizeMimeBase,
   parseJsonObjectBody,
+  parseSingleByteRange,
   sanitizeDownloadFilename,
 } from "../utils/http-helpers.js";
 import {
@@ -26,7 +36,19 @@ const FileOpenExternalBodySchema = z.object({
   column: z.number().finite().min(1).optional(),
 });
 
-export type FilePreviewKind = "markdown" | "text" | "image" | "pdf" | "binary";
+export type FilePreviewKind =
+  | "markdown"
+  | "text"
+  | "image"
+  | "pdf"
+  | "video"
+  | "audio"
+  | "binary";
+
+export const DEFAULT_FILE_MEDIA_TOKEN_TTL_MS = 10 * 60_000; // 10 minutes
+export const FILE_RAW_STREAM_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_FILE_RAW_STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap
+const MAX_LEGACY_RAW_BYTES = 10 * 1024 * 1024; // 10 MiB
 
 export interface NodeFilePreviewRpcResult {
   path: string;
@@ -40,9 +62,23 @@ export interface NodeFilePreviewRpcResult {
   truncated: boolean;
   tooLarge: boolean;
   maxBytes: number;
+  streamable?: boolean;
   lineCount?: number;
   content?: string;
   rawBase64?: string;
+}
+
+export interface NodeFileChunkRpcResult {
+  path: string;
+  name: string;
+  ext: string;
+  kind: FilePreviewKind;
+  mimeType: string;
+  size: number;
+  mtimeMs: number;
+  offset: number;
+  length: number;
+  chunkBase64: string;
 }
 
 export interface NodeFileOpenExternalRpcResult {
@@ -55,6 +91,51 @@ export interface NodeFileOpenExternalRpcResult {
   message?: string;
 }
 
+export function getFilePreviewMediaTokenSecret(ctx: Pick<HubContext, "cookieSecret">): string {
+  return `${ctx.cookieSecret}:file-preview-media`;
+}
+
+/**
+ * Mints a short-lived HMAC-SHA256 media streaming token bound strictly to `(nodeId, canonicalPath, exp)`.
+ */
+export function signFilePreviewMediaToken(
+  secret: string,
+  nodeId: string,
+  canonicalPath: string,
+  ttlMs = DEFAULT_FILE_MEDIA_TOKEN_TTL_MS,
+  nowMs = Date.now(),
+): string {
+  const exp = Math.trunc(nowMs + ttlMs);
+  const sig = createHmac("sha256", secret)
+    .update(`v1\0${nodeId}\0${canonicalPath}\0${exp}`)
+    .digest("hex");
+  return `v1.${exp}.${sig}`;
+}
+
+/**
+ * Verifies a short-lived file preview media token against `(nodeId, canonicalPath)` and current time.
+ */
+export function verifyFilePreviewMediaToken(
+  secret: string,
+  token: string,
+  nodeId: string,
+  canonicalPath: string,
+  nowMs = Date.now(),
+): boolean {
+  if (!token || !nodeId || !canonicalPath) return false;
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  const expStr = parts[1];
+  const sig = parts[2];
+  if (!expStr || !sig || !/^\d+$/.test(expStr)) return false;
+  const exp = Number(expStr);
+  if (!Number.isSafeInteger(exp) || exp <= nowMs) return false;
+  const expected = createHmac("sha256", secret)
+    .update(`v1\0${nodeId}\0${canonicalPath}\0${exp}`)
+    .digest("hex");
+  return timingSafeTokenEqual(sig, expected);
+}
+
 const SAFE_RAW_INLINE_MIMES = new Set([
   "image/png",
   "image/jpeg",
@@ -65,6 +146,8 @@ const SAFE_RAW_INLINE_MIMES = new Set([
   "image/avif",
   "text/plain",
   "text/markdown",
+  ...INLINE_SAFE_VIDEO_ARTIFACT_MIMES,
+  ...INLINE_SAFE_AUDIO_MIMES,
 ]);
 
 function isAbsoluteForPlatform(platform: string, rawPath: string): boolean {
@@ -281,7 +364,7 @@ function resolveAuthorizedFileTargets(
 
 function mapFilePreviewRpcError(
   err: unknown,
-): { status: 400 | 403 | 404 | 413 | 503; body: { error: string; message: string } } | null {
+): { status: 400 | 403 | 404 | 413 | 416 | 503; body: { error: string; message: string } } | null {
   if (err instanceof NodeNotConnectedError) {
     return { status: 503, body: { error: "NODE_OFFLINE", message: err.message } };
   }
@@ -299,12 +382,73 @@ function mapFilePreviewRpcError(
     if (/\bFILE_TOO_LARGE\b/i.test(msg)) {
       return { status: 413, body: { error: "FILE_TOO_LARGE", message: msg } };
     }
+    if (/\bINVALID_RANGE\b/i.test(msg)) {
+      return { status: 416, body: { error: "INVALID_RANGE", message: msg } };
+    }
     if (/\bNOT_A_FILE\b|\bINVALID_PATH\b|not a regular file/i.test(msg)) {
       const code = /\bNOT_A_FILE\b|not a regular file/i.test(msg) ? "NOT_A_FILE" : "INVALID_PATH";
       return { status: 400, body: { error: code, message: msg } };
     }
   }
   return null;
+}
+
+function isUnsupportedChunkRpcError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return /unknown\s+(?:rpc|method)|method\s+not\s+found|unsupported\s+rpc|unexpected\s+rpc/i.test(
+    err.message,
+  );
+}
+
+function hasValidControlAuthForRaw(c: Context, ctx: HubContext): boolean {
+  const contextControlAuth = c.get("controlAuth" as never) as { authorized?: boolean } | undefined;
+  if (contextControlAuth?.authorized) return true;
+  return ctx.isControlRequestAuthorized({
+    authorization: c.req.header("authorization"),
+    cookie: c.req.header("cookie"),
+    internalRelaySecret: c.req.header(INTERNAL_RELAY_SECRET_HEADER),
+    internalRelayPeerId: c.req.header(INTERNAL_RELAY_PEER_HEADER),
+    internalRelayDeviceId: c.req.header(INTERNAL_RELAY_DEVICE_HEADER),
+  });
+}
+
+function buildRawResponseHeaders(params: {
+  mimeType: string;
+  name: string;
+  forceDownload: boolean;
+}): Record<string, string> {
+  const baseMime = normalizeMimeBase(params.mimeType || "application/octet-stream");
+  const canInline = !params.forceDownload && SAFE_RAW_INLINE_MIMES.has(baseMime);
+  const safeName = sanitizeDownloadFilename(params.name, "file");
+  const contentType = canInline
+    ? baseMime === "text/plain" || baseMime === "text/markdown"
+      ? `${baseMime}; charset=utf-8`
+      : baseMime
+    : "application/octet-stream";
+
+  return {
+    "content-type": contentType,
+    "content-security-policy": "default-src 'none'; sandbox",
+    "x-content-type-options": "nosniff",
+    "cache-control": "private, no-store",
+    "accept-ranges": "bytes",
+    "content-disposition": canInline
+      ? `inline; filename="${safeName}"`
+      : `attachment; filename="${safeName}"`,
+  };
+}
+
+function buildUnsatisfiableRangeResponse(totalBytes: number): Response {
+  return new Response(null, {
+    status: 416,
+    headers: {
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; sandbox",
+      "cache-control": "private, no-store",
+      "accept-ranges": "bytes",
+      "content-range": `bytes */${Math.max(0, totalBytes)}`,
+    },
+  });
 }
 
 function resolveSessionPreviewContext(ctx: HubContext, sessionId: string, explicitCwd?: string) {
@@ -374,12 +518,26 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
             ? rawUrlPrefix
             : `/api/v1/nodes/${encodeURIComponent(target.node.id)}/files/raw`;
         const rawUrl = `${effectiveRawPrefix}?path=${encodeURIComponent(res.path)}`;
+        const isStreamableMedia =
+          (res.kind === "video" || res.kind === "audio" || res.streamable === true) &&
+          !res.tooLarge;
+        let streamUrl: string | undefined;
+        if (isStreamableMedia) {
+          const mediaToken = signFilePreviewMediaToken(
+            getFilePreviewMediaTokenSecret(ctx),
+            target.node.id,
+            res.path,
+          );
+          streamUrl = `${rawUrl}&mediaToken=${encodeURIComponent(mediaToken)}`;
+        }
         c.header("Cache-Control", "private, no-store");
         return c.json(
           {
             nodeId: target.node.id,
             ...res,
+            ...(isStreamableMedia ? { streamable: true } : {}),
             rawUrl,
+            ...(streamUrl ? { streamUrl } : {}),
           },
           200,
         );
@@ -415,6 +573,17 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     allowCrossNodeFallback: boolean,
   ): Promise<Response> => {
     c.header("X-Content-Type-Options", "nosniff");
+    const hasControlAuth = hasValidControlAuthForRaw(c, ctx);
+    const mediaToken = c.req.query("mediaToken") ?? "";
+    const mediaTokenSecret = getFilePreviewMediaTokenSecret(ctx);
+
+    if (!hasControlAuth && !mediaToken) {
+      return c.json(
+        { error: "UNAUTHORIZED", message: "Valid Hub API authentication or mediaToken required" },
+        401,
+      );
+    }
+
     const resolvedTargets = resolveAuthorizedFileTargets(
       ctx,
       nodeId,
@@ -429,11 +598,285 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
       );
     }
 
-    const { targets } = resolvedTargets;
+    let targets = resolvedTargets.targets;
+    if (!hasControlAuth) {
+      // Pre-RPC mediaToken verification prevents unauthenticated callers from probing node files
+      targets = targets.filter((t) =>
+        verifyFilePreviewMediaToken(mediaTokenSecret, mediaToken, t.node.id, t.authz.path),
+      );
+      if (targets.length === 0) {
+        return c.json(
+          { error: "UNAUTHORIZED", message: "Invalid or expired mediaToken" },
+          401,
+        );
+      }
+    }
+
+    const isHead = c.req.method.toUpperCase() === "HEAD";
+    const rangeHeader = c.req.header("range");
+    const maxChunkWindow = Math.min(FILE_RAW_STREAM_CHUNK_BYTES, MAX_FILE_RAW_STREAM_CHUNK_BYTES);
+
+    const readChunkWithFallback = async (
+      target: AuthorizedFileTarget,
+      meta: NodeFilePreviewRpcResult,
+      offset: number,
+      length: number,
+    ): Promise<{ bytes: Buffer; totalSize: number; canonicalPath: string }> => {
+      try {
+        const chunk = await ctx.nodeBridge.callNodeRpc<NodeFileChunkRpcResult>(
+          target.node.id,
+          "fs.read_chunk",
+          {
+            path: meta.path,
+            ...(target.authz.baseRoots ? { allowedBaseRoots: target.authz.baseRoots } : {}),
+            offset,
+            length,
+          },
+          { priority: "normal", timeoutMs: 25_000 },
+        );
+        return {
+          bytes: Buffer.from(chunk.chunkBase64 ?? "", "base64"),
+          totalSize: chunk.size ?? meta.size,
+          canonicalPath: chunk.path || meta.path,
+        };
+      } catch (chunkErr) {
+        if (isUnsupportedChunkRpcError(chunkErr) && meta.size <= MAX_LEGACY_RAW_BYTES) {
+          const legacy = await ctx.nodeBridge.callNodeRpc<NodeFilePreviewRpcResult>(
+            target.node.id,
+            "fs.read_preview",
+            {
+              path: target.authz.path,
+              ...(target.authz.cwd ? { cwd: target.authz.cwd } : {}),
+              ...(target.authz.baseRoots ? { allowedBaseRoots: target.authz.baseRoots } : {}),
+              mode: "raw",
+            },
+            { priority: "normal", timeoutMs: 25_000 },
+          );
+          const allBytes = Buffer.from(legacy.rawBase64 ?? "", "base64");
+          const end = Math.min(allBytes.byteLength, offset + length);
+          return {
+            bytes: allBytes.subarray(offset, end),
+            totalSize: allBytes.byteLength,
+            canonicalPath: legacy.path || meta.path,
+          };
+        }
+        throw chunkErr;
+      }
+    };
+
     let lastNotFound: { status: 404; body: { error: string; message: string } } | null = null;
     for (let i = 0; i < targets.length; i += 1) {
       const target = targets[i]!;
       try {
+        const meta = await ctx.nodeBridge.callNodeRpc<NodeFilePreviewRpcResult>(
+          target.node.id,
+          "fs.read_preview",
+          {
+            path: target.authz.path,
+            ...(target.authz.cwd ? { cwd: target.authz.cwd } : {}),
+            ...(target.authz.baseRoots ? { allowedBaseRoots: target.authz.baseRoots } : {}),
+            mode: "preview",
+          },
+          { priority: "normal", timeoutMs: 15_000 },
+        );
+
+        // Post-RPC canonical path check defends against symlink swaps between signing & streaming
+        if (
+          !hasControlAuth &&
+          !verifyFilePreviewMediaToken(mediaTokenSecret, mediaToken, target.node.id, meta.path)
+        ) {
+          return c.json(
+            { error: "UNAUTHORIZED", message: "Invalid or expired mediaToken" },
+            401,
+          );
+        }
+
+        if (meta.tooLarge) {
+          return c.json(
+            {
+              error: "FILE_TOO_LARGE",
+              message: `File "${meta.name}" (${meta.size} bytes) exceeds preview limit (${meta.maxBytes} bytes)`,
+            },
+            413,
+          );
+        }
+
+        const totalBytes = Math.max(0, Math.trunc(meta.size));
+        const baseHeaders = buildRawResponseHeaders({
+          mimeType: meta.mimeType,
+          name: meta.name,
+          forceDownload,
+        });
+        const parsedRange = parseSingleByteRange(rangeHeader, totalBytes);
+        if (parsedRange.kind === "unsatisfiable") {
+          return buildUnsatisfiableRangeResponse(totalBytes);
+        }
+
+        const isMediaStream =
+          meta.kind === "video" || meta.kind === "audio" || meta.streamable === true;
+
+        if (isHead) {
+          if (parsedRange.kind === "valid") {
+            const windowEnd = Math.min(parsedRange.end, parsedRange.start + maxChunkWindow - 1);
+            const contentLength = Math.max(0, windowEnd - parsedRange.start + 1);
+            return new Response(null, {
+              status: 206,
+              headers: {
+                ...baseHeaders,
+                "content-range": `bytes ${parsedRange.start}-${windowEnd}/${totalBytes}`,
+                "content-length": String(contentLength),
+              },
+            });
+          }
+          return new Response(null, {
+            status: 200,
+            headers: {
+              ...baseHeaders,
+              "content-length": String(totalBytes),
+            },
+          });
+        }
+
+        if (totalBytes === 0) {
+          return new Response(new Uint8Array(0), {
+            status: 200,
+            headers: {
+              ...baseHeaders,
+              "content-length": "0",
+            },
+          });
+        }
+
+        // Explicit or open-ended Range request: return capped <= 2 MiB 206 Partial Content via fs.read_chunk
+        if (parsedRange.kind === "valid") {
+          const windowEnd = Math.min(parsedRange.end, parsedRange.start + maxChunkWindow - 1);
+          const readLen = windowEnd - parsedRange.start + 1;
+          const { bytes, totalSize, canonicalPath } = await readChunkWithFallback(
+            target,
+            meta,
+            parsedRange.start,
+            readLen,
+          );
+          if (
+            !hasControlAuth &&
+            !verifyFilePreviewMediaToken(mediaTokenSecret, mediaToken, target.node.id, canonicalPath)
+          ) {
+            return c.json(
+              { error: "UNAUTHORIZED", message: "Invalid or expired mediaToken" },
+              401,
+            );
+          }
+          if (bytes.byteLength === 0) {
+            return buildUnsatisfiableRangeResponse(totalSize);
+          }
+          const actualEnd = parsedRange.start + bytes.byteLength - 1;
+          return new Response(new Uint8Array(bytes), {
+            status: 206,
+            headers: {
+              ...baseHeaders,
+              "content-range": `bytes ${parsedRange.start}-${actualEnd}/${totalSize}`,
+              "content-length": String(bytes.byteLength),
+            },
+          });
+        }
+
+        // Unranged media streaming request for files larger than a single chunk window:
+        // cap the initial response at 2 MiB (206 Partial Content) so browsers / AVPlayer
+        // continue with Range requests without hitting 16 MiB nodeWss or Relay limits.
+        if (isMediaStream && !forceDownload && totalBytes > maxChunkWindow) {
+          const { bytes, totalSize, canonicalPath } = await readChunkWithFallback(
+            target,
+            meta,
+            0,
+            maxChunkWindow,
+          );
+          if (
+            !hasControlAuth &&
+            !verifyFilePreviewMediaToken(mediaTokenSecret, mediaToken, target.node.id, canonicalPath)
+          ) {
+            return c.json(
+              { error: "UNAUTHORIZED", message: "Invalid or expired mediaToken" },
+              401,
+            );
+          }
+          if (bytes.byteLength === 0) {
+            return buildUnsatisfiableRangeResponse(totalSize);
+          }
+          const actualEnd = bytes.byteLength - 1;
+          return new Response(new Uint8Array(bytes), {
+            status: 206,
+            headers: {
+              ...baseHeaders,
+              "content-range": `bytes 0-${actualEnd}/${totalSize}`,
+              "content-length": String(bytes.byteLength),
+            },
+          });
+        }
+
+        // Full-file download of >10 MiB files (e.g. ?download=1 on a large video/audio):
+        // stream chunk-by-chunk over fs.read_chunk without exceeding nodeWss 16 MiB frames.
+        if (totalBytes > MAX_LEGACY_RAW_BYTES) {
+          const first = await readChunkWithFallback(target, meta, 0, maxChunkWindow);
+          if (
+            !hasControlAuth &&
+            !verifyFilePreviewMediaToken(
+              mediaTokenSecret,
+              mediaToken,
+              target.node.id,
+              first.canonicalPath,
+            )
+          ) {
+            return c.json(
+              { error: "UNAUTHORIZED", message: "Invalid or expired mediaToken" },
+              401,
+            );
+          }
+          const streamTotal = first.totalSize;
+          let nextOffset = first.bytes.byteLength;
+          let firstSent = false;
+          const bodyStream = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              if (!firstSent) {
+                firstSent = true;
+                if (first.bytes.byteLength > 0) {
+                  controller.enqueue(new Uint8Array(first.bytes));
+                }
+                if (nextOffset >= streamTotal || first.bytes.byteLength === 0) {
+                  controller.close();
+                }
+                return;
+              }
+              if (nextOffset >= streamTotal) {
+                controller.close();
+                return;
+              }
+              try {
+                const nextLen = Math.min(maxChunkWindow, streamTotal - nextOffset);
+                const nextChunk = await readChunkWithFallback(target, meta, nextOffset, nextLen);
+                if (nextChunk.bytes.byteLength === 0) {
+                  controller.close();
+                  return;
+                }
+                nextOffset += nextChunk.bytes.byteLength;
+                controller.enqueue(new Uint8Array(nextChunk.bytes));
+                if (nextOffset >= streamTotal) {
+                  controller.close();
+                }
+              } catch (streamErr) {
+                controller.error(streamErr);
+              }
+            },
+          });
+          return new Response(bodyStream, {
+            status: 200,
+            headers: {
+              ...baseHeaders,
+              "content-length": String(streamTotal),
+            },
+          });
+        }
+
+        // Backward-compatible path for <= 10 MiB non-ranged files (images, SVG, PDF, small downloads)
         const res = await ctx.nodeBridge.callNodeRpc<NodeFilePreviewRpcResult>(
           target.node.id,
           "fs.read_preview",
@@ -446,27 +889,13 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
           { priority: "normal", timeoutMs: 25_000 },
         );
         const bytes = Buffer.from(res.rawBase64 ?? "", "base64");
-        const baseMime = normalizeMimeBase(res.mimeType || "application/octet-stream");
-        const canInline = !forceDownload && SAFE_RAW_INLINE_MIMES.has(baseMime);
-        const safeName = sanitizeDownloadFilename(res.name, "file");
-        const contentType = canInline
-          ? baseMime === "text/plain" || baseMime === "text/markdown"
-            ? `${baseMime}; charset=utf-8`
-            : baseMime
-          : "application/octet-stream";
-
-        c.header("Content-Type", contentType);
-        c.header("Content-Length", String(bytes.byteLength));
-        c.header("Content-Security-Policy", "default-src 'none'; sandbox");
-        c.header("X-Content-Type-Options", "nosniff");
-        c.header("Cache-Control", "private, no-store");
-        c.header(
-          "Content-Disposition",
-          canInline
-            ? `inline; filename="${safeName}"`
-            : `attachment; filename="${safeName}"`,
-        );
-        return c.body(new Uint8Array(bytes), 200);
+        return new Response(new Uint8Array(bytes), {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            "content-length": String(bytes.byteLength),
+          },
+        });
       } catch (err) {
         const mapped = mapFilePreviewRpcError(err);
         if (mapped) {
@@ -587,7 +1016,7 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     );
   });
 
-  app.get("/api/v1/nodes/:nodeId/files/raw", async (c) => {
+  app.on(["GET", "HEAD"], "/api/v1/nodes/:nodeId/files/raw", async (c) => {
     const nodeId = c.req.param("nodeId");
     const rawPath = c.req.query("path") ?? "";
     const rawCwd = c.req.query("cwd") ?? undefined;
@@ -633,10 +1062,13 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     );
   });
 
-  app.get("/api/v1/sessions/:id/files/raw", async (c) => {
+  app.on(["GET", "HEAD"], "/api/v1/sessions/:id/files/raw", async (c) => {
     const sessionId = c.req.param("id");
     const resolved = resolveSessionPreviewContext(ctx, sessionId, c.req.query("cwd") ?? undefined);
     if (!resolved) {
+      if (!hasValidControlAuthForRaw(c, ctx)) {
+        return c.json({ error: "UNAUTHORIZED", message: "Invalid or expired mediaToken" }, 401);
+      }
       return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
     }
     const rawPath = c.req.query("path") ?? "";

@@ -356,3 +356,101 @@ export function findMatchingSourceLines(lines: readonly string[], query: string)
   }
   return matches;
 }
+
+export const FILE_PREVIEW_PLAYBACK_RATES = [0.5, 1, 1.5, 2] as const;
+export type FilePreviewPlaybackRate = (typeof FILE_PREVIEW_PLAYBACK_RATES)[number];
+export const FILE_PREVIEW_VIDEO_FRAME_STEP_SECONDS = 1 / 30;
+
+/**
+ * Formats media duration in seconds into `mm:ss` or `hh:mm:ss`.
+ * Returns `"--:--"` for unknown, non-finite, or negative values.
+ */
+export function formatMediaDuration(seconds: number | null | undefined): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+    return "--:--";
+  }
+  const totalSeconds = Math.floor(seconds);
+  const hrs = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+/**
+ * Clamps a frame-step seek target (`currentTime + deltaSeconds`) into `[0, duration]`.
+ */
+export function clampVideoFrameStepTime(
+  currentTime: number,
+  deltaSeconds: number,
+  duration?: number | null,
+): number {
+  const safeCurrent = Number.isFinite(currentTime) && currentTime >= 0 ? currentTime : 0;
+  const safeDelta = Number.isFinite(deltaSeconds) ? deltaSeconds : 0;
+  const next = safeCurrent + safeDelta;
+  if (typeof duration === "number" && Number.isFinite(duration) && duration >= 0) {
+    return Math.max(0, Math.min(duration, next));
+  }
+  return Math.max(0, next);
+}
+
+const MIME_AUDIO_BADGE_MAP: Readonly<Record<string, string>> = Object.freeze({
+  mpeg: "MP3",
+  mp3: "MP3",
+  mp4: "M4A",
+  "x-m4a": "M4A",
+  aac: "AAC",
+  wav: "WAV",
+  "x-wav": "WAV",
+  wave: "WAV",
+  flac: "FLAC",
+  "x-flac": "FLAC",
+  ogg: "OGG",
+  opus: "OPUS",
+  webm: "WEBM",
+  aiff: "AIFF",
+  "x-aiff": "AIFF",
+});
+
+/**
+ * Resolves a concise uppercase format badge (e.g. `MP3`, `WAV`, `FLAC`) for audio preview cards.
+ */
+export function resolveAudioFormatBadge(
+  ext?: string | null,
+  mimeType?: string | null,
+  fileName?: string | null,
+): string {
+  const cleanExt = (ext ?? "").trim().replace(/^\.+/, "");
+  if (cleanExt) {
+    return cleanExt.toUpperCase();
+  }
+  const cleanName = (fileName ?? "").trim();
+  const dotIdx = cleanName.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < cleanName.length - 1) {
+    return cleanName.slice(dotIdx + 1).toUpperCase();
+  }
+  const baseMime = (mimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const slashIdx = baseMime.indexOf("/");
+  if (slashIdx > 0 && slashIdx < baseMime.length - 1) {
+    const subtype = baseMime.slice(slashIdx + 1);
+    return MIME_AUDIO_BADGE_MAP[subtype] ?? subtype.replace(/^x-/, "").toUpperCase();
+  }
+  return "AUDIO";
+}
+
+/**
+ * Appends `download=1` before any `#` hash fragment so streaming media URLs trigger an
+ * attachment download directly without buffering into JS memory.
+ */
+export function appendDownloadQueryToMediaUrl(url: string): string {
+  const hashIdx = url.indexOf("#");
+  const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : "";
+  if (/[?&]download=1(?:&|$)/.test(base)) {
+    return `${base}${hash}`;
+  }
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}download=1${hash}`;
+}
