@@ -163,6 +163,10 @@ export interface SubmitTurnParams {
   cwd?: string;
   systemPrompt?: string;
   systemContextUpdate?: string;
+  /** Optional KV-cache-safe per-turn ephemeral context forwarded to `node.run_turn` (never persisted in `user_msg` or FTS). */
+  ephemeralContext?: string;
+  /** Optional human-readable preview overriding `first_user_preview` (Turn 1) and `last_message_preview` while keeping full `userPrompt` in `user_msg`. */
+  displayPreview?: string;
   allowNewRootOnBudgetExceeded?: boolean;
   precomputedContinuityBrief?: string;
   parentJobId?: string;

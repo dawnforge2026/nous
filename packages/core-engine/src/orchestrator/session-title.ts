@@ -355,7 +355,7 @@ export class SessionTitleService {
     session: SessionRecord,
     nextTitle: string | null,
     opts: {
-      source: "manual" | "auto_evolve" | "goal_refresh";
+      source: "manual" | "auto_evolve" | "goal_refresh" | "initial";
       locked: boolean;
       trigger?: SessionTitleAutoTrigger;
       now: number;

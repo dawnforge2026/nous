@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  CanonicalTurnEventSchema,
   CLIENT_MESSAGE_ID_MAX_CHARS,
   ClientMessageIdSchema,
   computeTokenQuadrant,
+  CreateSessionRequestSchema,
   SessionHydrateResponseSchema,
+  SUBMIT_TURN_DISPLAY_PREVIEW_MAX_CHARS,
+  SUBMIT_TURN_EPHEMERAL_CONTEXT_MAX_CHARS,
   SubmitMessageRequestSchema,
   SubmitTurnReceiptSchema,
   SubmitTurnRequestSchema,
@@ -170,5 +174,60 @@ describe("Wave 1A protocol schemas (clientMessageId & SessionHydrateResponse)", 
     expect(parsed.earliestSeq).toBe(1);
     expect(parsed.latestSeq).toBe(1);
     expect(parsed.hasMoreBefore).toBe(false);
+  });
+
+  it("validates Wave 0 done.narrationSegments, SubmitTurnRequest ephemeralContext/displayPreview, and CreateSessionRequest titleLocked", () => {
+    const doneWithNarration = CanonicalTurnEventSchema.parse({
+      type: "done",
+      finalText: "Clean final answer.",
+      narrationSegments: ["Fetching metadata...", "Running tests..."],
+    });
+    expect(doneWithNarration.type === "done" && doneWithNarration.narrationSegments).toEqual([
+      "Fetching metadata...",
+      "Running tests...",
+    ]);
+
+    const doneLegacy = CanonicalTurnEventSchema.parse({
+      type: "done",
+      finalText: "Legacy answer.",
+    });
+    expect(doneLegacy.type === "done" && doneLegacy.narrationSegments).toBeUndefined();
+
+    const turnReq = SubmitTurnRequestSchema.parse({
+      userPrompt: "Deploy staging",
+      ephemeralContext: "  <quote>previous msg</quote>  ",
+      displayPreview: "  Deploy staging now  ",
+    });
+    expect(turnReq.ephemeralContext).toBe("<quote>previous msg</quote>");
+    expect(turnReq.displayPreview).toBe("Deploy staging now");
+
+    expect(
+      SubmitTurnRequestSchema.safeParse({
+        userPrompt: "Hi",
+        ephemeralContext: "a".repeat(SUBMIT_TURN_EPHEMERAL_CONTEXT_MAX_CHARS + 1),
+      }).success,
+    ).toBe(false);
+    expect(
+      SubmitTurnRequestSchema.safeParse({
+        userPrompt: "Hi",
+        displayPreview: "b".repeat(SUBMIT_TURN_DISPLAY_PREVIEW_MAX_CHARS + 1),
+      }).success,
+    ).toBe(false);
+
+    const createReq = CreateSessionRequestSchema.parse({
+      botId: "bot_1",
+      title: "Provisional IM Thread",
+      titleLocked: false,
+      source: "channel:feishu",
+    });
+    expect(createReq.titleLocked).toBe(false);
+    expect(createReq.source).toBe("channel:feishu");
+
+    expect(
+      CreateSessionRequestSchema.safeParse({
+        botId: "bot_1",
+        source: "x".repeat(33),
+      }).success,
+    ).toBe(false);
   });
 });

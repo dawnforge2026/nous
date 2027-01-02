@@ -260,6 +260,8 @@ export interface AcpUsageMetrics {
 export interface AcpTurnResult {
   stopReason: string;
   finalText: string;
+  /** Optional pre-tool intermediate narration segments separated from `finalText` by tool calls. */
+  narrationSegments?: string[];
   sessionId: string;
   capabilities: ProviderCapabilities;
   /** PID of the ACP child process that executed this turn (verifies warm-pool reuse). */
@@ -352,6 +354,10 @@ interface ActiveTurnContext {
   onEvent: (event: CanonicalTurnEvent) => void;
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   textChunks: string[];
+  /** Non-empty assistant text segments flushed before non-subagent `tool_call` boundaries. */
+  preToolSegments: string[];
+  /** Assistant text chunks accumulated since the last non-subagent `tool_call` boundary (persists across queued steers). */
+  postToolTextChunks: string[];
   /** Assistant text chunks emitted since the last parent `tool_call` or prompt round boundary (for mid-turn AGY 403 sentinel detection). */
   trailingTextChunks: string[];
   toolStartTimes: Map<string, number>;
@@ -463,6 +469,42 @@ const DEFAULT_CAPABILITIES: ProviderCapabilities = {
 };
 
 const MAX_INLINE_IMAGE_ARTIFACT_BYTES = 10 * 1024 * 1024;
+
+export function resolveFinalTurnTextAndNarration(params: {
+  preToolSegments: readonly string[];
+  postToolTextChunks: readonly string[];
+  fullTextChunks: readonly string[];
+  stripSwarmHint?: boolean;
+}): { finalText: string; narrationSegments?: string[] } {
+  const normalizeSegment = (raw: string): string =>
+    params.stripSwarmHint ? stripAgySwarmOpenBoardHint(raw) : raw;
+
+  const nonEmptyPreTool = params.preToolSegments
+    .map((seg) => normalizeSegment(seg).trim())
+    .filter((seg) => seg.length > 0);
+  const rawPostTool = normalizeSegment(params.postToolTextChunks.join(""));
+
+  if (rawPostTool.trim().length > 0) {
+    return {
+      finalText: rawPostTool,
+      ...(nonEmptyPreTool.length > 0 ? { narrationSegments: nonEmptyPreTool } : {}),
+    };
+  }
+
+  // Safe fallback: if the model emitted its real final answer before invoking a trailing
+  // side-effect tool (e.g. memory save / wakeup) with zero text afterward, promote the last
+  // non-empty pre-tool segment to `finalText` and keep earlier segments in `narrationSegments`.
+  if (nonEmptyPreTool.length > 0) {
+    const finalText = nonEmptyPreTool[nonEmptyPreTool.length - 1]!;
+    const earlier = nonEmptyPreTool.slice(0, -1);
+    return {
+      finalText,
+      ...(earlier.length > 0 ? { narrationSegments: earlier } : {}),
+    };
+  }
+
+  return { finalText: normalizeSegment(params.fullTextChunks.join("")) };
+}
 
 export function extractHonestCapabilities(init: acp.InitializeResponse): ProviderCapabilities {
   const caps = init.agentCapabilities as Record<string, unknown> | undefined;
@@ -5870,6 +5912,8 @@ export class AcpProviderAdapter {
         onEvent: opts.onEvent,
         onApprovalRequest: opts.onApprovalRequest,
         textChunks: [],
+        preToolSegments: [],
+        postToolTextChunks: [],
         trailingTextChunks: [],
         toolStartTimes: new Map(),
         closedToolCallIds: new Set(),
@@ -6502,11 +6546,23 @@ export class AcpProviderAdapter {
             if (dropCount > 0) {
               turnCtx.textChunks.splice(turnCtx.textChunks.length - dropCount, dropCount);
             }
+            const dropPostCount = Math.min(
+              turnCtx.trailingTextChunks.length,
+              turnCtx.postToolTextChunks.length,
+            );
+            if (dropPostCount > 0) {
+              turnCtx.postToolTextChunks.splice(
+                turnCtx.postToolTextChunks.length - dropPostCount,
+                dropPostCount,
+              );
+            }
             if (turnCtx.textChunks.join("").trim().length === 0) {
               turnCtx.textChunks.length = 0;
             }
           } else {
             turnCtx.textChunks.length = 0;
+            turnCtx.postToolTextChunks.length = 0;
+            turnCtx.preToolSegments.length = 0;
           }
           turnCtx.trailingTextChunks.length = 0;
         };
@@ -6740,9 +6796,14 @@ export class AcpProviderAdapter {
         ) {
           throw buildAgyVerificationSentinelError();
         }
-        const finalText = isAgyAcpConfig(this.config)
-          ? stripAgySwarmOpenBoardHint(rawFinalText)
-          : rawFinalText;
+        const resolvedFinal = resolveFinalTurnTextAndNarration({
+          preToolSegments: turnCtx.preToolSegments,
+          postToolTextChunks: turnCtx.postToolTextChunks,
+          fullTextChunks: turnCtx.textChunks,
+          stripSwarmHint: isAgyAcpConfig(this.config),
+        });
+        const finalText = resolvedFinal.finalText;
+        const narrationSegments = resolvedFinal.narrationSegments;
         closeDanglingToolCalls(
           turnCtx,
           promptRes.stopReason === "cancelled" || Boolean(opts.signal?.aborted),
@@ -6750,12 +6811,14 @@ export class AcpProviderAdapter {
         opts.onEvent({
           type: "done",
           finalText,
+          ...(narrationSegments && narrationSegments.length > 0 ? { narrationSegments } : {}),
           nativeSessionRef: sessionId,
         });
 
         return {
           stopReason: promptRes.stopReason,
           finalText,
+          ...(narrationSegments && narrationSegments.length > 0 ? { narrationSegments } : {}),
           sessionId,
           capabilities: activeEntry.capabilities,
           pid: activeEntry.pid,
@@ -7920,6 +7983,7 @@ export class AcpProviderAdapter {
                 turn.genTimer.onTokenDelta(Date.now());
               }
               turn.textChunks.push(u.content.text);
+              turn.postToolTextChunks.push(u.content.text);
               turn.trailingTextChunks.push(u.content.text);
               turn.onEvent({ type: "text_delta", text: u.content.text });
             }
@@ -8201,6 +8265,13 @@ export class AcpProviderAdapter {
                   })
                 : {};
             if (!isSubagentTool) {
+              if (turn.postToolTextChunks.length > 0) {
+                const segment = turn.postToolTextChunks.join("");
+                if (segment.trim().length > 0) {
+                  turn.preToolSegments.push(segment);
+                }
+                turn.postToolTextChunks.length = 0;
+              }
               turn.trailingTextChunks.length = 0;
               turn.roundToolCallIds.add(u.toolCallId);
             }

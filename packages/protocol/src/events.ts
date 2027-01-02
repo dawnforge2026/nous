@@ -3,7 +3,9 @@ import {
   ArtifactRefSchema,
   EffortLevelSchema,
   PlanEntrySchema,
+  SessionContextModeSchema,
   SessionPlanSourceSchema,
+  SessionSourceSchema,
   ToolCategorySchema,
 } from "./common.js";
 import {
@@ -339,6 +341,8 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("done"),
     finalText: z.string(),
+    /** Optional pre-tool intermediate narration segments separated from `finalText` by tool calls. */
+    narrationSegments: z.array(z.string()).optional(),
     nativeSessionRef: z.string().optional(),
     artifacts: z.array(ArtifactRefSchema).optional(),
     /** Optional capped final reasoning summary persisted once at turn completion (never chunk-by-chunk). */
@@ -434,6 +438,53 @@ export const UserMsgEventPayloadSchema = z
 export type UserMsgEventPayload = z.infer<typeof UserMsgEventPayloadSchema>;
 
 /**
+ * Maximum character length for caller-supplied per-turn `ephemeralContext` on `POST /api/v1/sessions/:id/turns`.
+ */
+export const SUBMIT_TURN_EPHEMERAL_CONTEXT_MAX_CHARS = 16_384;
+
+/**
+ * Maximum character length for caller-supplied `displayPreview` on `POST /api/v1/sessions/:id/turns`.
+ */
+export const SUBMIT_TURN_DISPLAY_PREVIEW_MAX_CHARS = 500;
+
+/**
+ * HTTP request schema for `POST /api/v1/sessions`.
+ */
+export const CreateSessionRequestSchema = z.object({
+  id: z.string().min(1).optional(),
+  botId: z.string().trim().min(1),
+  nodeId: z.string().optional(),
+  parentSessionId: z.string().optional(),
+  entityKey: z.string().optional(),
+  title: z.string().optional(),
+  /**
+   * When `false` (even with an initial provisional `title`), allows `SessionTitleService` to
+   * auto-evolve the title on `plan_update`, `delegation_batch`, and `rollover` until a user
+   * explicitly renames the session. Omit to preserve legacy locked-title semantics.
+   */
+  titleLocked: z.boolean().optional(),
+  source: SessionSourceSchema.optional(),
+  projectId: z.string().optional(),
+  workstreamId: z.string().nullable().optional(),
+  stageTag: z.string().nullable().optional(),
+  contextMode: SessionContextModeSchema.optional(),
+  worktreeId: z.string().optional(),
+  worktreePath: z.string().optional(),
+  branchName: z.string().optional(),
+  raceId: z.string().optional(),
+  raceLaneId: z.string().optional(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  effort: EffortLevelSchema.optional(),
+  contextWindowTokens: z.number().int().positive().optional(),
+  continuityBrief: z.string().optional(),
+  permissionMode: SessionPermissionModeSchema.nullable().optional(),
+  ownerLockedReadonly: z.boolean().optional(),
+  completionCallback: SessionCompletionCallbackInputSchema.optional(),
+});
+export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
+
+/**
  * HTTP request schema for `POST /api/v1/sessions/:id/turns` (and alias `POST /api/v1/sessions/:id/messages`).
  */
 export const SubmitTurnRequestSchema = z.object({
@@ -442,6 +493,18 @@ export const SubmitTurnRequestSchema = z.object({
   cwd: z.string().trim().min(1).optional(),
   systemPrompt: z.string().optional(),
   systemContextUpdate: z.string().optional(),
+  /** Optional KV-cache-safe per-turn ephemeral context injected into prompt assembly (merged with Hub internal recall/sidechat context; never persisted in `user_msg`). */
+  ephemeralContext: z
+    .string()
+    .trim()
+    .max(SUBMIT_TURN_EPHEMERAL_CONTEXT_MAX_CHARS)
+    .optional(),
+  /** Optional concise human-readable preview for `first_user_preview` (Turn 1) and `last_message_preview` while preserving full `userPrompt` in `user_msg`. */
+  displayPreview: z
+    .string()
+    .trim()
+    .max(SUBMIT_TURN_DISPLAY_PREVIEW_MAX_CHARS)
+    .optional(),
   allowNewRootOnBudgetExceeded: z.boolean().optional(),
   permissionLevel: PermissionLevelSchema.optional(),
   permissionMode: SessionPermissionModeSchema.optional(),

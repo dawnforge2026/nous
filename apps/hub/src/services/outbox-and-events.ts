@@ -449,6 +449,28 @@ export function wireUiEventBridges(
 }
 
 /**
+ * Normalizes an inbound channel identifier into a `SessionSourceSchema`-compliant
+ * (<= 32 chars) session source tag for both owner and guest channel sessions.
+ */
+export function normalizeChannelSessionSource(
+  channelId: string,
+  opts: { isOwner: boolean },
+): string {
+  const cleanId =
+    channelId
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._:-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "unknown";
+  if (!opts.isOwner) {
+    const maxIdLen = 32 - "channel:".length - ":guest".length;
+    return `channel:${cleanId.slice(0, maxIdLen)}:guest`;
+  }
+  const maxIdLen = 32 - "channel:".length;
+  return `channel:${cleanId.slice(0, maxIdLen)}`;
+}
+
+/**
  * Builds the `ChannelGatewayHost` bridge connecting inbound IM envelopes,
  * interactive approval/draft/takeover callbacks, and cancel commands to Hub services.
  */
@@ -516,12 +538,15 @@ export function createChannelGatewayHost(deps: {
       if (!bot) {
         throw new Error("No Bot configured on Hub to handle inbound channel message");
       }
+      const sessionSource = normalizeChannelSessionSource(channelId, {
+        isOwner: Boolean(envelope.sender.isOwner),
+      });
       const session = ctx.orchestrator.createSession({
         botId: bot.id,
         entityKey: `${channelId}:${bindingKey}`,
+        source: sessionSource,
         ...(!envelope.sender.isOwner
           ? {
-              source: `channel:${channelId}:guest`,
               permissionMode: "read_only" as const,
               ownerLockedReadonly: true,
             }
@@ -2162,6 +2187,11 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           invariants: inv.entries,
         };
       }
+      const callerEphemeralContext =
+        typeof payload.ephemeralContext === "string" && payload.ephemeralContext.trim()
+          ? payload.ephemeralContext.trim()
+          : null;
+      let sidechatParentContextXml: string | null = null;
       if (sess.edgeKind === "sidechat" && sess.parentSessionId) {
         const sidechatSummary = this.ctx.orchestrator.toSidechatSummary(sess);
         const activeParentId = sidechatSummary.parentSessionId || sess.parentSessionId;
@@ -2170,7 +2200,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           sharesParentWorkspace: sidechatSummary.sharesParentWorkspace,
           canRun: sidechatSummary.canRun,
         });
-        payload.ephemeralContext = parentSnapshot.xml;
+        sidechatParentContextXml = parentSnapshot.xml?.trim() || null;
         const sidechatRules = buildSidechatSystemInstructions({
           effectivePermissionMode: sidechatSummary.effectivePermissionMode,
           sharesParentWorkspace: sidechatSummary.sharesParentWorkspace,
@@ -2183,15 +2213,15 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       }
 
       // Per-Turn JIT Active Recall, Skill Auto-Router & Drained Reactive Pitfall Hints
-      // Strictly wired into `payload.ephemeralContext` (NEVER mutates `payload.systemPrompt` so KV prefix cache stays intact).
+      // Strictly wired into `payload.ephemeralContext` (NEVER mutates `payload.systemPrompt` so KV prefix cache stays intact)
+      // and merged cleanly with any sidechat parent context and caller-supplied `ephemeralContext`.
       let drainedPitfallHints: string[] = [];
       const newlyInjectedMemoryEntries: Array<{ cardKey: string; prevUpdatedAt: string | undefined }> = [];
+      const ephemeralParts: string[] = [];
+      if (sidechatParentContextXml) {
+        ephemeralParts.push(sidechatParentContextXml);
+      }
       if (!sess.id.startsWith("ephem_")) {
-        const ephemeralParts: string[] = [];
-        if (typeof payload.ephemeralContext === "string" && payload.ephemeralContext.trim()) {
-          ephemeralParts.push(payload.ephemeralContext.trim());
-        }
-
         const dispatchTurnIndex =
           typeof payload.turnIndex === "number" && Number.isFinite(payload.turnIndex)
             ? Math.max(0, Math.trunc(payload.turnIndex))
@@ -2275,10 +2305,12 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         } catch {
           // Best-effort per-turn JIT recall must never disrupt turn dispatch
         }
-
-        if (ephemeralParts.length > 0) {
-          payload.ephemeralContext = ephemeralParts.join("\n\n");
-        }
+      }
+      if (callerEphemeralContext) {
+        ephemeralParts.push(callerEphemeralContext);
+      }
+      if (ephemeralParts.length > 0) {
+        payload.ephemeralContext = ephemeralParts.join("\n\n");
       }
 
       const isWarmFollowup = Boolean(payload.nativeSessionRef) || sess.turnCount >= 2;
