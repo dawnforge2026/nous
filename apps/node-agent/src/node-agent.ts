@@ -2959,6 +2959,9 @@ export class NodeAgent {
                 forwardTurnEvent(event);
               },
               onApprovalRequest: handleApprovalRequest,
+              shouldSkipEmptyReplyRecovery: () =>
+                policyRejections.length > 0 ||
+                Array.from(this.pendingApprovals.values()).some((p) => p.runId === parsed.runId),
             });
 
             // Bounded same-turn recovery (up to `maxPolicyRecoveriesPerTurn`, default 2) strictly for
@@ -3051,6 +3054,11 @@ export class NodeAgent {
                       forwardTurnEvent(event);
                     },
                     onApprovalRequest: handleApprovalRequest,
+                    shouldSkipEmptyReplyRecovery: () =>
+                      policyRejections.length > 0 ||
+                      Array.from(this.pendingApprovals.values()).some(
+                        (p) => p.runId === parsed.runId,
+                      ),
                   });
                 } catch (recoveryErr) {
                   if (abort.signal.aborted) {
@@ -3112,6 +3120,7 @@ export class NodeAgent {
                     ? { narrationSegments: turnResult.narrationSegments }
                     : {}),
                   ...(turnResult?.sessionId ? { nativeSessionRef: turnResult.sessionId } : {}),
+                  ...(turnResult?.stopReason ? { stopReason: turnResult.stopReason } : {}),
                 },
                 parsed.nativeSessionRef,
               );

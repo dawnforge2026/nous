@@ -169,6 +169,10 @@ struct SideChatSheetView: View {
         return set
     }
 
+    private var turnsWithErroredTools: Set<Int> {
+        TurnEmptyDiagnostics.turnsWithErroredTools(in: activeEvents)
+    }
+
     private var openSidechats: [SidechatSummary] {
         sidechats.filter { !$0.closed }
     }
@@ -1044,15 +1048,21 @@ struct SideChatSheetView: View {
             let showEmbeddedThinking = (embeddedThinking?.isEmpty == false)
                 && !turnsWithDedicatedThinking.contains(ev.turnIndex)
             let policyRejections = ev.payload["policyRejections"]?.arrayValue ?? []
+            let hasErroredTools = turnsWithErroredTools.contains(ev.turnIndex)
+            let stopReason = TurnEmptyDiagnostics.extractStopReason(from: ev)
             let precomputed = PrecomputedAssistantRowData(
                 rawText: rawText,
                 displayMarkdown: extracted.cleanedMarkdown,
                 quickReplyOptions: [],
                 embeddedThinking: embeddedThinking,
                 showEmbeddedThinking: showEmbeddedThinking,
-                policyRejections: policyRejections
+                policyRejections: policyRejections,
+                hasErroredTools: hasErroredTools,
+                stopReason: stopReason
             )
-            if !precomputed.displayMarkdown.isEmpty || !ev.artifacts.isEmpty || !policyRejections.isEmpty || showEmbeddedThinking {
+            let hasVisibleMarkdown = !precomputed.displayMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let retryPromptEvent = matchingSidechatUserEvent(forTurnIndex: ev.turnIndex)
+            if ev.kind == "assistant_final" || hasVisibleMarkdown || !ev.artifacts.isEmpty || !policyRejections.isEmpty || showEmbeddedThinking {
                 AssistantMessageRowView(
                     event: ev,
                     precomputed: precomputed,
@@ -1064,7 +1074,9 @@ struct SideChatSheetView: View {
                     totalFindMatches: 0,
                     isFindMatch: false,
                     isActiveFindMatch: false,
-                    isSessionReadOnly: activeEffectivePermissionMode == .readOnly,
+                    isSessionReadOnly: activeSidechat?.closed ?? false,
+                    isSessionIdle: !isSidechatRunning && !isSending,
+                    isRetryingEmptyTurn: isSending,
                     density: .compact,
                     showHeader: false,
                     sidechatInsertAction: onInsertIntoMainComposer.map { handler in
@@ -1075,6 +1087,11 @@ struct SideChatSheetView: View {
                         }
                     },
                     useSidechatCompactFooter: true,
+                    onRetryEmptyTurn: retryPromptEvent.map { promptEv in
+                        {
+                            Task { await retrySidechatTurn(promptEvent: promptEv) }
+                        }
+                    },
                     onSendQuickReply: { _ in },
                     onSelectText: {},
                     onShareReply: {},
@@ -2122,6 +2139,52 @@ struct SideChatSheetView: View {
         updateSidechatStatus(sidechatId: sidechatId, status: "idle")
         stopActiveTurnTracking()
         await refreshSidechatEventsSnapshot(sidechatId: sidechatId)
+    }
+
+    private func matchingSidechatUserEvent(forTurnIndex turnIndex: Int) -> SessionEvent? {
+        let userEvents = activeEvents.filter {
+            $0.payload["superseded"]?.boolValue != true
+                && ($0.kind == "user_msg" || $0.kind == "user_steer")
+                && !($0.textContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        return userEvents.last(where: { $0.turnIndex <= turnIndex }) ?? userEvents.last
+    }
+
+    private func retrySidechatTurn(promptEvent: SessionEvent) async {
+        guard let existingId = selectedSidechatId,
+              !(activeSidechat?.closed ?? false),
+              !isSending,
+              !isSidechatRunning,
+              let rawPrompt = promptEvent.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPrompt.isEmpty else {
+            return
+        }
+
+        isSending = true
+        errorMessage = nil
+        defer { isSending = false }
+
+        do {
+            let optimistic = makeOptimisticUserEvent(
+                sessionId: existingId,
+                turnIndex: (activeEvents.last?.turnIndex ?? 0) + 1,
+                text: rawPrompt,
+                artifacts: promptEvent.artifacts
+            )
+            var state = paginationBySidechat[existingId] ?? SessionEventPaginationState()
+            state.appendOptimistic(optimistic)
+            paginationBySidechat[existingId] = state
+            scrollController.requestScrollToBottom(animated: !reduceMotion)
+            _ = try await store.sendSidechatTurn(
+                sidechatId: existingId,
+                prompt: rawPrompt,
+                artifacts: promptEvent.artifacts
+            )
+            updateSidechatStatus(sidechatId: existingId, status: "running")
+            startActiveTurnTracking(sidechatId: existingId)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func submitPrompt(_ rawPrompt: String) async {

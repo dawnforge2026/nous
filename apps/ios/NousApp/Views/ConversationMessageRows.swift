@@ -192,6 +192,28 @@ struct PrecomputedAssistantRowData: Equatable {
     let embeddedThinking: String?
     let showEmbeddedThinking: Bool
     let policyRejections: [JSONValue]
+    let hasErroredTools: Bool
+    let stopReason: String?
+
+    init(
+        rawText: String,
+        displayMarkdown: String,
+        quickReplyOptions: [String],
+        embeddedThinking: String?,
+        showEmbeddedThinking: Bool,
+        policyRejections: [JSONValue],
+        hasErroredTools: Bool = false,
+        stopReason: String? = nil
+    ) {
+        self.rawText = rawText
+        self.displayMarkdown = displayMarkdown
+        self.quickReplyOptions = quickReplyOptions
+        self.embeddedThinking = embeddedThinking
+        self.showEmbeddedThinking = showEmbeddedThinking
+        self.policyRejections = policyRejections
+        self.hasErroredTools = hasErroredTools
+        self.stopReason = stopReason
+    }
 }
 
 struct PrecomputedUserRowData: Equatable {
@@ -355,10 +377,13 @@ struct AssistantMessageRowView: View, Equatable {
     let isActiveFindMatch: Bool
     var activeFindQuery: String = ""
     let isSessionReadOnly: Bool
+    var isSessionIdle: Bool = true
+    var isRetryingEmptyTurn: Bool = false
     var density: MarkdownDensity = .regular
     var showHeader: Bool = true
     var sidechatInsertAction: (() -> Void)? = nil
     var useSidechatCompactFooter: Bool = false
+    var onRetryEmptyTurn: (() -> Void)? = nil
     let onSendQuickReply: (String) -> Void
     let onSelectText: () -> Void
     let onShareReply: () -> Void
@@ -381,12 +406,23 @@ struct AssistantMessageRowView: View, Equatable {
             && lhs.isActiveFindMatch == rhs.isActiveFindMatch
             && lhs.activeFindQuery == rhs.activeFindQuery
             && lhs.isSessionReadOnly == rhs.isSessionReadOnly
+            && lhs.isSessionIdle == rhs.isSessionIdle
+            && lhs.isRetryingEmptyTurn == rhs.isRetryingEmptyTurn
             && lhs.density == rhs.density
             && lhs.showHeader == rhs.showHeader
             && lhs.useSidechatCompactFooter == rhs.useSidechatCompactFooter
     }
 
     var body: some View {
+        let diagnostic = TurnEmptyDiagnostics.resolve(
+            displayMarkdown: precomputed.displayMarkdown,
+            artifactsCount: event.artifacts.count,
+            policyRejectionsCount: precomputed.policyRejections.count,
+            hasErroredTools: precomputed.hasErroredTools,
+            stopReason: precomputed.stopReason
+        )
+        let hasVisibleText = diagnostic.hasVisibleText
+
         VStack(alignment: .leading, spacing: 8) {
             if showHeader {
                 HStack(spacing: 6) {
@@ -415,9 +451,9 @@ struct AssistantMessageRowView: View, Equatable {
                 ThinkingDisclosureCard(text: thinking, isLive: false, initiallyExpanded: false)
             }
 
-            if !precomputed.displayMarkdown.isEmpty || !event.artifacts.isEmpty {
+            if hasVisibleText || !event.artifacts.isEmpty {
                 MarkdownContentView(
-                    text: precomputed.displayMarkdown,
+                    text: hasVisibleText ? precomputed.displayMarkdown : "",
                     artifacts: event.artifacts,
                     store: store,
                     density: density,
@@ -425,9 +461,22 @@ struct AssistantMessageRowView: View, Equatable {
                     blockAnchorPrefix: isFindMatch ? "ev-\(event.id)-blk-" : nil
                 )
                 .equatable()
+            } else if let emptyKind = diagnostic.kind {
+                AssistantEmptyTurnDiagnosticCard(
+                    eventId: event.id,
+                    kind: emptyKind,
+                    policyRejections: precomputed.policyRejections,
+                    stopReason: diagnostic.stopReason,
+                    showRetryButton: !isSessionReadOnly
+                        && onRetryEmptyTurn != nil
+                        && (isSessionIdle || isRetryingEmptyTurn),
+                    isRetrying: isRetryingEmptyTurn,
+                    isRetryDisabled: !isSessionIdle || isRetryingEmptyTurn,
+                    onRetry: onRetryEmptyTurn
+                )
             }
 
-            if !precomputed.policyRejections.isEmpty {
+            if !diagnostic.isEmptyTurn && !precomputed.policyRejections.isEmpty {
                 PolicyRejectionDiagnosticPill(rejections: precomputed.policyRejections)
             }
 
@@ -469,7 +518,7 @@ struct AssistantMessageRowView: View, Equatable {
                 .accessibilityIdentifier("conversation-quick-replies")
             }
 
-            if !precomputed.rawText.isEmpty {
+            if hasVisibleText {
                 if useSidechatCompactFooter {
                     Divider().overlay(NousTheme.hairline)
                     HStack(spacing: 8) {
@@ -552,6 +601,177 @@ struct AssistantMessageRowView: View, Equatable {
                     lineWidth: isActiveFindMatch ? 1.5 : 1
                 )
         )
+    }
+}
+
+// MARK: - Empty / Whitespace-Only Assistant Turn Diagnostic Card
+
+struct AssistantEmptyTurnDiagnosticCard: View {
+    let eventId: String
+    let kind: TurnEmptyDiagnosticKind
+    let policyRejections: [JSONValue]
+    let stopReason: String?
+    let showRetryButton: Bool
+    let isRetrying: Bool
+    let isRetryDisabled: Bool
+    let onRetry: (() -> Void)?
+
+    @State private var isTriggeringRetry = false
+
+    private var isWarning: Bool {
+        kind == .policyRejection || kind == .toolError
+    }
+
+    private var iconName: String {
+        switch kind {
+        case .policyRejection:
+            return "shield.lefthalf.filled.trianglebadge.exclamationmark"
+        case .toolError:
+            return "exclamationmark.triangle.fill"
+        case .empty:
+            return "info.circle"
+        }
+    }
+
+    private var accentColor: Color {
+        isWarning ? NousTheme.warn : NousTheme.inkSecondary
+    }
+
+    private var titleText: String {
+        switch kind {
+        case .policyRejection:
+            return L10n.t(
+                "Blocked by safety policy — turn ended without a visible reply",
+                "触发安全策略拦截，本轮提前结束且未返回正文回复"
+            )
+        case .toolError:
+            return L10n.t(
+                "Turn ended after tool errors without a visible reply",
+                "本轮因工具执行报错提前结束，未返回正文回复"
+            )
+        case .empty:
+            return L10n.t(
+                "This turn ended without a visible reply",
+                "本轮执行已结束，未返回正文内容"
+            )
+        }
+    }
+
+    private var hintText: String? {
+        switch kind {
+        case .policyRejection:
+            return L10n.t(
+                "Expand the tool details above to inspect what was blocked, or adjust permissions and tap Retry.",
+                "你可以展开上方工具执行记录排查详情，或在调整指令与目录权限后点击「重试」。"
+            )
+        case .toolError:
+            return L10n.t(
+                "Expand the tool details above to view the error output, or tap Retry to run again.",
+                "你可以展开上方工具详情查看报错输出，或点击「重试」重新执行。"
+            )
+        case .empty:
+            return nil
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: iconName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accentColor)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(titleText)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(isWarning ? NousTheme.warn : NousTheme.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let stopReason, !stopReason.isEmpty {
+                        Text(stopReason)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                            )
+                            .accessibilityIdentifier("assistant-empty-stop-reason-\(eventId)")
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            if kind == .policyRejection && !policyRejections.isEmpty {
+                PolicyRejectionDiagnosticPill(rejections: policyRejections)
+            }
+
+            if let hint = hintText {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if showRetryButton, let onRetry {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button {
+                        guard !isTriggeringRetry && !isRetrying && !isRetryDisabled else { return }
+                        Haptics.medium()
+                        isTriggeringRetry = true
+                        onRetry()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(400))
+                            isTriggeringRetry = false
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isRetrying || isTriggeringRetry {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(isWarning ? NousTheme.warn : NousTheme.accent)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(L10n.t("Retry", "重试"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(isWarning ? NousTheme.warn : NousTheme.accent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(
+                            (isWarning ? NousTheme.warn : NousTheme.accent).opacity(0.12),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    (isWarning ? NousTheme.warn : NousTheme.accent).opacity(0.32),
+                                    lineWidth: 1
+                                )
+                        )
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(isTriggeringRetry || isRetrying || isRetryDisabled)
+                    .accessibilityIdentifier("assistant-empty-retry-button-\(eventId)")
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .calmCard(
+            cornerRadius: 12,
+            fill: isWarning ? NousTheme.warn.opacity(0.08) : NousTheme.surfaceElevated,
+            border: isWarning ? NousTheme.warn.opacity(0.28) : NousTheme.hairline
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("assistant-empty-diagnostic-card-\(eventId)")
     }
 }
 
