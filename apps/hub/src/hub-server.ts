@@ -1154,6 +1154,18 @@ export class HubServer {
         }
         return fp;
       },
+      isTrustedRelayRequest: (headers) => {
+        const secret = headers.internalRelaySecret?.trim();
+        const peerId = headers.internalRelayPeerId?.trim();
+        if (!secret || !peerId) return false;
+        return timingSafeTokenEqual(secret, this.internalRelayDispatchSecret);
+      },
+      ...(opts.relayMediaStreamChunkBytes !== undefined
+        ? { relayMediaStreamChunkBytes: opts.relayMediaStreamChunkBytes }
+        : {}),
+      ...(opts.directMediaStreamChunkBytes !== undefined
+        ? { directMediaStreamChunkBytes: opts.directMediaStreamChunkBytes }
+        : {}),
       broadcastUi,
       broadcastWorkstreamUpdate: (workstreamId, action, extra) =>
         broadcastWorkstreamUpdate(broadcastUi, workstreamId, action, extra),
@@ -1304,6 +1316,7 @@ export class HubServer {
       this.ctx,
       () => this.app,
       this.internalRelayDispatchSecret,
+      opts.relayTunnelOptions,
     );
     services.cliQuota = new HubCliQuotaService(this.ctx, {
       fetchImpl: opts.cliQuotaFetch,

@@ -11,6 +11,11 @@ import {
   type LocalRelayProxyServer,
 } from "@nous/cloud-relay";
 import { HubServer } from "./hub-server.js";
+import {
+  FILE_RAW_RELAY_STREAM_CHUNK_BYTES,
+  FILE_RAW_STREAM_CHUNK_BYTES,
+} from "./routes/files-preview.js";
+import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 
 const activeHubs: HubServer[] = [];
 const activeRelays: Array<ReturnType<typeof createBlindRelayServer>> = [];
@@ -611,5 +616,253 @@ describe("@nous/hub + @nous/cloud-relay LocalRelayProxy E2E (HTTP + /ws/ui + Ant
       ? logoutRes.headers["set-cookie"][0]
       : logoutRes.headers["set-cookie"];
     expect(clearCookie).toContain("Max-Age=0");
+  });
+
+  it("streams >16 MiB video artifacts and /files/raw video over E2EE Relay with 512 KiB Range cap, preserves HEAD Content-Length, and keeps control APIs + /ws/ui responsive", async () => {
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0 });
+    activeRelays.push(relay);
+    const relayInfo = await relay.start();
+
+    const tempRoot = makeTempKeysDir("nous-local-proxy-video-e2e");
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      artifactDir: join(tempRoot, "artifacts"),
+      apiToken: "remote-hub-video-token",
+      allowAutoEnroll: true,
+      requireNodeEnrollToken: false,
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      keysDir: join(tempRoot, "keys"),
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        reconnectIntervalMs: 250,
+      },
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    activeHubs.push(hub);
+    const hubInfo = await hub.start();
+    await waitForRelayConnected(hub);
+
+    const peerIdentity = generateIdentityKeyPair();
+    const pairRes = await fetch(`${hubInfo.baseUrl}/api/v1/relay/peers`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer remote-hub-video-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        peerId: "peer_video_e2e",
+        label: "Video Relay Peer",
+        publicKeyPem: peerIdentity.publicKeyPem,
+      }),
+    });
+    expect(pairRes.status).toBe(201);
+
+    // 1. Seed a 17 MiB (> 16 MiB RELAY_TUNNEL_HTTP_MAX_RESPONSE_BYTES) video/mp4 artifact directly in ArtifactStore
+    const largeArtifactSize = 17 * 1024 * 1024;
+    const largeVideoBuf = Buffer.alloc(largeArtifactSize, 0x56);
+    largeVideoBuf.write("FTYP_MP4", 0, "ascii");
+    largeVideoBuf.write("MOOV_END", largeArtifactSize - 8, "ascii");
+    const storedArtifact = hub.artifacts.put({ data: largeVideoBuf, mimeType: "video/mp4" });
+    const artifactToken = hub.artifacts.signToken(storedArtifact.id);
+    const artifactPath = `/api/v1/artifacts/${encodeURIComponent(storedArtifact.id)}?token=${encodeURIComponent(artifactToken)}`;
+
+    // 2. Connect a mock node serving a 3 MiB video file for /files/raw direct vs relay comparison
+    const nodeKey = generateEd25519KeyPair();
+    const fileVideoSize = 3 * 1024 * 1024;
+    const fileVideoBuf = Buffer.alloc(fileVideoSize, 0x4d);
+    fileVideoBuf.write("FILE_HDR", 0, "ascii");
+    fileVideoBuf.write("FILE_END", fileVideoSize - 8, "ascii");
+    const remoteMp4Path = "/workspace/demo/recording.mp4";
+    const nodeWs = new WebSocket(hubInfo.wsNodeUrl);
+    activeSockets.push(nodeWs);
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("Mock node connect timeout")), 5_000);
+      nodeWs.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as {
+          id?: string;
+          method?: string;
+          params?: Record<string, unknown>;
+          result?: { ok?: boolean };
+        };
+        if (msg.method === "node.challenge" && typeof msg.params?.nonce === "string") {
+          const sig = signChallenge(msg.params.nonce, "node-video-e2e", nodeKey.privateKeyPem);
+          nodeWs.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: "reg-node-video-e2e",
+              priority: "control",
+              method: "node.register",
+              params: {
+                nodeId: "node-video-e2e",
+                name: "node-video-e2e",
+                platform: "linux",
+                arch: "x64",
+                publicKey: nodeKey.publicKeyPem,
+                challengeSignature: sig,
+                capabilities: {
+                  acpProviders: ["codex-acp"],
+                  herdrCore: false,
+                  agentBrowser: false,
+                  osSandbox: "none",
+                  cow: "none",
+                },
+                allowedRoots: ["/workspace"],
+                activeRuns: [],
+              },
+            }),
+          );
+          return;
+        }
+        if (msg.id === "reg-node-video-e2e" && msg.result?.ok) {
+          clearTimeout(t);
+          resolve();
+          return;
+        }
+        if (msg.id && msg.method === "fs.read_preview") {
+          nodeWs.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                path: remoteMp4Path,
+                name: "recording.mp4",
+                ext: ".mp4",
+                kind: "video",
+                mimeType: "video/mp4",
+                size: fileVideoSize,
+                mtimeMs: Date.now(),
+                truncated: false,
+                tooLarge: false,
+                maxBytes: 100 * 1024 * 1024,
+                streamable: true,
+              },
+            }),
+          );
+          return;
+        }
+        if (msg.id && msg.method === "fs.read_chunk") {
+          const offset = Number(msg.params?.offset ?? 0);
+          const length = Number(msg.params?.length ?? 0);
+          const slice = fileVideoBuf.subarray(offset, Math.min(fileVideoSize, offset + length));
+          nodeWs.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                path: remoteMp4Path,
+                name: "recording.mp4",
+                ext: ".mp4",
+                kind: "video",
+                mimeType: "video/mp4",
+                size: fileVideoSize,
+                mtimeMs: Date.now(),
+                offset,
+                length: slice.byteLength,
+                chunkBase64: slice.toString("base64"),
+              },
+            }),
+          );
+        }
+      });
+      nodeWs.on("error", reject);
+    });
+
+    const proxy = createLocalRelayProxyServer({
+      relayUrl: relayInfo.url,
+      allowLocalInsecureWs: true,
+      peerIdentity,
+      hubPublicKeyPem: hub.cloudPort.getStatus().hubPublicKeyPem!,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    activeProxies.push(proxy);
+    const proxyInfo = await proxy.start();
+
+    const uiClient = await connectWsAndCollect(proxyInfo.wsUiUrl);
+    await uiClient.waitForMessage(
+      (m) => m.scope === "system" && (m.event as { type?: string } | undefined)?.type === "hello",
+    );
+
+    // A. HEAD on 17 MiB video artifact over E2EE Relay preserves exact 17 MiB Content-Length (NOT "0")
+    const headArtRes = await fetch(`${proxyInfo.listenUrl}${artifactPath}`, { method: "HEAD" });
+    expect(headArtRes.status).toBe(200);
+    expect(headArtRes.headers.get("content-length")).toBe(String(largeArtifactSize));
+    expect(headArtRes.headers.get("accept-ranges")).toBe("bytes");
+
+    // B. Open-ended Range: bytes=0- on 17 MiB video artifact over Relay returns 206 capped to 512 KiB (NOT 502 RELAY_RESPONSE_TOO_LARGE!)
+    const artRange0Res = await fetch(`${proxyInfo.listenUrl}${artifactPath}`, {
+      headers: { range: "bytes=0-" },
+    });
+    expect(artRange0Res.status).toBe(206);
+    expect(artRange0Res.headers.get("content-range")).toBe(
+      `bytes 0-${FILE_RAW_RELAY_STREAM_CHUNK_BYTES - 1}/${largeArtifactSize}`,
+    );
+    expect(artRange0Res.headers.get("content-length")).toBe(
+      String(FILE_RAW_RELAY_STREAM_CHUNK_BYTES),
+    );
+    const artRange0Buf = Buffer.from(await artRange0Res.arrayBuffer());
+    expect(artRange0Buf.byteLength).toBe(FILE_RAW_RELAY_STREAM_CHUNK_BYTES);
+    expect(artRange0Buf.subarray(0, 8).toString("ascii")).toBe("FTYP_MP4");
+
+    // Tail Range probe (moov atom) on 17 MiB video artifact succeeds cleanly
+    const artTailRes = await fetch(`${proxyInfo.listenUrl}${artifactPath}`, {
+      headers: { range: "bytes=-8" },
+    });
+    expect(artTailRes.status).toBe(206);
+    expect(Buffer.from(await artTailRes.arrayBuffer()).toString("ascii")).toBe("MOOV_END");
+
+    // C. /files/raw comparison: Direct LAN returns 2 MiB window, E2EE Relay caps to 512 KiB window
+    const previewRes = await fetch(
+      `${proxyInfo.listenUrl}/api/v1/nodes/node-video-e2e/files/preview?path=${encodeURIComponent(remoteMp4Path)}`,
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as { streamUrl: string };
+
+    const directFileRes = await fetch(`${hubInfo.baseUrl}${previewJson.streamUrl}`, {
+      headers: { range: "bytes=0-" },
+    });
+    expect(directFileRes.status).toBe(206);
+    expect(directFileRes.headers.get("content-length")).toBe(String(FILE_RAW_STREAM_CHUNK_BYTES));
+    expect((await directFileRes.arrayBuffer()).byteLength).toBe(FILE_RAW_STREAM_CHUNK_BYTES);
+
+    const relayHeadFileRes = await fetch(`${proxyInfo.listenUrl}${previewJson.streamUrl}`, {
+      method: "HEAD",
+    });
+    expect(relayHeadFileRes.status).toBe(200);
+    expect(relayHeadFileRes.headers.get("content-length")).toBe(String(fileVideoSize));
+
+    const relayFileRes = await fetch(`${proxyInfo.listenUrl}${previewJson.streamUrl}`, {
+      headers: { range: "bytes=0-" },
+    });
+    expect(relayFileRes.status).toBe(206);
+    expect(relayFileRes.headers.get("content-range")).toBe(
+      `bytes 0-${FILE_RAW_RELAY_STREAM_CHUNK_BYTES - 1}/${fileVideoSize}`,
+    );
+    const relayFileBuf = Buffer.from(await relayFileRes.arrayBuffer());
+    expect(relayFileBuf.byteLength).toBe(FILE_RAW_RELAY_STREAM_CHUNK_BYTES);
+    expect(relayFileBuf.subarray(0, 8).toString("ascii")).toBe("FILE_HDR");
+
+    // D. Concurrent control API + /ws/ui ping remain responsive while multiple media Range streams run
+    const [r1, r2, botsRes, pongMsg] = await Promise.all([
+      fetch(`${proxyInfo.listenUrl}${artifactPath}`, { headers: { range: "bytes=0-" } }),
+      fetch(`${proxyInfo.listenUrl}${artifactPath}`, { headers: { range: "bytes=1048576-" } }),
+      fetch(`${proxyInfo.listenUrl}/api/v1/bots`),
+      (async () => {
+        uiClient.ws.send(JSON.stringify({ type: "ping" }));
+        return uiClient.waitForMessage((m) => m.type === "pong", 5_000);
+      })(),
+    ]);
+    expect(r1.status).toBe(206);
+    expect(r2.status).toBe(206);
+    expect(botsRes.status).toBe(200);
+    expect(pongMsg.type).toBe("pong");
+    await Promise.all([r1.arrayBuffer(), r2.arrayBuffer()]);
   });
 });

@@ -10,11 +10,15 @@ import {
   INTERNAL_RELAY_SECRET_HEADER,
 } from "../services/relay-tunnel.js";
 import {
+  DIRECT_MEDIA_STREAM_CHUNK_BYTES,
   INLINE_SAFE_AUDIO_MIMES,
   INLINE_SAFE_VIDEO_ARTIFACT_MIMES,
+  MAX_MEDIA_STREAM_CHUNK_BYTES,
+  RELAY_MEDIA_STREAM_CHUNK_BYTES,
   normalizeMimeBase,
   parseJsonObjectBody,
   parseSingleByteRange,
+  resolveMediaStreamChunkBytes,
   sanitizeDownloadFilename,
 } from "../utils/http-helpers.js";
 import {
@@ -46,8 +50,9 @@ export type FilePreviewKind =
   | "binary";
 
 export const DEFAULT_FILE_MEDIA_TOKEN_TTL_MS = 10 * 60_000; // 10 minutes
-export const FILE_RAW_STREAM_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB
-export const MAX_FILE_RAW_STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap
+export const FILE_RAW_STREAM_CHUNK_BYTES = DIRECT_MEDIA_STREAM_CHUNK_BYTES; // 2 MiB (direct LAN)
+export const FILE_RAW_RELAY_STREAM_CHUNK_BYTES = RELAY_MEDIA_STREAM_CHUNK_BYTES; // 512 KiB (E2EE Relay)
+export const MAX_FILE_RAW_STREAM_CHUNK_BYTES = MAX_MEDIA_STREAM_CHUNK_BYTES; // 4 MiB hard cap
 const MAX_LEGACY_RAW_BYTES = 10 * 1024 * 1024; // 10 MiB
 
 export interface NodeFilePreviewRpcResult {
@@ -614,7 +619,17 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
 
     const isHead = c.req.method.toUpperCase() === "HEAD";
     const rangeHeader = c.req.header("range");
-    const maxChunkWindow = Math.min(FILE_RAW_STREAM_CHUNK_BYTES, MAX_FILE_RAW_STREAM_CHUNK_BYTES);
+    const isRelayRequest = Boolean(
+      ctx.isTrustedRelayRequest?.({
+        internalRelaySecret: c.req.header(INTERNAL_RELAY_SECRET_HEADER),
+        internalRelayPeerId: c.req.header(INTERNAL_RELAY_PEER_HEADER),
+      }),
+    );
+    const maxChunkWindow = resolveMediaStreamChunkBytes({
+      isRelay: isRelayRequest,
+      relayOverrideBytes: ctx.relayMediaStreamChunkBytes,
+      directOverrideBytes: ctx.directMediaStreamChunkBytes,
+    });
 
     const readChunkWithFallback = async (
       target: AuthorizedFileTarget,

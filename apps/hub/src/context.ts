@@ -393,6 +393,18 @@ export interface HubServerOptions {
   networkBoundary?: NetworkBoundary;
   /** Optional self-hosted E2EE blind relay configuration (`home`/non-work ONLY; throws `CLOUD_PORT_FORBIDDEN_BY_BOUNDARY` on `work`/`intranet_only`). */
   relay?: HubRelayConfigInput;
+  /** Optional bounded chunk window in bytes for media Range streaming over E2EE Relay (default 512 KiB). */
+  relayMediaStreamChunkBytes?: number;
+  /** Optional bounded chunk window in bytes for direct LAN media Range streaming (default 2 MiB). */
+  directMediaStreamChunkBytes?: number;
+  /** Optional RelayTunnelService tuning overrides (primarily for deterministic backpressure/pacing tests). */
+  relayTunnelOptions?: {
+    maxHttpResponseBytes?: number;
+    maxConcurrentChunkedPerPeer?: number;
+    chunkYieldMs?: number;
+    backpressureBytes?: number;
+    backpressureCooldownMs?: number;
+  };
   /** Optional directory for storing Hub identity keys (used by E2EE relay when enabled on non-work profiles). */
   keysDir?: string;
   /** Optional fetch implementation for webhook Lifecycle Hooks (useful for deterministic testing). */
@@ -1428,6 +1440,12 @@ export interface HubContext {
     internalRelaySecret?: string | null;
     internalRelayPairingFingerprint?: string | null;
   }): string | null;
+  isTrustedRelayRequest?(headers: {
+    internalRelaySecret?: string | null;
+    internalRelayPeerId?: string | null;
+  }): boolean;
+  readonly relayMediaStreamChunkBytes?: number;
+  readonly directMediaStreamChunkBytes?: number;
 
   // UI & domain broadcasters
   broadcastUi(payload: { scope: string; event: unknown }): void;

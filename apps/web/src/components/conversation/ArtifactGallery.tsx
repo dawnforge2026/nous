@@ -239,7 +239,37 @@ function ArtifactGalleryInner({
   const [videoAspectRatios, setVideoAspectRatios] = useState<Record<string, string>>({});
   const pinnedUrlsRef = useRef<Map<string, string>>(new Map());
   const refreshAttemptedRef = useRef<Set<string>>(new Set());
+  const videoElementsRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const [lightbox, setLightbox] = useState<LightboxState>(INITIAL_LIGHTBOX_STATE);
+
+  const releaseArtifactVideoEl = useCallback((el: HTMLVideoElement | null | undefined) => {
+    if (!el) return;
+    try {
+      if (!el.paused && typeof el.pause === "function") {
+        el.pause();
+      }
+    } catch {
+      // Ignore pause errors in headless/JSDOM environments
+    }
+    try {
+      el.removeAttribute("src");
+      if (typeof el.load === "function") {
+        el.load();
+      }
+    } catch {
+      // Ignore reset errors in headless/JSDOM environments
+    }
+  }, []);
+
+  useEffect(() => {
+    const map = videoElementsRef.current;
+    return () => {
+      for (const el of map.values()) {
+        releaseArtifactVideoEl(el);
+      }
+      map.clear();
+    };
+  }, [releaseArtifactVideoEl]);
   const lightboxRef = useRef<HTMLDivElement | null>(null);
   const lightboxOpenerRef = useRef<HTMLElement | null>(null);
   const wasLightboxOpenRef = useRef(false);
@@ -929,6 +959,17 @@ function ArtifactGalleryInner({
                 }}
               >
                 <video
+                  ref={(el) => {
+                    const prev = videoElementsRef.current.get(art.artifactId);
+                    if (prev && prev !== el) {
+                      releaseArtifactVideoEl(prev);
+                    }
+                    if (el) {
+                      videoElementsRef.current.set(art.artifactId, el);
+                    } else {
+                      videoElementsRef.current.delete(art.artifactId);
+                    }
+                  }}
                   controls
                   preload="metadata"
                   playsInline
@@ -949,13 +990,17 @@ function ArtifactGalleryInner({
                       }
                     }
                   }}
-                  onError={() =>
+                  onError={(e) => {
+                    const el = e.currentTarget;
+                    if (!el.getAttribute("src") || el.error?.code === 1) {
+                      return;
+                    }
                     tryRefreshMediaUrl(art.artifactId, () =>
                       setFailedVideoIds((prev) =>
                         prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
                       ),
-                    )
-                  }
+                    );
+                  }}
                   style={{
                     width: "100%",
                     maxHeight: 260,

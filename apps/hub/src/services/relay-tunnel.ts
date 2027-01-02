@@ -7,6 +7,7 @@ import {
   RelayTunnelBlobChunkPayloadSchema,
   RelayTunnelBlobDonePayloadSchema,
   RelayTunnelBlobInitPayloadSchema,
+  RelayTunnelHttpCancelPayloadSchema,
   RelayTunnelHttpReqPayloadSchema,
   RelayTunnelWsClosePayloadSchema,
   RelayTunnelWsFramePayloadSchema,
@@ -20,6 +21,9 @@ import type { HubContext } from "../context.js";
 export const RELAY_TUNNEL_HTTP_CHUNK_BYTES = 256 * 1024; // 256 KiB
 export const RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES = 1 * 1024 * 1024; // 1 MiB
 export const RELAY_TUNNEL_HTTP_MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const RELAY_TUNNEL_HTTP_MAX_CONCURRENT_CHUNKED_PER_PEER = 1;
+export const RELAY_TUNNEL_HTTP_CHUNK_YIELD_MS = 10;
+export const RELAY_TUNNEL_BACKPRESSURE_COOLDOWN_MS = 500;
 export const RELAY_TUNNEL_HTTP_GZIP_MIN_BYTES = 1024; // 1 KiB
 export const RELAY_TUNNEL_HTTP_GZIP_LEVEL = 6;
 
@@ -105,6 +109,26 @@ interface PendingBlobUploadState {
   createdAt: number;
 }
 
+interface ActiveHttpRequestState {
+  peerId: string;
+  reqId: string;
+  cancelled: boolean;
+  cancelReason?: string;
+  streamingChunks: boolean;
+  abortController: AbortController;
+  responseReader?: ReadableStreamDefaultReader<Uint8Array>;
+  wakeWaiters: Set<() => void>;
+}
+
+interface PeerChunkedGate {
+  active: number;
+  queue: Array<{
+    entry: ActiveHttpRequestState;
+    resolve: (acquired: boolean) => void;
+    onWake: () => void;
+  }>;
+}
+
 /**
  * Hub-side E2EE Business Tunnel Multiplexer:
  * Bridges `cloudPort.onPeerMessage(...)` directly into Hub's in-memory Hono app, `UiSocketHub`,
@@ -112,6 +136,7 @@ interface PendingBlobUploadState {
  *
  * Supported envelope types:
  * - `http_req` -> `http_res` / `http_res_chunk` (chunked > 256 KiB)
+ * - `http_cancel` (cooperative cancellation of in-flight HTTP response/chunk streams)
  * - `ws_open` / `ws_frame` / `ws_close` (virtual `/ws/ui` bridged into `UiSocketHub`)
  * - `blob_init` / `blob_chunk` / `blob_done` -> `blob_ack` / `blob_result` / `blob_error`
  * - `tunnel_ping` -> `tunnel_pong`
@@ -119,14 +144,30 @@ interface PendingBlobUploadState {
 export interface RelayTunnelServiceOptions {
   /** Maximum buffered proxied HTTP response body size in bytes (default 16 MiB). */
   maxHttpResponseBytes?: number;
+  /** Maximum concurrent chunked (>256 KiB) HTTP transfers per peer (default 1). */
+  maxConcurrentChunkedPerPeer?: number;
+  /** Inter-chunk pacing delay in ms to prevent control-plane starvation (default 10ms; 0 uses setImmediate). */
+  chunkYieldMs?: number;
+  /** Local WebSocket bufferedAmount high-water mark in bytes before pausing chunk loops (default 1 MiB). */
+  backpressureBytes?: number;
+  /** Cooldown delay in ms applied to a peer after receiving relay TARGET_BACKPRESSURE feedback (default 500ms). */
+  backpressureCooldownMs?: number;
 }
 
 export class RelayTunnelService {
   private readonly virtualWsByKey = new Map<string, ActiveVirtualWsEntry>();
   private readonly pendingBlobsByKey = new Map<string, PendingBlobUploadState>();
+  private readonly activeHttpByKey = new Map<string, ActiveHttpRequestState>();
+  private readonly peerChunkedGates = new Map<string, PeerChunkedGate>();
+  private readonly peerBackpressureUntil = new Map<string, number>();
   private readonly maxHttpResponseBytes: number;
+  private readonly maxConcurrentChunkedPerPeer: number;
+  private readonly chunkYieldMs: number;
+  private readonly backpressureBytes: number;
+  private readonly backpressureCooldownMs: number;
   private unsubscribeCloudPort: (() => void) | null = null;
   private unsubscribePeerReset: (() => void) | null = null;
+  private unsubscribePeerUndeliverable: (() => void) | null = null;
   private unsubscribePairingMessage: (() => void) | null = null;
   private blobSweepTimer: NodeJS.Timeout | null = null;
 
@@ -139,6 +180,24 @@ export class RelayTunnelService {
     this.maxHttpResponseBytes = Math.max(
       1,
       Math.trunc(opts?.maxHttpResponseBytes ?? RELAY_TUNNEL_HTTP_MAX_RESPONSE_BYTES),
+    );
+    this.maxConcurrentChunkedPerPeer = Math.max(
+      1,
+      Math.trunc(
+        opts?.maxConcurrentChunkedPerPeer ?? RELAY_TUNNEL_HTTP_MAX_CONCURRENT_CHUNKED_PER_PEER,
+      ),
+    );
+    this.chunkYieldMs = Math.max(
+      0,
+      Math.trunc(opts?.chunkYieldMs ?? RELAY_TUNNEL_HTTP_CHUNK_YIELD_MS),
+    );
+    this.backpressureBytes = Math.max(
+      1024,
+      Math.trunc(opts?.backpressureBytes ?? RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES),
+    );
+    this.backpressureCooldownMs = Math.max(
+      0,
+      Math.trunc(opts?.backpressureCooldownMs ?? RELAY_TUNNEL_BACKPRESSURE_COOLDOWN_MS),
     );
   }
 
@@ -153,9 +212,16 @@ export class RelayTunnelService {
       if (peerId === "*") {
         this.purgeAllPeerChannels(reason);
       } else {
-        this.purgePeerChannelsLocal(peerId);
+        this.purgePeerChannelsLocal(peerId, reason);
       }
     });
+    if (typeof this.ctx.cloudPort.onPeerUndeliverable === "function") {
+      this.unsubscribePeerUndeliverable = this.ctx.cloudPort.onPeerUndeliverable(
+        (peerId, reason) => {
+          this.handlePeerUndeliverable(peerId, reason);
+        },
+      );
+    }
     if (this.ctx.cloudPortAllowed && typeof this.ctx.cloudPort.onPairingMessage === "function") {
       this.unsubscribePairingMessage = this.ctx.cloudPort.onPairingMessage(
         (fingerprint, envelope, reply) =>
@@ -184,7 +250,58 @@ export class RelayTunnelService {
     return evicted;
   }
 
-  private purgePeerChannelsLocal(peerId: string): void {
+  private cancelHttpRequestState(entry: ActiveHttpRequestState, reason: string): void {
+    if (entry.cancelled) return;
+    entry.cancelled = true;
+    entry.cancelReason = reason;
+    try {
+      entry.abortController.abort(new Error(reason));
+    } catch {
+      // ignore
+    }
+    if (entry.responseReader) {
+      void entry.responseReader.cancel().catch(() => undefined);
+    }
+    for (const wake of [...entry.wakeWaiters]) {
+      try {
+        wake();
+      } catch {
+        // ignore
+      }
+    }
+    entry.wakeWaiters.clear();
+  }
+
+  private handlePeerUndeliverable(peerId: string, reason: string): void {
+    if (reason === "TARGET_BACKPRESSURE") {
+      if (this.backpressureCooldownMs > 0) {
+        this.peerBackpressureUntil.set(peerId, Date.now() + this.backpressureCooldownMs);
+      }
+      for (const entry of [...this.activeHttpByKey.values()]) {
+        if (entry.peerId !== peerId || !entry.streamingChunks || entry.cancelled) continue;
+        this.cancelHttpRequestState(entry, "TARGET_BACKPRESSURE");
+        if (entry.reqId) {
+          void this.ctx.cloudPort.sendToPeer(peerId, {
+            type: "http_cancel",
+            id: entry.reqId,
+            payload: { reason: "TARGET_BACKPRESSURE" },
+            timestamp: Date.now(),
+          });
+        }
+      }
+      return;
+    }
+
+    if (reason === "TARGET_OFFLINE") {
+      for (const entry of [...this.activeHttpByKey.values()]) {
+        if (entry.peerId === peerId) {
+          this.cancelHttpRequestState(entry, "TARGET_OFFLINE");
+        }
+      }
+    }
+  }
+
+  private purgePeerChannelsLocal(peerId: string, reason = "PEER_RESET"): void {
     for (const [key, entry] of [...this.virtualWsByKey.entries()]) {
       if (entry.peerId === peerId) {
         this.virtualWsByKey.delete(key);
@@ -196,19 +313,31 @@ export class RelayTunnelService {
         this.pendingBlobsByKey.delete(key);
       }
     }
+    for (const [key, reqState] of [...this.activeHttpByKey.entries()]) {
+      if (reqState.peerId === peerId) {
+        this.activeHttpByKey.delete(key);
+        this.cancelHttpRequestState(reqState, reason);
+      }
+    }
+    this.peerBackpressureUntil.delete(peerId);
   }
 
-  private purgeAllPeerChannels(_reason: string): void {
+  private purgeAllPeerChannels(reason: string): void {
     for (const [key, entry] of [...this.virtualWsByKey.entries()]) {
       this.virtualWsByKey.delete(key);
       entry.detach();
     }
     this.pendingBlobsByKey.clear();
+    for (const [key, reqState] of [...this.activeHttpByKey.entries()]) {
+      this.activeHttpByKey.delete(key);
+      this.cancelHttpRequestState(reqState, reason);
+    }
+    this.peerBackpressureUntil.clear();
   }
 
   public disconnectPeerChannels(peerId: string, reason = "PEER_REVOKED"): void {
     this.ctx.uiSockets.disconnectPeer(peerId, 4001, reason);
-    this.purgePeerChannelsLocal(peerId);
+    this.purgePeerChannelsLocal(peerId, reason);
   }
 
   public dispose(): void {
@@ -219,6 +348,10 @@ export class RelayTunnelService {
     if (this.unsubscribePairingMessage) {
       this.unsubscribePairingMessage();
       this.unsubscribePairingMessage = null;
+    }
+    if (this.unsubscribePeerUndeliverable) {
+      this.unsubscribePeerUndeliverable();
+      this.unsubscribePeerUndeliverable = null;
     }
     if (this.unsubscribePeerReset) {
       this.unsubscribePeerReset();
@@ -233,6 +366,12 @@ export class RelayTunnelService {
     }
     this.virtualWsByKey.clear();
     this.pendingBlobsByKey.clear();
+    for (const reqState of [...this.activeHttpByKey.values()]) {
+      this.cancelHttpRequestState(reqState, "SERVICE_DISPOSED");
+    }
+    this.activeHttpByKey.clear();
+    this.peerChunkedGates.clear();
+    this.peerBackpressureUntil.clear();
   }
 
   private resolveActivePeerAndDevice(peerId: string): {
@@ -433,6 +572,10 @@ export class RelayTunnelService {
         await this.handleHttpRequest(identity, envelope);
         return;
 
+      case "http_cancel":
+        this.handleHttpCancel(identity, envelope);
+        return;
+
       case "ws_open":
         await this.handleVirtualWsOpen(identity, envelope);
         return;
@@ -461,6 +604,20 @@ export class RelayTunnelService {
         // Ignore custom/application envelopes handled by other listeners
         return;
     }
+  }
+
+  private handleHttpCancel(
+    identity: { peerId: string; fingerprint: string; deviceId?: string },
+    envelope: CloudPortEnvelope,
+  ): void {
+    const reqId = envelope.id?.trim() ?? "";
+    if (!reqId) return;
+    const key = `${identity.peerId}:${reqId}`;
+    const entry = this.activeHttpByKey.get(key);
+    if (!entry) return;
+    const parsed = RelayTunnelHttpCancelPayloadSchema.safeParse(envelope.payload ?? {});
+    const reason = parsed.success && parsed.data.reason ? parsed.data.reason : "CLIENT_ABORTED";
+    this.cancelHttpRequestState(entry, reason);
   }
 
   private async handleHttpRequest(
@@ -532,101 +689,166 @@ export class RelayTunnelService {
       reqHeaders.set(INTERNAL_RELAY_DEVICE_HEADER, identity.deviceId);
     }
 
-    const hasBody = method !== "GET" && method !== "HEAD" && typeof bodyB64 === "string" && bodyB64.length > 0;
-    const reqInit: RequestInit = {
-      method,
-      headers: reqHeaders,
-      ...(hasBody ? { body: new Uint8Array(Buffer.from(bodyB64, "base64")) } : {}),
+    const mapKey = reqId ? `${identity.peerId}:${reqId}` : "";
+    const reqState: ActiveHttpRequestState = {
+      peerId: identity.peerId,
+      reqId,
+      cancelled: false,
+      streamingChunks: false,
+      abortController: new AbortController(),
+      wakeWaiters: new Set(),
     };
-
-    const request = new Request(`http://127.0.0.1${path}`, reqInit);
-    const response = await this.getApp().request(request);
-    const bodyRead = await this.readResponseBodyWithLimit(response, method);
-    if (!bodyRead.ok) {
-      await this.sendHttpResponseTooLarge(identity.peerId, reqId, bodyRead.observedBytes);
-      return;
-    }
-    const resBuf = bodyRead.buffer;
-    const resHeaders: Record<string, string> = {};
-    response.headers.forEach((v, k) => {
-      resHeaders[k] = v;
-    });
-
-    let wireBuf = resBuf;
-    let bodyEncoding: RelayTunnelBodyEncoding | undefined;
-    const existingContentEncoding = response.headers.get("content-encoding")?.trim();
-    if (
-      clientAcceptsGzip &&
-      resBuf.byteLength > RELAY_TUNNEL_HTTP_GZIP_MIN_BYTES &&
-      !existingContentEncoding &&
-      isCompressibleRelayTunnelContentType(response.headers.get("content-type"))
-    ) {
-      const compressed = gzipSync(resBuf, { level: RELAY_TUNNEL_HTTP_GZIP_LEVEL });
-      if (compressed.byteLength < Math.floor(resBuf.byteLength * 0.9)) {
-        wireBuf = compressed;
-        bodyEncoding = "gzip";
+    if (mapKey) {
+      const prev = this.activeHttpByKey.get(mapKey);
+      if (prev) {
+        this.cancelHttpRequestState(prev, "DUPLICATE_REQ_ID");
       }
+      this.activeHttpByKey.set(mapKey, reqState);
     }
 
-    if (wireBuf.byteLength <= RELAY_TUNNEL_HTTP_CHUNK_BYTES) {
-      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
-        type: "http_res",
-        id: reqId,
-        payload: {
-          status: response.status,
-          headers: resHeaders,
-          bodyB64: wireBuf.toString("base64"),
-          ...(bodyEncoding ? { bodyEncoding } : {}),
-          chunked: false,
-          totalBytes: wireBuf.byteLength,
-        },
-        timestamp: Date.now(),
-      });
-      return;
-    }
+    try {
+      const hasBody =
+        method !== "GET" && method !== "HEAD" && typeof bodyB64 === "string" && bodyB64.length > 0;
+      const reqInit: RequestInit = {
+        method,
+        headers: reqHeaders,
+        signal: reqState.abortController.signal,
+        ...(hasBody ? { body: new Uint8Array(Buffer.from(bodyB64, "base64")) } : {}),
+      };
 
-    const totalChunks = Math.ceil(wireBuf.byteLength / RELAY_TUNNEL_HTTP_CHUNK_BYTES);
-    await this.ctx.cloudPort.sendToPeer(identity.peerId, {
-      type: "http_res",
-      id: reqId,
-      payload: {
-        status: response.status,
-        headers: resHeaders,
-        ...(bodyEncoding ? { bodyEncoding } : {}),
-        chunked: true,
-        totalBytes: wireBuf.byteLength,
-        totalChunks,
-      },
-      timestamp: Date.now(),
-    });
-
-    for (let seq = 0; seq < totalChunks; seq += 1) {
-      if (this.ctx.cloudPort.getBufferedAmount() > RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES) {
-        const drained = await this.waitForBackpressureDrain();
-        if (!drained) break;
+      const request = new Request(`http://127.0.0.1${path}`, reqInit);
+      let response: Response;
+      try {
+        response = await this.getApp().request(request);
+      } catch (err) {
+        if (reqState.cancelled) return;
+        throw err;
       }
-      const start = seq * RELAY_TUNNEL_HTTP_CHUNK_BYTES;
-      const slice = wireBuf.subarray(
-        start,
-        Math.min(wireBuf.byteLength, start + RELAY_TUNNEL_HTTP_CHUNK_BYTES),
-      );
-      const sent = await this.ctx.cloudPort.sendToPeer(identity.peerId, {
-        type: "http_res_chunk",
-        id: reqId,
-        payload: {
-          seq,
-          dataB64: slice.toString("base64"),
-          final: seq === totalChunks - 1,
-        },
-        timestamp: Date.now(),
+
+      if (reqState.cancelled) {
+        void response.body?.cancel().catch(() => undefined);
+        return;
+      }
+
+      const bodyRead = await this.readResponseBodyWithLimit(response, method, reqState);
+      if (reqState.cancelled) return;
+      if (!bodyRead.ok) {
+        await this.sendHttpResponseTooLarge(identity.peerId, reqId, bodyRead.observedBytes);
+        return;
+      }
+      const resBuf = bodyRead.buffer;
+      const resHeaders: Record<string, string> = {};
+      response.headers.forEach((v, k) => {
+        resHeaders[k] = v;
       });
-      if (!sent) break;
+
+      let wireBuf = resBuf;
+      let bodyEncoding: RelayTunnelBodyEncoding | undefined;
+      const existingContentEncoding = response.headers.get("content-encoding")?.trim();
+      if (
+        clientAcceptsGzip &&
+        resBuf.byteLength > RELAY_TUNNEL_HTTP_GZIP_MIN_BYTES &&
+        !existingContentEncoding &&
+        isCompressibleRelayTunnelContentType(response.headers.get("content-type"))
+      ) {
+        const compressed = gzipSync(resBuf, { level: RELAY_TUNNEL_HTTP_GZIP_LEVEL });
+        if (compressed.byteLength < Math.floor(resBuf.byteLength * 0.9)) {
+          wireBuf = compressed;
+          bodyEncoding = "gzip";
+        }
+      }
+
+      if (reqState.cancelled) return;
+
+      // Small single-frame responses bypass the bulk chunked gate so control APIs never starve
+      if (wireBuf.byteLength <= RELAY_TUNNEL_HTTP_CHUNK_BYTES) {
+        await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+          type: "http_res",
+          id: reqId,
+          payload: {
+            status: response.status,
+            headers: resHeaders,
+            bodyB64: wireBuf.toString("base64"),
+            ...(bodyEncoding ? { bodyEncoding } : {}),
+            chunked: false,
+            totalBytes: wireBuf.byteLength,
+          },
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      // Pace/bound concurrent bulk chunked transfers per peer to protect /ws/ui, tunnel_ping,
+      // control REST requests, and Relay's 4 MiB target buffer from Head-of-Line saturation.
+      const acquired = await this.acquireChunkedSlot(identity.peerId, reqState);
+      if (!acquired || reqState.cancelled) return;
+
+      try {
+        if (this.shouldWaitForBackpressure(identity.peerId)) {
+          const drained = await this.waitForBackpressureDrain(identity.peerId, reqState);
+          if (!drained || reqState.cancelled) return;
+        }
+        if (reqState.cancelled) return;
+
+        const totalChunks = Math.ceil(wireBuf.byteLength / RELAY_TUNNEL_HTTP_CHUNK_BYTES);
+        reqState.streamingChunks = true;
+        const headerSent = await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+          type: "http_res",
+          id: reqId,
+          payload: {
+            status: response.status,
+            headers: resHeaders,
+            ...(bodyEncoding ? { bodyEncoding } : {}),
+            chunked: true,
+            totalBytes: wireBuf.byteLength,
+            totalChunks,
+          },
+          timestamp: Date.now(),
+        });
+        if (!headerSent || reqState.cancelled) return;
+
+        for (let seq = 0; seq < totalChunks; seq += 1) {
+          if (reqState.cancelled) break;
+          if (this.shouldWaitForBackpressure(identity.peerId)) {
+            const drained = await this.waitForBackpressureDrain(identity.peerId, reqState);
+            if (!drained || reqState.cancelled) break;
+          }
+          const start = seq * RELAY_TUNNEL_HTTP_CHUNK_BYTES;
+          const slice = wireBuf.subarray(
+            start,
+            Math.min(wireBuf.byteLength, start + RELAY_TUNNEL_HTTP_CHUNK_BYTES),
+          );
+          const sent = await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+            type: "http_res_chunk",
+            id: reqId,
+            payload: {
+              seq,
+              dataB64: slice.toString("base64"),
+              final: seq === totalChunks - 1,
+            },
+            timestamp: Date.now(),
+          });
+          if (!sent || reqState.cancelled) break;
+          if (seq < totalChunks - 1) {
+            const keepGoing = await this.yieldBetweenChunks(reqState);
+            if (!keepGoing || reqState.cancelled) break;
+          }
+        }
+      } finally {
+        reqState.streamingChunks = false;
+        this.releaseChunkedSlot(identity.peerId);
+      }
+    } finally {
+      if (mapKey && this.activeHttpByKey.get(mapKey) === reqState) {
+        this.activeHttpByKey.delete(mapKey);
+      }
     }
   }
 
   private async readResponseBodyWithLimit(
     response: Response,
     method: string,
+    reqState?: ActiveHttpRequestState,
   ): Promise<{ ok: true; buffer: Buffer } | { ok: false; observedBytes: number }> {
     const rawContentLength = response.headers.get("content-length");
     if (method !== "HEAD" && rawContentLength !== null) {
@@ -653,10 +875,17 @@ export class RelayTunnelService {
     }
 
     const reader = response.body.getReader();
+    if (reqState) {
+      reqState.responseReader = reader;
+    }
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     try {
       while (true) {
+        if (reqState?.cancelled) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: true, buffer: Buffer.alloc(0) };
+        }
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
@@ -667,7 +896,15 @@ export class RelayTunnelService {
         }
         chunks.push(Buffer.from(value));
       }
+    } catch (err) {
+      if (reqState?.cancelled) {
+        return { ok: true, buffer: Buffer.alloc(0) };
+      }
+      throw err;
     } finally {
+      if (reqState && reqState.responseReader === reader) {
+        reqState.responseReader = undefined;
+      }
       reader.releaseLock();
     }
 
@@ -704,15 +941,134 @@ export class RelayTunnelService {
     });
   }
 
-  private async waitForBackpressureDrain(maxWaitMs = 10_000): Promise<boolean> {
+  private acquireChunkedSlot(peerId: string, entry: ActiveHttpRequestState): Promise<boolean> {
+    if (entry.cancelled) return Promise.resolve(false);
+    let gate = this.peerChunkedGates.get(peerId);
+    if (!gate) {
+      gate = { active: 0, queue: [] };
+      this.peerChunkedGates.set(peerId, gate);
+    }
+    if (gate.active < this.maxConcurrentChunkedPerPeer) {
+      gate.active += 1;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolveSlot) => {
+      const waiter: PeerChunkedGate["queue"][number] = {
+        entry,
+        resolve: resolveSlot,
+        onWake: () => {
+          const idx = gate!.queue.indexOf(waiter);
+          if (idx >= 0) {
+            gate!.queue.splice(idx, 1);
+            entry.wakeWaiters.delete(waiter.onWake);
+            if (gate!.active === 0 && gate!.queue.length === 0) {
+              this.peerChunkedGates.delete(peerId);
+            }
+            resolveSlot(false);
+          }
+        },
+      };
+      entry.wakeWaiters.add(waiter.onWake);
+      gate!.queue.push(waiter);
+    });
+  }
+
+  private releaseChunkedSlot(peerId: string): void {
+    const gate = this.peerChunkedGates.get(peerId);
+    if (!gate) return;
+    gate.active = Math.max(0, gate.active - 1);
+    while (gate.active < this.maxConcurrentChunkedPerPeer && gate.queue.length > 0) {
+      const next = gate.queue.shift()!;
+      next.entry.wakeWaiters.delete(next.onWake);
+      if (next.entry.cancelled) {
+        next.resolve(false);
+        continue;
+      }
+      gate.active += 1;
+      next.resolve(true);
+    }
+    if (gate.active === 0 && gate.queue.length === 0) {
+      this.peerChunkedGates.delete(peerId);
+    }
+  }
+
+  private shouldWaitForBackpressure(peerId: string): boolean {
+    if (this.ctx.cloudPort.getBufferedAmount() > this.backpressureBytes) {
+      return true;
+    }
+    const cooldownUntil = this.peerBackpressureUntil.get(peerId) ?? 0;
+    if (cooldownUntil > Date.now()) {
+      return true;
+    }
+    if (cooldownUntil > 0) {
+      this.peerBackpressureUntil.delete(peerId);
+    }
+    return false;
+  }
+
+  private sleepAbortable(ms: number, entry: ActiveHttpRequestState): Promise<boolean> {
+    if (entry.cancelled) return Promise.resolve(false);
+    return new Promise<boolean>((resolveSleep) => {
+      let settled = false;
+      const onWake = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        entry.wakeWaiters.delete(onWake);
+        resolveSleep(false);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        entry.wakeWaiters.delete(onWake);
+        resolveSleep(!entry.cancelled);
+      }, ms);
+      timer.unref?.();
+      entry.wakeWaiters.add(onWake);
+    });
+  }
+
+  private yieldBetweenChunks(entry: ActiveHttpRequestState): Promise<boolean> {
+    if (entry.cancelled) return Promise.resolve(false);
+    if (this.chunkYieldMs > 0) {
+      return this.sleepAbortable(this.chunkYieldMs, entry);
+    }
+    return new Promise<boolean>((resolveYield) => {
+      let settled = false;
+      const onWake = () => {
+        if (settled) return;
+        settled = true;
+        clearImmediate(imm);
+        entry.wakeWaiters.delete(onWake);
+        resolveYield(false);
+      };
+      const imm = setImmediate(() => {
+        if (settled) return;
+        settled = true;
+        entry.wakeWaiters.delete(onWake);
+        resolveYield(!entry.cancelled);
+      });
+      entry.wakeWaiters.add(onWake);
+    });
+  }
+
+  private async waitForBackpressureDrain(
+    peerId: string,
+    entry: ActiveHttpRequestState,
+    maxWaitMs = 10_000,
+  ): Promise<boolean> {
     const deadline = Date.now() + maxWaitMs;
-    while (this.ctx.cloudPort.getBufferedAmount() > RELAY_TUNNEL_HTTP_BACKPRESSURE_BYTES) {
-      if (!this.ctx.cloudPort.isEnabled() || Date.now() >= deadline) {
+    while (this.shouldWaitForBackpressure(peerId)) {
+      if (entry.cancelled || !this.ctx.cloudPort.isEnabled() || Date.now() >= deadline) {
         return false;
       }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 15));
+      const cooldownUntil = this.peerBackpressureUntil.get(peerId) ?? 0;
+      const remainingCooldown = Math.max(0, cooldownUntil - Date.now());
+      const waitMs = Math.min(Math.max(15, remainingCooldown), Math.max(1, deadline - Date.now()));
+      const ok = await this.sleepAbortable(waitMs, entry);
+      if (!ok) return false;
     }
-    return true;
+    return !entry.cancelled;
   }
 
   private async handleVirtualWsOpen(
