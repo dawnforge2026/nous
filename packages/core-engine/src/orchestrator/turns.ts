@@ -45,6 +45,7 @@ import {
   GuardrailError,
   IdempotencyConflictError,
   type BotRecord,
+  type JobWakeupInfo,
   type JobsAutoDismissedNotification,
   type LiveStepUsage,
   type NodeRecord,
@@ -112,6 +113,45 @@ export interface TurnServiceDeps {
 
 const JOB_ACTIVITY_THROTTLE_MS = 5_000;
 
+export function classifyTurnWakeParentCaller(
+  callerId: string,
+): "delegated" | "inherit" | "direct" {
+  const cid = String(callerId ?? "").trim();
+  if (
+    cid === "delegate" ||
+    cid.startsWith("delegate:") ||
+    cid.startsWith("delegate_batch:") ||
+    cid.startsWith("session_send:") ||
+    cid.startsWith("hub:recipe:") ||
+    cid === "hub:recipe_wakeup"
+  ) {
+    return "delegated";
+  }
+  if (
+    cid === "hub:decision_resume" ||
+    cid.startsWith("hub:decision_resume:") ||
+    cid === "hub:browser_takeover" ||
+    cid.startsWith("hub:browser_takeover:") ||
+    cid === "hub:child_wakeup" ||
+    cid.startsWith("hub:child_wakeup:") ||
+    cid === "hub:external_delegation_wakeup" ||
+    cid.startsWith("hub:external_delegation_wakeup:") ||
+    cid.startsWith("cron:") ||
+    cid === "hub:lifecycle_resume" ||
+    cid.startsWith("hub:lifecycle_resume:") ||
+    cid === "hub:steer_recovery" ||
+    cid.startsWith("hub:steer_recovery:") ||
+    cid === "hub:session_queue" ||
+    cid.startsWith("hub:session_queue:") ||
+    cid === "http:retry" ||
+    cid === "needs-you-retry" ||
+    cid === "http:compact"
+  ) {
+    return "inherit";
+  }
+  return "direct";
+}
+
 export class TurnService {
   private readonly jobActivityTracker = new Map<
     string,
@@ -123,6 +163,154 @@ export class TurnService {
     private readonly ctx: OrchestratorContext,
     private readonly deps: TurnServiceDeps,
   ) {}
+
+  private isDelegationLaneInTx(sess: SessionRecord): boolean {
+    if (sess.edgeKind === "sidechat" || sess.edgeKind === "fork" || sess.edgeKind === "root") {
+      return false;
+    }
+    const visited = new Set<string>([sess.id]);
+    let cursor: SessionRecord = sess;
+    const laneId = sess.logicalLaneId || null;
+
+    while (cursor.parentSessionId) {
+      const parent = this.deps.getSession(cursor.parentSessionId);
+      if (!parent || visited.has(parent.id)) break;
+      const isRolloverPredecessor =
+        cursor.edgeKind === "rollover" ||
+        (laneId !== null && (parent.logicalLaneId === laneId || parent.id === laneId)) ||
+        (parent.status === "closed" &&
+          parent.botId === cursor.botId &&
+          parent.delegationDepth === cursor.delegationDepth &&
+          parent.rolledOverTo === cursor.id);
+      if (!isRolloverPredecessor) {
+        break;
+      }
+      visited.add(parent.id);
+      cursor = parent;
+    }
+
+    return cursor.edgeKind === "delegation" && Boolean(cursor.parentSessionId) && cursor.delegationDepth > 0;
+  }
+
+  private isUncompletedOpenBatchChildInTx(sessionId: string): boolean {
+    const rows = this.ctx.coreDb.db
+      .prepare("SELECT expected_sessions, completed_sessions FROM delegation_batches WHERE status = 'open'")
+      .all() as Array<{ expected_sessions: string; completed_sessions: string }>;
+    for (const row of rows) {
+      let expected: string[] = [];
+      let completed: string[] = [];
+      try {
+        const parsedExp = JSON.parse(row.expected_sessions);
+        if (Array.isArray(parsedExp)) {
+          expected = parsedExp.filter((x): x is string => typeof x === "string");
+        }
+      } catch {
+        expected = [];
+      }
+      if (!expected.includes(sessionId)) continue;
+      try {
+        const parsedComp = JSON.parse(row.completed_sessions);
+        if (Array.isArray(parsedComp)) {
+          completed = parsedComp.filter((x): x is string => typeof x === "string");
+        }
+      } catch {
+        completed = [];
+      }
+      if (!completed.includes(sessionId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private getLatestLaneJobWakeParentInTx(sess: SessionRecord): number | null {
+    const laneId = sess.logicalLaneId || sess.id;
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT j.wake_parent
+         FROM jobs j
+         JOIN sessions s ON s.id = j.session_id
+         WHERE j.session_id = ?
+            OR (s.logical_lane_id = ? AND s.edge_kind NOT IN ('fork', 'sidechat'))
+         ORDER BY j.created_at DESC, j.rowid DESC
+         LIMIT 1`,
+      )
+      .get(sess.id, laneId) as { wake_parent: number | null } | undefined;
+    if (!row) return null;
+    if (row.wake_parent === 0) return 0;
+    if (row.wake_parent === 1) return 1;
+    return null;
+  }
+
+  private computeJobWakeParentInTx(sess: SessionRecord, params: SubmitTurnParams): 0 | 1 {
+    if (!this.isDelegationLaneInTx(sess)) {
+      return 0;
+    }
+    if (params.wakeParent === false) {
+      return 0;
+    }
+    if (sess.parentWakeupMode === "muted") {
+      return 0;
+    }
+    if (sess.parentWakeupMode === "always") {
+      return 1;
+    }
+    if (params.wakeParent === true) {
+      return 1;
+    }
+    const callerClass =
+      params.wakeParent === "inherit"
+        ? "inherit"
+        : classifyTurnWakeParentCaller(params.callerId);
+    if (callerClass === "delegated") {
+      return 1;
+    }
+    if (callerClass === "inherit") {
+      const prevWake = this.getLatestLaneJobWakeParentInTx(sess);
+      if (prevWake === 0) {
+        return this.isUncompletedOpenBatchChildInTx(sess.id) ? 1 : 0;
+      }
+      return 1;
+    }
+    // Direct human interactive turn on a delegated_only lane:
+    // Keep wake_parent = 1 ONLY if this child is still an uncompleted member of an open delegation batch
+    // so the batch barrier never deadlocks if the owner intervenes mid-batch.
+    return this.isUncompletedOpenBatchChildInTx(sess.id) ? 1 : 0;
+  }
+
+  public getJobWakeupInfo(sessionId: string, runId?: string | null): JobWakeupInfo | null {
+    type JobRow = {
+      run_id: string;
+      caller_id: string | null;
+      wake_parent: number | null;
+      state: string;
+    };
+    let row: JobRow | undefined;
+    if (typeof runId === "string" && runId.trim().length > 0) {
+      row = this.ctx.coreDb.db
+        .prepare("SELECT run_id, caller_id, wake_parent, state FROM jobs WHERE run_id = ? LIMIT 1")
+        .get(runId.trim()) as JobRow | undefined;
+    }
+    if (!row) {
+      row = this.ctx.coreDb.db
+        .prepare(
+          `SELECT run_id, caller_id, wake_parent, state
+           FROM jobs
+           WHERE session_id = ?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 1`,
+        )
+        .get(sessionId) as JobRow | undefined;
+    }
+    if (!row) return null;
+    return {
+      runId: String(row.run_id),
+      callerId: typeof row.caller_id === "string" ? row.caller_id : null,
+      wakeParent:
+        row.wake_parent === 0 ? 0 : row.wake_parent === 1 ? 1 : null,
+      state: String(row.state),
+    };
+  }
 
   private touchJobActivity(runId: string, now: number): void {
     if (!runId) return;
@@ -600,12 +788,13 @@ export class TurnService {
           ? activeSess.entityKey.slice("cron:".length).trim()
           : "") ||
         null;
+      const wakeParent = this.computeJobWakeParentInTx(activeSess, params);
 
-      // Insert job projection (bound to its own turn permission_level so queued turns cannot escalate in-flight turns)
+      // Insert job projection (bound to its own turn permission_level & wake_parent so queued/owner turns cannot escalate or spuriously wake parents)
       this.ctx.coreDb.db
         .prepare(
-          `INSERT INTO jobs (id, run_id, session_id, parent_job_id, cron_job_id, node_id, generation, permission_level, state, last_activity_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+          `INSERT INTO jobs (id, run_id, session_id, parent_job_id, cron_job_id, node_id, generation, permission_level, caller_id, wake_parent, state, last_activity_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
         )
         .run(
           jobId,
@@ -616,6 +805,8 @@ export class TurnService {
           activeSess.nodeId,
           activeSess.generation,
           effectivePermission,
+          params.callerId,
+          wakeParent,
           now,
           now,
         );
@@ -1117,6 +1308,12 @@ export class TurnService {
       params.runId && typeof params.nodeSeq === "number" && params.nodeSeq > 0
         ? { runId: params.runId, nodeSeq: Math.trunc(params.nodeSeq) }
         : undefined;
+    const eventRunMeta = params.runId
+      ? {
+          runId: params.runId,
+          ...(dedupKey ? { nodeSeq: dedupKey.nodeSeq } : {}),
+        }
+      : dedupKey;
 
     this.ctx.coreDb.transaction(() => {
       // Re-verify generation inside write lock
@@ -1639,7 +1836,7 @@ export class TurnService {
               ev,
               now,
               undefined,
-              dedupKey,
+              eventRunMeta,
             ),
           );
           if (ev.finalText.trim().length > 0) {
@@ -1766,7 +1963,7 @@ export class TurnService {
               persistedErrorEvent,
               now,
               undefined,
-              dedupKey,
+              eventRunMeta,
             ),
           );
           break;

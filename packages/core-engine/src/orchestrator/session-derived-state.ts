@@ -1,4 +1,5 @@
 import type {
+  ParentWakeupMode,
   SessionArchivePreview,
   SessionDerivedState,
   SessionStatus,
@@ -84,6 +85,7 @@ interface LightSessionNode {
   logicalLaneId: string;
   rolledOverTo: string | null;
   status: SessionStatus;
+  parentWakeupMode: ParentWakeupMode;
   archived: boolean;
   sidechatClosed: boolean;
 }
@@ -114,7 +116,7 @@ export class SessionDerivedStateService {
   private loadGraphData() {
     const rawSessions = this.ctx.coreDb.db
       .prepare(
-        `SELECT id, bot_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, rolled_over_to, status, archived, sidechat_closed
+        `SELECT id, bot_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, rolled_over_to, status, parent_wakeup_mode, archived, sidechat_closed
          FROM sessions`,
       )
       .all() as Array<Record<string, unknown>>;
@@ -167,6 +169,10 @@ export class SessionDerivedStateService {
             ? r.rolled_over_to.trim()
             : null,
         status: r.status as SessionStatus,
+        parentWakeupMode:
+          r.parent_wakeup_mode === "always" || r.parent_wakeup_mode === "muted"
+            ? r.parent_wakeup_mode
+            : "delegated_only",
         archived: Boolean(r.archived),
         sidechatClosed: Boolean(r.sidechat_closed),
       };
@@ -227,7 +233,43 @@ export class SessionDerivedStateService {
       return visited;
     };
 
-    const getDelegatedDescendants = (seedChainIds: ReadonlySet<string>): Set<string> => {
+    // Latest job wake_parent attribution per session (for parent-waiting UX accuracy)
+    const latestJobWakeParentBySession = new Map<string, number | null>();
+    try {
+      const latestJobRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT j.session_id, j.wake_parent
+           FROM jobs j
+           INNER JOIN (
+             SELECT session_id, MAX(rowid) AS max_rowid
+             FROM jobs
+             GROUP BY session_id
+           ) latest ON latest.session_id = j.session_id AND latest.max_rowid = j.rowid`,
+        )
+        .all() as Array<{ session_id: string; wake_parent: number | null }>;
+      for (const row of latestJobRows) {
+        if (typeof row.session_id === "string" && row.session_id) {
+          latestJobWakeParentBySession.set(
+            row.session_id,
+            row.wake_parent === 0 ? 0 : row.wake_parent === 1 ? 1 : null,
+          );
+        }
+      }
+    } catch {
+      // Older fixtures prior to migration v50 may not have jobs.wake_parent
+    }
+
+    const willChildWakeParent = (node: LightSessionNode): boolean => {
+      if (node.parentWakeupMode === "muted") return false;
+      if (node.parentWakeupMode === "always") return true;
+      const latestWake = latestJobWakeParentBySession.get(node.id);
+      return latestWake !== 0;
+    };
+
+    const getDelegatedDescendants = (
+      seedChainIds: ReadonlySet<string>,
+      opts?: { respectParentWakeup?: boolean },
+    ): Set<string> => {
       const result = new Set<string>();
       const queue: string[] = [...seedChainIds];
       const traversed = new Set<string>(seedChainIds);
@@ -239,6 +281,12 @@ export class SessionDerivedStateService {
           if (seedChainIds.has(child.id)) continue;
           if (traversed.has(child.id)) continue;
           traversed.add(child.id);
+          // Follow rollover successors even if an older segment is closed, but when
+          // respectParentWakeup is enabled, stop traversing into active child lanes
+          // that will NOT wake their parent (muted or owner-taken-over turn with wake_parent = 0).
+          if (opts?.respectParentWakeup && child.rolledOverTo === null && !willChildWakeParent(child)) {
+            continue;
+          }
           result.add(child.id);
           queue.push(child.id);
           // Also follow rollover successors of delegated children
@@ -246,6 +294,9 @@ export class SessionDerivedStateService {
             const succ = byId.get(child.rolledOverTo);
             if (succ && succ.edgeKind !== "fork" && succ.edgeKind !== "sidechat" && !seedChainIds.has(succ.id)) {
               traversed.add(succ.id);
+              if (opts?.respectParentWakeup && succ.rolledOverTo === null && !willChildWakeParent(succ)) {
+                continue;
+              }
               result.add(succ.id);
               queue.push(succ.id);
             }
@@ -432,7 +483,9 @@ export class SessionDerivedStateService {
 
     for (const s of sessions) {
       const chainIds = data.getRolloverChainIds(s.id);
-      const delegatedDescendants = data.getDelegatedDescendants(chainIds);
+      const delegatedDescendants = data.getDelegatedDescendants(chainIds, {
+        respectParentWakeup: true,
+      });
 
       // Attention counts include this session + any active (non-closed, non-archived) delegated children
       const attentionScopeIds = new Set<string>([s.id]);

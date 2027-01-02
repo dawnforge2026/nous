@@ -13,6 +13,7 @@ export interface DurableEventBroadcast {
   seq: number;
   eventId: string;
   sessionId: string;
+  runId?: string;
   turnIndex: number;
   generation: number;
   kind: string;

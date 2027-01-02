@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   ArtifactRefSchema,
   EffortLevelSchema,
+  ParentWakeupModeSchema,
   PlanEntrySchema,
   SessionContextModeSchema,
   SessionPlanSourceSchema,
@@ -468,6 +469,7 @@ export const CreateSessionRequestSchema = z.object({
   workstreamId: z.string().nullable().optional(),
   stageTag: z.string().nullable().optional(),
   contextMode: SessionContextModeSchema.optional(),
+  parentWakeupMode: ParentWakeupModeSchema.optional(),
   worktreeId: z.string().optional(),
   worktreePath: z.string().optional(),
   branchName: z.string().optional(),

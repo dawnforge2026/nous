@@ -299,14 +299,14 @@ export class RolloverService {
       .prepare(
         `INSERT INTO sessions (
           id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, delegation_depth,
-          entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
+          entity_key, title, source, project_id, workstream_id, stage_tag, context_mode, parent_wakeup_mode,
           worktree_id, worktree_path, branch_name,
           provider, model, effort, context_window_tokens, peak_context_tokens,
           continuity_brief, latest_plan_json, effective_tool_groups_json, current_mode_id, extra_config_options_json,
           permission_mode, owner_locked_readonly,
           queue_paused, queue_pause_reason,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         nextSessionId,
@@ -324,6 +324,7 @@ export class RolloverService {
         initialSess.workstreamId,
         initialSess.stageTag,
         initialSess.contextMode,
+        initialSess.parentWakeupMode ?? "delegated_only",
         initialSess.worktreeId,
         initialSess.worktreePath,
         initialSess.branchName,

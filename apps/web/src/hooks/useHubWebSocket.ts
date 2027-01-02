@@ -1160,6 +1160,29 @@ export function useHubWebSocket({
               return;
             }
 
+            if (kind === "session_updated" && sid) {
+              const rawMode = rawPayloadObj?.parentWakeupMode;
+              if (
+                rawMode === "delegated_only" ||
+                rawMode === "always" ||
+                rawMode === "muted"
+              ) {
+                const nextMode: "delegated_only" | "always" | "muted" = rawMode;
+                setSessions((prev) => {
+                  let changed = false;
+                  const next = prev.map((s) => {
+                    if (s.id !== sid) return s;
+                    changed = true;
+                    return { ...s, parentWakeupMode: nextMode };
+                  });
+                  return changed ? next : prev;
+                });
+              }
+              pendingScopes.add("sessions");
+              durableRefresh.schedule();
+              return;
+            }
+
             if (kind === "plan_update" && sid) {
               const rawPayload = parsed.event?.payload;
               const nextSnapshot: SessionPlanSnapshot | null =

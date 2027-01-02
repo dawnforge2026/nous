@@ -366,7 +366,7 @@ export function classifyDurableWsEvent(event: {
       workstreamId: explicitWsId,
     };
   }
-  if (kind === "session_title_updated") {
+  if (kind === "session_title_updated" || kind === "session_updated") {
     return {
       scopes: hasExplicitWsField ? ["sessions", "workstreams"] : ["sessions"],
       incrementEventTick: false,

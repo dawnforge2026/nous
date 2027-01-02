@@ -232,7 +232,7 @@ describe("Hub rollover concurrency, busy-session wakeup deferral, and delegation
     // Delegated child rolls over c1 -> c2
     hub.coreDb.db.prepare("UPDATE sessions SET peak_context_tokens = 90000 WHERE id = ?").run(c1.id);
     const cRoll = hub.orchestrator.submitTurn({
-      callerId: "test",
+      callerId: `delegate:${p1.id}`,
       requestId: "c-roll-1",
       sessionId: c1.id,
       userPrompt: "Child rolls over",

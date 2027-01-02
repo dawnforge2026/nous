@@ -88,7 +88,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
     {
       name: "nous_bot_delegate",
       description:
-        "Delegate a task non-blocking to another Bot (on any connected Node) by creating or reusing a child session linked to the caller session. Inherits workstreamId, optionally provisions/reuses project worktrees, enforces monotonic permission narrowing, and wakes the parent when done.",
+        "Delegate a task non-blocking to another Bot (on any connected Node) by creating or reusing a child session linked to the caller session. Inherits workstreamId, optionally provisions/reuses project worktrees, enforces monotonic permission narrowing, and wakes the parent when done (pass wakeParentOnComplete: false for clean one-way handoffs without parent callback wakeups).",
       level: "L1",
       group: "delegation",
       inputSchema: {
@@ -140,6 +140,12 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             description: "Optional per-turn fast-mode override (applies ONLY to this turn without mutating sticky session defaults)",
           },
           useSandbox: { type: "boolean" },
+          wakeParentOnComplete: {
+            type: "boolean",
+            default: true,
+            description:
+              "Whether completing this delegated task should wake the parent session with [CHILD_REPORT] (default true). Pass false for clean one-way handoffs (creates child with parentWakeupMode: 'muted', or suppresses parent wakeup for this turn when reusing targetSessionId).",
+          },
           inheritedSoftGrants: {
             type: "array",
             items: { type: "string" },
@@ -188,6 +194,8 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         effort: parseOptionalEnum(args.effort, EffortLevelSchema),
         fast: typeof args.fast === "boolean" ? args.fast : undefined,
         useSandbox: typeof args.useSandbox === "boolean" ? args.useSandbox : undefined,
+        wakeParentOnComplete:
+          typeof args.wakeParentOnComplete === "boolean" ? args.wakeParentOnComplete : undefined,
         inheritedSoftGrants: Array.isArray(args.inheritedSoftGrants)
           ? args.inheritedSoftGrants
               .filter((x): x is string => typeof x === "string")
@@ -210,6 +218,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             ? { effort: prepared.turnEffortOverride }
             : {}),
           ...(prepared.turnFastOverride !== undefined ? { fast: prepared.turnFastOverride } : {}),
+          ...(prepared.wakeParentOnComplete === false ? { wakeParent: false } : {}),
         });
       } catch (err) {
         await ctx.services.delegation.rollbackPreparedTask(prepared);
@@ -229,6 +238,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         workstreamId: prepared.childSess.workstreamId,
         stageTag: prepared.childSess.stageTag,
         contextMode: prepared.childSess.contextMode,
+        parentWakeupMode: prepared.childSess.parentWakeupMode,
         ...(prepared.childSess.projectId ? { projectId: prepared.childSess.projectId } : {}),
         ...(prepared.childSess.worktreeId ? { worktreeId: prepared.childSess.worktreeId } : {}),
         ...(prepared.childSess.worktreePath

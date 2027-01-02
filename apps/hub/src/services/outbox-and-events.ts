@@ -2159,6 +2159,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             evt.sessionId,
             "succeeded",
             finalText,
+            { runId: evt.runId },
           );
         }
         this.drainIdleFollowups(evt.sessionId);
@@ -2217,6 +2218,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             evt.sessionId,
             "failed",
             msg,
+            { runId: evt.runId },
           );
         }
         if (payload.source !== "child_wakeup" && payload.code !== "ROOT_TOKEN_BUDGET_EXCEEDED") {

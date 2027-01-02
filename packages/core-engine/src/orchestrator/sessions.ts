@@ -3,11 +3,13 @@ import {
   clampPermissionMode,
   deriveSidechatTitle,
   normalizeSessionTags,
+  ParentWakeupModeSchema,
   permissionModeRank,
   SessionContextModeSchema,
   SessionPermissionModeSchema,
   type EffortLevel,
   type McpToolGroup,
+  type ParentWakeupMode,
   type PermissionLevel,
   type ProjectRecord,
   type SessionContextMode,
@@ -79,6 +81,7 @@ export class SessionService {
     workstreamId?: string | null;
     stageTag?: string | null;
     contextMode?: SessionContextMode;
+    parentWakeupMode?: ParentWakeupMode;
     worktreeId?: string;
     worktreePath?: string;
     branchName?: string;
@@ -111,6 +114,10 @@ export class SessionService {
     const cleanStageTag = params.stageTag?.trim() || null;
     const contextMode: SessionContextMode =
       params.contextMode !== undefined ? SessionContextModeSchema.parse(params.contextMode) : "standard";
+    const parentWakeupMode: ParentWakeupMode =
+      params.parentWakeupMode !== undefined
+        ? ParentWakeupModeSchema.parse(params.parentWakeupMode)
+        : "delegated_only";
 
     const id = params.id ?? `sess_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const now = Date.now();
@@ -201,11 +208,11 @@ export class SessionService {
       .prepare(
         `INSERT INTO sessions (
           id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, delegation_depth,
-          entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
+          entity_key, title, source, project_id, workstream_id, stage_tag, context_mode, parent_wakeup_mode,
           worktree_id, worktree_path, branch_name, race_id, race_lane_id,
           provider, model, effort, context_window_tokens, peak_context_tokens,
           continuity_brief, effective_tool_groups_json, permission_mode, owner_locked_readonly, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -223,6 +230,7 @@ export class SessionService {
         cleanWorkstreamId,
         cleanStageTag,
         contextMode,
+        parentWakeupMode,
         cleanWorktreeId,
         cleanWorktreePath,
         cleanBranchName,
@@ -586,6 +594,7 @@ export class SessionService {
       workstreamId?: string | null;
       stageTag?: string | null;
       contextMode?: SessionContextMode;
+      parentWakeupMode?: ParentWakeupMode;
       projectId?: string | null;
       worktreeId?: string | null;
       worktreePath?: string | null;
@@ -706,6 +715,10 @@ export class SessionService {
       patch.contextMode === undefined
         ? existing.contextMode
         : SessionContextModeSchema.parse(patch.contextMode);
+    const nextParentWakeupMode: ParentWakeupMode =
+      patch.parentWakeupMode === undefined
+        ? existing.parentWakeupMode
+        : ParentWakeupModeSchema.parse(patch.parentWakeupMode);
     const nextCurrentModeId: string | null =
       patch.currentModeId === undefined
         ? existing.currentModeId
@@ -847,7 +860,7 @@ export class SessionService {
       this.ctx.coreDb.db
         .prepare(
           `UPDATE sessions
-           SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?,
+           SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?, parent_wakeup_mode = ?,
                project_id = ?, worktree_id = ?, worktree_path = ?, branch_name = ?,
                current_mode_id = ?, extra_config_options_json = ?, permission_mode = ?, owner_locked_readonly = ?, sidechat_can_run = ?, tags_json = ?, updated_at = ?
            WHERE id = ?`,
@@ -859,6 +872,7 @@ export class SessionService {
           nextWorkstreamId,
           nextStageTag,
           nextContextMode,
+          nextParentWakeupMode,
           nextProjectId,
           nextWorktreeId,
           nextWorktreePath,
