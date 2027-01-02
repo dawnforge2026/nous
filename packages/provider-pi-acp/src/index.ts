@@ -1,5 +1,40 @@
 export { discoverPiModelsFromDir } from "@nous/provider-acp";
 export {
+  BackgroundTaskRegistry,
+  createBackgroundTasksExtension,
+  type BackgroundTasksExtensionOptions,
+  type BackgroundTaskSummary,
+  type ManagedTaskStatus,
+} from "./extensions/background-tasks.js";
+export {
+  applyAtomicBatchEdits,
+  createCoreErgonomicsExtension,
+  PI_ACP_HARNESS_PROMPT,
+  type CoreErgonomicsExtensionOptions,
+  type PiCompactionTelemetryPayload,
+  type PiPlanEntryInput,
+  type PiPlanEntryStatusInput,
+} from "./extensions/core-ergonomics.js";
+export {
+  assertSafeFetchUrl,
+  createWebAndDocsExtension,
+  decodeHtmlEntities,
+  executeReadDocument,
+  executeWebFetch,
+  executeWebSearch,
+  extractPdfTextPureTs,
+  htmlToMarkdown,
+  isSsrfBlockedIp,
+  loadPiWebSearchConfig,
+  MAX_DOCUMENT_UNCOMPRESSED_BYTES,
+  parseDuckDuckGoHtmlResults,
+  readBoundedZipEntries,
+  type DnsLookupFn,
+  type FetchLike,
+  type WebAndDocsExtensionOptions,
+  type WebSearchResultItem,
+} from "./extensions/web-and-docs.js";
+export {
   convertAcpMcpServerToPiConfig,
   DEFAULT_CODEMODE_DIRECT_MCP_TOOLS,
   DEFAULT_DEFERRED_DIRECT_MCP_TOOLS,
@@ -19,9 +54,12 @@ export {
   isInternalDiscoveryTool,
   isPiFileToolName,
   isReadOnlyPlanShellCommand,
+  isReadOnlyTaskManageAction,
   isVerifiedHubMcpServer,
   normalizeMcpServerNamespace,
   normalizeWindowsShellPath,
+  PI_EDIT_TOOLS,
+  PI_READ_ONLY_TOOLS,
   requestAcpToolPermission,
   resolvePiToolPath,
   type AcpToolKind,
@@ -30,6 +68,16 @@ export {
   type StructuredToolMeta,
 } from "./permission-bridge.js";
 export {
+  inferModelFamily,
+  loadPiRoleProfiles,
+  matchesModelGlob,
+  resolvePiRoleModel,
+  type PiModelRef,
+  type ResolvedPiRoleModel,
+  type ResolvePiRoleModelParams,
+} from "./role-router.js";
+export {
+  CANONICAL_PI_TOOL_ORDER,
   createPiAcpServer,
   findPersistedSessionFile,
   formatToolResultText,

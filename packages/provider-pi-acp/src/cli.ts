@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type { PiMcpExposure } from "@nous/protocol";
+import { PiRoleProfilesSchema, type PiMcpExposure, type PiRoleProfiles } from "@nous/protocol";
 
 export const CLI_VERSION = "0.9.0";
 
@@ -189,6 +189,27 @@ export interface ParsedPiAcpCliArgs {
   directMcpTools: string[];
   bypassPermissions: boolean;
   readOnly: boolean;
+  roleProfiles?: PiRoleProfiles;
+}
+
+function parseRoleProfilesArg(raw: string): PiRoleProfiles | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let jsonText = trimmed;
+  if (!trimmed.startsWith("{") && existsSync(trimmed)) {
+    try {
+      jsonText = readFileSync(trimmed, "utf-8").replace(/^\uFEFF/, "");
+    } catch {
+      return undefined;
+    }
+  }
+  try {
+    const parsed = JSON.parse(jsonText) as unknown;
+    const validated = PiRoleProfilesSchema.safeParse(parsed);
+    return validated.success ? validated.data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const VALID_EXPOSURES = new Set<string>(["deferred", "direct", "codemode"]);
@@ -204,6 +225,7 @@ export function parsePiAcpCliArgs(
   const directMcpTools: string[] = [];
   let bypassPermissions = false;
   let readOnly = false;
+  let roleProfiles: PiRoleProfiles | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -263,6 +285,14 @@ export function parsePiAcpCliArgs(
       }
       continue;
     }
+    if (arg === "--role-profiles" && i + 1 < argv.length) {
+      roleProfiles = parseRoleProfilesArg(argv[++i]!);
+      continue;
+    }
+    if (arg.startsWith("--role-profiles=")) {
+      roleProfiles = parseRoleProfilesArg(arg.slice("--role-profiles=".length));
+      continue;
+    }
   }
 
   const resolvedAgentDir = agentDir
@@ -278,6 +308,7 @@ export function parsePiAcpCliArgs(
     // Fail-closed: --read-only always takes precedence over --bypass-permissions
     bypassPermissions: readOnly ? false : bypassPermissions,
     readOnly,
+    ...(roleProfiles ? { roleProfiles } : {}),
   };
 }
 
@@ -325,6 +356,7 @@ async function main(): Promise<void> {
     directMcpTools: parsed.directMcpTools,
     bypassPermissions: parsed.bypassPermissions,
     readOnly: parsed.readOnly,
+    ...(parsed.roleProfiles ? { roleProfiles: parsed.roleProfiles } : {}),
   });
 
   const output = Writable.toWeb(process.stdout);

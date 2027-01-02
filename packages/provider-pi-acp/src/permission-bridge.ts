@@ -141,10 +141,42 @@ export interface ResolvePiToolPathOptions {
   homeDir?: string;
 }
 
-const FILE_TOOL_NAMES = new Set(["read", "edit", "write", "grep", "find", "ls"]);
+export const PI_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "update_plan",
+  "web_fetch",
+  "web_search",
+  "read_document",
+]);
+
+export const PI_EDIT_TOOLS: ReadonlySet<string> = new Set([
+  "edit",
+  "write",
+  "edit_batch",
+]);
+
+const FILE_TOOL_NAMES = new Set([
+  "read",
+  "edit",
+  "edit_batch",
+  "write",
+  "grep",
+  "find",
+  "ls",
+  "read_document",
+]);
 
 export function isPiFileToolName(toolName: string): boolean {
   return FILE_TOOL_NAMES.has(toolName.toLowerCase());
+}
+
+export function isReadOnlyTaskManageAction(input: unknown): boolean {
+  const rec = asRecord(input);
+  const action = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
+  return action === "list" || action === "status";
 }
 
 /**
@@ -501,27 +533,47 @@ export function buildStructuredToolMeta(
   const input = asRecord(rawInputValue);
   const lower = toolName.toLowerCase();
 
-  if (lower === "bash" || lower === "powershell") {
+  if (lower === "bash" || lower === "powershell" || lower === "bash_bg") {
     const command = typeof input.command === "string" ? input.command : "";
     const shortCmd = command.replace(/\s+/g, " ").trim().slice(0, 80);
+    const rawCwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
+    const absCwd = rawCwd ? resolvePiToolPath(rawCwd, cwd, pathOpts) : "";
     return {
       kind: "execute",
       title: shortCmd ? `${toolName}: ${shortCmd}` : toolName,
       rawInput: {
         command,
+        ...(absCwd ? { cwd: absCwd } : {}),
         ...(typeof input.timeout === "number" ? { timeout: input.timeout } : {}),
+        ...(typeof input.timeoutMs === "number" ? { timeoutMs: input.timeoutMs } : {}),
+        ...(typeof input.waitMsBeforeAsync === "number"
+          ? { waitMsBeforeAsync: input.waitMsBeforeAsync }
+          : {}),
+        ...(typeof input.isDaemon === "boolean" ? { isDaemon: input.isDaemon } : {}),
       },
     };
   }
 
-  if (lower === "edit") {
+  if (lower === "task_manage") {
+    const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+    const taskId = typeof input.taskId === "string" ? input.taskId.trim() : "";
+    const isReadOnlyAction = action === "list" || action === "status";
+    const suffix = [action, taskId].filter(Boolean).join(" ");
+    return {
+      kind: isReadOnlyAction ? "read" : "execute",
+      title: suffix ? `task_manage: ${suffix}` : "task_manage",
+      rawInput: input,
+    };
+  }
+
+  if (lower === "edit" || lower === "edit_batch") {
     const rawPath = typeof input.path === "string" ? input.path : "";
     const absPath = rawPath ? resolvePiToolPath(rawPath, cwd, pathOpts) : "";
     const edits = extractEditPairs(input);
     const first = edits[0];
     return {
       kind: "edit",
-      title: rawPath ? `edit ${rawPath}` : "edit",
+      title: rawPath ? `${lower} ${rawPath}` : lower,
       rawInput: {
         path: absPath || rawPath,
         oldText: first?.oldText ?? (typeof input.oldText === "string" ? input.oldText : ""),
@@ -579,6 +631,56 @@ export function buildStructuredToolMeta(
       title: rawPath ? `${toolName} ${rawPath}` : toolName,
       rawInput: absPath ? { ...input, path: absPath } : input,
       ...(absPath ? { locations: [{ path: absPath }] } : {}),
+    };
+  }
+
+  if (lower === "read_document") {
+    const rawPath = typeof input.path === "string" ? input.path : "";
+    const absPath = rawPath ? resolvePiToolPath(rawPath, cwd, pathOpts) : "";
+    return {
+      kind: "read",
+      title: rawPath ? `read_document ${rawPath}` : "read_document",
+      rawInput: {
+        path: absPath || rawPath,
+        ...(typeof input.startPage === "number" ? { startPage: input.startPage } : {}),
+        ...(typeof input.endPage === "number" ? { endPage: input.endPage } : {}),
+        ...(typeof input.sheet === "string" ? { sheet: input.sheet } : {}),
+        ...(typeof input.maxChars === "number" ? { maxChars: input.maxChars } : {}),
+      },
+      ...(absPath ? { locations: [{ path: absPath }] } : {}),
+    };
+  }
+
+  if (lower === "web_fetch") {
+    const url = typeof input.url === "string" ? input.url.trim() : "";
+    return {
+      kind: "fetch",
+      title: url ? `web_fetch ${url.slice(0, 80)}` : "web_fetch",
+      rawInput: {
+        url,
+        ...(typeof input.maxChars === "number" ? { maxChars: input.maxChars } : {}),
+        ...(typeof input.timeoutMs === "number" ? { timeoutMs: input.timeoutMs } : {}),
+      },
+    };
+  }
+
+  if (lower === "web_search") {
+    const query = typeof input.query === "string" ? input.query.trim() : "";
+    return {
+      kind: "search",
+      title: query ? `web_search: ${query.slice(0, 80)}` : "web_search",
+      rawInput: {
+        query,
+        ...(typeof input.maxResults === "number" ? { maxResults: input.maxResults } : {}),
+      },
+    };
+  }
+
+  if (lower === "update_plan") {
+    return {
+      kind: "think",
+      title: "update_plan",
+      rawInput: input,
     };
   }
 
