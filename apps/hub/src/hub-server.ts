@@ -1327,6 +1327,8 @@ export class HubServer {
       dnsLookup: opts.pluginDnsLookup,
       now: opts.pluginNow,
       schedulerTickMs: opts.pluginSchedulerTickMs,
+      enableWatcher: opts.pluginEnableWatcher,
+      watcherDebounceMs: opts.pluginWatcherDebounceMs,
       credentials: opts.pluginCredentials,
       allowedTokenDirs: opts.pluginAllowedTokenDirs,
       hubInternalPaths: [
@@ -1467,6 +1469,10 @@ export class HubServer {
   /** @deprecated Alias for `allowPublicInsecureCuaTransportEnabled` (Mobile CUA). */
   public get allowInsecureMobileCuaTransportEnabled(): boolean {
     return this.allowInsecureMobileCuaTransport;
+  }
+
+  public get plugins(): PluginService {
+    return this.ctx.services.plugins;
   }
 
   public resolveRequestBaseUrl(headers?: {

@@ -6,9 +6,11 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  watch,
+  type FSWatcher,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { GuardrailError } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import { hostExec } from "@nous/node-runtimes";
@@ -58,6 +60,7 @@ import {
 } from "./cli-quota-service.js";
 
 export const DEFAULT_PLUGIN_SCHEDULER_TICK_MS = 10_000;
+export const DEFAULT_PLUGIN_WATCHER_DEBOUNCE_MS = 300;
 export const DEFAULT_PLUGIN_STALE_TTL_SEC = 60;
 export const PLUGIN_FAILURE_BACKOFF_BASE_MS = 30_000;
 export const PLUGIN_FAILURE_BACKOFF_MAX_MS = 30 * 60_000; // 30 minutes
@@ -92,6 +95,8 @@ export interface PluginServiceOptions {
   dnsLookup?: OutboundDnsLookup | null;
   now?: () => number;
   schedulerTickMs?: number;
+  enableWatcher?: boolean;
+  watcherDebounceMs?: number;
   credentials?: Record<string, string>;
   allowedTokenDirs?: string[];
   hubInternalPaths?: string[];
@@ -104,6 +109,7 @@ export interface DiscoveredValidPlugin {
   realPluginDir: string;
   manifest: PluginManifest;
   permissionsHash: string;
+  manifestSha256: string;
 }
 
 export interface DiscoveredInvalidPlugin {
@@ -134,6 +140,16 @@ export function sanitizePluginSurfaceHtml(rawHtml: string): string {
   // Remove any <base ...> tags (and stray </base> tags)
   cleaned = cleaned.replace(/<\/?base\b[^>]*>/gi, "");
   return cleaned;
+}
+
+function resolveCanonicalWatchDir(dir: string): string {
+  try {
+    return typeof realpathSync.native === "function"
+      ? realpathSync.native(dir)
+      : realpathSync(dir);
+  } catch {
+    return dir;
+  }
 }
 
 function isPathStrictlyInsideDir(candidateRealPath: string, rootRealDir: string): boolean {
@@ -337,6 +353,7 @@ export function validatePluginDirectory(
     }
 
     const permissionsHash = computePluginPermissionsHash(manifest);
+    const manifestSha256 = createHash("sha256").update(rawText, "utf-8").digest("hex");
     return {
       valid: true,
       id: manifest.id,
@@ -344,6 +361,7 @@ export function validatePluginDirectory(
       realPluginDir,
       manifest,
       permissionsHash,
+      manifestSha256,
     };
   } catch (err) {
     return {
@@ -519,10 +537,15 @@ interface FailureBackoffState {
   nextAllowedAttemptAt: number;
 }
 
+type PluginWatchTargetMeta =
+  | { kind: "root" }
+  | { kind: "plugin_root" | "plugin_asset"; pluginId: string };
+
 /**
  * Generic Hub Plugin System service:
  * - Safe filesystem PluginLoader (manifest validation + anti-traversal/symlink escape checks)
  * - Anti-TOCTOU SHA-256 permissions fingerprint gate (UI edits never invalidate approvals)
+ * - Debounced cross-platform `fs.watch` hot-reload (UI-only live reload + manifest rescan)
  * - Multi-node DataSource engine (`nous_query`, `command`, `http_json`, `collector`)
  * - SWR SQLite caching, single-flight refresh dedup, offline-node graceful degradation
  * - Mandatory secret redaction + outbound SSRF/networkBoundary/allowlist enforcement
@@ -534,6 +557,8 @@ export class PluginService {
   private readonly dnsLookup: OutboundDnsLookup | null | undefined;
   private readonly nowFn: () => number;
   private readonly schedulerTickMs: number;
+  private readonly enableWatcher: boolean;
+  private readonly watcherDebounceMs: number;
   private readonly credentials: Record<string, string>;
   private readonly extraAllowedTokenDirs: string[];
   private readonly hubInternalPaths: string[];
@@ -541,7 +566,16 @@ export class PluginService {
   private readonly discovered = new Map<string, DiscoveredPlugin>();
   private readonly inFlightRefreshes = new Map<string, Promise<PluginSnapshotResponse>>();
   private readonly failureBackoff = new Map<string, FailureBackoffState>();
+  private readonly watchers = new Map<string, FSWatcher>();
+  private readonly watcherMeta = new Map<string, PluginWatchTargetMeta>();
+  private knownPluginDirNames = new Set<string>();
+  private watcherDebounceTimer: NodeJS.Timeout | null = null;
+  private pendingFullReload = false;
+  private pendingRootCheck = false;
+  private readonly pendingUiPluginIds = new Set<string>();
+  private readonly pendingManifestCheckPluginIds = new Set<string>();
   private schedulerTimer: NodeJS.Timeout | null = null;
+  private started = false;
   private disposed = false;
 
   constructor(
@@ -556,6 +590,11 @@ export class PluginService {
       opts.schedulerTickMs !== undefined
         ? Math.max(0, Math.trunc(opts.schedulerTickMs))
         : DEFAULT_PLUGIN_SCHEDULER_TICK_MS;
+    this.enableWatcher = opts.enableWatcher !== false;
+    this.watcherDebounceMs =
+      opts.watcherDebounceMs !== undefined
+        ? Math.max(20, Math.trunc(opts.watcherDebounceMs))
+        : DEFAULT_PLUGIN_WATCHER_DEBOUNCE_MS;
     this.credentials = { ...(opts.credentials ?? {}) };
     this.extraAllowedTokenDirs = (opts.allowedTokenDirs ?? [])
       .filter((d) => typeof d === "string" && d.trim().length > 0 && isAbsolute(d.trim()))
@@ -568,6 +607,7 @@ export class PluginService {
 
   public start(): void {
     this.disposed = false;
+    this.started = true;
     this.reload({ broadcast: false });
     if (this.schedulerTickMs > 0 && !this.schedulerTimer) {
       this.schedulerTimer = setInterval(() => {
@@ -579,9 +619,349 @@ export class PluginService {
 
   public dispose(): void {
     this.disposed = true;
+    this.started = false;
     if (this.schedulerTimer) {
       clearInterval(this.schedulerTimer);
       this.schedulerTimer = null;
+    }
+    if (this.watcherDebounceTimer) {
+      clearTimeout(this.watcherDebounceTimer);
+      this.watcherDebounceTimer = null;
+    }
+    this.pendingFullReload = false;
+    this.pendingRootCheck = false;
+    this.pendingUiPluginIds.clear();
+    this.pendingManifestCheckPluginIds.clear();
+    this.closeAllWatchers();
+  }
+
+  public getWatchedDirectoryCount(): number {
+    return this.watchers.size;
+  }
+
+  // ---------- Cross-Platform Debounced fs.watch Hot-Reload ----------
+
+  private closeAllWatchers(): void {
+    for (const watcher of this.watchers.values()) {
+      try {
+        watcher.removeAllListeners();
+        watcher.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+    this.watchers.clear();
+    this.watcherMeta.clear();
+  }
+
+  private listPluginSubdirectoryNames(): Set<string> {
+    const names = new Set<string>();
+    if (!existsSync(this.pluginsDir)) return names;
+    let realRoot: string | null = null;
+    try {
+      if (statSync(this.pluginsDir).isDirectory()) {
+        realRoot = realpathSync(this.pluginsDir);
+      }
+    } catch {
+      realRoot = null;
+    }
+    if (!realRoot) return names;
+    try {
+      for (const entryName of readdirSync(realRoot)) {
+        if (entryName.startsWith(".")) continue;
+        const candidateDir = join(realRoot, entryName);
+        try {
+          const lst = lstatSync(candidateDir);
+          if (lst.isDirectory() || lst.isSymbolicLink()) {
+            names.add(entryName);
+          }
+        } catch {
+          // Ignore disappearing entries
+        }
+      }
+    } catch {
+      // Ignore unreadable root
+    }
+    return names;
+  }
+
+  private collectDesiredWatchTargets(): Map<string, PluginWatchTargetMeta> {
+    const targets = new Map<string, PluginWatchTargetMeta>();
+    if (!existsSync(this.pluginsDir)) return targets;
+    let realRoot: string | null = null;
+    try {
+      if (statSync(this.pluginsDir).isDirectory()) {
+        realRoot = realpathSync(this.pluginsDir);
+      }
+    } catch {
+      realRoot = null;
+    }
+    if (!realRoot) return targets;
+
+    targets.set(realRoot, { kind: "root" });
+
+    const addNestedDirs = (fileRealPath: string, pluginRootDir: string, pluginId: string): void => {
+      let cur = dirname(fileRealPath);
+      while (cur && cur !== pluginRootDir && isPathStrictlyInsideDir(cur, pluginRootDir)) {
+        if (!targets.has(cur)) {
+          targets.set(cur, { kind: "plugin_asset", pluginId });
+        }
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    };
+
+    for (const entry of this.discovered.values()) {
+      if (entry.valid) {
+        targets.set(entry.realPluginDir, { kind: "plugin_root", pluginId: entry.id });
+        for (const surface of entry.manifest.surfaces) {
+          const resolved = resolvePluginFileSafely(
+            entry.realPluginDir,
+            surface.entry,
+            `surface "${surface.id}" entry`,
+          );
+          if (resolved.ok) {
+            addNestedDirs(resolved.realPath, entry.realPluginDir, entry.id);
+          }
+        }
+        for (const ds of entry.manifest.dataSources) {
+          if (ds.kind === "collector") {
+            const resolved = resolvePluginFileSafely(
+              entry.realPluginDir,
+              ds.script,
+              `collector "${ds.id}" script`,
+            );
+            if (resolved.ok) {
+              addNestedDirs(resolved.realPath, entry.realPluginDir, entry.id);
+            }
+          }
+        }
+      } else {
+        try {
+          if (existsSync(entry.pluginDir) && statSync(entry.pluginDir).isDirectory()) {
+            const realInvalidDir = realpathSync(entry.pluginDir);
+            if (isPathStrictlyInsideDir(realInvalidDir, realRoot)) {
+              targets.set(realInvalidDir, { kind: "plugin_root", pluginId: entry.id });
+            }
+          }
+        } catch {
+          // Ignore unreadable invalid plugin directory
+        }
+      }
+    }
+
+    return targets;
+  }
+
+  private syncWatchers(): void {
+    if (this.disposed || !this.started || !this.enableWatcher) {
+      this.closeAllWatchers();
+      return;
+    }
+
+    const desired = this.collectDesiredWatchTargets();
+
+    // Synchronously close watchers for removed/stale directories (prevents Windows EBUSY)
+    for (const [watchDir, watcher] of this.watchers.entries()) {
+      if (!desired.has(watchDir)) {
+        try {
+          watcher.removeAllListeners();
+          watcher.close();
+        } catch {
+          // Ignore close errors
+        }
+        this.watchers.delete(watchDir);
+        this.watcherMeta.delete(watchDir);
+      }
+    }
+
+    for (const [watchDir, meta] of desired.entries()) {
+      this.watcherMeta.set(watchDir, meta);
+      if (this.watchers.has(watchDir)) continue;
+      try {
+        // Use realpathSync.native so Windows 8.3 short paths (e.g. C:\Users\ADMINI~1\...)
+        // expand to canonical Win32 paths and never trigger libuv src\win\fs-event.c assertion.
+        const nativeWatchDir = resolveCanonicalWatchDir(watchDir);
+        const watcher = watch(nativeWatchDir, { persistent: false }, (_eventType, rawFilename) => {
+          this.handleFsWatchEvent(watchDir, rawFilename);
+        });
+        watcher.on("error", () => {
+          // Gracefully detach dead watcher (e.g. directory deleted on Windows/Linux)
+          try {
+            watcher.removeAllListeners();
+            watcher.close();
+          } catch {
+            // Ignore close errors
+          }
+          if (this.watchers.get(watchDir) === watcher) {
+            this.watchers.delete(watchDir);
+            this.watcherMeta.delete(watchDir);
+          }
+          if (!this.disposed) {
+            this.pendingFullReload = true;
+            this.scheduleWatcherFlush();
+          }
+        });
+        this.watchers.set(watchDir, watcher);
+      } catch {
+        // Ignore transient watch failures (e.g. directory removed mid-scan or OS watch limit)
+      }
+    }
+  }
+
+  private handleFsWatchEvent(watchDir: string, rawFilename: string | Buffer | null): void {
+    if (this.disposed) return;
+    const meta = this.watcherMeta.get(watchDir);
+    if (!meta) return;
+
+    const filename =
+      typeof rawFilename === "string"
+        ? rawFilename
+        : rawFilename
+          ? rawFilename.toString("utf-8")
+          : null;
+
+    if (meta.kind === "root") {
+      this.pendingRootCheck = true;
+      if (filename && this.discovered.has(filename)) {
+        this.pendingManifestCheckPluginIds.add(filename);
+      }
+      this.scheduleWatcherFlush();
+      return;
+    }
+
+    if (meta.kind === "plugin_root") {
+      const entry = this.discovered.get(meta.pluginId);
+      if (!entry || !entry.valid || filename === null || filename === PLUGIN_MANIFEST_FILENAME) {
+        this.pendingManifestCheckPluginIds.add(meta.pluginId);
+        if (entry?.valid && filename === null) {
+          this.pendingUiPluginIds.add(meta.pluginId);
+        }
+      } else {
+        this.pendingUiPluginIds.add(meta.pluginId);
+        // Also check manifest in case editor performed an atomic rename into nous-plugin.json
+        this.pendingManifestCheckPluginIds.add(meta.pluginId);
+      }
+      this.scheduleWatcherFlush();
+      return;
+    }
+
+    // plugin_asset (e.g. ui/index.html)
+    this.pendingUiPluginIds.add(meta.pluginId);
+    this.scheduleWatcherFlush();
+  }
+
+  private scheduleWatcherFlush(): void {
+    if (this.disposed) return;
+    if (this.watcherDebounceTimer) {
+      clearTimeout(this.watcherDebounceTimer);
+    }
+    this.watcherDebounceTimer = setTimeout(() => {
+      this.watcherDebounceTimer = null;
+      this.flushWatcherChanges();
+    }, this.watcherDebounceMs);
+    this.watcherDebounceTimer.unref?.();
+  }
+
+  private hasPluginManifestChanged(entry: DiscoveredValidPlugin): boolean {
+    const manifestPath = join(entry.realPluginDir, PLUGIN_MANIFEST_FILENAME);
+    if (!existsSync(manifestPath)) return true;
+    try {
+      const rawText = readFileSync(manifestPath, "utf-8");
+      const digest = createHash("sha256").update(rawText, "utf-8").digest("hex");
+      return digest !== entry.manifestSha256;
+    } catch {
+      return true;
+    }
+  }
+
+  private arePluginSurfaceFilesIntact(entry: DiscoveredValidPlugin): boolean {
+    for (const surface of entry.manifest.surfaces) {
+      const resolved = resolvePluginFileSafely(
+        entry.realPluginDir,
+        surface.entry,
+        `surface "${surface.id}" entry`,
+      );
+      if (!resolved.ok) return false;
+    }
+    return true;
+  }
+
+  private flushWatcherChanges(): void {
+    if (this.disposed) return;
+
+    let shouldFullReload = this.pendingFullReload;
+    const shouldCheckRoot = this.pendingRootCheck;
+    const manifestCheckIds = new Set(this.pendingManifestCheckPluginIds);
+    const uiUpdateIds = new Set(this.pendingUiPluginIds);
+
+    this.pendingFullReload = false;
+    this.pendingRootCheck = false;
+    this.pendingManifestCheckPluginIds.clear();
+    this.pendingUiPluginIds.clear();
+
+    if (!shouldFullReload && shouldCheckRoot) {
+      const currentDirNames = this.listPluginSubdirectoryNames();
+      if (currentDirNames.size !== this.knownPluginDirNames.size) {
+        shouldFullReload = true;
+      } else {
+        for (const name of currentDirNames) {
+          if (!this.knownPluginDirNames.has(name)) {
+            shouldFullReload = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!shouldFullReload) {
+      for (const pluginId of manifestCheckIds) {
+        const entry = this.discovered.get(pluginId);
+        if (!entry || !entry.valid) {
+          shouldFullReload = true;
+          break;
+        }
+        if (this.hasPluginManifestChanged(entry)) {
+          shouldFullReload = true;
+          break;
+        }
+      }
+    }
+
+    if (!shouldFullReload) {
+      for (const pluginId of uiUpdateIds) {
+        const entry = this.discovered.get(pluginId);
+        if (!entry || !entry.valid || !this.arePluginSurfaceFilesIntact(entry)) {
+          shouldFullReload = true;
+          break;
+        }
+      }
+    }
+
+    if (shouldFullReload) {
+      this.reload({ broadcast: true });
+      return;
+    }
+
+    // Pure UI/asset change inside already-valid plugin(s):
+    // Broadcast plugins_updated (action: "updated") WITHOUT touching approvedPermissionsHash
+    const now = this.nowFn();
+    for (const pluginId of [...uiUpdateIds].sort()) {
+      const entry = this.discovered.get(pluginId);
+      if (!entry || !entry.valid) continue;
+      this.ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "plugins_updated",
+          payload: {
+            action: "updated",
+            pluginId,
+            updatedAt: now,
+          },
+          createdAt: now,
+        },
+      });
     }
   }
 
@@ -591,6 +971,7 @@ export class PluginService {
     const now = this.nowFn();
     this.discovered.clear();
 
+    const nextKnownDirNames = new Set<string>();
     if (existsSync(this.pluginsDir)) {
       let realRoot: string | null = null;
       try {
@@ -620,6 +1001,7 @@ export class PluginService {
             continue;
           }
           if (!isDirOrSymlink) continue;
+          nextKnownDirNames.add(entryName);
 
           // Validate slug early or record invalid if directory contains a manifest
           const idCheck = PluginIdSchema.safeParse(entryName);
@@ -642,6 +1024,11 @@ export class PluginService {
           this.discovered.set(result.id, result);
         }
       }
+    }
+
+    this.knownPluginDirNames = nextKnownDirNames;
+    if (this.started && !this.disposed) {
+      this.syncWatchers();
     }
 
     const plugins = this.buildPluginSummaryList();

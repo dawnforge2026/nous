@@ -741,11 +741,13 @@ export function BotRuntimeConfigSection({
               <span className="nous-field-tech-tag">MCP · allowLifecycleTools</span>
             </div>
             <div className="nous-studio-section-desc">
-              All 10 standard MCP tool groups enabled by default（所有 10 个标准工具组默认全部启用，按节点能力自动适配）。
+              All {DEFAULT_MCP_TOOL_GROUPS.length} standard MCP tool groups enabled by default（所有 {DEFAULT_MCP_TOOL_GROUPS.length} 个标准工具组默认全部启用，按节点能力自动适配）。
             </div>
           </div>
           <span className="ui-badge ui-badge-ok mono">
-            {allowLifecycleTools ? "10 标准组 + Lifecycle" : "10 标准组默认启用"}
+            {allowLifecycleTools
+              ? `${DEFAULT_MCP_TOOL_GROUPS.length} 标准组 + Lifecycle`
+              : `${DEFAULT_MCP_TOOL_GROUPS.length} 标准组默认启用`}
           </span>
         </div>
 

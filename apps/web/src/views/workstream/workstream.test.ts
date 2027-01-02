@@ -392,6 +392,8 @@ describe("WorkstreamView modular helpers (PR #19 hardening)", () => {
   it("[FE-P0-2 / PR-A-P0-2 / PR-A-P0-6 / PR-C-2] verifies shell size (<400 lines), macOS-only drag region, manual Tabs + confirmingRef, and scrollable mobile tabs", () => {
     const workstreamDir = dirname(fileURLToPath(import.meta.url));
     const viewSource = readFileSync(join(workstreamDir, "..", "WorkstreamView.tsx"), "utf8");
+    const subtabsBarSource = readFileSync(join(workstreamDir, "WorkstreamSubtabsBar.tsx"), "utf8");
+    const viewCombinedSource = `${viewSource}\n${subtabsBarSource}`;
     const listViewSource = readFileSync(join(workstreamDir, "WorkstreamListView.tsx"), "utf8");
     const briefSource = readFileSync(join(workstreamDir, "WorkstreamBriefTab.tsx"), "utf8");
     const docsSource = readFileSync(join(workstreamDir, "WorkstreamDocsPanel.tsx"), "utf8");
@@ -402,10 +404,10 @@ describe("WorkstreamView modular helpers (PR #19 hardening)", () => {
     expect(viewSource).toContain("Math.max(16, topBarLeftInset)");
     expect(viewSource).toContain("macDragRegionProps");
     expect(viewSource).not.toContain('data-tauri-drag-region=""');
-    expect(viewSource).toContain('activationMode="manual"');
+    expect(viewCombinedSource).toContain('activationMode="manual"');
     expect(viewSource).toContain("confirmingRef");
-    expect(viewSource).toContain("nous-scroll-tabs-wrap");
-    expect(viewSource).toContain("nous-scroll-tabs");
+    expect(viewCombinedSource).toContain("nous-scroll-tabs-wrap");
+    expect(viewCombinedSource).toContain("nous-scroll-tabs");
     expect(viewSource).toContain("minmax(min(100%, 340px), 1fr)");
     expect(viewSource).not.toContain("minmax(340px, 1fr)");
 
@@ -740,6 +742,8 @@ describe("Workstream v2 helpers (PR-A-P0-3 & PR-B-2)", () => {
       return [shell, ...parts].join("\n");
     };
     const viewSource = readFileSync(join(workstreamDir, "..", "WorkstreamView.tsx"), "utf8");
+    const subtabsBarSource = readFileSync(join(workstreamDir, "WorkstreamSubtabsBar.tsx"), "utf8");
+    const viewCombinedSource = `${viewSource}\n${subtabsBarSource}`;
     const traceTabSource = readFileSync(join(workstreamDir, "WorkstreamTraceTab.tsx"), "utf8");
     const inspectorSource = readComponentBundle(
       "../../components/RightInspector.tsx",
@@ -752,8 +756,8 @@ describe("Workstream v2 helpers (PR-A-P0-3 & PR-B-2)", () => {
 
     // 1. WorkstreamView + WorkstreamTraceTab
     expect(viewSource.split("\n").length).toBeLessThan(400);
-    expect(viewSource).toContain('id: "trace"');
-    expect(viewSource).toContain("协作与成本");
+    expect(viewCombinedSource).toContain('id: "trace"');
+    expect(viewCombinedSource).toContain("协作与成本");
     expect(viewSource).toContain("<WorkstreamTraceTab");
     expect(traceTabSource).toContain("fetchWorkstreamTrace");
     expect(traceTabSource).toContain("<TaskCollaborationGraph");

@@ -37,7 +37,7 @@ export interface PluginStoreSnapshot {
   revision: number;
 }
 
-export interface WorkstreamsTabSurfaceEntry {
+export interface PluginSlotSurfaceEntry {
   plugin: PluginSummaryItem;
   surface: PluginSurface;
   isDefault: boolean;
@@ -45,6 +45,8 @@ export interface WorkstreamsTabSurfaceEntry {
   isPendingApproval: boolean;
   isDisabled: boolean;
 }
+
+export type WorkstreamsTabSurfaceEntry = PluginSlotSurfaceEntry;
 
 function normalizeHub(url: string | null | undefined): string {
   return (url ?? "").trim().replace(/\/+$/, "");
@@ -326,6 +328,18 @@ export function useHubPlugins(
   return snap;
 }
 
+function sortSlotSurfaceEntries(entries: PluginSlotSurfaceEntry[]): PluginSlotSurfaceEntry[] {
+  entries.sort((a, b) => {
+    const orderA = a.surface.defaultOrder ?? 0;
+    const orderB = b.surface.defaultOrder ?? 0;
+    if (orderA !== orderB) return orderA - orderB;
+    const pidCmp = a.plugin.id.localeCompare(b.plugin.id);
+    if (pidCmp !== 0) return pidCmp;
+    return a.surface.id.localeCompare(b.surface.id);
+  });
+  return entries;
+}
+
 /**
  * Discovers all `workstreams.tab` plugin surfaces ordered by `defaultOrder` ascending,
  * then `plugin.id`, then `surface.id`. Excludes `invalid` plugins.
@@ -351,15 +365,58 @@ export function getWorkstreamsTabSurfaces(
       });
     }
   }
-  entries.sort((a, b) => {
-    const orderA = a.surface.defaultOrder ?? 0;
-    const orderB = b.surface.defaultOrder ?? 0;
-    if (orderA !== orderB) return orderA - orderB;
-    const pidCmp = a.plugin.id.localeCompare(b.plugin.id);
-    if (pidCmp !== 0) return pidCmp;
-    return a.surface.id.localeCompare(b.surface.id);
-  });
-  return entries;
+  return sortSlotSurfaceEntries(entries);
+}
+
+/**
+ * Discovers enabled plugins declaring surfaces with `slot: "workstream.subtab"`
+ * ordered by `defaultOrder` ascending, then `plugin.id`, then `surface.id`.
+ */
+export function getWorkstreamSubtabSurfaces(
+  plugins: readonly PluginSummaryItem[],
+): PluginSlotSurfaceEntry[] {
+  const entries: PluginSlotSurfaceEntry[] = [];
+  for (const plugin of plugins) {
+    if (plugin.status !== "enabled") continue;
+    for (const surface of plugin.surfaces) {
+      if (surface.slot !== "workstream.subtab") continue;
+      entries.push({
+        plugin,
+        surface,
+        isDefault: plugin.slotDefaults?.["workstream.subtab"] === surface.id,
+        isEnabled: true,
+        isPendingApproval: false,
+        isDisabled: false,
+      });
+    }
+  }
+  return sortSlotSurfaceEntries(entries);
+}
+
+/**
+ * Discovers plugins declaring surfaces with `slot: "sidebar.nav"` (enabled or
+ * `pending_approval`) ordered by `defaultOrder` ascending, then `plugin.id`, then `surface.id`.
+ */
+export function getSidebarNavSurfaces(
+  plugins: readonly PluginSummaryItem[],
+): PluginSlotSurfaceEntry[] {
+  const entries: PluginSlotSurfaceEntry[] = [];
+  for (const plugin of plugins) {
+    if (plugin.status !== "enabled" && plugin.status !== "pending_approval") continue;
+    for (const surface of plugin.surfaces) {
+      if (surface.slot !== "sidebar.nav") continue;
+      const isEnabled = plugin.status === "enabled";
+      entries.push({
+        plugin,
+        surface,
+        isDefault: isEnabled && plugin.slotDefaults?.["sidebar.nav"] === surface.id,
+        isEnabled,
+        isPendingApproval: plugin.status === "pending_approval",
+        isDisabled: false,
+      });
+    }
+  }
+  return sortSlotSurfaceEntries(entries);
 }
 
 /**

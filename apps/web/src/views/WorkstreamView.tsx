@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import * as Tabs from "@radix-ui/react-tabs";
 import {
-  AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Bot, FileText, GitBranch, Layers,
-  MessageSquare, Plus, RefreshCw, ShieldAlert, Sparkles, Workflow,
+  AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Bot, Layers, Plus, RefreshCw, ShieldAlert,
 } from "lucide-react";
 import {
   WORKSTREAM_PHASE_LABELS,
-  type BotSummary, type NodeSummary, type PendingApprovalRecord, type ProjectSummary,
-  type WorkstreamPhase, type WorkstreamRecord, type WorkstreamSummary, type WorktreeRecord,
+  type BotSummary, type NodeSummary, type PendingApprovalRecord, type PluginSummaryItem,
+  type ProjectSummary, type WorkstreamPhase, type WorkstreamRecord, type WorkstreamSummary,
+  type WorktreeRecord,
 } from "../lib/api.js";
 import { macDragRegionProps } from "../lib/platform.js";
+import { getWorkstreamSubtabSurfaces, useHubPlugins } from "../lib/plugin-store.js";
 import { foldRolloverChains } from "../lib/rollover-chains.js";
 import {
   readSavedWorkstreamSubTab, resolveWorkstreamSubTabForSwitch, saveWorkstreamSubTab,
@@ -19,7 +19,7 @@ import type { InspectorOpenContext } from "../components/ConversationStage.js";
 import type { InspectorTab } from "../components/RightInspector.js";
 import {
   collectWorkstreamPendingApprovals, selectBotForWorktreeReuse, WORKSTREAM_PHASE_ORDER,
-  workstreamPhaseBadgeClass, type WorkstreamReuseWorktreeIntent, type WorkstreamSubTab,
+  workstreamPhaseBadgeClass, type WorkstreamReuseWorktreeIntent,
 } from "./workstream/helpers.js";
 import { useWorkstreamData } from "./workstream/useWorkstreamData.js";
 import { WorkstreamBriefTab } from "./workstream/WorkstreamBriefTab.js";
@@ -29,6 +29,10 @@ import { WorkstreamTraceTab } from "./workstream/WorkstreamTraceTab.js";
 import { WorkstreamWorktreesTab } from "./workstream/WorkstreamWorktreesTab.js";
 import { WorkstreamArchiveTab } from "./workstream/WorkstreamArchiveTab.js";
 import { WorkstreamAnchorStrip } from "./workstream/WorkstreamAnchorStrip.js";
+import {
+  isBuiltInWorkstreamSubTab, parseWorkstreamPluginSubtabId, WorkstreamPluginSubtabStage,
+  WorkstreamSubtabsBar, type WorkstreamActiveTab,
+} from "./workstream/WorkstreamSubtabsBar.js";
 import { WorkflowRecipesPanel } from "../components/WorkflowRecipesPanel.js";
 
 export type { WorkstreamSubTab } from "./workstream/helpers.js";
@@ -44,6 +48,8 @@ export interface WorkstreamViewProps {
   topBarLeftInset?: number; eventTick?: number; workstreamEventTick?: number;
   lastEventWorkstreamId?: string | null; reconnectTick?: number; isMacOverlay?: boolean;
   pendingApprovals?: PendingApprovalRecord[];
+  /** Optional deterministic plugins list override (useful for component tests). */
+  pluginsOverride?: readonly PluginSummaryItem[];
   onNavigateNeedsYou?: () => void; onBackToList?: () => void; onDirtyChange?: (dirty: boolean) => void;
   onOpenSession: (sessionId: string) => void; onOpenBot: (botId: string) => void;
   onOpenProject: (projectId: string) => void;
@@ -54,11 +60,16 @@ export interface WorkstreamViewProps {
 export function WorkstreamView({
   hubUrl, workstreamId, workstreamSummary, bots, nodes, projects, theme,
   topBarLeftInset = 0, eventTick, workstreamEventTick, lastEventWorkstreamId, reconnectTick,
-  isMacOverlay = false, pendingApprovals, onNavigateNeedsYou, onBackToList, onDirtyChange,
+  isMacOverlay = false, pendingApprovals, pluginsOverride, onNavigateNeedsYou, onBackToList, onDirtyChange,
   onOpenSession, onOpenBot, onOpenProject, onOpenInspector, onDeleted, onRefresh,
 }: WorkstreamViewProps) {
   const confirm = useConfirm();
-  const [subTab, setSubTab] = useState<WorkstreamSubTab>(() =>
+  const pluginStore = useHubPlugins(hubUrl, pluginsOverride);
+  const pluginSubtabSurfaces = useMemo(
+    () => getWorkstreamSubtabSurfaces(pluginStore.plugins),
+    [pluginStore.plugins],
+  );
+  const [subTab, setSubTab] = useState<WorkstreamActiveTab>(() =>
     resolveWorkstreamSubTabForSwitch(readSavedWorkstreamSubTab(), workstreamSummary?.status),
   );
   const userExplicitlySelectedTabRef = useRef(false);
@@ -94,10 +105,21 @@ export function WorkstreamView({
   }, []);
 
   const data = useWorkstreamData({
-    hubUrl, workstreamId, workstreamStatusFallback: workstreamSummary?.status, subTab,
+    hubUrl, workstreamId, workstreamStatusFallback: workstreamSummary?.status,
+    subTab: isBuiltInWorkstreamSubTab(subTab) ? subTab : "brief",
     eventTick, workstreamEventTick, lastEventWorkstreamId, reconnectTick,
     confirm, onRefresh, onWorkstreamReset: handleWorkstreamReset,
   });
+
+  const activePluginSubtab = useMemo(() => {
+    const parsed = parseWorkstreamPluginSubtabId(subTab);
+    return parsed
+      ? pluginSubtabSurfaces.find((e) => e.plugin.id === parsed.pluginId && e.surface.id === parsed.surfaceId) ?? null
+      : null;
+  }, [subTab, pluginSubtabSurfaces]);
+  useEffect(() => {
+    if (parseWorkstreamPluginSubtabId(subTab) && !activePluginSubtab) setSubTab("brief");
+  }, [subTab, activePluginSubtab]);
 
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
@@ -134,7 +156,7 @@ export function WorkstreamView({
 
   // Re-entrancy guarded tab transition preventing Radix Tabs triple-popup loop (PR-A-P0-2)
   const handleTabChange = useCallback(
-    async (nextTab: WorkstreamSubTab): Promise<boolean> => {
+    async (nextTab: WorkstreamActiveTab): Promise<boolean> => {
       if (nextTab === subTab) return true;
       if (confirmingRef.current) return false;
       const leavingBrief = subTab === "brief" && (docDirtyRef.current || briefDirtyRef.current);
@@ -165,7 +187,9 @@ export function WorkstreamView({
       }
       userExplicitlySelectedTabRef.current = true;
       setSubTab(nextTab);
-      saveWorkstreamSubTab(nextTab);
+      if (isBuiltInWorkstreamSubTab(nextTab)) {
+        saveWorkstreamSubTab(nextTab);
+      }
       return true;
     },
     [subTab, confirm],
@@ -215,15 +239,6 @@ export function WorkstreamView({
   }
 
   if (!ws) return null;
-
-  const subTabs = [
-    { id: "brief", label: `背景与文档 (${docs.length})`, icon: FileText },
-    { id: "sessions", label: `阶段会话 (${logicalSessionCount})`, icon: MessageSquare },
-    { id: "recipes", label: "自动化配方 (Recipes)", icon: Workflow },
-    { id: "trace", label: "协作与成本", icon: Sparkles },
-    { id: "worktrees", label: `跨仓 Worktrees (${worktrees.length})`, icon: GitBranch },
-    { id: "archive", label: isArchived ? "归档快照与恢复" : "结项归档", icon: Archive },
-  ] as const;
 
   const renderMetaBadges = (secondaryClass: string) => (
     <>
@@ -307,35 +322,20 @@ export function WorkstreamView({
       {/* Persistent compact Anchor Strip beneath topbar (above 6 Radix sub-tabs) */}
       <WorkstreamAnchorStrip workstream={ws} sessionCount={logicalSessionCount} docCount={docs.length} worktreeCount={worktrees.length} />
 
-      {/* Sub-tabs bar: manual activation prevents Radix triple-popup; scrollable on mobile (PR-A-P0-2 / PR-C-2) */}
-      <div className="nous-scroll-tabs-wrap" style={{ padding: "0 16px", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-canvas)", flexShrink: 0 }}>
-        <Tabs.Root value={subTab} activationMode="manual" onValueChange={(v) => void handleTabChange(v as WorkstreamSubTab)}>
-          <Tabs.List className="nous-scroll-tabs">
-            {subTabs.map((item) => {
-              const Icon = item.icon;
-              const active = subTab === item.id;
-              return (
-                <Tabs.Trigger
-                  key={item.id}
-                  value={item.id}
-                  className="nous-touch-target"
-                  style={{
-                    border: "none", borderBottom: `2px solid ${active ? "var(--accent-primary)" : "transparent"}`,
-                    background: "transparent", padding: "9px 12px 10px", display: "inline-flex", alignItems: "center",
-                    gap: 6, fontSize: 13, fontWeight: active ? 600 : 500,
-                    color: active ? "var(--accent-primary)" : "var(--text-secondary)",
-                    cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0,
-                  }}
-                >
-                  <Icon size={14} /><span>{item.label}</span>
-                </Tabs.Trigger>
-              );
-            })}
-          </Tabs.List>
-        </Tabs.Root>
-      </div>
+      {/* Sub-tabs bar: built-in tabs + enabled `workstream.subtab` plugin surfaces */}
+      <WorkstreamSubtabsBar
+        activeTab={subTab} docsCount={docs.length} logicalSessionCount={logicalSessionCount}
+        worktreesCount={worktrees.length} isArchived={isArchived}
+        pluginSurfaces={pluginSubtabSurfaces} onSelectTab={(next) => void handleTabChange(next)}
+      />
 
       {/* Sub-tab Body */}
+      {activePluginSubtab ? (
+        <WorkstreamPluginSubtabStage
+          hubUrl={hubUrl} entry={activePluginSubtab} workstreamId={ws.id}
+          pluginsOverride={pluginsOverride} onOpenSession={onOpenSession} onRefreshWorkstreams={onRefresh}
+        />
+      ) : (
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 20px 28px" }}>
         {subTab === "brief" && (
           <div style={{ maxWidth: 1120, margin: "0 auto", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 340px), 1fr))", gap: 16, alignItems: "start" }}>
@@ -390,6 +390,7 @@ export function WorkstreamView({
           />
         )}
       </div>
+      )}
     </div>
   );
 }

@@ -449,6 +449,8 @@ export interface HubServerOptions {
   pluginNow?: () => number;
   /** Optional background refresh scheduler check interval in ms (0 disables timer). */
   pluginSchedulerTickMs?: number;
+  pluginEnableWatcher?: boolean;
+  pluginWatcherDebounceMs?: number;
   /** Optional in-memory credentials map for plugin `http_json` `*_env` auth resolution (never includes Hub control-plane tokens). */
   pluginCredentials?: Record<string, string>;
   /** Optional additional canonicalized directories permitted for plugin `http_json` `*_file` auth. */

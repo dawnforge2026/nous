@@ -2905,8 +2905,11 @@ describe("@nous/protocol schemas", () => {
 
   it("v0.8.0 Wave 1: validates one-shot wakeups, Decision Cards, and MCP toolGroups presets", () => {
     // 1. MCP toolGroups & presets (lifecycle is privileged opt-in, excluded from default/all preset)
-    expect(MCP_TOOL_GROUPS).toHaveLength(11);
-    expect(DEFAULT_MCP_TOOL_GROUPS).toHaveLength(10);
+    expect(MCP_TOOL_GROUPS).toHaveLength(12);
+    expect(DEFAULT_MCP_TOOL_GROUPS).toHaveLength(11);
+    expect(MCP_TOOL_GROUPS).toContain("plugins");
+    expect(DEFAULT_MCP_TOOL_GROUPS).toContain("plugins");
+    expect(isOptInMcpToolGroup("plugins")).toBe(false);
     expect(OPT_IN_MCP_TOOL_GROUPS).toEqual(["lifecycle"]);
     expect(isOptInMcpToolGroup("lifecycle")).toBe(true);
     expect(isOptInMcpToolGroup("core")).toBe(false);
