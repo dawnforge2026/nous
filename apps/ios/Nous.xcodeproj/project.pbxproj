@@ -73,6 +73,8 @@
 		A15C00012C00000100000001 /* QuickForwardSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A25C00012C00000100000001 /* QuickForwardSettingsView.swift */; };
 		A16D00012C00000100000001 /* PluginEntryCardsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26D00012C00000100000001 /* PluginEntryCardsSectionView.swift */; };
 		A16D00022C00000100000001 /* PluginCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26D00022C00000100000001 /* PluginCanvasView.swift */; };
+		A17E00012C00000100000001 /* CollabRoomView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A27E00012C00000100000001 /* CollabRoomView.swift */; };
+		A17E00022C00000100000001 /* CreateCollabRoomSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A27E00022C00000100000001 /* CreateCollabRoomSheetView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -184,6 +186,8 @@
 		A25C00012C00000100000001 /* QuickForwardSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickForwardSettingsView.swift; sourceTree = "<group>"; };
 		A26D00012C00000100000001 /* PluginEntryCardsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginEntryCardsSectionView.swift; sourceTree = "<group>"; };
 		A26D00022C00000100000001 /* PluginCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginCanvasView.swift; sourceTree = "<group>"; };
+		A27E00012C00000100000001 /* CollabRoomView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollabRoomView.swift; sourceTree = "<group>"; };
+		A27E00022C00000100000001 /* CreateCollabRoomSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateCollabRoomSheetView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -309,6 +313,8 @@
 				A25C00012C00000100000001 /* QuickForwardSettingsView.swift */,
 				A26D00012C00000100000001 /* PluginEntryCardsSectionView.swift */,
 				A26D00022C00000100000001 /* PluginCanvasView.swift */,
+				A27E00012C00000100000001 /* CollabRoomView.swift */,
+				A27E00022C00000100000001 /* CreateCollabRoomSheetView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -591,6 +597,8 @@
 				A15C00012C00000100000001 /* QuickForwardSettingsView.swift in Sources */,
 				A16D00012C00000100000001 /* PluginEntryCardsSectionView.swift in Sources */,
 				A16D00022C00000100000001 /* PluginCanvasView.swift in Sources */,
+				A17E00012C00000100000001 /* CollabRoomView.swift in Sources */,
+				A17E00022C00000100000001 /* CreateCollabRoomSheetView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

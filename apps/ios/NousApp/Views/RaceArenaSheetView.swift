@@ -136,6 +136,7 @@ struct RaceArenaSheetView: View {
     @Bindable var store: MultiHubStore
     let initialRace: SessionRaceRecord
     var onJumpToSession: ((String) -> Void)? = nil
+    var onOpenCollabRoom: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -156,11 +157,13 @@ struct RaceArenaSheetView: View {
     init(
         store: MultiHubStore,
         initialRace: SessionRaceRecord,
-        onJumpToSession: ((String) -> Void)? = nil
+        onJumpToSession: ((String) -> Void)? = nil,
+        onOpenCollabRoom: ((String) -> Void)? = nil
     ) {
         self.store = store
         self.initialRace = initialRace
         self.onJumpToSession = onJumpToSession
+        self.onOpenCollabRoom = onOpenCollabRoom
         self._race = State(initialValue: initialRace)
     }
 
@@ -179,8 +182,12 @@ struct RaceArenaSheetView: View {
         RaceOverviewMatrixBuilder.build(for: race)
     }
 
+    private var canPromoteToCouncil: Bool {
+        !store.collabRoomsUnsupportedByHub && !race.lanes.isEmpty && race.status != .archived
+    }
+
     private var hasMoreMenuActions: Bool {
-        race.isBlindMasked || race.canCancelRace
+        race.isBlindMasked || race.canCancelRace || canPromoteToCouncil
     }
 
     var body: some View {
@@ -236,6 +243,14 @@ struct RaceArenaSheetView: View {
 
                 if race.canPickWinner, let lane = currentLane, lane.status == .active {
                     bottomActionBar(for: lane)
+                } else if canPromoteToCouncil {
+                    VStack(spacing: 0) {
+                        Divider().overlay(NousTheme.hairline)
+                        promoteToCouncilBannerButton
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                    }
+                    .background(NousTheme.cardBackground)
                 }
             }
             .background(NousTheme.surface.ignoresSafeArea())
@@ -271,6 +286,16 @@ struct RaceArenaSheetView: View {
                                 }
                                 .disabled(isPerformingAction)
                                 .accessibilityIdentifier("race-arena-reveal-button")
+                            }
+
+                            if canPromoteToCouncil {
+                                Button {
+                                    Task { await triggerPromoteToCouncil() }
+                                } label: {
+                                    Label(L10n.t("Promote to Council", "升级为盲审会诊 (Council)"), systemImage: "scale.3d")
+                                }
+                                .disabled(isPerformingAction)
+                                .accessibilityIdentifier("race-arena-promote-council-menu-button")
                             }
 
                             if race.canCancelRace {
@@ -833,6 +858,34 @@ struct RaceArenaSheetView: View {
         .calmCard(cornerRadius: 16, fill: NousTheme.cardBackground, border: NousTheme.hairline)
     }
 
+    private var promoteToCouncilBannerButton: some View {
+        Button {
+            Task { await triggerPromoteToCouncil() }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "scale.3d")
+                    .font(.subheadline.weight(.semibold))
+                Text(L10n.t("Promote to Council", "升级为盲审会诊 (Council)"))
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if isPerformingAction {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .foregroundStyle(NousTheme.delegation)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .calmCard(cornerRadius: 12, fill: NousTheme.delegation.opacity(0.10), border: NousTheme.delegation.opacity(0.28))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isPerformingAction)
+        .accessibilityIdentifier("race-arena-promote-council-button")
+    }
+
     private func telemetryTile(icon: String, label: String, value: String, showDisclosure: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
@@ -961,6 +1014,31 @@ struct RaceArenaSheetView: View {
             Haptics.error()
             actionBannerIsError = true
             actionBannerText = store.lastErrorMessage ?? L10n.t("Failed to cancel race.", "取消竞赛失败。")
+        }
+    }
+
+    private func triggerPromoteToCouncil() async {
+        guard !isPerformingAction else { return }
+        isPerformingAction = true
+        defer { isPerformingAction = false }
+        Haptics.medium()
+        if let promoted = await store.promoteRaceToCollabCouncil(
+            raceId: race.id,
+            input: PromoteRaceToCouncilInput(includeDiffs: true, autoWakeCritique: true)
+        ) {
+            Haptics.success()
+            let roomId = promoted.room.id
+            dismiss()
+            if let onOpenCollabRoom {
+                onOpenCollabRoom(roomId)
+            } else {
+                store.selectedTab = .sessions
+                store.openCollabRoom(roomId)
+            }
+        } else {
+            Haptics.error()
+            actionBannerIsError = true
+            actionBannerText = store.lastErrorMessage ?? L10n.t("Failed to promote race to council.", "升级为盲审会诊失败。")
         }
     }
 

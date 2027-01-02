@@ -36,6 +36,7 @@ public protocol SyncEngineDelegate: AnyObject, Sendable {
     @MainActor func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState)
     @MainActor func syncEngineDidReceivePluginsUpdated(_ event: PluginsUpdatedEvent)
     @MainActor func syncEngineDidReceivePluginSnapshotUpdated(_ event: PluginSnapshotUpdatedEvent)
+    @MainActor func syncEngineDidReceiveCollabRoomEvent(_ notification: CollabRoomWsNotification)
 }
 
 public extension SyncEngineDelegate {
@@ -46,6 +47,7 @@ public extension SyncEngineDelegate {
     @MainActor func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState) {}
     @MainActor func syncEngineDidReceivePluginsUpdated(_ event: PluginsUpdatedEvent) {}
     @MainActor func syncEngineDidReceivePluginSnapshotUpdated(_ event: PluginSnapshotUpdatedEvent) {}
+    @MainActor func syncEngineDidReceiveCollabRoomEvent(_ notification: CollabRoomWsNotification) {}
 }
 
 /// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta` (with bounded pagination),
@@ -2150,6 +2152,31 @@ public actor SyncEngine {
                 if kind == "race_updated" {
                     let del = delegate
                     await MainActor.run { del?.syncEngineDidReceiveRaceUpdated() }
+                }
+
+                if kind == "collab_room_event" {
+                    if let eventVal = evt["event"],
+                       let eventData = try? JSONEncoder().encode(eventVal),
+                       let parsedEvent = try? JSONDecoder().decode(CollabRoomEvent.self, from: eventData) {
+                        let roomId = evt["roomId"]?.stringValue ?? parsedEvent.eventRoomId ?? ""
+                        if !roomId.isEmpty {
+                            let notification = CollabRoomWsNotification(
+                                roomId: roomId,
+                                event: parsedEvent,
+                                createdAt: evt["createdAt"]?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
+                            )
+                            let del = delegate
+                            await MainActor.run { del?.syncEngineDidReceiveCollabRoomEvent(notification) }
+                        }
+                    }
+                    if let seq = frame.syncSeq, seq > snapshot.latestSyncSeq {
+                        if seq == snapshot.latestSyncSeq + 1 {
+                            snapshot.latestSyncSeq = seq
+                        } else {
+                            scheduleDebouncedDeltaRefresh()
+                        }
+                    }
+                    return
                 }
 
                 if kind == "plugins_updated" {

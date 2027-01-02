@@ -132,6 +132,16 @@ struct iPadCockpitView: View {
         )
     }
 
+    private var quickSidebarCollabRooms: [CollabRoomSummary] {
+        guard !store.collabRoomsUnsupportedByHub else { return [] }
+        return Array(
+            store.collabRooms
+                .filter { $0.room.status != .archived }
+                .sorted { $0.room.updatedAt > $1.room.updatedAt }
+                .prefix(4)
+        )
+    }
+
     private var activeSessionsCount: Int {
         store.snapshot.sessions.filter {
             !$0.isSidechatSession
@@ -291,12 +301,21 @@ struct iPadCockpitView: View {
             if nextSessionId != nil {
                 store.selectedWorkstreamId = nil
                 store.selectedPluginTarget = nil
+                store.selectedCollabRoomId = nil
             } else {
                 store.pendingHighlightTurnIndex = nil
             }
         }
         .onChange(of: store.selectedWorkstreamId) { _, nextWorkstreamId in
             if nextWorkstreamId != nil {
+                store.selectedPluginTarget = nil
+                store.selectedCollabRoomId = nil
+            }
+        }
+        .onChange(of: store.selectedCollabRoomId) { _, nextRoomId in
+            if nextRoomId != nil {
+                store.selectedSessionId = nil
+                store.selectedWorkstreamId = nil
                 store.selectedPluginTarget = nil
             }
         }
@@ -402,6 +421,59 @@ struct iPadCockpitView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("ipad-sidebar-settings")
+            }
+
+            // Quick Active Collab Rooms
+            if !quickSidebarCollabRooms.isEmpty {
+                Section(L10n.t("Collab Rooms", "多人协作室")) {
+                    ForEach(quickSidebarCollabRooms) { summary in
+                        let isSelected = store.selectedCollabRoomId == summary.id
+                        Button {
+                            Haptics.selection()
+                            store.openCollabRoom(summary.id)
+                        } label: {
+                            HStack(spacing: 9) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(NousTheme.avatarTint(for: summary.id).opacity(0.16))
+                                        .frame(width: 26, height: 26)
+                                    Image(systemName: summary.room.kind == .council ? "scale.3d" : "person.3.fill")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(NousTheme.avatarTint(for: summary.id))
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(summary.room.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(isSelected ? NousTheme.accent : NousTheme.inkPrimary)
+                                        .lineLimit(1)
+                                    Text(L10n.t(
+                                        "\(summary.room.kind.rawValue.capitalized) · \(max(1, summary.memberCount)) members",
+                                        "\(summary.room.kind.rawValue.capitalized) · \(max(1, summary.memberCount)) 成员"
+                                    ))
+                                    .font(.caption2)
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                                    .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                PulsingStatusDot(
+                                    color: summary.isLiveActive ? NousTheme.ok : NousTheme.warn,
+                                    isPulsing: summary.isLiveActive,
+                                    size: 6
+                                )
+                            }
+                            .padding(.vertical, 3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(
+                            isSelected
+                                ? RoundedRectangle(cornerRadius: 10, style: .continuous).fill(NousTheme.accentSoft)
+                                : nil
+                        )
+                        .accessibilityIdentifier("ipad-sidebar-room-\(summary.id)")
+                    }
+                }
             }
 
             // Quick Pinned & Running Sessions
@@ -612,7 +684,17 @@ struct iPadCockpitView: View {
 
     @ViewBuilder
     private var detailColumn: some View {
-        if let pluginTarget = store.selectedPluginTarget, store.selectedSessionId == nil, store.selectedWorkstreamId == nil {
+        if let roomId = store.selectedCollabRoomId {
+            CollabRoomView(
+                store: store,
+                roomId: roomId,
+                onJumpToSession: { sid in
+                    store.selectedCollabRoomId = nil
+                    Task { await store.openSession(sid) }
+                }
+            )
+            .id(roomId)
+        } else if let pluginTarget = store.selectedPluginTarget, store.selectedSessionId == nil, store.selectedWorkstreamId == nil {
             PluginCanvasView(
                 store: store,
                 pluginId: pluginTarget.pluginId,

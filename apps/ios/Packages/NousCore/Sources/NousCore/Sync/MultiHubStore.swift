@@ -162,6 +162,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
     public var selectedWorkstreamId: String?
     public var selectedPluginTarget: PluginNavigationTarget? = nil
+    public var selectedCollabRoomId: String? = nil
     public var pendingHighlightTurnIndex: Int? = nil
     public var pendingSidechatRoute: PendingSidechatRoute? = nil
     /// Most recently used Bot ID for new sessions on the active Hub (persisted per Hub when not `.memoryOnly`).
@@ -204,6 +205,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     /// Scopes granted to the active paired device (populated from `GET /api/v1/devices/me` or cached `pairedDevices`).
     public internal(set) var activeDeviceScopes: [String]? = nil
     public internal(set) var races: [SessionRaceRecord] = []
+    public internal(set) var collabRooms: [CollabRoomSummary] = []
+    public internal(set) var collabRoomDetailsById: [String: CollabRoomDetailResponse] = [:]
+    public internal(set) var collabRoomsUnsupportedByHub: Bool = false
     public internal(set) var activeApprovalGrants: [ApprovalGrantRecord] = []
     public internal(set) var hubDrainStatus: HubDrainStatus? = nil
     public internal(set) var hubLifecycleStatus: HubLifecycleStatusResponse? = nil
@@ -1069,6 +1073,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         activeDeviceScopes = nil
         resetOpsAndKnowledgeState()
         resetPluginsState()
+        resetCollabRoomsState()
         activeSessionEvents = []
         activeSessionSubagentSummaries = []
         activeRolloverChain = nil
@@ -1179,6 +1184,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             connectionStatus = ConnectionStatus(badge: .offline)
             resetOpsAndKnowledgeState()
             resetPluginsState()
+            resetCollabRoomsState()
             onBadgeCountChanged?(0)
             return
         }
@@ -1304,6 +1310,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         _ = await refreshActiveDeviceScopes()
         await refreshArenaAndGovernanceAuxiliary()
+        await refreshCollabRoomsAuxiliary()
         _ = await fetchPlugins()
     }
 
@@ -1690,6 +1697,7 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func openSession(_ sessionId: String, forceFullReload: Bool = false) async {
         let isSwitchingSession = (loadedSessionId != sessionId)
+        selectedCollabRoomId = nil
         selectedSessionId = sessionId
         openSessionEpoch &+= 1
         let myEpoch = openSessionEpoch
@@ -4004,6 +4012,10 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func syncEngineDidReceivePluginSnapshotUpdated(_ event: PluginSnapshotUpdatedEvent) {
         handlePluginSnapshotUpdatedWsEvent(event)
+    }
+
+    public func syncEngineDidReceiveCollabRoomEvent(_ notification: CollabRoomWsNotification) {
+        handleCollabRoomWsNotification(notification)
     }
 
     public func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {
