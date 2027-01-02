@@ -582,4 +582,313 @@ describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness R
     expect(noopSweep.checked).toBe(0);
     expect(nodeATurns).toHaveLength(1);
   }, 20_000);
+
+  it("aggregates active and terminal stepCount monotonically across multi-lane federated races during liveness reconciliation", async () => {
+    const dirA = makeTempDir("nous-fed-race-steps-a");
+    const dirB = makeTempDir("nous-fed-race-steps-b");
+    const hubAToken = "nous_race_hub_a_token_11112222";
+    const hubBToken = "nous_race_hub_b_token_33334444";
+
+    const hubB = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(dirB, "hub-b.sqlite"),
+      artifactDir: join(dirB, "artifacts"),
+      knowledgeDir: join(dirB, "knowledge"),
+      apiToken: hubBToken,
+      profileName: "oss",
+      outboxPollMs: 25,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      federationLivenessIntervalMs: 0,
+    });
+    const startedB = await hubB.start();
+    hubCleanups.push(() => hubB.stop());
+
+    // Strip completionCallback on POST /api/v1/races to simulate unreachable/omitted callback (relay mode)
+    const noCallbackFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if ((init?.method ?? "GET").toUpperCase() === "POST" && url.endsWith("/api/v1/races") && typeof init?.body === "string") {
+        const parsed = JSON.parse(init.body) as Record<string, unknown>;
+        delete parsed.completionCallback;
+        return fetch(input, { ...init, body: JSON.stringify(parsed) });
+      }
+      return fetch(input, init);
+    };
+
+    const hubA = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(dirA, "hub-a.sqlite"),
+      artifactDir: join(dirA, "artifacts"),
+      knowledgeDir: join(dirA, "knowledge"),
+      apiToken: hubAToken,
+      profileName: "work",
+      networkBoundary: "intranet_only",
+      federationPeers: [
+        {
+          id: "oss",
+          label: "OSS Peer Hub",
+          hubUrl: startedB.baseUrl,
+          targetProfile: "oss",
+          tokenEnv: "OSS_PEER_TOKEN",
+        },
+      ],
+      federationPeerCredentials: {
+        OSS_PEER_TOKEN: hubBToken,
+      },
+      federationFetch: noCallbackFetch,
+      outboxPollMs: 25,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      federationLivenessIntervalMs: 0,
+    });
+    const startedA = await hubA.start();
+    hubCleanups.push(() => hubA.stop());
+
+    const nodeATurns: RunTurnInvocation[] = [];
+    await connectMockAcpNode({
+      wsUrl: startedA.localWsNodeUrl,
+      nodeId: "node-a",
+      allowedRoots: [dirA],
+      onRunTurn: (turn, push) => {
+        nodeATurns.push(turn);
+        push({ type: "done", finalText: "Parent processed reconciled race!" });
+      },
+    });
+
+    const nodeBHandles = new Map<
+      string,
+      { turn: RunTurnInvocation; push: (ev: CanonicalTurnEvent) => void }
+    >();
+    await connectMockAcpNode({
+      wsUrl: startedB.localWsNodeUrl,
+      nodeId: "node-b",
+      allowedRoots: [dirB],
+      onRunTurn: (turn, push) => {
+        nodeBHandles.set(turn.sessionId, { turn, push });
+      },
+    });
+
+    hubB.orchestrator.createBot({
+      name: "RemoteWorker",
+      defaultNodeId: "node-b",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dirB,
+    });
+    const botA = hubA.orchestrator.createBot({
+      name: "LocalCoord",
+      defaultNodeId: "node-a",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dirA,
+    });
+    const parentSess = hubA.orchestrator.createSession({ botId: botA.id });
+
+    // Subscribe to hubA UI WS (attach message handler before awaiting open)
+    const uiEvents: Array<{
+      action?: string;
+      status?: string;
+      stepCount?: number;
+      externalDelegationId?: string;
+    }> = [];
+    const uiWs = new WebSocket(
+      `${startedA.baseUrl.replace(/^http/, "ws")}/ws/ui?token=${encodeURIComponent(hubAToken)}`,
+    );
+    socketCleanups.push(() => {
+      try {
+        uiWs.terminate();
+      } catch {
+        // ignore
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      uiWs.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8")) as {
+          event?: {
+            kind?: string;
+            payload?: {
+              action?: string;
+              externalDelegationId?: string;
+              delegation?: { status?: string; stepCount?: number };
+            };
+          };
+        };
+        if (msg.event?.kind === "external_delegation_updated") {
+          uiEvents.push({
+            action: msg.event.payload?.action,
+            externalDelegationId: msg.event.payload?.externalDelegationId,
+            status: msg.event.payload?.delegation?.status,
+            stepCount: msg.event.payload?.delegation?.stepCount,
+          });
+        }
+      });
+      uiWs.once("open", () => resolve());
+      uiWs.once("error", reject);
+    });
+
+    // Delegate a 2-lane federated race
+    const raceResp = await fetch(
+      `${startedA.baseUrl}/api/v1/sessions/${encodeURIComponent(parentSess.id)}/federation/delegate`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${hubAToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          peerId: "oss",
+          targetBot: "RemoteWorker",
+          title: "Federated 2-Lane Race",
+          prompt: "Compare two approaches",
+          wakeParentOnComplete: true,
+          race: {
+            targets: [
+              { botId: "RemoteWorker", label: "Lane A" },
+              { botId: "RemoteWorker", label: "Lane B" },
+            ],
+          },
+        }),
+      },
+    );
+    expect(raceResp.status).toBe(201);
+    const raceData = (await raceResp.json()) as {
+      externalDelegationId: string;
+      remoteSessionId: string;
+    };
+
+    const laneRow = hubA.coreDb.db
+      .prepare("SELECT remote_lane_session_ids_json FROM external_delegations WHERE id = ?")
+      .get(raceData.externalDelegationId) as { remote_lane_session_ids_json?: string | null };
+    const laneIds = JSON.parse(laneRow.remote_lane_session_ids_json ?? "[]") as string[];
+    expect(laneIds).toHaveLength(2);
+    const [lane1Id, lane2Id] = laneIds as [string, string];
+
+    await waitForCondition(() => nodeBHandles.has(lane1Id) && nodeBHandles.has(lane2Id), {
+      label: "both remote race lanes launched",
+    });
+
+    // Lane 1 stays active with 2 tool steps; Lane 2 executes 3 tool steps and completes
+    const pushToolSteps = (sessionId: string, count: number, prefix: string) => {
+      const handle = nodeBHandles.get(sessionId)!;
+      for (let i = 1; i <= count; i++) {
+        handle.push({
+          type: "tool_start",
+          callId: `${prefix}_${i}`,
+          name: "step_tool",
+          input: { i },
+        });
+        handle.push({
+          type: "tool_end",
+          callId: `${prefix}_${i}`,
+          output: `ok ${i}`,
+          isError: false,
+          durationMs: 10,
+        });
+      }
+    };
+
+    pushToolSteps(lane1Id, 2, "lane1_active");
+    pushToolSteps(lane2Id, 3, "lane2_done");
+    nodeBHandles.get(lane2Id)!.push({
+      type: "done",
+      finalText: "Lane 2 finished first.",
+    });
+
+    await waitForCondition(
+      () =>
+        hubB.orchestrator.getSession(lane1Id)?.stepCount === 2 &&
+        hubB.orchestrator.getSession(lane2Id)?.stepCount === 3 &&
+        hubB.orchestrator.getSession(lane2Id)?.status === "idle",
+      { label: "lane1 at 2 active steps and lane2 completed at 3 steps" },
+    );
+
+    // Confirm local stepCount is still 0 prior to liveness sweep (no callbacks delivered)
+    expect(hubA.orchestrator.getExternalDelegation(raceData.externalDelegationId)?.stepCount).toBe(
+      0,
+    );
+
+    // 1. Active race sweep MUST sum both lanes (2 + 3 = 5) without breaking early on active lane 1
+    const activeSweep = await hubA.reconcileStaleExternalDelegations({ staleThresholdMs: 0 });
+    expect(activeSweep.checked).toBe(1);
+    expect(activeSweep.skippedActiveIds).toEqual([raceData.externalDelegationId]);
+    expect(activeSweep.reconciledIds).toEqual([]);
+    expect(activeSweep.wokeParentSessionIds).toEqual([]);
+    expect(nodeATurns).toHaveLength(0);
+
+    const activeRec = hubA.orchestrator.getExternalDelegation(raceData.externalDelegationId)!;
+    expect(activeRec.status).toBe("running");
+    expect(activeRec.stepCount).toBe(5);
+
+    await waitForCondition(
+      () =>
+        uiEvents.some(
+          (e) =>
+            e.externalDelegationId === raceData.externalDelegationId &&
+            e.action === "updated" &&
+            e.status === "running" &&
+            e.stepCount === 5,
+        ),
+      { label: "WS external_delegation_updated emitted for active race stepCount=5" },
+    );
+
+    // 2. Unchanged follow-up poll MUST be a strict no-op
+    const updatedAtAt5 = activeRec.updatedAt;
+    const uiEventCountAt5 = uiEvents.length;
+    await new Promise((r) => setTimeout(r, 15));
+
+    const noopSweep = await hubA.reconcileStaleExternalDelegations({ staleThresholdMs: 0 });
+    expect(noopSweep.skippedActiveIds).toEqual([raceData.externalDelegationId]);
+    expect(noopSweep.reconciledIds).toEqual([]);
+    expect(hubA.orchestrator.getExternalDelegation(raceData.externalDelegationId)?.updatedAt).toBe(
+      updatedAtAt5,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(uiEvents).toHaveLength(uiEventCountAt5);
+
+    // 3. Monotonic guarantee: simulated lower lane stepCount (0 + 3 = 3 < 5) MUST NOT regress
+    hubB.coreDb.db.prepare("UPDATE sessions SET step_count = 0 WHERE id = ?").run(lane1Id);
+    await new Promise((r) => setTimeout(r, 15));
+    const monotonicSweep = await hubA.reconcileStaleExternalDelegations({ staleThresholdMs: 0 });
+    expect(monotonicSweep.skippedActiveIds).toEqual([raceData.externalDelegationId]);
+    expect(hubA.orchestrator.getExternalDelegation(raceData.externalDelegationId)?.stepCount).toBe(
+      5,
+    );
+    expect(hubA.orchestrator.getExternalDelegation(raceData.externalDelegationId)?.updatedAt).toBe(
+      updatedAtAt5,
+    );
+
+    // 4. Advance Lane 1 to 4 steps and complete -> terminal race reconciliation persists 4 + 3 = 7
+    hubB.coreDb.db.prepare("UPDATE sessions SET step_count = 3 WHERE id = ?").run(lane1Id);
+    pushToolSteps(lane1Id, 1, "lane1_final");
+    nodeBHandles.get(lane1Id)!.push({
+      type: "done",
+      finalText: "Lane 1 finished.",
+    });
+    await waitForCondition(
+      () =>
+        hubB.orchestrator.getSession(lane1Id)?.status === "idle" &&
+        hubB.orchestrator.getSession(lane1Id)?.stepCount === 4,
+      { label: "lane1 completed at 4 steps" },
+    );
+
+    const terminalSweep = await hubA.reconcileStaleExternalDelegations({ staleThresholdMs: 0 });
+    expect(terminalSweep.reconciledIds).toEqual([raceData.externalDelegationId]);
+    expect(terminalSweep.wokeParentSessionIds).toEqual([parentSess.id]);
+
+    const finalRaceRec = hubA.orchestrator.getExternalDelegation(raceData.externalDelegationId)!;
+    expect(finalRaceRec.status).toBe("completed");
+    expect(finalRaceRec.stepCount).toBe(7);
+
+    await waitForCondition(() => nodeATurns.length === 1, {
+      label: "parent woken after terminal race reconciliation",
+    });
+  }, 20_000);
 });

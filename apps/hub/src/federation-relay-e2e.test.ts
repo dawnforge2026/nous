@@ -526,6 +526,559 @@ describe("@nous/hub: Cross-Hub Federation over Zero-Knowledge E2EE Blind Relay (
     );
   });
 
+  it("syncs active stepCount and branchName monotonically during relay polling with zero churn on unchanged ticks", async () => {
+    const relay = createBlindRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+    });
+    const relayInfo = await relay.start();
+    cleanups.push(() => relay.stop());
+
+    const remoteDir = makeTempDir("nous-fed-relay-live-remote");
+    const callerDir = makeTempDir("nous-fed-relay-live-caller");
+    const remoteKeysDir = join(remoteDir, "keys");
+    const callerKeysDir = join(callerDir, "keys");
+    mkdirSync(remoteKeysDir, { recursive: true });
+    mkdirSync(callerKeysDir, { recursive: true });
+
+    const remoteHub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: "remote-live-token",
+      profileName: "work",
+      networkBoundary: "lan_with_relay",
+      keysDir: remoteKeysDir,
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        allowManagedProfileRelay: true,
+        reconnectIntervalMs: 250,
+      },
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+      federationLivenessIntervalMs: 0,
+    });
+    cleanups.push(() => remoteHub.stop());
+    const remoteInfo = await remoteHub.start();
+
+    await waitForCondition(() => remoteHub.cloudPort.getStatus().state === "connected", {
+      label: "remoteHub connected to blind relay",
+    });
+    const remoteStatus = remoteHub.cloudPort.getStatus();
+
+    const callerHub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: "caller-live-token",
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      keysDir: callerKeysDir,
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        reconnectIntervalMs: 250,
+      },
+      federationLivenessIntervalMs: 0,
+      federationRelayPollIntervalMs: 0,
+      federationPeers: [
+        {
+          id: "corp-vm",
+          label: "Company VM Hub",
+          targetProfile: "work",
+          relay: {
+            relayUrl: relayInfo.url,
+            hubPublicKeyPem: remoteStatus.hubPublicKeyPem!,
+            allowLocalInsecureWs: true,
+          },
+          allowedBots: ["CorpCoder"],
+        },
+      ],
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    cleanups.push(() => callerHub.stop());
+    const callerInfo = await callerHub.start();
+
+    await waitForCondition(() => callerHub.cloudPort.getStatus().state === "connected", {
+      label: "callerHub connected to blind relay",
+    });
+    const callerRelayStatus = callerHub.cloudPort.getStatus();
+
+    const pairRes = await fetch(`${remoteInfo.baseUrl}/api/v1/relay/peers`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer remote-live-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        peerId: "home-caller-hub",
+        label: "Home Caller Hub",
+        publicKeyPem: callerRelayStatus.hubPublicKeyPem!,
+      }),
+    });
+    expect(pairRes.status).toBe(201);
+
+    const remoteHandles = new Map<
+      string,
+      { turn: RunTurnInvocation; push: (ev: CanonicalTurnEvent) => void }
+    >();
+    await connectMockAcpNode({
+      wsUrl: remoteInfo.wsNodeUrl,
+      nodeId: "node-corp-vm",
+      allowedRoots: [remoteDir],
+      onRunTurn: (turn, push) => {
+        remoteHandles.set(turn.sessionId, { turn, push });
+      },
+    });
+    const callerNode = await connectMockAcpNode({
+      wsUrl: callerInfo.wsNodeUrl,
+      nodeId: "node-home-local",
+      allowedRoots: [callerDir],
+      onRunTurn: (_turn, push) => {
+        push({ type: "done", finalText: "Parent woke up.", stopReason: "end_turn" });
+      },
+    });
+
+    const remoteBot = remoteHub.orchestrator.createBot({
+      name: "CorpCoder",
+      defaultNodeId: "node-corp-vm",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      permissionPolicy: "L1",
+      homeDir: remoteDir,
+    });
+    const callerBot = callerHub.orchestrator.createBot({
+      name: "HomeCoord",
+      defaultNodeId: "node-home-local",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      permissionPolicy: "L1",
+      homeDir: callerDir,
+    });
+    const parentSess = callerHub.orchestrator.createSession({
+      botId: callerBot.id,
+      title: "Relay Live Progress Parent",
+    });
+
+    // Subscribe to callerHub UI WS before delegating (attach message handler before awaiting open)
+    const uiEvents: Array<{
+      action?: string;
+      status?: string;
+      stepCount?: number;
+      branchName?: string | null;
+      externalDelegationId?: string;
+    }> = [];
+    const uiWs = new WebSocket(
+      `${callerInfo.baseUrl.replace(/^http/, "ws")}/ws/ui?token=${encodeURIComponent("caller-live-token")}`,
+    );
+    cleanups.push(() => {
+      try {
+        uiWs.terminate();
+      } catch {
+        // ignore
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      uiWs.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8")) as {
+          event?: {
+            kind?: string;
+            payload?: {
+              action?: string;
+              externalDelegationId?: string;
+              delegation?: {
+                status?: string;
+                stepCount?: number;
+                branchName?: string | null;
+              };
+            };
+          };
+        };
+        if (msg.event?.kind === "external_delegation_updated") {
+          uiEvents.push({
+            action: msg.event.payload?.action,
+            externalDelegationId: msg.event.payload?.externalDelegationId,
+            status: msg.event.payload?.delegation?.status,
+            stepCount: msg.event.payload?.delegation?.stepCount,
+            branchName: msg.event.payload?.delegation?.branchName,
+          });
+        }
+      });
+      uiWs.once("open", () => resolve());
+      uiWs.once("error", reject);
+    });
+
+    const delRes = await fetch(
+      `${callerInfo.baseUrl}/api/v1/sessions/${encodeURIComponent(parentSess.id)}/federation/delegate`,
+      {
+        method: "POST",
+        headers: {
+          authorization: "Bearer caller-live-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          peerId: "corp-vm",
+          targetBot: remoteBot.name,
+          prompt: "Execute multi-step remote task over relay",
+          title: "Relay Live Step Sync",
+          wakeParentOnComplete: true,
+        }),
+      },
+    );
+    expect(delRes.status).toBe(201);
+    const delJson = (await delRes.json()) as {
+      externalDelegationId: string;
+      remoteSessionId: string;
+    };
+
+    await waitForCondition(() => remoteHandles.has(delJson.remoteSessionId), {
+      label: "remote relay turn started",
+    });
+    const remoteHandle = remoteHandles.get(delJson.remoteSessionId)!;
+
+    // 1. Advance 2 tool steps + set branchName on active remote session while turn stays running
+    for (const idx of [1, 2]) {
+      remoteHandle.push({
+        type: "tool_start",
+        callId: `call_relay_live_${idx}`,
+        name: "run_cmd",
+        input: { step: idx },
+      });
+      remoteHandle.push({
+        type: "tool_end",
+        callId: `call_relay_live_${idx}`,
+        output: `step ${idx} ok`,
+        isError: false,
+        durationMs: 15,
+      });
+    }
+    remoteHub.coreDb.db
+      .prepare("UPDATE sessions SET branch_name = ? WHERE id = ?")
+      .run("feat/relay-live-progress", delJson.remoteSessionId);
+
+    await waitForCondition(
+      () => remoteHub.orchestrator.getSession(delJson.remoteSessionId)?.stepCount === 2,
+      { label: "remote session stepCount reached 2" },
+    );
+
+    const sweep1 = await callerHub.reconcileStaleExternalDelegations({
+      staleThresholdMs: 0,
+    });
+    expect(sweep1.checked).toBe(1);
+    expect(sweep1.skippedActiveIds).toEqual([delJson.externalDelegationId]);
+    expect(sweep1.reconciledIds).toEqual([]);
+    expect(sweep1.wokeParentSessionIds).toEqual([]);
+
+    const syncedRec = callerHub.orchestrator.getExternalDelegation(delJson.externalDelegationId)!;
+    expect(syncedRec.status).toBe("running");
+    expect(syncedRec.stepCount).toBe(2);
+    expect(syncedRec.branchName).toBe("feat/relay-live-progress");
+    expect(callerNode.runTurns).toHaveLength(0);
+
+    await waitForCondition(
+      () =>
+        uiEvents.some(
+          (e) =>
+            e.externalDelegationId === delJson.externalDelegationId &&
+            e.action === "updated" &&
+            e.status === "running" &&
+            e.stepCount === 2 &&
+            e.branchName === "feat/relay-live-progress",
+        ),
+      { label: "WS external_delegation_updated live stepCount broadcast received" },
+    );
+
+    // 2. Unchanged follow-up poll MUST be a strict no-op (no SQLite write, no extra WS broadcast)
+    const updatedAtAfterSync = syncedRec.updatedAt;
+    const uiEventCountAfterSync = uiEvents.length;
+    await new Promise((r) => setTimeout(r, 15));
+
+    const sweepNoop = await callerHub.reconcileStaleExternalDelegations({
+      staleThresholdMs: 0,
+    });
+    expect(sweepNoop.checked).toBe(1);
+    expect(sweepNoop.skippedActiveIds).toEqual([delJson.externalDelegationId]);
+    expect(sweepNoop.reconciledIds).toEqual([]);
+    expect(callerHub.orchestrator.getExternalDelegation(delJson.externalDelegationId)?.updatedAt).toBe(
+      updatedAtAfterSync,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(uiEvents).toHaveLength(uiEventCountAfterSync);
+
+    // 3. Monotonic guarantee: simulated remote rollover / lower stepCount MUST NEVER regress local stepCount
+    remoteHub.coreDb.db
+      .prepare("UPDATE sessions SET step_count = 1 WHERE id = ?")
+      .run(delJson.remoteSessionId);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const sweepMonotonic = await callerHub.reconcileStaleExternalDelegations({
+      staleThresholdMs: 0,
+    });
+    expect(sweepMonotonic.skippedActiveIds).toEqual([delJson.externalDelegationId]);
+    expect(sweepMonotonic.reconciledIds).toEqual([]);
+    const afterMonotonic = callerHub.orchestrator.getExternalDelegation(
+      delJson.externalDelegationId,
+    )!;
+    expect(afterMonotonic.stepCount).toBe(2);
+    expect(afterMonotonic.updatedAt).toBe(updatedAtAfterSync);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(uiEvents).toHaveLength(uiEventCountAfterSync);
+
+    // 4. Advance further (to stepCount 4) and finish -> terminal reconciliation preserves final count & wakes parent
+    remoteHub.coreDb.db
+      .prepare("UPDATE sessions SET step_count = 3 WHERE id = ?")
+      .run(delJson.remoteSessionId);
+    remoteHandle.push({
+      type: "tool_start",
+      callId: "call_relay_live_4",
+      name: "run_cmd",
+      input: { step: 4 },
+    });
+    remoteHandle.push({
+      type: "tool_end",
+      callId: "call_relay_live_4",
+      output: "step 4 ok",
+      isError: false,
+      durationMs: 10,
+    });
+    remoteHandle.push({
+      type: "done",
+      finalText: "Completed all 4 steps over relay.",
+      stopReason: "end_turn",
+    });
+    await waitForCondition(
+      () => remoteHub.orchestrator.getSession(delJson.remoteSessionId)?.status === "idle",
+      { label: "remote relay session settled idle" },
+    );
+
+    const sweepFinal = await callerHub.reconcileStaleExternalDelegations({
+      staleThresholdMs: 0,
+    });
+    expect(sweepFinal.reconciledIds).toEqual([delJson.externalDelegationId]);
+    expect(sweepFinal.wokeParentSessionIds).toEqual([parentSess.id]);
+
+    const finalRec = callerHub.orchestrator.getExternalDelegation(delJson.externalDelegationId)!;
+    expect(finalRec.status).toBe("completed");
+    expect(finalRec.stepCount).toBe(4);
+    expect(finalRec.branchName).toBe("feat/relay-live-progress");
+
+    await waitForCondition(
+      () => callerNode.runTurns.some((t) => t.userPrompt.includes("[EXTERNAL_DELEGATION_UPDATE]")),
+      { label: "parent woken after terminal relay reconciliation" },
+    );
+  }, 20_000);
+
+  it("auto-updates active stepCount live via the relay fast watcher before remote completion", async () => {
+    const relay = createBlindRelayServer({ host: "127.0.0.1", port: 0 });
+    const relayInfo = await relay.start();
+    cleanups.push(() => relay.stop());
+
+    const remoteDir = makeTempDir("nous-fed-relay-watcher-remote");
+    const callerDir = makeTempDir("nous-fed-relay-watcher-caller");
+    const remoteKeysDir = join(remoteDir, "keys");
+    const callerKeysDir = join(callerDir, "keys");
+    mkdirSync(remoteKeysDir, { recursive: true });
+    mkdirSync(callerKeysDir, { recursive: true });
+
+    const remoteHub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: "remote-watcher-token",
+      profileName: "work",
+      networkBoundary: "lan_with_relay",
+      keysDir: remoteKeysDir,
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        allowManagedProfileRelay: true,
+        reconnectIntervalMs: 250,
+      },
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    cleanups.push(() => remoteHub.stop());
+    const remoteInfo = await remoteHub.start();
+
+    await waitForCondition(() => remoteHub.cloudPort.getStatus().state === "connected", {
+      label: "remoteHub connected to blind relay",
+    });
+    const remoteStatus = remoteHub.cloudPort.getStatus();
+
+    const callerHub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: "caller-watcher-token",
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      keysDir: callerKeysDir,
+      relay: {
+        enabled: true,
+        relayUrl: relayInfo.url,
+        allowLocalInsecureWs: true,
+        reconnectIntervalMs: 250,
+      },
+      federationRelayPollIntervalMs: 80,
+      federationPeers: [
+        {
+          id: "corp-vm",
+          label: "Company VM Hub",
+          targetProfile: "work",
+          relay: {
+            relayUrl: relayInfo.url,
+            hubPublicKeyPem: remoteStatus.hubPublicKeyPem!,
+            allowLocalInsecureWs: true,
+          },
+          allowedBots: ["CorpCoder"],
+        },
+      ],
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    cleanups.push(() => callerHub.stop());
+    const callerInfo = await callerHub.start();
+
+    await waitForCondition(() => callerHub.cloudPort.getStatus().state === "connected", {
+      label: "callerHub connected to blind relay",
+    });
+    const callerRelayStatus = callerHub.cloudPort.getStatus();
+
+    const pairRes = await fetch(`${remoteInfo.baseUrl}/api/v1/relay/peers`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer remote-watcher-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        peerId: "home-caller-hub",
+        label: "Home Caller Hub",
+        publicKeyPem: callerRelayStatus.hubPublicKeyPem!,
+      }),
+    });
+    expect(pairRes.status).toBe(201);
+
+    const remoteHandles = new Map<
+      string,
+      { turn: RunTurnInvocation; push: (ev: CanonicalTurnEvent) => void }
+    >();
+    await connectMockAcpNode({
+      wsUrl: remoteInfo.wsNodeUrl,
+      nodeId: "node-corp-vm",
+      allowedRoots: [remoteDir],
+      onRunTurn: (turn, push) => {
+        remoteHandles.set(turn.sessionId, { turn, push });
+      },
+    });
+    await connectMockAcpNode({
+      wsUrl: callerInfo.wsNodeUrl,
+      nodeId: "node-home-local",
+      allowedRoots: [callerDir],
+      onRunTurn: (_turn, push) => {
+        push({ type: "done", finalText: "Acknowledged.", stopReason: "end_turn" });
+      },
+    });
+
+    const remoteBot = remoteHub.orchestrator.createBot({
+      name: "CorpCoder",
+      defaultNodeId: "node-corp-vm",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      permissionPolicy: "L1",
+      homeDir: remoteDir,
+    });
+    const callerBot = callerHub.orchestrator.createBot({
+      name: "HomeCoord",
+      defaultNodeId: "node-home-local",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      permissionPolicy: "L1",
+      homeDir: callerDir,
+    });
+    const parentSess = callerHub.orchestrator.createSession({
+      botId: callerBot.id,
+      title: "Watcher Live Step Parent",
+    });
+
+    const delRes = await fetch(
+      `${callerInfo.baseUrl}/api/v1/sessions/${encodeURIComponent(parentSess.id)}/federation/delegate`,
+      {
+        method: "POST",
+        headers: {
+          authorization: "Bearer caller-watcher-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          peerId: "corp-vm",
+          targetBot: remoteBot.name,
+          prompt: "Run active steps observed by fast watcher",
+          title: "Fast Watcher Live Steps",
+        }),
+      },
+    );
+    expect(delRes.status).toBe(201);
+    const delJson = (await delRes.json()) as {
+      externalDelegationId: string;
+      remoteSessionId: string;
+    };
+
+    await waitForCondition(() => remoteHandles.has(delJson.remoteSessionId), {
+      label: "remote watcher turn started",
+    });
+    const remoteHandle = remoteHandles.get(delJson.remoteSessionId)!;
+
+    // Emit 2 tool steps while keeping the remote turn actively running
+    for (const idx of [1, 2]) {
+      remoteHandle.push({
+        type: "tool_start",
+        callId: `call_watcher_${idx}`,
+        name: "inspect",
+        input: { idx },
+      });
+      remoteHandle.push({
+        type: "tool_end",
+        callId: `call_watcher_${idx}`,
+        output: `ok ${idx}`,
+        isError: false,
+        durationMs: 10,
+      });
+    }
+
+    // Fast watcher (80ms) must automatically update local external_delegations.stepCount while still running!
+    await waitForCondition(
+      () => {
+        const rec = callerHub.orchestrator.getExternalDelegation(delJson.externalDelegationId);
+        return rec?.status === "running" && rec.stepCount === 2;
+      },
+      { timeoutMs: 8_000, label: "fast watcher synced active stepCount to 2 while running" },
+    );
+
+    // Finish remote turn and verify fast watcher transitions to completed
+    remoteHandle.push({
+      type: "done",
+      finalText: "Finished watcher test.",
+      stopReason: "end_turn",
+    });
+    await waitForCondition(
+      () =>
+        callerHub.orchestrator.getExternalDelegation(delJson.externalDelegationId)?.status ===
+        "completed",
+      { timeoutMs: 8_000, label: "fast watcher reconciled completion" },
+    );
+    expect(
+      callerHub.orchestrator.getExternalDelegation(delJson.externalDelegationId)?.stepCount,
+    ).toBe(2);
+  }, 20_000);
+
   it("rejects relay-backed federation peers on work/intranet_only Hub with CLOUD_PORT_FORBIDDEN_BY_BOUNDARY", () => {
     const samplePubKey = generateIdentityKeyPair().publicKeyPem;
     expect(
