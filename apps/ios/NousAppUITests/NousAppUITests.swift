@@ -1835,13 +1835,21 @@ final class NousAppUITests: XCTestCase {
 
         let isPadLayout = app.buttons["ipad-toggle-full-width-button"].waitForExistence(timeout: 2)
         if isPadLayout {
-            // iPad 3-column cockpit: switch directly between Studio Hub <-> Lab Intranet while live conversation stays mounted
+            // iPad cockpit defaults to `.doubleColumn` where the detail toolbar exposes `ipad-collapsed-hub-switcher`
+            // (and `.all` exposes `ipad-sidebar-hub-switcher`). Prefer the visible toolbar switcher and fall back to
+            // the sidebar switcher if expanded, keeping `conversation-scroll-view` mounted across rapid Hub switches.
+            let collapsedSwitcher = app.buttons["ipad-collapsed-hub-switcher"]
             let sidebarSwitcher = app.buttons["ipad-sidebar-hub-switcher"]
-            let fullWidthBtn = app.buttons["ipad-toggle-full-width-button"]
-            if !sidebarSwitcher.exists && fullWidthBtn.exists {
-                fullWidthBtn.tap()
+            let hubSwitcher: XCUIElement
+            if ensureExists(collapsedSwitcher, timeout: 4) {
+                hubSwitcher = collapsedSwitcher
+            } else {
+                XCTAssertTrue(
+                    ensureExists(sidebarSwitcher, timeout: 4),
+                    "iPad Hub switcher should be visible in detail toolbar or sidebar"
+                )
+                hubSwitcher = sidebarSwitcher
             }
-            XCTAssertTrue(ensureExists(sidebarSwitcher, timeout: 5), "iPad sidebar Hub switcher should be visible")
 
             let switchSequence: [(hubId: String, label: String)] = [
                 ("hub_lab_intranet", "Lab Intranet"),
@@ -1853,7 +1861,11 @@ final class NousAppUITests: XCTestCase {
             ]
 
             for target in switchSequence {
-                sidebarSwitcher.tap()
+                XCTAssertTrue(
+                    ensureExists(hubSwitcher, timeout: 4),
+                    "iPad Hub switcher should remain accessible before switching to \(target.label)"
+                )
+                hubSwitcher.tap()
                 let menuItem = app.buttons["hub-switcher-menu-hub-\(target.hubId)"].waitForExistence(timeout: 2)
                     ? app.buttons["hub-switcher-menu-hub-\(target.hubId)"]
                     : app.buttons.containing(NSPredicate(format: "label CONTAINS %@", target.label)).firstMatch
