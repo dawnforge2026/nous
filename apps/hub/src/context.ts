@@ -520,6 +520,10 @@ export interface TurnLifecycleServiceFacade {
   mergeLiveSessionUsage(session: SessionRecord): SessionRecord;
   redactToolOutputString(raw: string): string;
   enrichIncomingTurnEvent(sessionId: string, event: CanonicalTurnEvent): CanonicalTurnEvent;
+  projectExternalCollabRoomEvent(
+    sessionId: string,
+    event: import("@nous/protocol").CollabRoomTurnEvent,
+  ): { roomId: string; event: import("@nous/protocol").CollabRoomEvent } | null;
   computeWorkstreamBriefRefresh(
     sess: SessionRecord | null | undefined,
     explicitUpdate?: string,

@@ -13,6 +13,7 @@ import {
 import {
   classifyProviderModeSemantic,
   classifyToolCategory,
+  CollabAcpWireEnvelopeSchema,
   isGenuineDelegationToolName,
   isNativeSubagentSpawnTool,
   isNousHubMcpServerName,
@@ -94,6 +95,7 @@ import {
 } from "./subagent-transcript.js";
 import {
   AgySwarmBoardReader,
+  AgySwarmCollabProjector,
   collectSwarmAndSubagentFileSignatures,
   readAgySwarmMembers,
   readAgySwarmPlan,
@@ -399,6 +401,7 @@ interface ActiveTurnContext {
   swarmToolInvoked: boolean;
   swarmPromptHint: boolean;
   swarmBoardReader?: AgySwarmBoardReader;
+  swarmCollabProjector?: AgySwarmCollabProjector;
   swarmMembersByConvId: Map<string, TrackedSwarmMemberMeta>;
   parentSpawnReader?: AgyParentSubagentSpawnReader;
   subagentActivitySeq: number;
@@ -3271,6 +3274,31 @@ function pollAgySwarm(
 
   // Incrementally process board.jsonl posts
   const boardEntries = turn.swarmBoardReader.poll({ flushFinal: opts?.flushFinal });
+
+  // Project AGY swarm snapshot/plan/board into unified `collab_room_event` stream (`runtimeKind: "external_swarm"`)
+  if (!turn.swarmCollabProjector) {
+    const safeId = (turn.hubSessionId ?? turn.sessionId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+    turn.swarmCollabProjector = new AgySwarmCollabProjector({
+      roomId: `agy_swarm_${safeId || "room"}`,
+      parentSessionId: turn.hubSessionId ?? turn.sessionId,
+      ...(snapshot.title ? { defaultTitle: snapshot.title } : {}),
+    });
+  }
+  try {
+    const collabEvents = turn.swarmCollabProjector.project({
+      snapshot,
+      plan,
+      boardEntries,
+      nowMs: now,
+    });
+    for (const collabEv of collabEvents) {
+      turn.onEvent(collabEv);
+      changed = true;
+    }
+  } catch {
+    // Ignore projection errors so legacy AGY subagent hydration stays resilient
+  }
+
   for (const entry of boardEntries) {
     // Ignore coordinator posts (e.g. briefs mentioning `[done]` instructions)
     if (
@@ -5261,6 +5289,53 @@ export class AcpProviderAdapter {
         reason: "config_option_rejected",
       };
     }
+  }
+
+  /**
+   * Sends a mid-flight owner board post to an active ACP Swarm session (e.g. Pi native `/swarm`)
+   * using `_session/collab_post` (falling back to `session/collab_post` or `steer()`).
+   */
+  public async sendCollabPost(
+    runId: string,
+    params: {
+      content: string;
+      channel?: string;
+      kind?: string;
+      mentions?: string[];
+    },
+  ): Promise<{ accepted: boolean; roomId?: string; seq?: number; mode: "collab_post" | "steer" | "not_running" }> {
+    const active = this.activeRuns.get(runId);
+    if (!active || !active.entry.alive || active.turn.externalAborted) {
+      return { accepted: false, mode: "not_running" };
+    }
+    const payload = {
+      sessionId: active.sessionId,
+      content: params.content,
+      ...(params.channel ? { channel: params.channel } : {}),
+      ...(params.kind ? { kind: params.kind } : {}),
+      ...(params.mentions && params.mentions.length > 0 ? { mentions: params.mentions } : {}),
+    };
+    try {
+      const resp = (await active.entry.conn.agent.request(
+        "_session/collab_post",
+        payload,
+      )) as Record<string, unknown> | null | undefined;
+      if (resp && typeof resp === "object" && resp.accepted === true) {
+        return {
+          accepted: true,
+          mode: "collab_post",
+          ...(typeof resp.roomId === "string" ? { roomId: resp.roomId } : {}),
+          ...(typeof resp.seq === "number" ? { seq: resp.seq } : {}),
+        };
+      }
+    } catch {
+      // Fallback to native steer
+    }
+    const steerRes = await this.steer(runId, params.content);
+    return {
+      accepted: steerRes.delivered,
+      mode: steerRes.delivered ? "steer" : "not_running",
+    };
   }
 
   /**
@@ -7684,6 +7759,32 @@ export class AcpProviderAdapter {
         }
         const turn = activeTurn;
         if (!turn) return;
+
+        // Parse standardized `_meta.nousCollab` (`CollabAcpWireEnvelopeSchema`) from ACP `session/update`
+        const rawParamsMeta =
+          (ctx.params as unknown as Record<string, unknown>)?._meta &&
+          typeof (ctx.params as unknown as Record<string, unknown>)._meta === "object" &&
+          !Array.isArray((ctx.params as unknown as Record<string, unknown>)._meta)
+            ? ((ctx.params as unknown as Record<string, unknown>)._meta as Record<string, unknown>)
+            : null;
+        const rawUpdateMeta =
+          rawUpdate._meta && typeof rawUpdate._meta === "object" && !Array.isArray(rawUpdate._meta)
+            ? (rawUpdate._meta as Record<string, unknown>)
+            : null;
+        const rawNousCollab = rawUpdateMeta?.nousCollab ?? rawParamsMeta?.nousCollab;
+        if (rawNousCollab !== undefined) {
+          const parsedCollab = CollabAcpWireEnvelopeSchema.safeParse(rawNousCollab);
+          if (parsedCollab.success) {
+            turn.onEvent({
+              type: "collab_room_event",
+              roomId: parsedCollab.data.roomId,
+              event: parsedCollab.data.event,
+            });
+            if (u.sessionUpdate === "session_info_update") {
+              return;
+            }
+          }
+        }
 
         const emitFallbackPlanIfApplicable = (
           toolCallId: string,

@@ -2711,6 +2711,7 @@ export class NodeAgent {
                       outboundEvent.type === "subagent_done" ||
                       outboundEvent.type === "subagent_thought" ||
                       outboundEvent.type === "subagent_message" ||
+                      outboundEvent.type === "collab_room_event" ||
                       outboundEvent.type === "acp_extension" ||
                       outboundEvent.type === "provider_failover"
                     ? "normal"
