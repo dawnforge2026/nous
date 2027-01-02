@@ -183,6 +183,8 @@ export interface AcpServerLaunchConfig {
   agyVerificationSentinelMaxRetries?: number;
   /** Backoff delay (ms) before retrying an AGY swallowed HTTP 403 sentinel on the same session (default 6_000 ms). */
   agyVerificationSentinelRetryDelayMs?: number;
+  /** Bounded same-session continuation retries when an ACP turn settles cleanly with empty/whitespace-only visible text (default 1, 0 disables). */
+  emptyReplyMaxRetries?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
   idleTimeoutMs?: number;
   /** Maximum simultaneous warm processes per adapter (default 8). */
@@ -197,6 +199,8 @@ export interface AcpAdapterOptions {
   agyVerificationSentinelMaxRetries?: number;
   /** Backoff delay (ms) before retrying an AGY swallowed HTTP 403 sentinel on the same session (default 6_000 ms). */
   agyVerificationSentinelRetryDelayMs?: number;
+  /** Bounded same-session continuation retries when an ACP turn settles cleanly with empty/whitespace-only visible text (default 1, 0 disables). */
+  emptyReplyMaxRetries?: number;
 }
 
 export interface AcpApprovalPrompt {
@@ -237,6 +241,8 @@ export interface AcpRunTurnOptions {
   mcpServers?: McpServerConfig[];
   onEvent: (event: CanonicalTurnEvent) => void;
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
+  /** Optional guard returning true when a policy/permission rejection or pending user decision occurred in this turn (suppresses automatic empty-reply recovery). */
+  shouldSkipEmptyReplyRecovery?: () => boolean;
   signal?: AbortSignal;
 }
 
@@ -402,6 +408,10 @@ interface ActiveTurnContext {
   }>;
   consumedSteerIds: Set<string>;
   externalAborted: boolean;
+  hasThinking: boolean;
+  hadToolCalls: boolean;
+  hadPermissionRejection: boolean;
+  hadUserDecisionToolCall: boolean;
   triggerInterruptCancel?: () => void;
   genTimer: GenerationPhaseTimer;
   pendingApprovalCount: number;
@@ -4319,6 +4329,19 @@ export const DEFAULT_AGY_VERIFICATION_SENTINEL_MAX_RETRIES = 1;
 export const DEFAULT_AGY_VERIFICATION_SENTINEL_RETRY_DELAY_MS = 6_000;
 const AGY_VERIFICATION_SENTINEL_CONTINUATION_PROMPT =
   "Your previous step ended abruptly due to a transient provider HTTP 403 (Verification Required) response. Continue from where you left off without repeating already-completed mutating tool calls.";
+export const DEFAULT_EMPTY_REPLY_MAX_RETRIES = 1;
+const EMPTY_REPLY_CONTINUATION_PROMPT =
+  "Your previous response finished without any visible answer text (only whitespace or internal reasoning). Without re-running already-completed tools, write out your complete user-facing response now.";
+
+function isUserDecisionToolName(
+  name: string | null | undefined,
+  title: string | null | undefined,
+): boolean {
+  const combined = `${name ?? ""} ${title ?? ""}`.toLowerCase();
+  return /\b(?:nous_ask_decision|ask_question|ask_user_question|request_user_decision|nous_request_decision)\b/.test(
+    combined,
+  );
+}
 
 function isAcpCancelledPromptError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -4441,6 +4464,7 @@ export class AcpProviderAdapter {
   private readonly interruptCancelGraceMs: number;
   private readonly agyVerificationSentinelMaxRetries: number;
   private readonly agyVerificationSentinelRetryDelayMs: number;
+  private readonly emptyReplyMaxRetries: number;
   private readonly idleTimeoutMs: number;
   private readonly maxWarmProcesses: number;
   private readonly warmPool?: AcpWarmPool;
@@ -4513,6 +4537,12 @@ export class AcpProviderAdapter {
       typeof rawSentinelRetryDelayMs === "number" && Number.isFinite(rawSentinelRetryDelayMs)
         ? Math.max(0, Math.trunc(rawSentinelRetryDelayMs))
         : DEFAULT_AGY_VERIFICATION_SENTINEL_RETRY_DELAY_MS;
+    const rawEmptyReplyMaxRetries =
+      opts?.emptyReplyMaxRetries ?? config.emptyReplyMaxRetries;
+    this.emptyReplyMaxRetries =
+      typeof rawEmptyReplyMaxRetries === "number" && Number.isFinite(rawEmptyReplyMaxRetries)
+        ? Math.max(0, Math.trunc(rawEmptyReplyMaxRetries))
+        : DEFAULT_EMPTY_REPLY_MAX_RETRIES;
     this.idleTimeoutMs = config.idleTimeoutMs ?? 300_000;
     this.maxWarmProcesses = config.maxWarmProcesses ?? 8;
   }
@@ -5640,9 +5670,11 @@ export class AcpProviderAdapter {
 
   public async runTurn(opts: AcpRunTurnOptions): Promise<AcpTurnResult> {
     const emitCancelledDone = (finalText = "", ref?: string): void => {
+      const normalizedFinal = finalText.trim().length === 0 ? "" : finalText;
       opts.onEvent({
         type: "done",
-        finalText,
+        finalText: normalizedFinal,
+        stopReason: "cancelled",
         ...(ref && ref.trim().length > 0 ? { nativeSessionRef: ref } : {}),
       });
     };
@@ -5953,6 +5985,10 @@ export class AcpProviderAdapter {
         queuedSteers: [],
         consumedSteerIds: new Set(),
         externalAborted: Boolean(opts.signal?.aborted),
+        hasThinking: false,
+        hadToolCalls: false,
+        hadPermissionRejection: false,
+        hadUserDecisionToolCall: false,
         genTimer: new GenerationPhaseTimer(Date.now()),
         pendingApprovalCount: 0,
       };
@@ -6514,6 +6550,7 @@ export class AcpProviderAdapter {
         );
         const roundUsages: AcpUsageMetrics[] = [];
         let sentinelRetryCount = 0;
+        let emptyReplyRetryCount = 0;
 
         const buildAgyVerificationSentinelError = (): AcpTurnError => {
           const mutatingCalls = turnCtx.mutatingToolCallIds.size;
@@ -6669,41 +6706,105 @@ export class AcpProviderAdapter {
           { checkPreQueuedInterrupt: true },
         );
 
-        // Drain any non-native queued steers (including `cancel_redirect` interrupts) seamlessly
-        // inside the same `runTurn()` loop reusing the exact same `sessionId` (`nativeSessionRef`),
+        // Drain any non-native queued steers (including `cancel_redirect` interrupts) and
+        // perform bounded empty-reply auto-recovery (at most `emptyReplyMaxRetries`, default 1)
+        // seamlessly inside the same `runTurn()` loop reusing the exact same `sessionId`,
         // explicitly accumulating billing totals across every round and taking max peakContextTokens.
-        while (
-          turnCtx.queuedSteers.length > 0 &&
-          !opts.signal?.aborted &&
-          !turnCtx.externalAborted &&
-          (promptRes.stopReason !== "cancelled" || interruptedByRedirect)
-        ) {
-          const roundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
-          if (roundUsage) {
-            roundUsages.push(roundUsage);
-            turnCtx.priorRoundUsage = mergeTurnUsageRounds(roundUsages);
-          }
-          turnCtx.usageUpdates = [];
-          turnCtx.lastUsageUpdate = null;
-          turnCtx.peakContextTokens = null;
-          turnCtx.roundToolCallIds.clear();
-          turnCtx.closedToolCallIds.clear();
-          turnCtx.openClientScheduleTimers.clear();
-          turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
+        for (;;) {
+          if (
+            turnCtx.queuedSteers.length > 0 &&
+            !opts.signal?.aborted &&
+            !turnCtx.externalAborted &&
+            (promptRes.stopReason !== "cancelled" || interruptedByRedirect)
+          ) {
+            const roundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
+            if (roundUsage) {
+              roundUsages.push(roundUsage);
+              turnCtx.priorRoundUsage = mergeTurnUsageRounds(roundUsages);
+            }
+            turnCtx.usageUpdates = [];
+            turnCtx.lastUsageUpdate = null;
+            turnCtx.peakContextTokens = null;
+            turnCtx.roundToolCallIds.clear();
+            turnCtx.closedToolCallIds.clear();
+            turnCtx.openClientScheduleTimers.clear();
+            turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
 
-          const nextSteer = turnCtx.queuedSteers.shift()!;
-          if (nextSteer.steerId) {
-            turnCtx.consumedSteerIds.add(nextSteer.steerId);
+            const nextSteer = turnCtx.queuedSteers.shift()!;
+            if (nextSteer.steerId) {
+              turnCtx.consumedSteerIds.add(nextSteer.steerId);
+            }
+            opts.onEvent({
+              type: "steer_consumed",
+              ...(nextSteer.steerId ? { steerId: nextSteer.steerId } : {}),
+              mode: nextSteer.mode,
+              consumedAt: Date.now(),
+            });
+            const steerPromptBlocks: acp.ContentBlock[] = [{ type: "text", text: nextSteer.text }];
+            ({ promptRes, interruptedByRedirect } =
+              await runPromptRoundWithSentinelRetry(steerPromptBlocks));
+            continue;
           }
-          opts.onEvent({
-            type: "steer_consumed",
-            ...(nextSteer.steerId ? { steerId: nextSteer.steerId } : {}),
-            mode: nextSteer.mode,
-            consumedAt: Date.now(),
-          });
-          const steerPromptBlocks: acp.ContentBlock[] = [{ type: "text", text: nextSteer.text }];
-          ({ promptRes, interruptedByRedirect } =
-            await runPromptRoundWithSentinelRetry(steerPromptBlocks));
+
+          const stopReasonStr =
+            typeof promptRes.stopReason === "string" ? promptRes.stopReason.trim() : "";
+          const canRecoverEmptyReply =
+            emptyReplyRetryCount < this.emptyReplyMaxRetries &&
+            stopReasonStr !== "cancelled" &&
+            stopReasonStr !== "refusal" &&
+            stopReasonStr !== "policy_rejected" &&
+            !opts.signal?.aborted &&
+            !turnCtx.externalAborted &&
+            !interruptedByRedirect &&
+            activeEntry.alive &&
+            !turnCtx.hadPermissionRejection &&
+            turnCtx.pendingApprovalCount === 0 &&
+            !turnCtx.hadUserDecisionToolCall &&
+            !(opts.shouldSkipEmptyReplyRecovery?.() ?? false) &&
+            (turnCtx.hasThinking || turnCtx.hadToolCalls || stopReasonStr === "end_turn");
+
+          if (canRecoverEmptyReply) {
+            const candidateFinal = resolveFinalTurnTextAndNarration({
+              preToolSegments: turnCtx.preToolSegments,
+              postToolTextChunks: turnCtx.postToolTextChunks,
+              fullTextChunks: turnCtx.textChunks,
+              stripSwarmHint: isAgyAcpConfig(this.config),
+            });
+            const hasVisibleFinalText = candidateFinal.finalText.trim().length > 0;
+            const hasVisibleNarration = Boolean(
+              candidateFinal.narrationSegments && candidateFinal.narrationSegments.length > 0,
+            );
+            if (!hasVisibleFinalText && !hasVisibleNarration) {
+              const emptyRoundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
+              if (emptyRoundUsage) {
+                roundUsages.push(emptyRoundUsage);
+                turnCtx.priorRoundUsage = mergeTurnUsageRounds(roundUsages);
+              }
+
+              emptyReplyRetryCount += 1;
+              console.warn(
+                `[provider-acp] Empty/whitespace-only reply detected on session ${sessionId} (provider=${this.config.id}, stopReason=${stopReasonStr || "unknown"}, hasThinking=${turnCtx.hasThinking}, hadToolCalls=${turnCtx.hadToolCalls}); sending continuation retry (${emptyReplyRetryCount}/${this.emptyReplyMaxRetries}).`,
+              );
+
+              turnCtx.textChunks.length = 0;
+              turnCtx.postToolTextChunks.length = 0;
+              turnCtx.trailingTextChunks.length = 0;
+              turnCtx.usageUpdates = [];
+              turnCtx.lastUsageUpdate = null;
+              turnCtx.peakContextTokens = null;
+              turnCtx.roundToolCallIds.clear();
+              turnCtx.closedToolCallIds.clear();
+              turnCtx.openClientScheduleTimers.clear();
+              turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
+
+              ({ promptRes, interruptedByRedirect } = await runPromptRoundWithSentinelRetry([
+                { type: "text", text: EMPTY_REPLY_CONTINUATION_PROMPT },
+              ]));
+              continue;
+            }
+          }
+
+          break;
         }
 
         const finalRoundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
@@ -6802,8 +6903,13 @@ export class AcpProviderAdapter {
           fullTextChunks: turnCtx.textChunks,
           stripSwarmHint: isAgyAcpConfig(this.config),
         });
-        const finalText = resolvedFinal.finalText;
+        const finalText =
+          resolvedFinal.finalText.trim().length === 0 ? "" : resolvedFinal.finalText;
         const narrationSegments = resolvedFinal.narrationSegments;
+        const normalizedStopReason =
+          typeof promptRes.stopReason === "string" && promptRes.stopReason.trim().length > 0
+            ? promptRes.stopReason.trim().slice(0, 128)
+            : undefined;
         closeDanglingToolCalls(
           turnCtx,
           promptRes.stopReason === "cancelled" || Boolean(opts.signal?.aborted),
@@ -6813,6 +6919,7 @@ export class AcpProviderAdapter {
           finalText,
           ...(narrationSegments && narrationSegments.length > 0 ? { narrationSegments } : {}),
           nativeSessionRef: sessionId,
+          ...(normalizedStopReason ? { stopReason: normalizedStopReason } : {}),
         });
 
         return {
@@ -7569,12 +7676,19 @@ export class AcpProviderAdapter {
           }
         }
 
+        if (turn && decision === "reject") {
+          turn.hadPermissionRejection = true;
+        }
+
         const optionId = mapDecisionToAcpOption(
           decision,
           p.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
           { providerFamily: resolveProviderFamily(this.config) },
         );
         if (!optionId) {
+          if (turn) {
+            turn.hadPermissionRejection = true;
+          }
           return { outcome: { outcome: "cancelled" } };
         }
         return { outcome: { outcome: "selected", optionId } };
@@ -8019,6 +8133,7 @@ export class AcpProviderAdapter {
               }
               if (u.content.text.length > 0) {
                 turn.genTimer.onTokenDelta(Date.now());
+                turn.hasThinking = true;
               }
               turn.onEvent({ type: "thinking_delta", text: u.content.text });
             }
@@ -8265,6 +8380,10 @@ export class AcpProviderAdapter {
                   })
                 : {};
             if (!isSubagentTool) {
+              turn.hadToolCalls = true;
+              if (isUserDecisionToolName(u.name, u.title)) {
+                turn.hadUserDecisionToolCall = true;
+              }
               if (turn.postToolTextChunks.length > 0) {
                 const segment = turn.postToolTextChunks.join("");
                 if (segment.trim().length > 0) {
@@ -8399,6 +8518,10 @@ export class AcpProviderAdapter {
             }
             const isSubagentTool = Boolean(trackedChildMeta?.isSubagentTool);
             if (!isSubagentTool) {
+              turn.hadToolCalls = true;
+              if (isUserDecisionToolName(effName, effTitle)) {
+                turn.hadUserDecisionToolCall = true;
+              }
               turn.roundToolCallIds.add(u.toolCallId);
               const existingSpawnMeta = turn.subagentSpawnByParentCallId.get(u.toolCallId);
               if (existingSpawnMeta && u.rawInput !== undefined) {

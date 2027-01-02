@@ -538,6 +538,10 @@ await acp
       sessionId: ctx.params.sessionId,
       update: { sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed", rawOutput: { round: promptRound } },
     });
+    await ctx.client.notify(acp.methods.client.session.update, {
+      sessionId: ctx.params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "round " + promptRound + " done" } },
+    });
     return { stopReason: "end_turn" };
   })
   .connect(stream).closed;

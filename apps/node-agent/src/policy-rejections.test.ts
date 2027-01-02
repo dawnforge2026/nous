@@ -585,6 +585,7 @@ rl.on("line", async (line) => {
     expect(okUsages[0]).toMatchObject({ inputTokens: 250, cachedTokens: 70, outputTokens: 50 });
     expect(okUsages[0]?.costUsd).toBeCloseTo(0.0375, 6);
     expect(okDones[0]?.finalText).toBe("Recovered safely in read_only mode (prompts=2)");
+    expect(okDones[0]?.stopReason).toBe("end_turn");
     expect((okDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? []).toHaveLength(1);
     expect((okDones[0]?.policyRejections as PolicyRejectionRecord[])[0]?.reason).toBe(
       "l0_write_or_exec_denied",

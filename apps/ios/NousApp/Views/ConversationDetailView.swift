@@ -16,6 +16,7 @@ private struct MemoizedTimelineData {
     var items: [ConversationTimelineItem] = []
     var priorChapterItems: [String: [ConversationTimelineItem]] = [:]
     var turnsWithDedicatedThinking: Set<Int> = []
+    var turnsWithErroredTools: Set<Int> = []
     var approvalResolutionsById: [String: SessionEvent] = [:]
     var decisionResolutionsById: [String: SessionEvent] = [:]
     var subagents: [SubagentRowItem] = []
@@ -603,6 +604,7 @@ struct ConversationDetailView: View {
         var latestErrId: String? = nil
 
         let allEvents = chapters.flatMap(\.events) + events
+        let turnsWithErroredTools = TurnEmptyDiagnostics.turnsWithErroredTools(in: allEvents)
         for ev in allEvents where ev.payload["superseded"]?.boolValue != true {
             if ev.kind == "thinking" || ev.kind == "reasoning",
                let txt = ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -683,12 +685,16 @@ struct ConversationDetailView: View {
                 let embeddedThinking = ev.payload["thinkingText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let showEmbeddedThinking = (embeddedThinking?.isEmpty == false) && !turnsWithThinking.contains(ev.turnIndex)
                 let policyRejections = ev.payload["policyRejections"]?.arrayValue ?? []
+                let hasErroredTools = turnsWithErroredTools.contains(ev.turnIndex)
+                let stopReason = TurnEmptyDiagnostics.extractStopReason(from: ev)
 
                 if let existing = prevAssistantCache[ev.id],
                    existing.rawText == rawText,
                    existing.embeddedThinking == embeddedThinking,
                    existing.showEmbeddedThinking == showEmbeddedThinking,
-                   existing.policyRejections == policyRejections {
+                   existing.policyRejections == policyRejections,
+                   existing.hasErroredTools == hasErroredTools,
+                   existing.stopReason == stopReason {
                     assistantCache[ev.id] = existing
                 } else {
                     // Single pass: extract quick replies while keeping <!-- OUTBOUND_DRAFT --> blocks for MarkdownContentView
@@ -699,7 +705,9 @@ struct ConversationDetailView: View {
                         quickReplyOptions: extracted.options,
                         embeddedThinking: embeddedThinking,
                         showEmbeddedThinking: showEmbeddedThinking,
-                        policyRejections: policyRejections
+                        policyRejections: policyRejections,
+                        hasErroredTools: hasErroredTools,
+                        stopReason: stopReason
                     )
                 }
             } else if ev.kind == "user_msg" || ev.kind == "user_steer" {
@@ -725,6 +733,7 @@ struct ConversationDetailView: View {
             items: mainItems,
             priorChapterItems: chapterItemsMap,
             turnsWithDedicatedThinking: turnsWithThinking,
+            turnsWithErroredTools: turnsWithErroredTools,
             approvalResolutionsById: approvalResById,
             decisionResolutionsById: decisionResById,
             subagents: subagentRows,
@@ -1864,7 +1873,9 @@ struct ConversationDetailView: View {
                 quickReplyOptions: extracted.options,
                 embeddedThinking: embeddedThinking,
                 showEmbeddedThinking: showEmbeddedThinking,
-                policyRejections: event.payload["policyRejections"]?.arrayValue ?? []
+                policyRejections: event.payload["policyRejections"]?.arrayValue ?? [],
+                hasErroredTools: cachedTimeline.turnsWithErroredTools.contains(event.turnIndex),
+                stopReason: TurnEmptyDiagnostics.extractStopReason(from: event)
             )
         }()
 
@@ -1881,6 +1892,16 @@ struct ConversationDetailView: View {
             isActiveFindMatch: isActiveFindMatch,
             activeFindQuery: isFindBarPresented ? findQuery.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             isSessionReadOnly: isSessionReadOnly,
+            isSessionIdle: !(session?.isActiveTurn ?? false),
+            isRetryingEmptyTurn: isRetryingFailedTurn,
+            onRetryEmptyTurn: {
+                guard !isRetryingFailedTurn, !(session?.isActiveTurn ?? false) else { return }
+                isRetryingFailedTurn = true
+                Task {
+                    _ = await store.retryFailedTurn(sessionId: sessionId, errorTurnIndex: event.turnIndex)
+                    isRetryingFailedTurn = false
+                }
+            },
             onSendQuickReply: { option in
                 Task {
                     _ = await store.sendTurnOrSteer(sessionId: sessionId, text: option)
