@@ -134,6 +134,13 @@ export function resolveMobileHeaderMeta(params: {
         dotLabel: connLabel,
         showBack: true,
       };
+    case "room":
+      return {
+        title: "协作室",
+        dotClass: connDot,
+        dotLabel: connLabel,
+        showBack: false,
+      };
     case "bot":
       return {
         title: activeBot?.name || "Bot 管理",

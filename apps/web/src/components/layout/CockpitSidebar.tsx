@@ -27,6 +27,7 @@ import {
   ShieldAlert,
   Sun,
   Tag,
+  Users,
   Workflow,
   X,
 } from "lucide-react";
@@ -96,6 +97,10 @@ import { SessionBulkActionBar } from "./SessionBulkActionBar.js";
 import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
 import { SidebarRaceGroup } from "../race/SidebarRaceGroup.js";
 import { useRacesById } from "../race/race-events.js";
+import {
+  formatCollabKindLabel,
+  useCollabRoomsList,
+} from "../../lib/collab-room-store.js";
 import { formatProviderShortBadge } from "../conversation/useSessionNativeCapabilities.js";
 import {
   dispatchOpenWorkstreamsRecipes,
@@ -472,6 +477,11 @@ function CockpitSidebarInner({
     return [...ids].sort().join(",");
   }, [nonArchivedSessions]);
   const racesById = useRacesById(hubUrl, raceIdsSignature);
+  const { rooms: activeCollabRooms } = useCollabRoomsList(hubUrl);
+  const workstreamById = useMemo(
+    () => new Map([...activeWorkstreams, ...archivedWorkstreams].map((w) => [w.id, w])),
+    [activeWorkstreams, archivedWorkstreams],
+  );
   const resolveSessionRaceInfo = (sess: SessionSummary) => {
     const rid = sess.raceId?.trim();
     if (!rid) return null;
@@ -1117,6 +1127,16 @@ function CockpitSidebarInner({
                   {/* Top compact quick-create actions (always reachable, never buried below long bot lists) */}
                   <div data-testid="sidebar-new-chat-quick-actions">
                     <DropdownMenu.Item
+                      data-testid="open-create-room-modal-btn"
+                      className="radix-menu-item"
+                      onSelect={() => dispatchOpenBroadcastModal({ intent: "collab_room" })}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                        <Users size={12.5} color="var(--accent-primary)" />
+                        <span>新建协作室 / 群聊 (CollabRoom)</span>
+                      </span>
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
                       data-testid="open-broadcast-modal-btn"
                       className="radix-menu-item"
                       onSelect={() => dispatchOpenBroadcastModal()}
@@ -1534,21 +1554,139 @@ function CockpitSidebarInner({
                   letterSpacing: "0.02em",
                 }}
               >
-                <span>最近对话 ({recentChains.length})</span>
-                {visibleActiveWorkstreams.length === 0 && (
+                <span>最近对话 ({recentChains.length + activeCollabRooms.length})</span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                   <button
-                    id="sidebar-create-workstream-btn"
                     type="button"
+                    data-testid="sidebar-quick-new-room-btn"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
                     style={{ height: 20, padding: "0 5px", fontSize: 10.5 }}
-                    onClick={onOpenCreateWorkstream}
-                    title="新建需求 / Workstream"
-                    aria-label="新建需求 / Workstream"
+                    onClick={() => dispatchOpenBroadcastModal({ intent: "collab_room" })}
+                    title="新建多智能体协作室 / 群聊"
+                    aria-label="新建协作室"
                   >
-                    <Plus size={11} /> 需求
+                    <Users size={11} /> 建群
                   </button>
-                )}
+                  {visibleActiveWorkstreams.length === 0 && (
+                    <button
+                      id="sidebar-create-workstream-btn"
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      style={{ height: 20, padding: "0 5px", fontSize: 10.5 }}
+                      onClick={onOpenCreateWorkstream}
+                      title="新建需求 / Workstream"
+                      aria-label="新建需求 / Workstream"
+                    >
+                      <Plus size={11} /> 需求
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {activeCollabRooms.length > 0 && (
+                <div
+                  data-testid="sidebar-collab-rooms-list"
+                  style={{ display: "flex", flexDirection: "column", gap: 2, marginBottom: 4 }}
+                >
+                  {activeCollabRooms.map((room) => {
+                    const isRoomActive = route.kind === "room" && route.roomId === room.id;
+                    const linkedWs = room.workstreamId
+                      ? workstreamById.get(room.workstreamId)
+                      : undefined;
+                    const roomDotClass =
+                      room.status === "active"
+                        ? "running"
+                        : room.status === "paused" || room.status === "review"
+                          ? "warn"
+                          : "online";
+                    return (
+                      <button
+                        key={room.id}
+                        type="button"
+                        className="sidebar-nav-item"
+                        data-testid={`sidebar-collab-room-row-${room.id}`}
+                        data-room-id={room.id}
+                        data-active={isRoomActive}
+                        style={{
+                          padding: "6px 8px",
+                          flexDirection: "column",
+                          alignItems: "stretch",
+                          gap: 3,
+                        }}
+                        onClick={() => onNavigate({ kind: "room", roomId: room.id })}
+                        title={`${room.title} · ${formatCollabKindLabel(room.kind)} · ${room.memberCount} 成员`}
+                      >
+                        <span
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                            width: "100%",
+                            minWidth: 0,
+                          }}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span
+                              className={`status-dot ${roomDotClass}`}
+                              style={{ width: 6, height: 6, flexShrink: 0 }}
+                            />
+                            <Users size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                fontSize: "var(--font-size-sm)",
+                                fontWeight: isRoomActive ? 650 : 520,
+                              }}
+                            >
+                              {room.title}
+                            </span>
+                          </span>
+                          <span
+                            className="ui-badge"
+                            style={{ fontSize: 9.5, padding: "0 5px", flexShrink: 0 }}
+                          >
+                            {room.memberCount}
+                          </span>
+                        </span>
+                        <span
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 4,
+                            paddingLeft: 12,
+                            fontSize: 10.5,
+                            color: "var(--text-muted)",
+                          }}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0, overflow: "hidden" }}>
+                            <span className="ui-badge" style={{ fontSize: 9.5, padding: "0 4px" }}>
+                              {formatCollabKindLabel(room.kind)}
+                            </span>
+                            {linkedWs && (
+                              <span
+                                style={{
+                                  color: "var(--accent-primary)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  maxWidth: 96,
+                                }}
+                              >
+                                {linkedWs.title}
+                              </span>
+                            )}
+                          </span>
+                          <span style={{ flexShrink: 0 }}>{formatRelativeTime(room.updatedAt)}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {visibleRecentChains.length > 0 ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>

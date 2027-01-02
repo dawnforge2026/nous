@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import {
@@ -20,6 +21,7 @@ import {
   fetchProviderCatalog,
   fetchProviderQuota,
   forkSessionToRace,
+  hubFetch,
   type BotSummary,
   type NodeSummary,
   type ProjectSummary,
@@ -29,8 +31,16 @@ import {
   type SessionBroadcastResponse,
   type SessionRaceIsolationMode,
   type SessionRaceTargetPayload,
+  type SessionSummary,
   type WorkstreamSummary,
 } from "../lib/api.js";
+import {
+  createCollabRoom,
+  postCollabRoomBoard,
+  type CollabFloorPolicy,
+  type CollabRoomKind,
+} from "../lib/collab-room-api.js";
+import { dispatchOpenCollabRoom } from "../lib/collab-room-store.js";
 import type { MainRoute, SidebarSection } from "../lib/app-routing.js";
 import {
   isImeComposingKeyEvent,
@@ -44,6 +54,7 @@ import { dispatchOpenSplitSession } from "../hooks/useCockpitNavigation.js";
 import {
   OPEN_BROADCAST_MODAL_EVENT,
   dispatchOpenBroadcastModal,
+  type BroadcastModalIntent,
   type OpenBroadcastModalOptions,
   type RaceForkSourcePrefill,
   type RaceModalMode,
@@ -52,6 +63,7 @@ import {
 export {
   OPEN_BROADCAST_MODAL_EVENT,
   dispatchOpenBroadcastModal,
+  type BroadcastModalIntent,
   type OpenBroadcastModalOptions,
   type RaceForkSourcePrefill,
   type RaceModalMode,
@@ -284,6 +296,10 @@ export function MultiBotBroadcastModal({
     [bots, nodeById],
   );
 
+  const [intent, setIntent] = useState<BroadcastModalIntent>("race");
+  const [roomFloorPolicy, setRoomFloorPolicy] = useState<CollabFloorPolicy>("directed");
+  const [roomKind, setRoomKind] = useState<CollabRoomKind>("group");
+  const [roomObjective, setRoomObjective] = useState("");
   const [mode, setMode] = useState<RaceModalMode>("same_bot");
   const [sameBotId, setSameBotId] = useState<string>("");
   const [lanes, setLanes] = useState<LaneDraft[]>([]);
@@ -351,6 +367,10 @@ export function MultiBotBroadcastModal({
   // Reset form state cleanly on open/close
   useEffect(() => {
     if (!open) {
+      setIntent("race");
+      setRoomFloorPolicy("directed");
+      setRoomKind("group");
+      setRoomObjective("");
       setLanes([]);
       setForkSource(null);
       setTitle("");
@@ -368,6 +388,7 @@ export function MultiBotBroadcastModal({
 
     const src = initialOptions?.forkSource ?? null;
     setForkSource(src);
+    setIntent(src ? "race" : (initialOptions?.intent ?? "race"));
 
     if (src) {
       const srcBot = botById.get(src.botId) ?? bots[0];
@@ -395,7 +416,8 @@ export function MultiBotBroadcastModal({
     }
 
     const defaultMode: RaceModalMode =
-      initialOptions?.mode ?? (bots.length < 2 ? "same_bot" : "same_bot");
+      initialOptions?.mode ??
+      (initialOptions?.intent === "collab_room" && bots.length >= 2 ? "mixed" : "same_bot");
     setMode(defaultMode);
     setProjectId(initialOptions?.projectId ?? "");
     setWorkstreamId(initialOptions?.workstreamId ?? "");
@@ -427,13 +449,17 @@ export function MultiBotBroadcastModal({
 
   const effectiveBotIds = useMemo(() => lanes.map((l) => l.botId), [lanes]);
   const hasGitIsolationContext = Boolean(projectId || forkSource?.hasGitWorkspace);
+  const isRoomIntent = intent === "collab_room" && !forkSource;
+  const isSingleBotDirectChat = isRoomIntent && lanes.length === 1;
 
-  const canSubmit = canSubmitBroadcast({
-    selectedBotIds: effectiveBotIds,
-    prompt,
-    submitting,
-    allowEmptyPrompt: Boolean(forkSource),
-  });
+  const canSubmit = isRoomIntent
+    ? !submitting && lanes.length >= 1 && lanes.length <= BROADCAST_MAX_BOTS
+    : canSubmitBroadcast({
+        selectedBotIds: effectiveBotIds,
+        prompt,
+        submitting,
+        allowEmptyPrompt: Boolean(forkSource),
+      });
 
   function switchMode(nextMode: RaceModalMode) {
     if (nextMode === mode) return;
@@ -498,7 +524,8 @@ export function MultiBotBroadcastModal({
   }
 
   function removeLane(key: string) {
-    if (lanes.length <= BROADCAST_MIN_BOTS) return;
+    const minCount = isRoomIntent ? 1 : BROADCAST_MIN_BOTS;
+    if (lanes.length <= minCount) return;
     setLanes((prev) => prev.filter((l) => l.key !== key));
   }
 
@@ -526,7 +553,126 @@ export function MultiBotBroadcastModal({
     );
   }
 
+  async function submitCollabRoomOrChat(): Promise<void> {
+    if (submitting || lanes.length === 0) return;
+    if (titleIme.isRecentlyComposing() || promptIme.isRecentlyComposing()) return;
+    setSubmitting(true);
+    try {
+      // Progressive WeChat UX: picking 1 Bot starts a standard 1v1 chat directly
+      if (lanes.length === 1) {
+        const only = lanes[0]!;
+        const botId = mode === "same_bot" && sameBotId ? sameBotId : only.botId;
+        const bot = botById.get(botId);
+        const createdSessRes = await hubFetch<{ session: SessionSummary }>(
+          hubUrl,
+          "/api/v1/sessions",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              botId,
+              ...(bot?.defaultNodeId ? { nodeId: bot.defaultNodeId } : {}),
+              ...(title.trim() ? { title: title.trim() } : {}),
+              ...(workstreamId ? { workstreamId } : {}),
+              ...(projectId ? { projectId } : {}),
+              ...(only.provider ? { provider: only.provider } : {}),
+              ...(only.model ? { model: only.model } : {}),
+              ...(only.effort ? { effort: only.effort } : {}),
+            }),
+          },
+        );
+        const sess = createdSessRes.session;
+        await onRefreshSessions();
+        onOpenChange(false);
+        await onNavigateGuarded({ kind: "session", sessionId: sess.id }, { highlightTurnIndex: null });
+        return;
+      }
+
+      // Picking 2+ Bots (or 1 Bot with 2+ models/providers) creates a unified CollabRoom
+      const usedHandles = new Set<string>(["owner"]);
+      const members = [
+        {
+          handle: "owner",
+          displayName: "Owner",
+          role: "owner" as const,
+          runtimeKind: "owner" as const,
+        },
+        ...lanes.map((lane, idx) => {
+          const targetBotId = mode === "same_bot" && sameBotId ? sameBotId : lane.botId;
+          const bot = botById.get(targetBotId);
+          const rawBase = (bot?.slug || bot?.name || `bot-${idx + 1}`)
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, "-")
+            .replace(/^[^a-z0-9]+/, "")
+            .slice(0, 26) || `bot_${idx + 1}`;
+          let handle = rawBase;
+          let suffix = 2;
+          while (usedHandles.has(handle)) {
+            handle = `${rawBase.slice(0, 26)}_${suffix}`;
+            suffix += 1;
+          }
+          usedHandles.add(handle);
+          return {
+            handle,
+            displayName:
+              mode === "same_bot"
+                ? `${bot?.name ?? "Bot"} (${lane.model})`
+                : (bot?.name ?? handle),
+            role: idx === 0 ? ("coordinator" as const) : ("specialist" as const),
+            runtimeKind: "nous_bot" as const,
+            botId: targetBotId,
+            ...(bot?.defaultNodeId ? { nodeId: bot.defaultNodeId } : {}),
+            provider: lane.provider,
+            model: lane.model,
+            effort: lane.effort,
+          };
+        }),
+      ];
+
+      const effectiveKind: CollabRoomKind =
+        roomFloorPolicy === "council" ? "council" : roomKind;
+      const roomTitle =
+        title.trim() ||
+        members
+          .filter((m) => m.role !== "owner")
+          .slice(0, 3)
+          .map((m) => m.displayName)
+          .join(" · ");
+
+      const created = await createCollabRoom(hubUrl, {
+        kind: effectiveKind,
+        title: roomTitle,
+        floorPolicy: roomFloorPolicy,
+        ...(workstreamId ? { workstreamId } : {}),
+        ...(projectId ? { projectId } : {}),
+        ...(roomObjective.trim()
+          ? { goal: { title: roomTitle, objective: roomObjective.trim() } }
+          : {}),
+        members,
+      });
+
+      if (prompt.trim()) {
+        await postCollabRoomBoard(hubUrl, created.room.id, {
+          channel: "main",
+          kind: "brief",
+          content: prompt.trim(),
+        }).catch(() => undefined);
+      }
+
+      toast.success(`已创建协作室「${created.room.title}」`);
+      onOpenChange(false);
+      dispatchOpenCollabRoom(created.room.id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "创建协作室失败");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function submitBroadcast(): Promise<void> {
+    if (isRoomIntent) {
+      await submitCollabRoomOrChat();
+      return;
+    }
     if (!canSubmit) return;
     if (titleIme.isRecentlyComposing() || promptIme.isRecentlyComposing()) {
       return;
@@ -641,13 +787,17 @@ export function MultiBotBroadcastModal({
               >
                 {forkSource ? (
                   <GitFork size={16} color="var(--accent-primary)" />
+                ) : isRoomIntent ? (
+                  <Users size={16} color="var(--accent-primary)" />
                 ) : (
                   <Columns2 size={16} color="var(--accent-primary)" />
                 )}
                 <span>
                   {forkSource
                     ? `从 Turn #${forkSource.atTurn} 分叉赛马 (Fork-to-Race)`
-                    : "多路赛马 / A-B 对比 (Race Arena)"}
+                    : isRoomIntent
+                      ? "新建对话 / 多智能体协作室 (CollabRoom)"
+                      : "多路赛马 / A-B 对比 (Race Arena)"}
                 </span>
               </Dialog.Title>
               <Dialog.Description
@@ -676,6 +826,89 @@ export function MultiBotBroadcastModal({
             onSubmit={handleFormSubmit}
             style={{ display: "flex", flexDirection: "column", gap: 14 }}
           >
+            {/* Top-Level Intent Switcher: Race Arena vs CollabRoom */}
+            {!forkSource && (
+              <div
+                style={{
+                  display: "inline-flex",
+                  padding: 3,
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-subtle)",
+                  border: "1px solid var(--border-hairline)",
+                  gap: 4,
+                  alignSelf: "flex-start",
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid="modal-intent-race"
+                  className={`ui-btn ui-btn-xs ${!isRoomIntent ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                  onClick={() => setIntent("race")}
+                >
+                  <Columns2 size={12} />
+                  <span>多路赛马 / A-B</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="modal-intent-collab-room"
+                  className={`ui-btn ui-btn-xs ${isRoomIntent ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                  onClick={() => setIntent("collab_room")}
+                >
+                  <Users size={12} />
+                  <span>协作室 / 群聊 (CollabRoom)</span>
+                </button>
+              </div>
+            )}
+
+            {/* CollabRoom Floor Policy & Kind Selector */}
+            {isRoomIntent && !isSingleBotDirectChat && (
+              <div
+                data-testid="create-room-policy-section"
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 10,
+                  padding: "9px 11px",
+                  borderRadius: "var(--radius-md)",
+                  border: "1px solid var(--border-hairline)",
+                  background: "var(--bg-subtle)",
+                }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 600 }}>协作模式 (Floor Policy)</span>
+                  <div style={{ display: "inline-flex", gap: 4 }}>
+                    {(["directed", "council", "open"] as const).map((fp) => (
+                      <button
+                        key={fp}
+                        type="button"
+                        data-testid={`create-room-floor-${fp}`}
+                        className={`ui-btn ui-btn-xs ${roomFloorPolicy === fp ? "ui-btn-selected" : "ui-btn-ghost"}`}
+                        onClick={() => {
+                          setRoomFloorPolicy(fp);
+                          if (fp === "council") setRoomKind("council");
+                          else if (roomKind === "council") setRoomKind("group");
+                        }}
+                      >
+                        {fp === "directed" ? "Directed" : fp === "council" ? "Council" : "Open"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 600 }}>协作目标（可选）</span>
+                  <input
+                    type="text"
+                    className="ui-input"
+                    data-testid="create-room-objective-input"
+                    placeholder="填写共享目标黑板 Objective..."
+                    value={roomObjective}
+                    onChange={(e) => setRoomObjective(e.target.value)}
+                    {...titleIme.compositionProps}
+                  />
+                </div>
+              </div>
+            )}
+
             {/* Mode Switcher Tabs */}
             {!forkSource && (
               <div
@@ -1007,7 +1240,7 @@ export function MultiBotBroadcastModal({
                           type="button"
                           className="ui-btn ui-btn-ghost ui-btn-xs"
                           data-testid={`race-lane-remove-${idx}`}
-                          disabled={lanes.length <= BROADCAST_MIN_BOTS}
+                          disabled={lanes.length <= (isRoomIntent ? 1 : BROADCAST_MIN_BOTS)}
                           onClick={() => removeLane(lane.key)}
                           title="移除赛道"
                           aria-label="移除赛道"
@@ -1296,10 +1529,16 @@ export function MultiBotBroadcastModal({
                 )}
                 <span>
                   {submitting
-                    ? "正在启动赛马..."
-                    : forkSource
-                      ? `分叉并启动 (${lanes.length} 路)`
-                      : `启动多路赛马 (${lanes.length} 路)`}
+                    ? isRoomIntent
+                      ? "正在创建..."
+                      : "正在启动赛马..."
+                    : isSingleBotDirectChat
+                      ? "开始 1v1 对话"
+                      : isRoomIntent
+                        ? `创建协作室 (${lanes.length} 成员)`
+                        : forkSource
+                          ? `分叉并启动 (${lanes.length} 路)`
+                          : `启动多路赛马 (${lanes.length} 路)`}
                 </span>
               </button>
             </div>

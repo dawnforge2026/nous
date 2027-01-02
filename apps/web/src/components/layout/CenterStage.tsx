@@ -66,6 +66,7 @@ import {
   useRaceRecord,
   type OpenRaceArenaDetail,
 } from "../race/race-events.js";
+import { OPEN_COLLAB_ROOM_EVENT } from "../../lib/collab-room-store.js";
 
 const HubDrainRibbon = lazy(() =>
   import("../HubDrainRibbon.js").then((m) => ({ default: m.HubDrainRibbon })),
@@ -122,6 +123,9 @@ const WorkstreamView = lazy(() =>
 );
 const PluginCanvasHost = lazy(() =>
   import("../PluginCanvasHost.js").then((m) => ({ default: m.PluginCanvasHost })),
+);
+const CollabRoomStage = lazy(() =>
+  import("../collab/CollabRoomStage.js").then((m) => ({ default: m.CollabRoomStage })),
 );
 
 function RouteViewSkeleton() {
@@ -445,6 +449,17 @@ export function CenterStage({
     window.addEventListener(OPEN_RACE_ARENA_EVENT, handler);
     return () => window.removeEventListener(OPEN_RACE_ARENA_EVENT, handler);
   }, [isSplitControlled, onNavigateGuarded, onOpenSplitSession]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onOpenRoom = (evt: Event) => {
+      const roomId = (evt as CustomEvent<{ roomId?: string }>).detail?.roomId?.trim();
+      if (!roomId) return;
+      void onNavigateGuarded({ kind: "room", roomId }, { highlightTurnIndex: null });
+    };
+    window.addEventListener(OPEN_COLLAB_ROOM_EVENT, onOpenRoom);
+    return () => window.removeEventListener(OPEN_COLLAB_ROOM_EVENT, onOpenRoom);
+  }, [onNavigateGuarded]);
   const pendingSwapRef = useRef<{ expectedPrimaryId: string; nextSplitId: string } | null>(null);
   const primarySessionIdRef = useRef<string | null>(primarySessionId);
   primarySessionIdRef.current = primarySessionId;
@@ -790,7 +805,9 @@ export function CenterStage({
   const routeBoundaryKey =
     route.kind === "session"
       ? `session:${route.sessionId}`
-      : route.kind === "workstream"
+      : route.kind === "room"
+        ? `room:${route.roomId}`
+        : route.kind === "workstream"
         ? `workstream:${route.workstreamId}`
         : route.kind === "bot"
           ? `bot:${route.botId}`
@@ -1064,6 +1081,30 @@ export function CenterStage({
                 void onRefreshWorkstreams();
                 void onRefreshSessions();
                 void onRefreshProjects();
+              }}
+            />
+          </Suspense>
+        )}
+
+        {route.kind === "room" && (
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <CollabRoomStage
+              key={route.roomId}
+              hubUrl={hubUrl}
+              roomId={route.roomId}
+              theme={resolvedTheme}
+              bots={bots}
+              nodeById={nodeById}
+              workstreams={workstreams}
+              reconnectTick={reconnectTick}
+              onOpenSession={(sid) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onOpenWorkstream={(wid) =>
+                onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })
+              }
+              onRoomArchived={() => {
+                void onNavigateGuarded({ kind: "inbox" });
               }}
             />
           </Suspense>

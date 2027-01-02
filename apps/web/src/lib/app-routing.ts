@@ -7,6 +7,7 @@ export type MainRoute =
   | { kind: "inbox" }
   | { kind: "workstreams" }
   | { kind: "workstream"; workstreamId: string }
+  | { kind: "room"; roomId: string }
   | { kind: "session"; sessionId: string }
   | { kind: "bot"; botId: string; subTab?: BotHubSubTab }
   | { kind: "project"; projectId: string }
@@ -39,6 +40,8 @@ export function routeToHash(route: MainRoute): string {
       return "#/workstreams";
     case "workstream":
       return `#/workstreams/${encodeURIComponent(route.workstreamId)}`;
+    case "room":
+      return `#/rooms/${encodeURIComponent(route.roomId)}`;
     case "session":
       return `#/session/${encodeURIComponent(route.sessionId)}`;
     case "bot": {
@@ -149,6 +152,9 @@ export function hashToRoute(hash: string): MainRoute | null {
     if (head === "workstreams" || head === "workstream") {
       return { kind: "workstream", workstreamId: id };
     }
+    if (head === "rooms" || head === "room") {
+      return { kind: "room", roomId: id };
+    }
     if (head === "session") {
       return { kind: "session", sessionId: id };
     }
@@ -201,6 +207,8 @@ export function routesEqual(a: MainRoute, b: MainRoute): boolean {
   switch (a.kind) {
     case "workstream":
       return b.kind === "workstream" && a.workstreamId === b.workstreamId;
+    case "room":
+      return b.kind === "room" && a.roomId === b.roomId;
     case "session":
       return b.kind === "session" && a.sessionId === b.sessionId;
     case "bot":
@@ -346,7 +354,12 @@ export function classifyDurableWsEvent(event: {
   const isTerminalCancel =
     kind === "cancelled" || (kind === "job_state" && event.payload?.state === "cancelled");
 
-  if (kind === "web_bundle_updated" || kind === "plugins_updated" || kind === "plugin_snapshot_updated") {
+  if (
+    kind === "web_bundle_updated" ||
+    kind === "plugins_updated" ||
+    kind === "plugin_snapshot_updated" ||
+    kind === "collab_room_event"
+  ) {
     return {
       scopes: [],
       incrementEventTick: false,
