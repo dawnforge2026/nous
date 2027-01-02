@@ -498,7 +498,31 @@ export function findPersistedSessionFile(
   return undefined;
 }
 
-function extractPromptInput(
+const PI_RESOURCE_LINK_SENSITIVE_QUERY_RE =
+  /^(?:token|sig|signature|auth|key|api[_-]?key|secret|access[_-]?token|refresh[_-]?token|password|passwd|credential|x-amz-signature|x-amz-credential|x-amz-security-token)$/i;
+
+function redactResourceLinkUri(rawUri: string): string {
+  const trimmed = rawUri.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username) parsed.username = "[REDACTED]";
+    if (parsed.password) parsed.password = "[REDACTED]";
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (PI_RESOURCE_LINK_SENSITIVE_QUERY_RE.test(key)) {
+        parsed.searchParams.set(key, "REDACTED");
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed.replace(
+      /([?&](?:token|sig|signature|auth|key|api[_-]?key|secret|access[_-]?token|password|passwd|credential)=)[^&\s]+/gi,
+      "$1REDACTED",
+    );
+  }
+}
+
+export function extractPromptInput(
   blocks: readonly acp.ContentBlock[] | undefined,
 ): { text: string; images: PiImageContent[] } {
   const textParts: string[] = [];
@@ -521,12 +545,12 @@ function extractPromptInput(
       });
     } else if (rec.type === "resource" && rec.resource && typeof rec.resource === "object") {
       const res = rec.resource as Record<string, unknown>;
-      const uri = typeof res.uri === "string" ? res.uri : "";
+      const uri = typeof res.uri === "string" ? redactResourceLinkUri(res.uri) : "";
       if (typeof res.text === "string") {
         textParts.push(uri ? `[Embedded Resource: ${uri}]\n${res.text}` : res.text);
       }
     } else if (rec.type === "resource_link") {
-      const uri = typeof rec.uri === "string" ? rec.uri : "";
+      const uri = typeof rec.uri === "string" ? redactResourceLinkUri(rec.uri) : "";
       const name = typeof rec.name === "string" ? rec.name : uri;
       if (uri || name) {
         textParts.push(`[Resource Link: ${name} (${uri})]`);
