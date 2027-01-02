@@ -161,6 +161,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
     public var selectedWorkstreamId: String?
+    public var selectedPluginTarget: PluginNavigationTarget? = nil
     public var pendingHighlightTurnIndex: Int? = nil
     public var pendingSidechatRoute: PendingSidechatRoute? = nil
     /// Most recently used Bot ID for new sessions on the active Hub (persisted per Hub when not `.memoryOnly`).
@@ -222,6 +223,15 @@ public final class MultiHubStore: SyncEngineDelegate {
     public internal(set) var anomaliesUnsupportedByHub: Bool = false
     public internal(set) var promptTemplatesUnsupportedByHub: Bool = false
     public internal(set) var memoryCardsUnsupportedByHub: Bool = false
+    public internal(set) var plugins: [PluginSummaryItem] = []
+    public internal(set) var pluginsDir: String = ""
+    public internal(set) var isLoadingPlugins: Bool = false
+    public internal(set) var pluginsUnsupportedByHub: Bool = false
+    public internal(set) var pluginsUpdatedEpoch: Int = 0
+    public internal(set) var lastPluginsUpdatedEvent: PluginsUpdatedEvent? = nil
+    public internal(set) var lastPluginSnapshotEvent: PluginSnapshotUpdatedEvent? = nil
+    public internal(set) var pluginSnapshotEventRevision: Int = 0
+    @ObservationIgnored internal var pluginBadgeRefreshTask: Task<Void, Never>? = nil
     /// Queued offline mutations for the active Hub awaiting FIFO replay with stable `Idempotency-Key`.
     public private(set) var pendingOfflineMutations: [OfflineQueuedMutation] = []
     /// True while `flushOfflineOutboxIfOnline()` is actively draining queued mutations.
@@ -1058,6 +1068,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         pairedDevices = []
         activeDeviceScopes = nil
         resetOpsAndKnowledgeState()
+        resetPluginsState()
         activeSessionEvents = []
         activeSessionSubagentSummaries = []
         activeRolloverChain = nil
@@ -1167,6 +1178,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             pendingOfflineMutations = []
             connectionStatus = ConnectionStatus(badge: .offline)
             resetOpsAndKnowledgeState()
+            resetPluginsState()
             onBadgeCountChanged?(0)
             return
         }
@@ -1292,6 +1304,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         _ = await refreshActiveDeviceScopes()
         await refreshArenaAndGovernanceAuxiliary()
+        _ = await fetchPlugins()
     }
 
     public func removeHub(_ hubId: String) async {
@@ -3919,6 +3932,14 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState) {
         sessionQueuesBySessionId[queue.sessionId] = queue
+    }
+
+    public func syncEngineDidReceivePluginsUpdated(_ event: PluginsUpdatedEvent) {
+        handlePluginsUpdatedWsEvent(event)
+    }
+
+    public func syncEngineDidReceivePluginSnapshotUpdated(_ event: PluginSnapshotUpdatedEvent) {
+        handlePluginSnapshotUpdatedWsEvent(event)
     }
 
     public func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {

@@ -71,6 +71,8 @@
 		A14B00012C00000100000001 /* VideoAttachmentProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A24B00012C00000100000001 /* VideoAttachmentProcessor.swift */; };
 		A14B00022C00000100000001 /* VideoLightboxSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A24B00022C00000100000001 /* VideoLightboxSheet.swift */; };
 		A15C00012C00000100000001 /* QuickForwardSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A25C00012C00000100000001 /* QuickForwardSettingsView.swift */; };
+		A16D00012C00000100000001 /* PluginEntryCardsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26D00012C00000100000001 /* PluginEntryCardsSectionView.swift */; };
+		A16D00022C00000100000001 /* PluginCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26D00022C00000100000001 /* PluginCanvasView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -180,6 +182,8 @@
 		A24B00012C00000100000001 /* VideoAttachmentProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoAttachmentProcessor.swift; sourceTree = "<group>"; };
 		A24B00022C00000100000001 /* VideoLightboxSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoLightboxSheet.swift; sourceTree = "<group>"; };
 		A25C00012C00000100000001 /* QuickForwardSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickForwardSettingsView.swift; sourceTree = "<group>"; };
+		A26D00012C00000100000001 /* PluginEntryCardsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginEntryCardsSectionView.swift; sourceTree = "<group>"; };
+		A26D00022C00000100000001 /* PluginCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginCanvasView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -303,6 +307,8 @@
 				A23A00032C00000100000001 /* ShareHandoffSheetView.swift */,
 				A24B00022C00000100000001 /* VideoLightboxSheet.swift */,
 				A25C00012C00000100000001 /* QuickForwardSettingsView.swift */,
+				A26D00012C00000100000001 /* PluginEntryCardsSectionView.swift */,
+				A26D00022C00000100000001 /* PluginCanvasView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -583,6 +589,8 @@
 				A14B00012C00000100000001 /* VideoAttachmentProcessor.swift in Sources */,
 				A14B00022C00000100000001 /* VideoLightboxSheet.swift in Sources */,
 				A15C00012C00000100000001 /* QuickForwardSettingsView.swift in Sources */,
+				A16D00012C00000100000001 /* PluginEntryCardsSectionView.swift in Sources */,
+				A16D00022C00000100000001 /* PluginCanvasView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

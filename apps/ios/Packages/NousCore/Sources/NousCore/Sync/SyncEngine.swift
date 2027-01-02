@@ -34,6 +34,8 @@ public protocol SyncEngineDelegate: AnyObject, Sendable {
     @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate)
     @MainActor func syncEngineDidReceiveRaceUpdated()
     @MainActor func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState)
+    @MainActor func syncEngineDidReceivePluginsUpdated(_ event: PluginsUpdatedEvent)
+    @MainActor func syncEngineDidReceivePluginSnapshotUpdated(_ event: PluginSnapshotUpdatedEvent)
 }
 
 public extension SyncEngineDelegate {
@@ -42,6 +44,8 @@ public extension SyncEngineDelegate {
     @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {}
     @MainActor func syncEngineDidReceiveRaceUpdated() {}
     @MainActor func syncEngineDidReceiveSessionQueueUpdated(_ queue: SessionQueueState) {}
+    @MainActor func syncEngineDidReceivePluginsUpdated(_ event: PluginsUpdatedEvent) {}
+    @MainActor func syncEngineDidReceivePluginSnapshotUpdated(_ event: PluginSnapshotUpdatedEvent) {}
 }
 
 /// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta` (with bounded pagination),
@@ -1974,6 +1978,35 @@ public actor SyncEngine {
                 if kind == "race_updated" {
                     let del = delegate
                     await MainActor.run { del?.syncEngineDidReceiveRaceUpdated() }
+                }
+
+                if kind == "plugins_updated" {
+                    let parsed = PluginsUpdatedEvent.parse(from: evt["payload"])
+                    if let seq = frame.syncSeq, seq > snapshot.latestSyncSeq {
+                        if seq == snapshot.latestSyncSeq + 1 {
+                            snapshot.latestSyncSeq = seq
+                        } else {
+                            scheduleDebouncedDeltaRefresh()
+                        }
+                    }
+                    let del = delegate
+                    await MainActor.run { del?.syncEngineDidReceivePluginsUpdated(parsed) }
+                    return
+                }
+
+                if kind == "plugin_snapshot_updated" {
+                    if let parsed = PluginSnapshotUpdatedEvent.parse(from: evt["payload"]) {
+                        if let seq = frame.syncSeq, seq > snapshot.latestSyncSeq {
+                            if seq == snapshot.latestSyncSeq + 1 {
+                                snapshot.latestSyncSeq = seq
+                            } else {
+                                scheduleDebouncedDeltaRefresh()
+                            }
+                        }
+                        let del = delegate
+                        await MainActor.run { del?.syncEngineDidReceivePluginSnapshotUpdated(parsed) }
+                    }
+                    return
                 }
 
                 if kind == "session_queue_updated",
