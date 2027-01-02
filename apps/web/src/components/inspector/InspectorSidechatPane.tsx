@@ -200,6 +200,7 @@ export interface InspectorSidechatPaneProps {
   session: SessionSummary | null;
   bot: BotSummary | null;
   node: NodeSummary | null;
+  nodes?: readonly NodeSummary[];
   bots: BotSummary[];
   reconnectTick?: number;
   linkContext?: ActiveLinkContext;
@@ -322,6 +323,8 @@ export interface SidechatTurnItemProps {
   hubUrl?: string;
   sessionId?: string;
   theme: "light" | "dark";
+  bots?: readonly BotSummary[];
+  nodeById?: ReadonlyMap<string, NodeSummary>;
   canRun?: boolean;
   parentIsReadOnly?: boolean;
   isStreaming?: boolean;
@@ -346,6 +349,8 @@ export function SidechatTurnItem({
   hubUrl,
   sessionId,
   theme,
+  bots,
+  nodeById,
   canRun = false,
   parentIsReadOnly = false,
   isStreaming = false,
@@ -427,6 +432,8 @@ export function SidechatTurnItem({
           eventId={turn.userEvent?.eventId ?? `sidechat_u_${turn.turnIndex}`}
           hubUrl={hubUrl}
           theme={theme}
+          bots={bots}
+          nodeById={nodeById}
           copyKey={`sidechat_u_${turn.turnIndex}`}
           copiedKey={copiedKey}
           onCopyText={handleCopyText}
@@ -690,6 +697,7 @@ function InspectorSidechatPaneInner({
   session,
   bot,
   node,
+  nodes,
   bots,
   reconnectTick = 0,
   linkContext,
@@ -697,6 +705,16 @@ function InspectorSidechatPaneInner({
   onOpenWebPreview,
   onRefresh,
 }: InspectorSidechatPaneProps) {
+  const sidechatNodeById = useMemo(() => {
+    const map = new Map<string, NodeSummary>();
+    if (nodes) {
+      for (const n of nodes) map.set(n.id, n);
+    }
+    if (node && !map.has(node.id)) {
+      map.set(node.id, node);
+    }
+    return map;
+  }, [nodes, node]);
   const parentSessionId = session?.id ?? null;
   const parentIsNonOwnerLocked = useMemo(() => {
     if (!session) return true;
@@ -3305,6 +3323,8 @@ function InspectorSidechatPaneInner({
                 hubUrl={hubUrl}
                 sessionId={activeSidechat?.id}
                 theme={theme}
+                bots={bots}
+                nodeById={sidechatNodeById}
                 canRun={currentCanRun}
                 parentIsReadOnly={parentIsReadOnly}
                 isStreaming={isActiveSidechatStreaming && idx === turns.length - 1}
@@ -3341,6 +3361,8 @@ function InspectorSidechatPaneInner({
                     eventId={`sidechat_optimistic_${activeSidechat?.id ?? "draft"}`}
                     hubUrl={hubUrl}
                     theme={theme}
+                    bots={bots}
+                    nodeById={sidechatNodeById}
                     copyKey="sidechat_optimistic"
                     copiedKey={null}
                     onCopyText={async () => undefined}

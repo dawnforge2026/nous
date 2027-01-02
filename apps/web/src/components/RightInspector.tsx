@@ -260,7 +260,7 @@ function RightInspectorInner({
           <Suspense fallback={<InspectorLazySkeleton />}>
             <LazyInspectorSidechatPane
               active={activeTab === "sidechat"} hubUrl={hubUrl} theme={theme} session={session}
-              bot={bot} node={resolvedNode} bots={_bots} reconnectTick={reconnectTick} linkContext={inspectorLinkContext}
+              bot={bot} node={resolvedNode} nodes={nodes} bots={_bots} reconnectTick={reconnectTick} linkContext={inspectorLinkContext}
               onOpenFile={handleOpenFileFromMarkdown} onOpenWebPreview={handleOpenWebPreview} onRefresh={onRefresh}
             />
           </Suspense>

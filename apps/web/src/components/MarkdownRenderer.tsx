@@ -75,6 +75,11 @@ import {
   isSvgCodeBlock,
   normalizeSvgSource,
 } from "../lib/svg-renderer.js";
+import {
+  areUserMentionContextsEqual,
+  UserMentionText,
+  type UserMentionRenderContext,
+} from "./conversation/UserMentionText.js";
 import "../styles/conversation-v2.css";
 
 export interface ClickableFileRef {
@@ -103,6 +108,11 @@ export interface MarkdownRendererProps {
   linkOpenPolicy?: LinkOpenPolicy;
   /** Optional instrumentation hook invoked when a streaming Markdown block renders (used in perf tests). */
   onStreamingBlockRender?: (info: { blockIndex: number; isActiveBlock: boolean }) => void;
+  /**
+   * Explicit opt-in inline `@mention` rendering for user message bubbles.
+   * Omitted/null by default so assistant replies are never modified.
+   */
+  userMentionContext?: UserMentionRenderContext | null;
 }
 
 export const WEB_PREVIEW_DISPATCH_PREFIX = "nous-web-preview:";
@@ -1008,10 +1018,13 @@ interface MarkdownRenderContextValue {
   linkPolicy: LinkOpenPolicy;
   streaming: boolean;
   theme?: "light" | "dark";
+  userMentionContext?: UserMentionRenderContext | null;
   triggerWebPreview: (rawUrl: string) => void;
   triggerSystemBrowser: (rawUrl: string) => void;
   openContextMenu: (menu: LinkContextMenuState) => void;
 }
+
+const InsideMarkdownLinkContext = createContext(false);
 
 const DEFAULT_MARKDOWN_LINK_CONTEXT: ActiveLinkContext = {
   hubUrl: "",
@@ -1125,6 +1138,12 @@ function MarkdownAnchorElement({ href, children }: MarkdownAnchorProps) {
     openContextMenu,
   } = useContext(MarkdownRenderContext);
 
+  const wrappedChildren = (
+    <InsideMarkdownLinkContext.Provider value={true}>
+      {children}
+    </InsideMarkdownLinkContext.Provider>
+  );
+
   const fileRef = href
     ? parseClickableFileRef(href, { allowBareKnownFiles: true })
     : null;
@@ -1146,7 +1165,7 @@ function MarkdownAnchorElement({ href, children }: MarkdownAnchorProps) {
           }
         }}
       >
-        {children}
+        {wrappedChildren}
       </a>
     );
   }
@@ -1202,7 +1221,7 @@ function MarkdownAnchorElement({ href, children }: MarkdownAnchorProps) {
           });
         }}
       >
-        {children}
+        {wrappedChildren}
       </a>
     );
   }
@@ -1220,9 +1239,83 @@ function MarkdownAnchorElement({ href, children }: MarkdownAnchorProps) {
         }
       }}
     >
-      {children}
+      {wrappedChildren}
     </a>
   );
+}
+
+function renderMarkdownChildrenWithMentions(
+  children: ReactNode,
+  mentionCtx: UserMentionRenderContext,
+  fallbackOnOpenFile?: (filePath: string) => void,
+): ReactNode {
+  const effectiveOnOpenFile = mentionCtx.onOpenFile ?? fallbackOnOpenFile;
+  if (typeof children === "string") {
+    if (!children.includes("@")) return children;
+    return (
+      <UserMentionText
+        text={children}
+        bots={mentionCtx.bots}
+        nodeById={mentionCtx.nodeById}
+        onOpenFile={effectiveOnOpenFile}
+        protectCodeSpans={false}
+      />
+    );
+  }
+  if (Array.isArray(children)) {
+    let changed = false;
+    const mapped = children.map((child, idx) => {
+      if (typeof child === "string" && child.includes("@")) {
+        changed = true;
+        return (
+          <UserMentionText
+            key={`mention_${idx}`}
+            text={child}
+            bots={mentionCtx.bots}
+            nodeById={mentionCtx.nodeById}
+            onOpenFile={effectiveOnOpenFile}
+            protectCodeSpans={false}
+          />
+        );
+      }
+      return child;
+    });
+    return changed ? mapped : children;
+  }
+  return children;
+}
+
+type MentionableTag =
+  | "p"
+  | "li"
+  | "blockquote"
+  | "strong"
+  | "em"
+  | "del"
+  | "h1"
+  | "h2"
+  | "h3"
+  | "h4"
+  | "h5"
+  | "h6"
+  | "td"
+  | "th";
+
+function createMentionMarkdownElement<T extends MentionableTag>(Tag: T) {
+  return function MentionMarkdownElement({
+    children,
+    node: _node,
+    ...rest
+  }: ComponentPropsWithoutRef<T> & { node?: unknown }) {
+    const { userMentionContext, onFileClick } = useContext(MarkdownRenderContext);
+    const isInsideLink = useContext(InsideMarkdownLinkContext);
+    const nextChildren =
+      userMentionContext && !isInsideLink
+        ? renderMarkdownChildrenWithMentions(children, userMentionContext, onFileClick)
+        : children;
+    const ElementTag = Tag as unknown as "p";
+    return <ElementTag {...(rest as ComponentPropsWithoutRef<"p">)}>{nextChildren}</ElementTag>;
+  };
 }
 
 /**
@@ -1236,6 +1329,28 @@ export const MARKDOWN_COMPONENTS: Components = Object.freeze({
   table: MarkdownTableWithToolbar,
   code: MarkdownCodeElement,
   a: MarkdownAnchorElement,
+});
+
+/**
+ * Module-level frozen component map used strictly when `userMentionContext` is opted in
+ * (user message bubbles). Leaves `<code>`, `<pre>`, and `<a>` untouched.
+ */
+const MARKDOWN_COMPONENTS_WITH_MENTIONS: Components = Object.freeze({
+  ...MARKDOWN_COMPONENTS,
+  p: createMentionMarkdownElement("p"),
+  li: createMentionMarkdownElement("li"),
+  blockquote: createMentionMarkdownElement("blockquote"),
+  strong: createMentionMarkdownElement("strong"),
+  em: createMentionMarkdownElement("em"),
+  del: createMentionMarkdownElement("del"),
+  h1: createMentionMarkdownElement("h1"),
+  h2: createMentionMarkdownElement("h2"),
+  h3: createMentionMarkdownElement("h3"),
+  h4: createMentionMarkdownElement("h4"),
+  h5: createMentionMarkdownElement("h5"),
+  h6: createMentionMarkdownElement("h6"),
+  td: createMentionMarkdownElement("td"),
+  th: createMentionMarkdownElement("th"),
 });
 
 export function areActiveLinkContextsEqual(
@@ -1265,7 +1380,8 @@ export function areMarkdownRendererPropsEqual(
     prev.onFileClick === next.onFileClick &&
     prev.onWebPreviewClick === next.onWebPreviewClick &&
     prev.onStreamingBlockRender === next.onStreamingBlockRender &&
-    areActiveLinkContextsEqual(prev.linkContext, next.linkContext)
+    areActiveLinkContextsEqual(prev.linkContext, next.linkContext) &&
+    areUserMentionContextsEqual(prev.userMentionContext, next.userMentionContext)
   );
 }
 
@@ -1512,6 +1628,7 @@ function MarkdownRendererInner({
   linkContext,
   linkOpenPolicy,
   onStreamingBlockRender,
+  userMentionContext = null,
 }: MarkdownRendererProps) {
   const globalLinkContext = useActiveLinkContext();
   const globalLinkPolicy = useLinkOpenPolicy();
@@ -1615,6 +1732,7 @@ function MarkdownRendererInner({
       linkPolicy: effectiveLinkPolicy,
       streaming,
       theme,
+      userMentionContext,
       triggerWebPreview,
       triggerSystemBrowser,
       openContextMenu,
@@ -1626,11 +1744,15 @@ function MarkdownRendererInner({
       effectiveLinkPolicy,
       streaming,
       theme,
+      userMentionContext,
       triggerWebPreview,
       triggerSystemBrowser,
       openContextMenu,
     ],
   );
+  const activeMarkdownComponents = userMentionContext
+    ? MARKDOWN_COMPONENTS_WITH_MENTIONS
+    : MARKDOWN_COMPONENTS;
 
   return (
     <MarkdownRenderContext.Provider value={renderContextValue}>
@@ -1668,7 +1790,7 @@ function MarkdownRendererInner({
                 remarkPlugins={REMARK_PLUGINS}
                 urlTransform={markdownUrlTransform}
                 rehypePlugins={REHYPE_PLUGINS_STATIC}
-                components={MARKDOWN_COMPONENTS}
+                components={activeMarkdownComponents}
               >
                 {seg.content}
               </ReactMarkdown>
